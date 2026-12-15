@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,10 +39,15 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SyncAlt
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.UnfoldLess
+import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -93,11 +100,13 @@ import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
 import com.example.service.LoopDetectorProfile
+import com.example.service.LoopParseOutcome
 import com.example.service.MapTileCacheManager
 import com.example.service.ReplayBogeyPreset
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
 import com.example.service.SessionGeospatialExporter.SessionExportStorageStats
+import com.example.service.TelemetryLogStorageStats
 import com.example.uniden.BinderSafeClipboard
 import com.example.state.AiModelOverrides
 import com.example.state.AircraftTarget
@@ -144,6 +153,7 @@ enum class DiagnosticsPacketFilter(val label: String) {
 fun DiagnosticsScreen(
     viewModel: RadarHudViewModel,
     onNavigateBack: () -> Unit,
+    onOpenMapCamerasSettings: () -> Unit = onNavigateBack,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onNavigateBack)
@@ -320,7 +330,10 @@ fun DiagnosticsScreen(
         enforcementRisk = enforcementRisk,
         aircraftTargets = aircraftTargets,
         sabreIpc = sabreIpc,
+        sabreCustomOverridesActive = settings.sabrePollingIntervalSec != 20 || !settings.adaptivePollingEnabled,
         onTestSabreIpc = { viewModel.testSabreConnection() },
+        onLaunchSabrePlugin = { viewModel.launchSabrePlugin(context) },
+        onWakeSabreAltStartup = { viewModel.wakeSabreAltStartup(context) },
         onClearSabreIpc = { viewModel.clearSabreIpcLog() },
         onExportSabreIpcText = { viewModel.formatSabreDiagnosticsReport() },
         exportStatusMessage = exportStatusMessage,
@@ -366,13 +379,15 @@ fun DiagnosticsScreen(
                 )
             }
         },
+        telemetryLogStorageStats = telemetryLogStorageStats,
         telemetryLogExportCard = {
             TelemetryLogExportPanel(
                 viewModel = viewModel,
                 testTagPrefix = "diagnostics_telemetry_log",
-                wrapInCard = true
+                wrapInCard = false
             )
         },
+        onOpenMapCamerasSettings = onOpenMapCamerasSettings,
         replayState = replayState,
         clusterPacketMirror = clusterPacketMirror,
         crashRingEntries = crashRingEntries,
@@ -385,6 +400,10 @@ fun DiagnosticsScreen(
         onSelectBogeyPresetReplay = { preset -> SelfModeDriveReplayEngine.applyBogeyPreset(preset) },
         onToggleOpenHeadunitLoop = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
         onSelectLoopDetectorProfile = { profile -> SelfModeDriveReplayEngine.setLoopDetectorProfile(profile) },
+        onImportLoopScriptJson = { rawJson -> SelfModeDriveReplayEngine.importLoopScriptJson(rawJson) },
+        onResetLoopScriptToDefault = { SelfModeDriveReplayEngine.resetLoopScriptToDefault() },
+        onSetLoopActionEnabled = { actionId, enabled -> SelfModeDriveReplayEngine.setLoopActionEnabled(actionId, enabled) },
+        onSkipToNextBeat = { SelfModeDriveReplayEngine.skipToNextBeat() },
         supportsUserMark = detectorCapabilities.supportsUserMark,
         onExportCrashLogText = {
             com.example.service.ApiKeyVault.redactSecrets(
@@ -505,6 +524,7 @@ fun DiagnosticsScreen(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DiagnosticsContent(
     entries: List<BleHexPacketEntry>,
@@ -535,12 +555,16 @@ fun DiagnosticsContent(
     enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
     aircraftTargets: List<AircraftTarget> = emptyList(),
     sabreIpc: RadarAppState.SabreIpcDiagnostics = RadarAppState.SabreIpcDiagnostics(),
+    sabreCustomOverridesActive: Boolean = false,
     onTestSabreIpc: () -> Unit = {},
+    onLaunchSabrePlugin: () -> Unit = {},
+    onWakeSabreAltStartup: () -> Unit = {},
     onClearSabreIpc: () -> Unit = {},
     onExportSabreIpcText: () -> String = { sabreIpc.formatDiagnosticsReport("com.aistudio.radarhud.v8k2m") },
     exportStatusMessage: String? = null,
     onExportSessionGpx: () -> Unit = {},
     onExportSessionGeoJson: () -> Unit = {},
+    telemetryLogStorageStats: TelemetryLogStorageStats = TelemetryLogStorageStats(),
     telemetryLogExportCard: @Composable () -> Unit = {},
     replayState: SelfModeReplayState = SelfModeReplayState(),
     clusterPacketMirror: ClusterPacketMirrorSnapshot = ClusterPacketMirrorSnapshot(),
@@ -554,6 +578,12 @@ fun DiagnosticsContent(
     onSelectBogeyPresetReplay: (ReplayBogeyPreset) -> Unit = { SelfModeDriveReplayEngine.applyBogeyPreset(it) },
     onToggleOpenHeadunitLoop: () -> Unit = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
     onSelectLoopDetectorProfile: (LoopDetectorProfile) -> Unit = { SelfModeDriveReplayEngine.setLoopDetectorProfile(it) },
+    onImportLoopScriptJson: (String) -> LoopParseOutcome = { SelfModeDriveReplayEngine.importLoopScriptJson(it) },
+    onResetLoopScriptToDefault: () -> Unit = { SelfModeDriveReplayEngine.resetLoopScriptToDefault() },
+    onSetLoopActionEnabled: (String, Boolean) -> Unit = { id, enabled ->
+        SelfModeDriveReplayEngine.setLoopActionEnabled(id, enabled)
+    },
+    onSkipToNextBeat: () -> Unit = { SelfModeDriveReplayEngine.skipToNextBeat() },
     supportsUserMark: Boolean = true,
     onExportCrashLogText: () -> String = { CrashRingBuffer.formatCrashLogReport(crashRingEntries) },
     onClearCrashLog: () -> Unit = { CrashRingBuffer.clear() },
@@ -600,6 +630,7 @@ fun DiagnosticsContent(
     osmSyncLogFeedbackIsError: Boolean = false,
     onExportOsmSyncLog: () -> Unit = {},
     onDeleteOsmSyncLog: () -> Unit = {},
+    onOpenMapCamerasSettings: (() -> Unit)? = null,
     carHardwareSnoopEnabled: Boolean = false,
     carHardwareSnoopBufferUsedBytes: Long = 0L,
     carHardwareSnoopChannelStates: Map<CarHardwareChannel, CarHardwareChannelSnapshot> = emptyMap(),
@@ -618,9 +649,71 @@ fun DiagnosticsContent(
     var fullSnapshotCopiedNotice by remember { mutableStateOf(false) }
     var crashLogCopiedNotice by remember { mutableStateOf(false) }
     var showClearExportsConfirmDialog by remember { mutableStateOf(false) }
+    var aaTestLoopExpanded by rememberSaveable { mutableStateOf(false) }
+    var aaLayoutPreviewSubExpanded by rememberSaveable { mutableStateOf(false) }
+    var clusterMirrorSubExpanded by rememberSaveable { mutableStateOf(false) }
+    var manualOverridesSubExpanded by rememberSaveable { mutableStateOf(false) }
+    var crashRingExpanded by rememberSaveable { mutableStateOf(false) }
+    var permissionsPowerExpanded by rememberSaveable { mutableStateOf(false) }
+    var aaClusterExpanded by rememberSaveable { mutableStateOf(false) }
+    var carHardwareSnoopExpanded by rememberSaveable { mutableStateOf(false) }
+    var phase5SensorsExpanded by rememberSaveable { mutableStateOf(false) }
+    var apiTileCacheExpanded by rememberSaveable { mutableStateOf(false) }
+    var osmCameraCacheExpanded by rememberSaveable { mutableStateOf(false) }
+    var aiRuntimeModelsExpanded by rememberSaveable { mutableStateOf(false) }
     var bleConsoleExpanded by rememberSaveable { mutableStateOf(initialBleConsoleExpanded) }
+    var intelligenceQuotaExpanded by rememberSaveable { mutableStateOf(false) }
+    var sessionExportExpanded by rememberSaveable { mutableStateOf(false) }
+    var telemetryLogExpanded by rememberSaveable { mutableStateOf(false) }
+    var sabreIpcExpanded by rememberSaveable { mutableStateOf(initialSabreTraceExpanded) }
     var sabreTraceExpanded by rememberSaveable { mutableStateOf(initialSabreTraceExpanded) }
     var ch19QuipIndex by rememberSaveable { mutableIntStateOf(0) }
+    val isPlayStoreBuild = com.example.BuildConfig.IS_PLAY_STORE
+    val commonAccordionsExpanded = crashRingExpanded &&
+        permissionsPowerExpanded &&
+        aaClusterExpanded &&
+        carHardwareSnoopExpanded &&
+        phase5SensorsExpanded &&
+        apiTileCacheExpanded &&
+        osmCameraCacheExpanded &&
+        bleConsoleExpanded &&
+        intelligenceQuotaExpanded &&
+        sessionExportExpanded &&
+        telemetryLogExpanded &&
+        sabreIpcExpanded &&
+        sabreTraceExpanded
+    val allAccordionsExpanded = if (isPlayStoreBuild) {
+        commonAccordionsExpanded
+    } else {
+        commonAccordionsExpanded &&
+            aaTestLoopExpanded &&
+            aaLayoutPreviewSubExpanded &&
+            clusterMirrorSubExpanded &&
+            manualOverridesSubExpanded &&
+            aiRuntimeModelsExpanded
+    }
+    val setAllAccordionsExpanded: (Boolean) -> Unit = { expand ->
+        if (!isPlayStoreBuild) {
+            aaTestLoopExpanded = expand
+            aaLayoutPreviewSubExpanded = expand
+            clusterMirrorSubExpanded = expand
+            manualOverridesSubExpanded = expand
+            aiRuntimeModelsExpanded = expand
+        }
+        crashRingExpanded = expand
+        permissionsPowerExpanded = expand
+        aaClusterExpanded = expand
+        carHardwareSnoopExpanded = expand
+        phase5SensorsExpanded = expand
+        apiTileCacheExpanded = expand
+        osmCameraCacheExpanded = expand
+        bleConsoleExpanded = expand
+        intelligenceQuotaExpanded = expand
+        sessionExportExpanded = expand
+        telemetryLogExpanded = expand
+        sabreIpcExpanded = expand
+        sabreTraceExpanded = expand
+    }
     val clipboard = LocalClipboardManager.current
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
 
@@ -683,106 +776,170 @@ fun DiagnosticsContent(
         contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Header bar
+        // 1. Header bar (Title + BLE stream icons + compact Expand All / Collapse All & Refresh row)
         item(key = "diag_header") {
             val diagColors = RadarTheme.colors
             val headerTitleColor = diagColors.headerText
             val headerSubtitleColor = diagColors.textSecondary
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(
-                        onClick = onNavigateBack,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("diagnostics_back_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = diagColors.accent
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = "Diagnostics",
-                                style = MaterialTheme.typography.headlineMedium,
-                                color = headerTitleColor,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                        IconButton(
+                            onClick = onNavigateBack,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("diagnostics_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = diagColors.accent
                             )
                         }
-                        Text(
-                            text = if (isConnected && !connectedModelName.isNullOrBlank()) {
-                                "$connectedModelName BLE Hex & SABRE v1.2 IPC Trace"
-                            } else {
-                                "Radar BLE Hex & SABRE v1.2 IPC Trace"
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "Diagnostics",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    color = headerTitleColor,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Text(
+                                text = if (isConnected && !connectedModelName.isNullOrBlank()) {
+                                    "$connectedModelName BLE Hex & SABRE v1.2 IPC Trace"
+                                } else {
+                                    "Radar BLE Hex & SABRE v1.2 IPC Trace"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = headerSubtitleColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onTogglePause,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("diagnostics_pause_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                contentDescription = if (isPaused) "Resume stream" else "Pause stream",
+                                tint = if (isPaused) SignalEmerald else diagColors.accent
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                val result = BinderSafeClipboard.copyTextSafely(
+                                    context = context,
+                                    rawText = com.example.service.ApiKeyVault.redactSecrets(
+                                        BlePacketLogger.buildClipboardSafeLogText(context = context)
+                                    ),
+                                    clipboard = clipboard,
+                                    label = "RadarHUD BLE Hex Log"
+                                )
+                                copiedNotice = result.copied
                             },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = headerSubtitleColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("diagnostics_copy_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = "Copy raw hex stream",
+                                tint = if (copiedNotice) SignalEmerald else headerSubtitleColor
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                copiedNotice = false
+                                onClear()
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("diagnostics_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = "Clear hex stream",
+                                tint = headerSubtitleColor
+                            )
+                        }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onTogglePause,
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { setAllAccordionsExpanded(!allAccordionsExpanded) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .size(48.dp)
-                            .testTag("diagnostics_pause_button")
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_expand_collapse_all_button")
                     ) {
                         Icon(
-                            imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                            contentDescription = if (isPaused) "Resume stream" else "Pause stream",
-                            tint = if (isPaused) SignalEmerald else diagColors.accent
+                            imageVector = if (allAccordionsExpanded) {
+                                Icons.Default.UnfoldLess
+                            } else {
+                                Icons.Default.UnfoldMore
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (allAccordionsExpanded) "Collapse All" else "Expand All",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
-                    IconButton(
+                    OutlinedButton(
                         onClick = {
-                            val result = BinderSafeClipboard.copyTextSafely(
-                                context = context,
-                                rawText = com.example.service.ApiKeyVault.redactSecrets(
-                                    BlePacketLogger.buildClipboardSafeLogText(context = context)
-                                ),
-                                clipboard = clipboard,
-                                label = "RadarHUD BLE Hex Log"
-                            )
-                            copiedNotice = result.copied
+                            fullSnapshotCopiedNotice = false
+                            onRefreshSnapshot()
                         },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .size(48.dp)
-                            .testTag("diagnostics_copy_button")
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_refresh_snapshot_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ContentCopy,
-                            contentDescription = "Copy raw hex stream",
-                            tint = if (copiedNotice) SignalEmerald else headerSubtitleColor
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = stringResource(R.string.diagnostics_refresh_snapshot_cd),
+                            modifier = Modifier.size(16.dp)
                         )
-                    }
-                    IconButton(
-                        onClick = {
-                            copiedNotice = false
-                            onClear()
-                        },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("diagnostics_clear_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteSweep,
-                            contentDescription = "Clear hex stream",
-                            tint = headerSubtitleColor
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.map_tile_cache_refresh),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
                 }
@@ -799,19 +956,7 @@ fun DiagnosticsContent(
             }
         }
 
-        // CH 19 Status Banner (Visible when Bandit Mode is ON in enthusiast builds)
-        if (!com.example.BuildConfig.IS_PLAY_STORE && banditPreferences.banditModeEnabled) {
-            item(key = "diag_ch19_status_banner") {
-                DiagnosticsCh19StatusBanner(
-                    quipIndex = ch19QuipIndex,
-                    onAdvanceQuip = {
-                        ch19QuipIndex = (ch19QuipIndex + 1) % DIAGNOSTICS_CH19_QUIPS.size
-                    }
-                )
-            }
-        }
-
-        // Deferred-Hide "Diagnostics Menu Active" Toggle Card
+        // 2. Pinned Deferred-Hide "Diagnostics Menu Active" Toggle Card
         item(key = "diag_menu_active_card") {
             val colors = RadarTheme.colors
             Card(
@@ -881,31 +1026,7 @@ fun DiagnosticsContent(
             }
         }
 
-        if (!com.example.BuildConfig.IS_PLAY_STORE) {
-            // Channel 19 / Bandit Mode Control Card (just below "Diagnostics Menu Active")
-            item(key = "diag_bandit_mode_card") {
-                DiagnosticsChannel19BanditCard(
-                    banditPreferences = banditPreferences,
-                    onToggleBanditMode = onToggleBanditMode,
-                    onToggleBanditCarAvatar = onToggleBanditCarAvatar,
-                    onToggleBanditAlertFlashes = onToggleBanditAlertFlashes,
-                    onToggleBanditVoicePrompts = onToggleBanditVoicePrompts,
-                    onToggleBanditRogerBeep = onToggleBanditRogerBeep,
-                    onTestCbAudio = onTestCbAudio,
-                    isTestCbAudioEnabled = isTestCbAudioEnabled
-                )
-            }
-
-            // Play-Compliant AA Layout (Preview) Toggle Card
-            item(key = "diag_play_compliant_aa_card") {
-                DiagnosticsPlayCompliantAaLayoutCard(
-                    playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
-                    onTogglePlayCompliantAaLayout = onTogglePlayCompliantAaLayout
-                )
-            }
-        }
-
-        // Copy Full System Snapshot + Manual Refresh Action Row
+        // 3. Pinned "Copy Full System Snapshot" Primary Action
         item(key = "diag_full_snapshot_action") {
             DiagnosticsSnapshotActionRow(
                 snapshotCopiedNotice = fullSnapshotCopiedNotice,
@@ -924,12 +1045,38 @@ fun DiagnosticsContent(
                     fullSnapshotCopiedNotice = false
                     onRefreshSnapshot()
                 },
-                banditModeEnabled = !com.example.BuildConfig.IS_PLAY_STORE && banditPreferences.banditModeEnabled
+                banditModeEnabled = !isPlayStoreBuild && banditPreferences.banditModeEnabled,
+                showRefreshButton = false
             )
         }
 
-        // Phase 7.9 Step 7.9.0: SYNC 4A Self-Mode Drive Replay Card (enthusiast builds only)
-        if (!com.example.BuildConfig.IS_PLAY_STORE) {
+        // 4. Pinned Channel 19 / Bandit Mode Banner & Control Card (enthusiast builds only)
+        if (!isPlayStoreBuild) {
+            if (banditPreferences.banditModeEnabled) {
+                item(key = "diag_ch19_status_banner") {
+                    DiagnosticsCh19StatusBanner(
+                        quipIndex = ch19QuipIndex,
+                        onAdvanceQuip = {
+                            ch19QuipIndex = (ch19QuipIndex + 1) % DIAGNOSTICS_CH19_QUIPS.size
+                        }
+                    )
+                }
+            }
+
+            item(key = "diag_bandit_mode_card") {
+                DiagnosticsChannel19BanditCard(
+                    banditPreferences = banditPreferences,
+                    onToggleBanditMode = onToggleBanditMode,
+                    onToggleBanditCarAvatar = onToggleBanditCarAvatar,
+                    onToggleBanditAlertFlashes = onToggleBanditAlertFlashes,
+                    onToggleBanditVoicePrompts = onToggleBanditVoicePrompts,
+                    onToggleBanditRogerBeep = onToggleBanditRogerBeep,
+                    onTestCbAudio = onTestCbAudio,
+                    isTestCbAudioEnabled = isTestCbAudioEnabled
+                )
+            }
+
+            // 5. Compact AA Test Loop Accordion Card (with SAF Script Importer & folded AA sub-tools)
             item(key = "diag_self_mode_replay_card") {
                 DiagnosticsSelfModeReplayCard(
                     replayState = replayState,
@@ -941,17 +1088,33 @@ fun DiagnosticsContent(
                     onTriggerGpsDropout = onTriggerGpsDropoutReplay,
                     onSelectBogeyPreset = onSelectBogeyPresetReplay,
                     onToggleOpenHeadunitLoop = onToggleOpenHeadunitLoop,
-                    onSelectDetectorProfile = onSelectLoopDetectorProfile
+                    onSelectDetectorProfile = onSelectLoopDetectorProfile,
+                    onImportLoopScriptJson = onImportLoopScriptJson,
+                    onResetLoopScriptToDefault = onResetLoopScriptToDefault,
+                    onSetLoopActionEnabled = onSetLoopActionEnabled,
+                    onSkipToNextBeat = onSkipToNextBeat,
+                    expanded = aaTestLoopExpanded,
+                    onToggleExpanded = { aaTestLoopExpanded = !aaTestLoopExpanded },
+                    playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
+                    onTogglePlayCompliantAaLayout = onTogglePlayCompliantAaLayout,
+                    clusterPacketMirror = clusterPacketMirror,
+                    playCompliantSubExpanded = aaLayoutPreviewSubExpanded,
+                    onTogglePlayCompliantSubExpanded = {
+                        aaLayoutPreviewSubExpanded = !aaLayoutPreviewSubExpanded
+                    },
+                    clusterMirrorSubExpanded = clusterMirrorSubExpanded,
+                    onToggleClusterMirrorSubExpanded = {
+                        clusterMirrorSubExpanded = !clusterMirrorSubExpanded
+                    },
+                    manualOverridesSubExpanded = manualOverridesSubExpanded,
+                    onToggleManualOverridesSubExpanded = {
+                        manualOverridesSubExpanded = !manualOverridesSubExpanded
+                    }
                 )
             }
         }
 
-        // Phase 7.9 Step 7.9.0: Live Cluster TBT Packet Mirror Card
-        item(key = "diag_cluster_packet_mirror_card") {
-            DiagnosticsClusterPacketMirrorCard(snapshot = clusterPacketMirror)
-        }
-
-        // Phase 7.9 Step 7.9.0: 3-Slot Crash & Boundary Exception Ring Buffer Card
+        // Phase 7.9 Step 7.9.0: 3-Slot Crash & Boundary Exception Ring Buffer Accordion
         item(key = "diag_crash_ring_buffer_card") {
             DiagnosticsCrashRingBufferCard(
                 entries = crashRingEntries,
@@ -968,27 +1131,33 @@ fun DiagnosticsContent(
                 onClearCrashLog = {
                     crashLogCopiedNotice = false
                     onClearCrashLog()
-                }
+                },
+                expanded = crashRingExpanded,
+                onToggleExpanded = { crashRingExpanded = !crashRingExpanded }
             )
         }
 
-        // Read-Only System Health Card 1: Permissions & Power Health
+        // Read-Only System Health Accordion 1: Permissions & Power Health
         item(key = "diag_permissions_power_card") {
             DiagnosticsPermissionsPowerCard(
                 snapshot = effectiveSnapshot,
-                banditModeEnabled = banditPreferences.banditModeEnabled
+                banditModeEnabled = !isPlayStoreBuild && banditPreferences.banditModeEnabled,
+                expanded = permissionsPowerExpanded,
+                onToggleExpanded = { permissionsPowerExpanded = !permissionsPowerExpanded }
             )
         }
 
-        // Read-Only System Health Card 2: Android Auto & Cluster Snapshot
+        // Read-Only System Health Accordion 2: Android Auto & Cluster Snapshot
         item(key = "diag_aa_cluster_card") {
             DiagnosticsAutoClusterCard(
                 snapshot = effectiveSnapshot,
-                banditModeEnabled = banditPreferences.banditModeEnabled
+                banditModeEnabled = !isPlayStoreBuild && banditPreferences.banditModeEnabled,
+                expanded = aaClusterExpanded,
+                onToggleExpanded = { aaClusterExpanded = !aaClusterExpanded }
             )
         }
 
-        // Phase 11 Step 11.12c: Android Auto CarHardware Snoop Log Card (Passive Telemetry Export)
+        // Phase 11 Step 11.12c: Android Auto CarHardware Snoop Log Accordion (Switch in trailing header)
         item(key = "diag_car_hardware_snoop_card") {
             DiagnosticsCarHardwareSnoopCard(
                 snoopEnabled = carHardwareSnoopEnabled,
@@ -999,27 +1168,33 @@ fun DiagnosticsContent(
                 isSharing = isSharingCarHardwareSnoop,
                 onToggleEnabled = onToggleCarHardwareSnoop,
                 onShareLog = onShareCarHardwareSnoopLog,
-                onClearLog = onClearCarHardwareSnoopLog
+                onClearLog = onClearCarHardwareSnoopLog,
+                expanded = carHardwareSnoopExpanded,
+                onToggleExpanded = { carHardwareSnoopExpanded = !carHardwareSnoopExpanded }
             )
         }
 
-        // Read-Only System Health Card 3: Phase 5 Sensors & 25 MB FIFO Buffer Health
+        // Read-Only System Health Accordion 3: Phase 5 Sensors & 25 MB FIFO Buffer Health
         item(key = "diag_phase5_sensors_card") {
             DiagnosticsPhase5SensorsCard(
                 snapshot = effectiveSnapshot,
-                banditModeEnabled = banditPreferences.banditModeEnabled
+                banditModeEnabled = !isPlayStoreBuild && banditPreferences.banditModeEnabled,
+                expanded = phase5SensorsExpanded,
+                onToggleExpanded = { phase5SensorsExpanded = !phase5SensorsExpanded }
             )
         }
 
-        // Read-Only System Health Card 4: API & Tile Cache Health
+        // Read-Only System Health Accordion 4: API & 21-Day Tile Cache Health
         item(key = "diag_api_tile_cache_card") {
             DiagnosticsApiTileCacheCard(
                 snapshot = effectiveSnapshot,
-                banditModeEnabled = banditPreferences.banditModeEnabled
+                banditModeEnabled = !isPlayStoreBuild && banditPreferences.banditModeEnabled,
+                expanded = apiTileCacheExpanded,
+                onToggleExpanded = { apiTileCacheExpanded = !apiTileCacheExpanded }
             )
         }
 
-        // Consolidated OSM Traffic Camera Cache & Overpass Override Card
+        // Consolidated OSM Traffic Camera Cache & Overpass Override Accordion (with Settings ↗ chip)
         item(key = "diag_osm_camera_cache_card") {
             DiagnosticsOsmCameraCacheCard(
                 trafficCameraDbStatus = trafficCameraDbStatus,
@@ -1043,11 +1218,14 @@ fun DiagnosticsContent(
                 osmSyncLogFeedback = osmSyncLogFeedback,
                 osmSyncLogFeedbackIsError = osmSyncLogFeedbackIsError,
                 onExportSyncLog = onExportOsmSyncLog,
-                onDeleteSyncLog = onDeleteOsmSyncLog
+                onDeleteSyncLog = onDeleteOsmSyncLog,
+                expanded = osmCameraCacheExpanded,
+                onToggleExpanded = { osmCameraCacheExpanded = !osmCameraCacheExpanded },
+                onOpenMapCamerasSettings = onOpenMapCamerasSettings
             )
         }
 
-        // Hidden Diagnostics AI Runtime Models Picker Card (enthusiast override only)
+        // Hidden Diagnostics AI Runtime Models Picker Accordion (enthusiast override only)
         if (!com.example.BuildConfig.IS_PLAY_STORE) {
             item(key = "diag_ai_runtime_models_card") {
                 DiagnosticsAiRuntimeModelsCard(
@@ -1055,255 +1233,824 @@ fun DiagnosticsContent(
                     aiTaggingModelId = aiTaggingModelId,
                     onSelectCopilotModel = onSelectAiCopilotModel,
                     onSelectTaggingModel = onSelectAiTaggingModel,
-                    onResetToDefaults = onResetAiModels
+                    onResetToDefaults = onResetAiModels,
+                    expanded = aiRuntimeModelsExpanded,
+                    onToggleExpanded = { aiRuntimeModelsExpanded = !aiRuntimeModelsExpanded }
                 )
             }
         }
 
-        // BLE GATT Link & TX Command Probe Card
-        item(key = "diag_status_card") {
-            val diagColors = RadarTheme.colors
-            Card(
-                colors = CardDefaults.cardColors(containerColor = diagColors.card),
-                border = BorderStroke(
-                    diagColors.cardBorderWidth,
-                    when {
-                        unmappedCount > 0 -> RadarAmber.copy(alpha = 0.7f)
-                        isConnected -> SignalEmerald.copy(alpha = 0.65f)
-                        else -> diagColors.outline
-                    }
-                ),
-                shape = RoundedCornerShape(diagColors.cardCornerRadius)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Terminal,
-                                contentDescription = null,
-                                tint = diagColors.headerText
-                            )
-                            Column {
-                                val statusText = when (unidenState) {
-                                    is UnidenConnectionState.Connected ->
-                                        "Connected: ${unidenState.deviceName} (${unidenState.deviceAddress})"
-                                    is UnidenConnectionState.Connecting ->
-                                        "Connecting to ${unidenState.deviceName}..."
-                                    is UnidenConnectionState.Scanning ->
-                                        "Scanning for Radar Detector..."
-                                    is UnidenConnectionState.PairingRequired -> unidenState.message
-                                    is UnidenConnectionState.Error -> unidenState.message
-                                    UnidenConnectionState.Disconnected ->
-                                        if (com.example.BuildConfig.IS_PLAY_STORE) {
-                                            "Disconnected • Connect detector to inspect telemetry"
-                                        } else {
-                                            "Disconnected • Connect detector or tap a TX probe"
-                                        }
-                                }
-                                Text(
-                                    text = statusText,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = diagColors.textPrimary
-                                )
-                                val rssiPart = telemetryStats.rssiDbm?.let { " • RSSI $it dBm" } ?: ""
-                                val statsMutedColor = diagColors.textSecondary
-                                Text(
-                                    text = "Captured $totalCaptured • Parsed ${telemetryStats.alertsParsed} • Buffered ${entries.size}/${BlePacketLogger.MAX_ENTRIES} (${BlePacketLogger.formatUsedSpace(bleBufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO)$rssiPart" +
-                                        if (isPaused) " • PAUSED" else "",
-                                    fontFamily = MonoFontFamily,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isPaused) RadarAmber else statsMutedColor
-                                )
-                            }
-                        }
-
-                        if (unmappedCount > 0) {
-                            SolidStatusBadge(
-                                text = "$unmappedCount MISSED",
-                                containerColor = diagColors.dangerBg,
-                                contentColor = diagColors.onDanger
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (!com.example.BuildConfig.IS_PLAY_STORE) {
-                            OutlinedButton(
-                                onClick = onSendMuteTx,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("diagnostics_tx_mute_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (r8Muted) {
-                                        Icons.AutoMirrored.Filled.VolumeOff
-                                    } else {
-                                        Icons.AutoMirrored.Filled.VolumeUp
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (r8Muted) "Unmute" else "Mute",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                            if (supportsUserMark) {
-                                OutlinedButton(
-                                    onClick = onSendMarkTx,
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("diagnostics_tx_mark_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.BookmarkAdd,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Mark",
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
-                            }
-                        }
-                        FilledTonalButton(
-                            onClick = onToggleScanBle,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_scan_ble_button")
-                        ) {
-                            if (isScanningBle) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Stop",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.BluetoothSearching,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Scan",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Intelligence & Quota Health Card
+        // Intelligence, Polling & Quota Health Semantic Roll-Up Accordion
         item(key = "diag_intelligence_quota") {
             val colors = RadarTheme.colors
             val leCount = aircraftTargets.count { it.isLikelyLawEnforcementOrbit }
             val orbitCount = aircraftTargets.count { it.orbitDetected }
             val feedName = aircraftTargets.firstOrNull()?.feedSource ?: "Standby"
-            Surface(
-                color = colors.card,
-                border = BorderStroke(colors.cardBorderWidth, colors.outline),
-                shape = RoundedCornerShape(colors.cardCornerRadius),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("diagnostics_intelligence_card")
+            val sabreCadenceLabel = if (pollingMode.isSabrePaused || pollingMode.sabreIntervalSec <= 0) {
+                "PAUSED"
+            } else {
+                "${pollingMode.sabreIntervalSec}s"
+            }
+            val intelligenceWarn = pollingMode.isSabrePaused ||
+                pollingMode.sabreIntervalSec <= 0 ||
+                enforcementRisk.score >= 50
+            val intelligenceSeverity = if (intelligenceWarn) {
+                DiagnosticsRollupSeverity.WARN
+            } else {
+                DiagnosticsRollupSeverity.OK
+            }
+            val intelligenceSummary = "${pollingMode.tier.label} • SABRE $sabreCadenceLabel • Risk ${enforcementRisk.score}/100 • ${aircraftTargets.size} Air"
+
+            DiagnosticsAccordionCard(
+                title = "INTELLIGENCE, POLLING & QUOTA HEALTH",
+                summaryOneLine = intelligenceSummary,
+                expanded = intelligenceQuotaExpanded,
+                onToggle = { intelligenceQuotaExpanded = !intelligenceQuotaExpanded },
+                testTag = "diagnostics_intelligence_card",
+                icon = Icons.Default.Speed,
+                severity = intelligenceSeverity,
+                statusBadgeText = if (intelligenceWarn) "[WARN]" else "[OK]"
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
+                Text(
+                    text = "Polling: ${pollingMode.tier.label} (SABRE $sabreCadenceLabel • Air ${pollingMode.aircraftIntervalSec}s • Saved ${pollingMode.estimatedCallsSaved} calls)",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = colors.textPrimary
+                )
+                if (pollingMode.lastTransitionReason.isNotBlank()) {
                     Text(
-                        text = "INTELLIGENCE, POLLING & QUOTA HEALTH",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.headerText
+                        text = "Cadence Log: ${pollingMode.lastTransitionReason}",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.5.sp,
+                        color = colors.textSecondary
                     )
-                    val sabreCadenceLabel = if (pollingMode.isSabrePaused || pollingMode.sabreIntervalSec <= 0) {
-                        "PAUSED"
-                    } else {
-                        "${pollingMode.sabreIntervalSec}s"
+                }
+                val modePrefix = if (isConnected && !connectedShortName.isNullOrBlank()) {
+                    "$connectedShortName Mode"
+                } else {
+                    "Radar Mode"
+                }
+                Text(
+                    text = "$modePrefix: ${unidenAutomation.activeMode.displayName} (${if (unidenAutomation.autoModeEnabled) "Auto" else "Manual"}) • BSM Filtered: ${unidenAutomation.bsmFilteredCount}" +
+                        (unidenAutomation.lastBsmReason?.let { " [$it]" } ?: ""),
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = "Risk Score: ${enforcementRisk.score}/100 (${enforcementRisk.tier.label})" +
+                        (if (enforcementRisk.correlatedThreatBoost > 0) " [+${enforcementRisk.correlatedThreatBoost} CONFIRMED]" else "") +
+                        " • Aircraft: ${aircraftTargets.size} ($leCount LE / $orbitCount Orbit via $feedName)",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = colors.textSecondary
+                )
+            }
+        }
+
+        // WzSabre IPC Semantic Roll-Up Accordion (DEFAULTS green vs. CUSTOM amber)
+        item(key = "diag_sabre_ipc_card") {
+            val colors = RadarTheme.colors
+            val sabreSeverity = if (sabreCustomOverridesActive) {
+                DiagnosticsRollupSeverity.WARN
+            } else {
+                DiagnosticsRollupSeverity.OK
+            }
+            val sabreBadgeText = if (sabreCustomOverridesActive) "CUSTOM" else "DEFAULTS"
+            val sabreConnPart = when {
+                !sabreIpc.lastErrorMessage.isNullOrBlank() -> "ERR"
+                sabreIpc.handshakeConfirmed -> "IPC OK"
+                else -> "STANDBY"
+            }
+            val sabreTimeoutPart = if (sabreIpc.consecutiveFetchTimeouts > 0) {
+                " • ${sabreIpc.consecutiveFetchTimeouts} timeout(s)"
+            } else {
+                ""
+            }
+            val sabreSummaryOneLine = "$sabreConnPart • ${sabreIpc.lastAlertCount} alert(s)$sabreTimeoutPart • ${sabreIpc.pluginName ?: sabreIpc.pluginPackage ?: "No plugin"}"
+
+            DiagnosticsAccordionCard(
+                title = "WZSABRE IPC (SABRE v1.2)",
+                summaryOneLine = sabreSummaryOneLine,
+                expanded = sabreIpcExpanded,
+                onToggle = { sabreIpcExpanded = !sabreIpcExpanded },
+                testTag = "diagnostics_sabre_ipc_card",
+                icon = Icons.Default.SyncAlt,
+                severity = sabreSeverity,
+                statusBadgeText = sabreBadgeText
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val pluginHeader = buildString {
+                        append(sabreIpc.pluginName ?: sabreIpc.pluginPackage ?: "No SABRE plugin")
+                        sabreIpc.pluginVersion?.let { append(" v$it") }
+                        append(" • ${sabreIpc.lastAlertCount} alert(s)")
                     }
                     Text(
-                        text = "Polling: ${pollingMode.tier.label} (SABRE $sabreCadenceLabel • Air ${pollingMode.aircraftIntervalSec}s • Saved ${pollingMode.estimatedCallsSaved} calls)",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = colors.textPrimary
+                        text = pluginHeader,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
                     )
-                    if (pollingMode.lastTransitionReason.isNotBlank()) {
+                    SolidStatusBadge(
+                        text = when {
+                            !sabreIpc.lastErrorMessage.isNullOrBlank() -> "ERROR"
+                            sabreIpc.handshakeConfirmed -> "IPC OK"
+                            else -> "STANDBY"
+                        },
+                        containerColor = when {
+                            !sabreIpc.lastErrorMessage.isNullOrBlank() -> colors.dangerBg
+                            sabreIpc.handshakeConfirmed -> colors.successBg
+                            else -> colors.infoBg
+                        },
+                        contentColor = when {
+                            !sabreIpc.lastErrorMessage.isNullOrBlank() -> colors.onDanger
+                            sabreIpc.handshakeConfirmed -> colors.onSuccess
+                            else -> colors.onInfo
+                        }
+                    )
+                }
+
+                Text(
+                    text = buildString {
+                        append("Mode: ${if (sabreCustomOverridesActive) "Custom Override Active" else "Pure SABRE v1.2 Defaults"}")
+                        append("\nReceiver: ${sabreIpc.resolvedReceiver ?: "not resolved"}")
+                        sabreIpc.receiverResolutionStatus?.let { append("\nQuery: $it") }
+                        append("\nAction: ${sabreIpc.advertisedRequestAction ?: "default"}")
+                        sabreIpc.supportedSourcesSummary?.let { append(" • Sources: $it") }
+                        append("\nConsecutive FETCH Timeouts: ${sabreIpc.consecutiveFetchTimeouts}")
+                        append("\nStatus: ${sabreIpc.lastSummary}")
+                    },
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = colors.textSecondary
+                )
+
+                sabreIpc.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
+                    Surface(
+                        color = LaserCrimsonDim.copy(alpha = 0.22f),
+                        border = BorderStroke(1.dp, LaserCrimson.copy(alpha = 0.65f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diagnostics_sabre_error_banner")
+                    ) {
                         Text(
-                            text = "Cadence Log: ${pollingMode.lastTransitionReason}",
+                            text = "WZSabre Error: $errMsg",
                             fontFamily = MonoFontFamily,
-                            fontSize = 10.5.sp,
-                            color = colors.textSecondary
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = LaserCrimson,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                         )
                     }
-                    val modePrefix = if (isConnected && !connectedShortName.isNullOrBlank()) {
-                        "$connectedShortName Mode"
-                    } else {
-                        "Radar Mode"
+                }
+
+                if (sabreIpc.consecutiveFetchTimeouts > 0) {
+                    Surface(
+                        color = RadarAmberDim.copy(alpha = 0.22f),
+                        border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.65f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diagnostics_sabre_timeout_note")
+                    ) {
+                        Text(
+                            text = if (sabreIpc.handshakeConfirmed) {
+                                "HANDSHAKE OK, but FETCH timed out (${sabreIpc.consecutiveFetchTimeouts} consecutive) with 0 replies. Tap Wake WzSabre (Alt Startup) below."
+                            } else {
+                                "FETCH timed out (${sabreIpc.consecutiveFetchTimeouts} consecutive) with 0 replies. Tap Wake WzSabre (Alt Startup) below or check Battery settings."
+                            },
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = RadarAmber,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
                     }
-                    Text(
-                        text = "$modePrefix: ${unidenAutomation.activeMode.displayName} (${if (unidenAutomation.autoModeEnabled) "Auto" else "Manual"}) • BSM Filtered: ${unidenAutomation.bsmFilteredCount}" +
-                            (unidenAutomation.lastBsmReason?.let { " [$it]" } ?: ""),
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = colors.textPrimary
+                }
+
+                // Launch & Wake (AltStartupActivity) actions
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onLaunchSabrePlugin,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_sabre_launch_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Launch WzSabre",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onWakeSabreAltStartup,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_sabre_wake_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Wake (Alt Startup)",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+
+                // Test FETCH, Copy IPC & Clear actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onTestSabreIpc,
+                        enabled = !sabreIpc.isTesting,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_sabre_test_button")
+                    ) {
+                        if (sabreIpc.isTesting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Probing",
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        } else {
+                            Text(
+                                text = "Test FETCH",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val result = BinderSafeClipboard.copyTextSafely(
+                                context = context,
+                                rawText = com.example.service.ApiKeyVault.redactSecrets(onExportSabreIpcText()),
+                                clipboard = clipboard,
+                                label = "RadarHUD SABRE IPC Trace"
+                            )
+                            sabreCopiedNotice = result.copied
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_sabre_copy_button")
+                    ) {
+                        Icon(
+                            imageVector = if (sabreCopiedNotice) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (sabreCopiedNotice) "Copied" else "Copy IPC",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            sabreCopiedNotice = false
+                            onClearSabreIpc()
+                        },
+                        enabled = sabreIpc.traceLog.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_sabre_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = "Clear SABRE IPC trace",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_sabre_trace_log"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DiagnosticsCollapsibleTraceHeader(
+                        title = stringResource(R.string.diagnostics_raw_sabre_trace_header),
+                        summaryOneLine = "${sabreIpc.traceLog.size} event(s) • ${sabreIpc.lastSummary}",
+                        expanded = sabreTraceExpanded,
+                        onToggleExpanded = { sabreTraceExpanded = !sabreTraceExpanded },
+                        testTag = "diagnostics_sabre_trace_toggle",
+                        isWarning = !sabreIpc.lastErrorMessage.isNullOrBlank() || sabreIpc.consecutiveFetchTimeouts > 0
                     )
+
+                    if (sabreTraceExpanded) {
+                        Surface(
+                            color = colors.canvas,
+                            border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.8f)),
+                            shape = RoundedCornerShape(colors.cardCornerRadius),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (sabreIpc.traceLog.isEmpty()) {
+                                Text(
+                                    text = "No SABRE v1.2 TX/RX IPC events yet. Tap Test FETCH above or drive with GPS to inspect raw outgoing and incoming JSON payloads.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textMuted,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    sabreIpc.traceLog.take(20).forEachIndexed { idx, trace ->
+                                        val traceColor = when (trace.direction) {
+                                            RadarAppState.SabreIpcDirection.TX -> colors.accent
+                                            RadarAppState.SabreIpcDirection.RX -> SignalEmerald
+                                            RadarAppState.SabreIpcDirection.FALLBACK -> RadarAmber
+                                            RadarAppState.SabreIpcDirection.WARN -> LaserCrimson
+                                        }
+                                        if (idx > 0) {
+                                            HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+                                        }
+                                        Text(
+                                            text = trace.formattedLine(),
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.sp,
+                                            lineHeight = 15.sp,
+                                            color = traceColor,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // BLE / TX Probe & Quick Actions Theme-Skinned Utility Accordion
+        item(key = "diag_status_card") {
+            val diagColors = RadarTheme.colors
+            val shortConnLabel = when (unidenState) {
+                is UnidenConnectionState.Connected -> unidenState.deviceName.ifBlank { "Connected" }
+                is UnidenConnectionState.Connecting -> "Connecting…"
+                is UnidenConnectionState.Scanning -> "Scanning…"
+                is UnidenConnectionState.PairingRequired -> "Pair Req"
+                is UnidenConnectionState.Error -> "BLE Error"
+                UnidenConnectionState.Disconnected -> "Disconnected"
+            }
+            val bleHeaderSummary = buildString {
+                append(shortConnLabel)
+                append(" • Cap $totalCaptured / Parsed ${telemetryStats.alertsParsed}")
+                append(" • ${BlePacketLogger.formatUsedSpace(bleBufferUsedBytes)}/${BlePacketLogger.formatMaxSpace()}")
+                if (isPaused) append(" • PAUSED")
+            }
+
+            DiagnosticsAccordionCard(
+                title = "BLE / TX PROBE & QUICK ACTIONS",
+                summaryOneLine = bleHeaderSummary,
+                expanded = bleConsoleExpanded,
+                onToggle = { bleConsoleExpanded = !bleConsoleExpanded },
+                testTag = "diagnostics_ble_console_toggle",
+                icon = Icons.Default.Terminal,
+                severity = null,
+                statusBadgeText = if (unmappedCount > 0) "$unmappedCount MISSED" else null
+            ) {
+                val statusText = when (unidenState) {
+                    is UnidenConnectionState.Connected ->
+                        "Connected: ${unidenState.deviceName} (${unidenState.deviceAddress})"
+                    is UnidenConnectionState.Connecting ->
+                        "Connecting to ${unidenState.deviceName}..."
+                    is UnidenConnectionState.Scanning ->
+                        "Scanning for Radar Detector..."
+                    is UnidenConnectionState.PairingRequired -> unidenState.message
+                    is UnidenConnectionState.Error -> unidenState.message
+                    UnidenConnectionState.Disconnected ->
+                        if (com.example.BuildConfig.IS_PLAY_STORE) {
+                            "Disconnected • Connect detector to inspect telemetry"
+                        } else {
+                            "Disconnected • Connect detector or tap a TX probe"
+                        }
+                }
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = diagColors.textPrimary
+                )
+                val rssiPart = telemetryStats.rssiDbm?.let { " • RSSI $it dBm" } ?: ""
+                Text(
+                    text = "Captured $totalCaptured • Parsed ${telemetryStats.alertsParsed} • Buffered ${entries.size}/${BlePacketLogger.MAX_ENTRIES} (${BlePacketLogger.formatUsedSpace(bleBufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO)$rssiPart" +
+                        if (isPaused) " • PAUSED" else "",
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isPaused) RadarAmber else diagColors.textSecondary
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (!com.example.BuildConfig.IS_PLAY_STORE) {
+                        OutlinedButton(
+                            onClick = onSendMuteTx,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_tx_mute_button")
+                        ) {
+                            Icon(
+                                imageVector = if (r8Muted) {
+                                    Icons.AutoMirrored.Filled.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Filled.VolumeUp
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (r8Muted) "Unmute" else "Mute",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        if (supportsUserMark) {
+                            OutlinedButton(
+                                onClick = onSendMarkTx,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("diagnostics_tx_mark_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.BookmarkAdd,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Mark",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = onToggleScanBle,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_scan_ble_button")
+                    ) {
+                        if (isScanningBle) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Stop",
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.BluetoothSearching,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Scan",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+
+                // Uniden R8 Protocol Framing Reference
+                Surface(
+                    color = diagColors.cardElevated,
+                    border = BorderStroke(1.dp, diagColors.outline.copy(alpha = 0.7f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "R8 / R8w DUAL PROTOCOL SUPPORT • 5 MB / 3,000-FRAME FIFO",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = diagColors.headerText
+                        )
+                        Text(
+                            text = "R8w CSV (6EB675AB): <Active>,<Mute>,<Band:KA/K/X/LA>,<Dir>,<Sig>,[Freq] • POI: 15005991",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = diagColors.textPrimary
+                        )
+                        Text(
+                            text = "Legacy Bin (B612/B611): AA 55 <Type> <Band: 01=X 02=K 03=Ka 04=Laser> <Sig> <Dir> <Flags>",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = diagColors.textSecondary
+                        )
+                    }
+                }
+
+                // Export / Clear BLE Hex Log
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onShareBleHexLog,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_ble_export_log_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "Export BLE Hex Log",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Export Log (.txt)",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onClear,
+                        enabled = entries.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_ble_clear_log_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = "Clear BLE Hex Log",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Clear Log",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+
+                if (!bleExportStatusMessage.isNullOrBlank()) {
                     Text(
-                        text = "Risk Score: ${enforcementRisk.score}/100 (${enforcementRisk.tier.label})" +
-                            (if (enforcementRisk.correlatedThreatBoost > 0) " [+${enforcementRisk.correlatedThreatBoost} CONFIRMED]" else "") +
-                            " • Aircraft: ${aircraftTargets.size} ($leCount LE / $orbitCount Orbit via $feedName)",
+                        text = bleExportStatusMessage,
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
-                        color = colors.textSecondary
+                        color = if (bleExportStatusMessage.startsWith("Exported")) SignalEmerald else RadarAmber,
+                        modifier = Modifier.testTag("diagnostics_ble_export_status")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DiagnosticsPacketFilter.entries.forEach { filter ->
+                        val count = when (filter) {
+                            DiagnosticsPacketFilter.ALL -> entries.size
+                            DiagnosticsPacketFilter.RX -> entries.count {
+                                it.direction == BlePacketDirection.RX_NOTIFY || it.direction == BlePacketDirection.RX_READ
+                            }
+                            DiagnosticsPacketFilter.TX -> entries.count { it.direction == BlePacketDirection.TX_WRITE }
+                            DiagnosticsPacketFilter.UNMAPPED -> unmappedCount
+                            DiagnosticsPacketFilter.GATT -> entries.count { it.direction == BlePacketDirection.GATT_EVENT }
+                        }
+                        FilterChip(
+                            selected = selectedFilter == filter,
+                            onClick = { selectedFilter = filter },
+                            label = {
+                                Text(
+                                    text = "${filter.label} ($count)",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = diagColors.cardElevated,
+                                labelColor = diagColors.textSecondary,
+                                selectedContainerColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
+                                    RadarAmberDim
+                                } else {
+                                    diagColors.accentContainer
+                                },
+                                selectedLabelColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
+                                    RadarAmber
+                                } else {
+                                    diagColors.onAccentContainer
+                                }
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selectedFilter == filter,
+                                borderColor = diagColors.outline,
+                                selectedBorderColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
+                                    RadarAmber
+                                } else {
+                                    diagColors.accent
+                                }
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_filter_${filter.name.lowercase(Locale.US)}")
+                        )
+                    }
+                    FilterChip(
+                        selected = verboseRawBleEnabled,
+                        onClick = onToggleVerboseRawBle,
+                        label = {
+                            Text(
+                                text = if (verboseRawBleEnabled) "Verbose Raw: ON" else "Verbose Raw: OFF",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = diagColors.cardElevated,
+                            labelColor = diagColors.textSecondary,
+                            selectedContainerColor = RadarAmberDim,
+                            selectedLabelColor = RadarAmber
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = verboseRawBleEnabled,
+                            borderColor = diagColors.outline,
+                            selectedBorderColor = RadarAmber
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_verbose_raw_ble_toggle")
+                    )
+                }
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_search_input"),
+                    label = { Text("Filter hex bytes, UUID, or parser summary") },
+                    placeholder = { Text("e.g. AA 55, B612, Unmapped") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear filter")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp)
+                )
+            }
+        }
+
+        // Raw BLE Hex Packet Stream (shown immediately under expanded BLE / TX Probe accordion)
+        if (bleConsoleExpanded) {
+            if (filteredEntries.isEmpty()) {
+                item(key = "diag_empty_state") {
+                    val colors = RadarTheme.colors
+                    Surface(
+                        color = colors.canvas,
+                        border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(colors.cardCornerRadius),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Terminal,
+                                    contentDescription = null,
+                                    tint = colors.textMuted,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Text(
+                                    text = if (entries.isEmpty()) {
+                                        "No raw BLE hex packets captured yet.\nConnect your radar detector or press Mute TX / Mark TX above to inspect live frames."
+                                    } else {
+                                        "No frames match filter '${selectedFilter.label}'" +
+                                            if (searchQuery.isNotBlank()) " and \"$searchQuery\"." else "."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.textMuted,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(filteredEntries, key = { it.id }) { entry ->
+                    DiagnosticsHexPacketRow(
+                        entry = entry,
+                        timeText = timeFormatter.format(Date(entry.timestampMs))
                     )
                 }
             }
         }
 
-        // One-Tap GPX 1.1 / GeoJSON Geospatial Session Export Card (Last 24h)
+        // One-Tap GPX 1.1 / GeoJSON Geospatial Session Export Accordion (Last 24h)
         item(key = "diag_session_export_card") {
             if (showClearExportsConfirmDialog) {
                 AlertDialog(
@@ -1344,98 +2091,80 @@ fun DiagnosticsContent(
             }
 
             val exportColors = RadarTheme.colors
-            Card(
-                colors = CardDefaults.cardColors(containerColor = exportColors.card),
-                border = BorderStroke(exportColors.cardBorderWidth, exportColors.outline),
-                shape = RoundedCornerShape(exportColors.cardCornerRadius),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("diagnostics_session_export_card")
+            val fifoSummary = sessionExportStorageStats.formatCompactSummary()
+            DiagnosticsAccordionCard(
+                title = stringResource(R.string.diagnostics_session_export_title),
+                summaryOneLine = fifoSummary,
+                expanded = sessionExportExpanded,
+                onToggle = { sessionExportExpanded = !sessionExportExpanded },
+                testTag = "diagnostics_session_export_card",
+                icon = Icons.Default.Share,
+                severity = null
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                Text(
+                    text = fifoSummary,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = exportColors.textSecondary,
+                    modifier = Modifier.testTag("diagnostics_session_export_fifo_readout")
+                )
+                Text(
+                    text = stringResource(R.string.diagnostics_session_export_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = exportColors.textSecondary
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    FilledTonalButton(
+                        onClick = onExportSessionGpx,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_export_gpx_button")
                     ) {
-                        Text(
-                            text = stringResource(R.string.diagnostics_session_export_title),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = exportColors.headerText
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
                         )
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = sessionExportStorageStats.formatCompactSummary(),
-                            fontFamily = MonoFontFamily,
-                            fontSize = 11.sp,
-                            color = exportColors.textSecondary,
-                            modifier = Modifier.testTag("diagnostics_session_export_fifo_readout")
+                            text = stringResource(R.string.diagnostics_export_gpx),
+                            maxLines = 1,
+                            softWrap = false,
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
-                    Text(
-                        text = stringResource(R.string.diagnostics_session_export_subtitle),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = exportColors.textSecondary
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    OutlinedButton(
+                        onClick = onExportSessionGeoJson,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_export_geojson_button")
                     ) {
-                        FilledTonalButton(
-                            onClick = onExportSessionGpx,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_export_gpx_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Share,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.diagnostics_export_gpx),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onExportSessionGeoJson,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_export_geojson_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Share,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.diagnostics_export_geojson),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.diagnostics_export_geojson),
+                            maxLines = 1,
+                            softWrap = false,
+                            style = MaterialTheme.typography.labelMedium
+                        )
                     }
                     OutlinedButton(
                         onClick = { showClearExportsConfirmDialog = true },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("diagnostics_clear_exports_breadcrumbs_button")
                     ) {
@@ -1447,588 +2176,43 @@ fun DiagnosticsContent(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Clear / Delete Exports & Breadcrumbs",
+                            text = "Clear Exports & Breadcrumbs",
                             color = LaserCrimson,
                             maxLines = 1,
                             softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
-                    if (!exportStatusMessage.isNullOrBlank()) {
-                        Text(
-                            text = exportStatusMessage,
-                            fontFamily = MonoFontFamily,
-                            fontSize = 11.sp,
-                            color = if (exportStatusMessage.startsWith("Exported") || exportStatusMessage.startsWith("Cleared")) {
-                                SignalEmerald
-                            } else {
-                                RadarAmber
-                            },
-                            modifier = Modifier.testTag("diagnostics_export_status")
-                        )
-                    }
                 }
-            }
-        }
-
-        // Downsampled Telemetry Log (25 MB FIFO) & CSV/JSON Share + SAF Save Card
-        item(key = "diag_telemetry_log_export_card") {
-            telemetryLogExportCard()
-        }
-
-        // SABRE v1.2 IPC Trace & Raw Payload Inspector Card
-        item(key = "diag_sabre_ipc_card") {
-            val colors = RadarTheme.colors
-            Card(
-                colors = CardDefaults.cardColors(containerColor = colors.card),
-                border = BorderStroke(
-                    colors.cardBorderWidth,
-                    when {
-                        !sabreIpc.lastErrorMessage.isNullOrBlank() -> LaserCrimson.copy(alpha = 0.75f)
-                        sabreIpc.handshakeConfirmed -> SignalEmerald.copy(alpha = 0.65f)
-                        else -> colors.outline
-                    }
-                ),
-                shape = RoundedCornerShape(colors.cardCornerRadius),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("diagnostics_sabre_ipc_card")
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SyncAlt,
-                                contentDescription = null,
-                                tint = colors.headerText
-                            )
-                            Column {
-                                Text(
-                                    text = "SABRE v1.2 IPC TRACE",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.headerText
-                                )
-                                val pluginHeader = buildString {
-                                    append(sabreIpc.pluginName ?: sabreIpc.pluginPackage ?: "No SABRE plugin")
-                                    sabreIpc.pluginVersion?.let { append(" v$it") }
-                                    sabreIpc.lastAlertCount?.let { append(" • $it alert(s)") }
-                                }
-                                Text(
-                                    text = pluginHeader,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = colors.textPrimary
-                                )
-                            }
-                        }
-                        SolidStatusBadge(
-                            text = when {
-                                !sabreIpc.lastErrorMessage.isNullOrBlank() -> "ERROR"
-                                sabreIpc.handshakeConfirmed -> "IPC OK"
-                                else -> "STANDBY"
-                            },
-                            containerColor = when {
-                                !sabreIpc.lastErrorMessage.isNullOrBlank() -> colors.dangerBg
-                                sabreIpc.handshakeConfirmed -> colors.successBg
-                                else -> colors.infoBg
-                            },
-                            contentColor = when {
-                                !sabreIpc.lastErrorMessage.isNullOrBlank() -> colors.onDanger
-                                sabreIpc.handshakeConfirmed -> colors.onSuccess
-                                else -> colors.onInfo
-                            }
-                        )
-                    }
-
+                if (!exportStatusMessage.isNullOrBlank()) {
                     Text(
-                        text = buildString {
-                            append("Receiver: ${sabreIpc.resolvedReceiver ?: "not resolved"}")
-                            sabreIpc.receiverResolutionStatus?.let { append("\nQuery: $it") }
-                            append("\nAction: ${sabreIpc.advertisedRequestAction ?: "default"}")
-                            sabreIpc.supportedSourcesSummary?.let { append(" • Sources: $it") }
-                            append("\nConsecutive FETCH Timeouts: ${sabreIpc.consecutiveFetchTimeouts}")
-                            append("\nStatus: ${sabreIpc.lastSummary}")
-                        },
+                        text = exportStatusMessage,
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        color = colors.textSecondary
-                    )
-
-                    sabreIpc.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
-                        Surface(
-                            color = LaserCrimsonDim.copy(alpha = 0.22f),
-                            border = BorderStroke(1.dp, LaserCrimson.copy(alpha = 0.65f)),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("diagnostics_sabre_error_banner")
-                        ) {
-                            Text(
-                                text = "WZSabre Error: $errMsg",
-                                fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp,
-                                color = LaserCrimson,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                            )
-                        }
-                    }
-
-                    if (sabreIpc.consecutiveFetchTimeouts > 0) {
-                        Surface(
-                            color = RadarAmberDim.copy(alpha = 0.22f),
-                            border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.65f)),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("diagnostics_sabre_timeout_note")
-                        ) {
-                            Text(
-                                text = if (sabreIpc.handshakeConfirmed) {
-                                    "HANDSHAKE OK, but FETCH timed out (${sabreIpc.consecutiveFetchTimeouts} consecutive) with 0 replies. Open Devices tab and tap Wake WZSabre (Alt Startup)."
-                                } else {
-                                    "FETCH timed out (${sabreIpc.consecutiveFetchTimeouts} consecutive) with 0 replies. Open Devices tab to Wake WZSabre (Alt Startup) or check Battery settings."
-                                },
-                                fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp,
-                                color = RadarAmber,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = onTestSabreIpc,
-                            enabled = !sabreIpc.isTesting,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_sabre_test_button")
-                        ) {
-                            if (sabreIpc.isTesting) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Probing",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            } else {
-                                Text(
-                                    text = "Test FETCH",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val result = BinderSafeClipboard.copyTextSafely(
-                                    context = context,
-                                    rawText = com.example.service.ApiKeyVault.redactSecrets(onExportSabreIpcText()),
-                                    clipboard = clipboard,
-                                    label = "RadarHUD SABRE IPC Trace"
-                                )
-                                sabreCopiedNotice = result.copied
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_sabre_copy_button")
-                        ) {
-                            Icon(
-                                imageVector = if (sabreCopiedNotice) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (sabreCopiedNotice) "Copied" else "Copy IPC",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                sabreCopiedNotice = false
-                                onClearSabreIpc()
-                            },
-                            enabled = sabreIpc.traceLog.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_sabre_clear_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteSweep,
-                                contentDescription = "Clear SABRE IPC trace",
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("diagnostics_sabre_trace_log"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        DiagnosticsCollapsibleTraceHeader(
-                            title = stringResource(R.string.diagnostics_raw_sabre_trace_header),
-                            summaryOneLine = "${sabreIpc.traceLog.size} event(s) • ${sabreIpc.lastSummary}",
-                            expanded = sabreTraceExpanded,
-                            onToggleExpanded = { sabreTraceExpanded = !sabreTraceExpanded },
-                            testTag = "diagnostics_sabre_trace_toggle",
-                            isWarning = !sabreIpc.lastErrorMessage.isNullOrBlank() || sabreIpc.consecutiveFetchTimeouts > 0
-                        )
-
-                        if (sabreTraceExpanded) {
-                            Surface(
-                                color = colors.canvas,
-                                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.8f)),
-                                shape = RoundedCornerShape(colors.cardCornerRadius),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                if (sabreIpc.traceLog.isEmpty()) {
-                                    Text(
-                                        text = "No SABRE v1.2 TX/RX IPC events yet. Tap Test FETCH above or drive with GPS to inspect raw outgoing and incoming JSON payloads.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textMuted,
-                                        modifier = Modifier.padding(10.dp)
-                                    )
-                                } else {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        sabreIpc.traceLog.take(20).forEachIndexed { idx, trace ->
-                                            val traceColor = when (trace.direction) {
-                                                RadarAppState.SabreIpcDirection.TX -> colors.accent
-                                                RadarAppState.SabreIpcDirection.RX -> SignalEmerald
-                                                RadarAppState.SabreIpcDirection.FALLBACK -> RadarAmber
-                                                RadarAppState.SabreIpcDirection.WARN -> LaserCrimson
-                                            }
-                                            if (idx > 0) {
-                                                HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
-                                            }
-                                            Text(
-                                                text = trace.formattedLine(),
-                                                fontFamily = MonoFontFamily,
-                                                fontSize = 11.sp,
-                                                lineHeight = 15.sp,
-                                                color = traceColor,
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Collapsible 1-Line Summary Header for Raw BLE Hex Console (Collapsed by Default)
-        item(key = "diag_ble_console_toggle") {
-            DiagnosticsCollapsibleTraceHeader(
-                title = stringResource(R.string.diagnostics_raw_ble_console_header),
-                summaryOneLine = "Captured $totalCaptured • Buffered ${entries.size}/${BlePacketLogger.MAX_ENTRIES} (${BlePacketLogger.formatUsedSpace(bleBufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO) • Unmapped $unmappedCount",
-                expanded = bleConsoleExpanded,
-                onToggleExpanded = { bleConsoleExpanded = !bleConsoleExpanded },
-                testTag = "diagnostics_ble_console_toggle",
-                isWarning = unmappedCount > 0
-            )
-        }
-
-        if (bleConsoleExpanded) {
-            // Uniden R8 Protocol Framing Reference Card
-            item(key = "diag_protocol_spec") {
-                val colors = RadarTheme.colors
-                Surface(
-                    color = colors.cardElevated,
-                    border = BorderStroke(colors.cardBorderWidth, colors.outline),
-                    shape = RoundedCornerShape(colors.cardCornerRadius),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "R8 / R8w DUAL PROTOCOL SUPPORT • 5 MB / 3,000-FRAME FIFO",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.headerText
-                        )
-                        Text(
-                            text = "R8w CSV (6EB675AB): <Active>,<Mute>,<Band:KA/K/X/LA>,<Dir>,<Sig>,[Freq] • POI: 15005991",
-                            fontFamily = MonoFontFamily,
-                            fontSize = 11.sp,
-                            color = colors.textPrimary
-                        )
-                        Text(
-                            text = "Legacy Bin (B612/B611): AA 55 <Type> <Band: 01=X 02=K 03=Ka 04=Laser> <Sig> <Dir> <Flags>",
-                            fontFamily = MonoFontFamily,
-                            fontSize = 11.sp,
-                            color = colors.textSecondary
-                        )
-                    }
-                }
-            }
-
-            // Filter Chips + Export Log / Clear Log Actions + Hex Search Bar
-            item(key = "diag_filters_search") {
-                val colors = RadarTheme.colors
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = onShareBleHexLog,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_ble_export_log_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Share,
-                                contentDescription = "Export BLE Hex Log",
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Export Log (.txt)",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onClear,
-                            enabled = entries.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_ble_clear_log_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteSweep,
-                                contentDescription = "Clear BLE Hex Log",
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Clear Log",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                    }
-
-                    if (!bleExportStatusMessage.isNullOrBlank()) {
-                        Text(
-                            text = bleExportStatusMessage,
-                            fontFamily = MonoFontFamily,
-                            fontSize = 11.sp,
-                            color = if (bleExportStatusMessage.startsWith("Exported")) SignalEmerald else RadarAmber,
-                            modifier = Modifier.testTag("diagnostics_ble_export_status")
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        DiagnosticsPacketFilter.entries.forEach { filter ->
-                            val count = when (filter) {
-                                DiagnosticsPacketFilter.ALL -> entries.size
-                                DiagnosticsPacketFilter.RX -> entries.count {
-                                    it.direction == BlePacketDirection.RX_NOTIFY || it.direction == BlePacketDirection.RX_READ
-                                }
-                                DiagnosticsPacketFilter.TX -> entries.count { it.direction == BlePacketDirection.TX_WRITE }
-                                DiagnosticsPacketFilter.UNMAPPED -> unmappedCount
-                                DiagnosticsPacketFilter.GATT -> entries.count { it.direction == BlePacketDirection.GATT_EVENT }
-                            }
-                            FilterChip(
-                                selected = selectedFilter == filter,
-                                onClick = { selectedFilter = filter },
-                                label = {
-                                    Text(
-                                        text = "${filter.label} ($count)",
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    containerColor = colors.cardElevated,
-                                    labelColor = colors.textSecondary,
-                                    selectedContainerColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
-                                        RadarAmberDim
-                                    } else {
-                                        colors.accentContainer
-                                    },
-                                    selectedLabelColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
-                                        RadarAmber
-                                    } else {
-                                        colors.onAccentContainer
-                                    }
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selectedFilter == filter,
-                                    borderColor = colors.outline,
-                                    selectedBorderColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
-                                        RadarAmber
-                                    } else {
-                                        colors.accent
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("diagnostics_filter_${filter.name.lowercase(Locale.US)}")
-                            )
-                        }
-                        FilterChip(
-                            selected = verboseRawBleEnabled,
-                            onClick = onToggleVerboseRawBle,
-                            label = {
-                                Text(
-                                    text = if (verboseRawBleEnabled) "Verbose Raw: ON" else "Verbose Raw: OFF",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = colors.cardElevated,
-                                labelColor = colors.textSecondary,
-                                selectedContainerColor = RadarAmberDim,
-                                selectedLabelColor = RadarAmber
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = verboseRawBleEnabled,
-                                borderColor = colors.outline,
-                                selectedBorderColor = RadarAmber
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_verbose_raw_ble_toggle")
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("diagnostics_search_input"),
-                        label = { Text("Filter hex bytes, UUID, or parser summary") },
-                        placeholder = { Text("e.g. AA 55, B612, Unmapped") },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(
-                                    onClick = { searchQuery = "" },
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(Icons.Default.Close, contentDescription = "Clear filter")
-                                }
-                            }
+                        color = if (exportStatusMessage.startsWith("Exported") || exportStatusMessage.startsWith("Cleared")) {
+                            SignalEmerald
+                        } else {
+                            RadarAmber
                         },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp)
+                        modifier = Modifier.testTag("diagnostics_export_status")
                     )
                 }
             }
+        }
 
-            // Raw Hex Packet List
-            if (filteredEntries.isEmpty()) {
-                item(key = "diag_empty_state") {
-                    val colors = RadarTheme.colors
-                    Surface(
-                        color = colors.canvas,
-                        border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
-                        shape = RoundedCornerShape(colors.cardCornerRadius),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(28.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Terminal,
-                                    contentDescription = null,
-                                    tint = colors.textMuted,
-                                    modifier = Modifier.size(32.dp)
-                                )
-                                Text(
-                                    text = if (entries.isEmpty()) {
-                                        "No raw BLE hex packets captured yet.\nConnect your radar detector or press Mute TX / Mark TX above to inspect live frames."
-                                    } else {
-                                        "No frames match filter '${selectedFilter.label}'" +
-                                            if (searchQuery.isNotBlank()) " and \"$searchQuery\"." else "."
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.textMuted,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                items(filteredEntries, key = { it.id }) { entry ->
-                    DiagnosticsHexPacketRow(
-                        entry = entry,
-                        timeText = timeFormatter.format(Date(entry.timestampMs))
-                    )
-                }
+        // Downsampled Telemetry Log (25 MB FIFO) Theme-Skinned Utility Accordion
+        item(key = "diag_telemetry_log_export_card") {
+            val telemetryFifoSummary = "${telemetryLogStorageStats.formatUsedSpace()} / ${telemetryLogStorageStats.formatMaxSpace()} FIFO • ${telemetryLogStorageStats.sampleCount} samples • ${telemetryLogStorageStats.segmentCount} seg(s)"
+            DiagnosticsAccordionCard(
+                title = "TELEMETRY LOG (25 MB FIFO)",
+                summaryOneLine = telemetryFifoSummary,
+                expanded = telemetryLogExpanded,
+                onToggle = { telemetryLogExpanded = !telemetryLogExpanded },
+                testTag = "diagnostics_telemetry_log_accordion",
+                icon = Icons.Default.Storage,
+                severity = null
+            ) {
+                telemetryLogExportCard()
             }
         }
     }
@@ -2192,6 +2376,8 @@ private fun DiagnosticsCarHardwareSnoopCard(
     onToggleEnabled: (Boolean) -> Unit,
     onShareLog: () -> Unit,
     onClearLog: () -> Unit,
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -2208,10 +2394,20 @@ private fun DiagnosticsCarHardwareSnoopCard(
             channelStates[channel]?.status == CarHardwareChannelStatus.SUCCESS
         }
     }
+    val hasErrorOrDeniedChannel = remember(channelStates) {
+        channelStates.values.any {
+            it.status == CarHardwareChannelStatus.ERROR || it.status == CarHardwareChannelStatus.DENIED
+        }
+    }
     val hasAnyChannelActivity = remember(channelStates) {
         channelStates.values.any {
             it.status != CarHardwareChannelStatus.UNKNOWN || it.sampleCount > 0L
         }
+    }
+    val severity = when {
+        hasErrorOrDeniedChannel || usageFraction >= 0.95f -> DiagnosticsRollupSeverity.ERROR
+        usageFraction >= 0.75f || statusFeedbackIsError -> DiagnosticsRollupSeverity.WARN
+        else -> DiagnosticsRollupSeverity.OK
     }
     val barColor = when {
         usageFraction >= 0.95f -> LaserCrimson
@@ -2219,23 +2415,31 @@ private fun DiagnosticsCarHardwareSnoopCard(
         snoopEnabled -> SignalEmerald
         else -> colors.accent
     }
+    val headerSummary = if (snoopEnabled) {
+        "ON • $usageReadout • $liveChannelCount/10 live"
+    } else {
+        "OFF • $usageReadout"
+    }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(
-            colors.cardBorderWidth,
-            if (snoopEnabled) SignalEmerald.copy(alpha = 0.65f) else colors.outline
-        ),
-        shape = RoundedCornerShape(colors.cardCornerRadius),
+    DiagnosticsAccordionCard(
+        title = "AA CARHARDWARE SNOOP LOG",
+        summaryOneLine = headerSummary,
+        expanded = expanded,
+        onToggle = onToggleExpanded,
+        testTag = "diagnostics_car_hw_snoop_card",
+        icon = Icons.Default.DirectionsCar,
+        severity = severity,
+        statusBadgeText = "",
+        trailingHeaderContent = {
+            Switch(
+                checked = snoopEnabled,
+                onCheckedChange = onToggleEnabled,
+                modifier = Modifier.testTag("diagnostics_car_hw_snoop_switch")
+            )
+        },
         modifier = modifier
-            .fillMaxWidth()
-            .testTag("diagnostics_car_hw_snoop_card")
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp)
-        ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val isUnfolded = maxWidth >= 600.dp
             val badgeColumns = if (isUnfolded) 5 else 2
 
@@ -2243,104 +2447,40 @@ private fun DiagnosticsCarHardwareSnoopCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Header row with title, live status, and enable/disable switch
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .toggleable(
-                            value = snoopEnabled,
-                            role = Role.Switch,
-                            onValueChange = onToggleEnabled
-                        )
-                        .heightIn(min = 48.dp)
-                        .testTag("diagnostics_car_hw_snoop_toggle_row"),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DirectionsCar,
-                            contentDescription = null,
-                            tint = if (snoopEnabled) SignalEmerald else colors.headerText,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "Android Auto CarHardware Snoop Log",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (snoopEnabled) {
-                                    "Recording CarInfo & CarSensors • $liveChannelCount/10 live"
-                                } else {
-                                    "Standby • $liveChannelCount/10 live • Dual-segment FIFO"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (snoopEnabled) SignalEmerald else colors.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (isUnfolded) {
-                            Text(
-                                text = usageReadout,
-                                fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary,
-                                modifier = Modifier.testTag("diagnostics_car_hw_snoop_usage")
-                            )
-                        }
-                        Switch(
-                            checked = snoopEnabled,
-                            onCheckedChange = null,
-                            modifier = Modifier.testTag("diagnostics_car_hw_snoop_switch")
-                        )
-                    }
-                }
-
                 // FIFO usage bar + readout
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    if (!isUnfolded) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "FIFO RING BUFFER",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textSecondary
-                            )
-                            Text(
-                                text = usageReadout,
-                                fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary,
-                                modifier = Modifier.testTag("diagnostics_car_hw_snoop_usage")
-                            )
-                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (snoopEnabled) {
+                                "Recording CarInfo & CarSensors • $liveChannelCount/10 live"
+                            } else {
+                                "FIFO RING BUFFER • Standby ($liveChannelCount/10 live)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (snoopEnabled) SignalEmerald else colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        )
+                        Text(
+                            text = usageReadout,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.testTag("diagnostics_car_hw_snoop_usage")
+                        )
                     }
                     LinearProgressIndicator(
                         progress = { usageFraction },

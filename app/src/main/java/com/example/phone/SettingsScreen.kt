@@ -150,14 +150,24 @@ fun SettingsScreen(
     var tripsStorageExpanded by rememberSaveable { mutableStateOf(false) }
 
     val pendingExpandApiKeys by viewModel.pendingExpandApiKeysSection.collectAsStateWithLifecycle()
+    val pendingExpandMapCameras by viewModel.pendingExpandMapCamerasSection.collectAsStateWithLifecycle()
     val scrollState = rememberScrollState()
     val apiKeysBringIntoViewRequester = remember { BringIntoViewRequester() }
+    val mapCamerasBringIntoViewRequester = remember { BringIntoViewRequester() }
 
     LaunchedEffect(pendingExpandApiKeys) {
         if (pendingExpandApiKeys) {
             apiKeysExpanded = true
             viewModel.consumeExpandApiKeysSection()
             runCatching { apiKeysBringIntoViewRequester.bringIntoView() }
+        }
+    }
+
+    LaunchedEffect(pendingExpandMapCameras) {
+        if (pendingExpandMapCameras) {
+            mapCamerasExpanded = true
+            viewModel.consumeExpandMapCamerasSection()
+            runCatching { mapCamerasBringIntoViewRequester.bringIntoView() }
         }
     }
 
@@ -256,7 +266,8 @@ fun SettingsScreen(
             expanded = mapCamerasExpanded,
             onToggleExpanded = { mapCamerasExpanded = !mapCamerasExpanded },
             isMotionLocked = isDriverModeMotionLocked,
-            onRequirePassengerConfirm = onRequirePassengerConfirm
+            onRequirePassengerConfirm = onRequirePassengerConfirm,
+            modifier = Modifier.bringIntoViewRequester(mapCamerasBringIntoViewRequester)
         )
     }
 
@@ -590,7 +601,8 @@ private fun SettingsMapCamerasAccordion(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     isMotionLocked: Boolean,
-    onRequirePassengerConfirm: () -> Unit
+    onRequirePassengerConfirm: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val dbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
     val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
@@ -616,7 +628,8 @@ private fun SettingsMapCamerasAccordion(
         icon = Icons.Default.Map,
         expanded = expanded,
         onToggleExpanded = onToggleExpanded,
-        testTag = "settings_accordion_map"
+        testTag = "settings_accordion_map",
+        modifier = modifier
     ) {
         SettingsMapCamerasAndNavigationContent(
             viewModel = viewModel,

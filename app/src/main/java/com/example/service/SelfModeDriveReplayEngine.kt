@@ -11,11 +11,13 @@ import com.example.state.ActiveThreatResolver
 import com.example.state.ActiveTripTelemetry
 import com.example.state.AlertEncounter
 import com.example.state.DeadReckoningState
+import com.example.state.DetectorCommand
 import com.example.state.DetectorSessionMode
 import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.FilterMode
 import com.example.state.FreeDriveLocationInfo
 import com.example.state.GpsLossMuteState
+import com.example.state.LaserJammerState
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.NavSdkStatus
@@ -200,13 +202,41 @@ enum class LoopDetectorProfile(
     val label: String,
     val shortLabel: String,
     val unidenModel: UnidenDetectorModel?,
-    val deviceName: String?
+    val deviceName: String?,
+    val wireKey: String
 ) {
-    R8("R8", "R8", UnidenDetectorModel.R8, "Uniden R8 (Loop)"),
-    R4("R4", "R4", UnidenDetectorModel.R4, "Uniden R4 (Loop)"),
-    R9("R9", "R9", UnidenDetectorModel.R9, "Uniden R9 (Loop)"),
-    V1_GEN2("V1 Gen2", "V1 Gen2", null, "Valentine One V1 Gen2 (Loop)"),
-    STANDALONE_GPS("Standalone GPS", "STANDALONE GPS", null, null)
+    R8W("R8W", "R8W", UnidenDetectorModel.R8, "Uniden R8W (Loop)", "R8W"),
+    R4W("R4W", "R4W", UnidenDetectorModel.R4, "Uniden R4W (Loop)", "R4W"),
+    R9W("R9W", "R9W", UnidenDetectorModel.R9, "Uniden R9W (Loop)", "R9W"),
+    V1_GEN2("V1 Gen2", "V1 Gen2", null, "Valentine One V1 Gen2 (Loop)", "V1_GEN2"),
+    STANDALONE_GPS("Standalone GPS", "STANDALONE GPS", null, null, "STANDALONE_GPS");
+
+    val supportsDirectionalArrows: Boolean
+        get() = when (this) {
+            R8W, R9W, V1_GEN2 -> true
+            R4W, STANDALONE_GPS -> false
+        }
+
+    val isUnidenProfile: Boolean
+        get() = unidenModel != null
+
+    companion object {
+        /** Source-compatible aliases preserving pre-11.15.1 callers & unit tests. */
+        val R8: LoopDetectorProfile get() = R8W
+        val R4: LoopDetectorProfile get() = R4W
+        val R9: LoopDetectorProfile get() = R9W
+
+        fun fromWireName(raw: String?): LoopDetectorProfile? {
+            return when (LoopScriptSchema.normalizeDetectorProfile(raw)) {
+                "R8W" -> R8W
+                "R4W" -> R4W
+                "R9W" -> R9W
+                "V1_GEN2" -> V1_GEN2
+                "STANDALONE_GPS" -> STANDALONE_GPS
+                else -> null
+            }
+        }
+    }
 }
 
 enum class ReplayBogeyPreset(val label: String) {
@@ -232,27 +262,37 @@ data class SelfModeReplayState(
     val activeFault: ReplayFaultMode = ReplayFaultMode.NONE,
     val faultRemainingSec: Int = 0,
     val bogeyPreset: ReplayBogeyPreset = ReplayBogeyPreset.CLEAR_0,
-    val detectorProfile: LoopDetectorProfile = LoopDetectorProfile.R8,
+    val detectorProfile: LoopDetectorProfile = LoopDetectorProfile.R8W,
     val corridorSegmentLabel: String = "Standby",
     val simulatedSpeedMph: Double = 0.0,
     val simulatedAltitudeFeet: Int = 120,
     val stepDistanceLabel: String = "--",
     val killSwitchNotice: String? = null,
-    val tickCount: Long = 0L
+    val tickCount: Long = 0L,
+    val activeScript: LoopScriptDefinition = LoopScriptSchema.defaultFullCoverageScript(),
+    val isCustomScriptImported: Boolean = false,
+    val scriptParseWarnings: List<String> = emptyList(),
+    val lastImportError: String? = null,
+    val activeBeatId: String? = null,
+    val activeBeatLabel: String? = null,
+    val completedBeatIds: Set<String> = emptySet(),
+    val lastLoopbackEvent: String? = null
 )
 
 /**
  * Self-contained SYNC 4A bench-test replay engine feeding synthetic NY-9A North -> West 79th St
- * Transverse -> Columbus Ave -> East 84th St corridor telemetry, fault injections, and multi-bogey
- * / Waze / Hotspot bursts through existing [RadarAppState] flows.
+ * Transverse -> Columbus Ave -> East 84th St corridor telemetry, script-driven 11.15 protocol
+ * replay, fault injections, and multi-bogey / Waze / Hotspot bursts through existing [RadarAppState] flows.
  *
  * Includes a strict Real-Drive Safety Kill-Switch that terminates and clears any active replay
- * the instant live device GNSS speed exceeds [REAL_GPS_KILL_SWITCH_MPH] (`5.0 mph`) or on process restart.
+ * the instant live device GNSS speed exceeds [REAL_GPS_KILL_SWITCH_MPH] (`5.0 mph`) with a valid
+ * finite GNSS fix accuracy (`<= 25 m`), or on process restart.
  */
 object SelfModeDriveReplayEngine {
 
     const val PROVIDER_SIMULATION_REPLAY: String = "sync4a_self_mode_replay"
     const val REAL_GPS_KILL_SWITCH_MPH: Double = 5.0
+    const val REAL_GPS_KILL_SWITCH_MAX_ACCURACY_METERS: Float = 25.0f
     internal const val MPS_TO_MPH = 2.23693629
     internal const val MPH_TO_MPS = 0.44704
     internal const val FEET_TO_METERS = 0.3048
@@ -346,6 +386,10 @@ object SelfModeDriveReplayEngine {
         }
         RadarAppState.updateSimulationLoopActive(false)
         RadarAppState.updateEphemeralSimulationEncounters(emptyList())
+        RadarAppState.updateUpcomingRoadControls(emptyList())
+        RadarAppState.updateActiveCameraAlert(null)
+        RadarAppState.updateDetectorHardwareMuteReason(null)
+        RadarAppState.updateLaserJammerState(LaserJammerState.NONE)
         SelfModeLoopScheduler.resetEphemeralLoopAdapter()
         resetEphemeralLiveGaugeAndMotion()
         updateReplayState(SelfModeReplayState())
@@ -353,17 +397,29 @@ object SelfModeDriveReplayEngine {
 
     /**
      * Real-Drive Safety Kill-Switch: called on every real device GNSS update from [RadarForegroundService].
-     * Immediately stops and clears any active synthetic replay or Open Headunit Loop the instant live GNSS speed exceeds 5 mph.
+     * Immediately stops and clears any active synthetic replay or Open Headunit Loop the instant live
+     * GNSS speed exceeds `5.0 mph` AND the fix reports an explicitly valid finite accuracy (`0 < acc <= 25 m`)
+     * so unverified or noisy indoor desk fixes never falsely abort stationary testing.
      */
     fun onLiveDeviceGnssLocation(location: Location): Boolean {
         if (!isSyntheticReplayActive()) return false
-        val liveSpeedMph = if (location.hasSpeed()) location.speed * MPS_TO_MPH else 0.0
+        val hasValidAccuracy = location.hasAccuracy() &&
+            location.accuracy.isFinite() &&
+            location.accuracy > 0f &&
+            location.accuracy <= REAL_GPS_KILL_SWITCH_MAX_ACCURACY_METERS
+        if (!hasValidAccuracy) return false
+        val liveSpeedMph = if (location.hasSpeed() && location.speed.isFinite()) {
+            location.speed * MPS_TO_MPH
+        } else {
+            0.0
+        }
         if (liveSpeedMph > REAL_GPS_KILL_SWITCH_MPH) {
             val notice = String.format(
                 Locale.US,
-                "Safety Kill-Switch tripped: live GNSS %.1f mph > %.0f mph",
+                "Safety Kill-Switch tripped: live GNSS %.1f mph > %.0f mph (±%.0fm)",
                 liveSpeedMph,
-                REAL_GPS_KILL_SWITCH_MPH
+                REAL_GPS_KILL_SWITCH_MPH,
+                location.accuracy
             )
             if (_state.value.isSimulationLoopActive || RadarAppState.isSimulationLoopActive.value) {
                 stopOpenHeadunitLoop(killSwitchReason = notice)
@@ -384,6 +440,26 @@ object SelfModeDriveReplayEngine {
 
     fun setLoopDetectorProfile(profile: LoopDetectorProfile) =
         SelfModeLoopScheduler.setLoopDetectorProfile(profile)
+
+    fun importLoopScriptJson(rawJson: String): LoopParseOutcome =
+        SelfModeLoopScheduler.importLoopScriptJson(rawJson)
+
+    fun resetLoopScriptToDefault() =
+        SelfModeLoopScheduler.resetLoopScriptToDefault()
+
+    fun setLoopActionEnabled(actionId: String, enabled: Boolean) =
+        SelfModeLoopScheduler.setLoopActionEnabled(actionId, enabled)
+
+    fun skipToNextBeat() =
+        SelfModeLoopScheduler.skipToNextBeat()
+
+    /**
+     * Intercepts interactive detector commands (`DisarmLaserJammer`, `Mute`, `Unmute`) during an
+     * active simulation loop and feeds simulated RX confirmations back into the ephemeral adapter.
+     * Safety invariant: one-way disarm only — no outbound re-arm command exists anywhere.
+     */
+    fun handleSimulatedDetectorCommand(command: DetectorCommand): Boolean =
+        SelfModeLoopScheduler.handleSimulatedDetectorCommand(command)
 
     fun startReplay() = SelfModeLoopScheduler.startReplay()
 
@@ -665,7 +741,11 @@ object SelfModeDriveReplayEngine {
         RadarAppState.updateRfIntelligence(bogeys = 0, instantOn = false, suppressionReason = null)
         RadarAppState.updateSabreAlerts(emptyList(), emptyList(), FilterMode.ROUTE_CORRIDOR)
         RadarAppState.updateActiveHotspotAlert(null)
+        RadarAppState.updateUpcomingRoadControls(emptyList())
+        RadarAppState.updateActiveCameraAlert(null)
+        RadarAppState.updateDetectorHardwareMuteReason(null)
         if (disconnectDetector) {
+            RadarAppState.updateLaserJammerState(LaserJammerState.NONE)
             RadarAppState.setWasDetectorConnectedThisSession(false)
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
             RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)

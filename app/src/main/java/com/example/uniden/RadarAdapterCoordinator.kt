@@ -921,6 +921,7 @@ class RadarAdapterCoordinator(
     }
 
     fun sendCommandToActiveAdapter(command: DetectorCommand): Boolean {
+        if (RadarAppState.isSimulationLoopActive.value) return true
         val current = activeAdapter
         return if (current === bleManager.unidenAdapter) {
             bleManager.sendDetectorCommand(command)
@@ -1129,6 +1130,7 @@ class RadarAdapterCoordinator(
      * detector adapter. Safety invariant: strictly one-way disarm only (no Re-Arm dispatch).
      */
     fun dispatchLaserJammerDisarm(): Boolean {
+        if (RadarAppState.isSimulationLoopActive.value) return true
         if (!activeAdapter.capabilities.supportsRemoteMute) return false
         val sent = sendCommandToActiveAdapter(DetectorCommand.DisarmLaserJammer)
         RadarAppState.appendLog(
@@ -1150,6 +1152,7 @@ class RadarAdapterCoordinator(
     fun handleDetectorCommand(command: RadarCommand): Boolean {
         return when (command) {
             is RadarCommand.MuteR8 -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
                 val caps = activeAdapter.capabilities
                 val modelName = caps.modelName
@@ -1196,6 +1199,7 @@ class RadarAdapterCoordinator(
                 true
             }
             RadarCommand.UserMarkR8 -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
                 val caps = activeAdapter.capabilities
                 val modelName = caps.modelName
@@ -1305,6 +1309,7 @@ class RadarAdapterCoordinator(
                 true
             }
             is RadarCommand.SendDetectorCommand -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 val cmd = command.command
                 if (cmd is DetectorCommand.V1AnalyzerMode) {
                     RadarAppState.updateV1AnalyzerMode(cmd.mode)

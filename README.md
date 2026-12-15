@@ -8,8 +8,9 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Current Release: Build 86 (`86.11.15`)
+## Current Release: Build 87 (`87.11.15.1`)
 
+- **87.11.15.1 Release:** Fixes to diagnostics and loop testing importer. See [`LOOP.md`](LOOP.md).
 - **Zero-Key Out-of-the-Box Navigation & Telemetry:**
   - **Map Tiles:** OpenStreetMap and CARTO dark/light vector-raster tiles with a 21-day offline disk cache, automatic lifecycle/Android Auto pause gating, and pooled marker/drawable rendering.
   - **Search & Turn-by-Turn Routing:** Nominatim geocoding/reverse-geocoding and OSRM turn-by-turn route geometry with automatic rerouting, instrument cluster navigation metadata, and warning-only **Free OSRM** fallback notices when live traffic routing or toll/highway avoidances cannot be guaranteed.

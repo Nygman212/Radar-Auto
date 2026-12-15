@@ -6,14 +6,23 @@ import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.location.Location
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -34,15 +44,22 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -54,12 +71,19 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.stringResource
@@ -75,10 +99,14 @@ import com.example.service.ClusterPacketMirrorGateState
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
+import com.example.service.LoopBeatAction
 import com.example.service.LoopDetectorProfile
+import com.example.service.LoopParseOutcome
+import com.example.service.LoopScriptSchema
 import com.example.service.MapTileCacheStats
 import com.example.service.ReplayBogeyPreset
 import com.example.service.ReplayFaultMode
+import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
 import com.example.service.TelemetryLogStorageStats
 import com.example.state.ActiveTripTelemetry
@@ -103,6 +131,7 @@ import com.example.state.VehicleProfileClassifier
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ElectricCyanDim
 import com.example.ui.theme.LaserCrimson
+import com.example.ui.theme.LaserCrimsonDim
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarAmberDim
@@ -110,6 +139,8 @@ import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -799,7 +830,8 @@ fun DiagnosticsSnapshotActionRow(
     onCopyFullSnapshot: () -> Unit,
     onRefreshSnapshot: () -> Unit,
     modifier: Modifier = Modifier,
-    banditModeEnabled: Boolean = false
+    banditModeEnabled: Boolean = false,
+    showRefreshButton: Boolean = true
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -839,26 +871,28 @@ fun DiagnosticsSnapshotActionRow(
                     style = MaterialTheme.typography.labelLarge
                 )
             }
-            OutlinedButton(
-                onClick = onRefreshSnapshot,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("diagnostics_refresh_snapshot_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = stringResource(R.string.diagnostics_refresh_snapshot_cd),
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = stringResource(R.string.map_tile_cache_refresh),
-                    maxLines = 1,
-                    softWrap = false,
-                    style = MaterialTheme.typography.labelMedium
-                )
+            if (showRefreshButton) {
+                OutlinedButton(
+                    onClick = onRefreshSnapshot,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_refresh_snapshot_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = stringResource(R.string.diagnostics_refresh_snapshot_cd),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.map_tile_cache_refresh),
+                        maxLines = 1,
+                        softWrap = false,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
             }
         }
         if (snapshotCopiedNotice) {
@@ -872,12 +906,296 @@ fun DiagnosticsSnapshotActionRow(
     }
 }
 
+/**
+ * Semantic roll-up health status used by [DiagnosticsAccordionCard] when rendered in
+ * Semantic Roll-Up mode (`severity != null`).
+ */
+enum class DiagnosticsRollupSeverity(val defaultBadgeText: String) {
+    OK("[OK]"),
+    WARN("[WARN]"),
+    ERROR("[ERR]")
+}
+
+/**
+ * Shared animated accordion card for Diagnostics sections supporting two visual modes:
+ * - **Semantic Roll-Up Variant (`severity != null`)**: Renders a live emerald/amber/crimson status
+ *   dot and pill on the header with subtle semantic border/container tinting.
+ * - **Theme-Skinned Utility Variant (`severity == null`)**: Uses active `RadarTheme.colors` card
+ *   surface/border tokens with a crisp 1-line live summary and optional isolated trailing action slot.
+ */
+@Composable
+fun DiagnosticsAccordionCard(
+    title: String,
+    summaryOneLine: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    severity: DiagnosticsRollupSeverity? = null,
+    statusBadgeText: String? = null,
+    trailingHeaderContent: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val colors = RadarTheme.colors
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "diagnostics_accordion_chevron_$testTag"
+    )
+
+    val semanticAccent = when (severity) {
+        DiagnosticsRollupSeverity.OK -> colors.successAccent
+        DiagnosticsRollupSeverity.WARN -> colors.warningAccent
+        DiagnosticsRollupSeverity.ERROR -> colors.dangerAccent
+        null -> colors.headerText
+    }
+    val containerColor = when (severity) {
+        DiagnosticsRollupSeverity.OK -> lerp(colors.card, colors.successAccent, 0.04f)
+        DiagnosticsRollupSeverity.WARN -> lerp(colors.card, colors.warningAccent, 0.06f)
+        DiagnosticsRollupSeverity.ERROR -> lerp(colors.card, colors.dangerAccent, 0.07f)
+        null -> colors.card
+    }
+    val borderColor = when (severity) {
+        DiagnosticsRollupSeverity.OK -> colors.successAccent.copy(alpha = 0.55f)
+        DiagnosticsRollupSeverity.WARN -> colors.warningAccent.copy(alpha = 0.75f)
+        DiagnosticsRollupSeverity.ERROR -> colors.dangerAccent.copy(alpha = 0.80f)
+        null -> colors.outline
+    }
+    val badgeBg = when (severity) {
+        DiagnosticsRollupSeverity.OK -> colors.successBg
+        DiagnosticsRollupSeverity.WARN -> colors.warningBg
+        DiagnosticsRollupSeverity.ERROR -> colors.dangerBg
+        null -> colors.accentContainer
+    }
+    val badgeFg = when (severity) {
+        DiagnosticsRollupSeverity.OK -> colors.onSuccess
+        DiagnosticsRollupSeverity.WARN -> colors.onWarning
+        DiagnosticsRollupSeverity.ERROR -> colors.onDanger
+        null -> colors.onAccentContainer
+    }
+    val resolvedBadgeText = statusBadgeText ?: severity?.defaultBadgeText
+    val toggleLabel = if (expanded) "Collapse $title" else "Expand $title"
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+        border = BorderStroke(width = colors.cardBorderWidth, color = borderColor),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .animateContentSize(animationSpec = tween(durationMillis = 200))
+        ) {
+            if (trailingHeaderContent == null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .clickable(onClick = onToggle, onClickLabel = toggleLabel)
+                        .testTag("${testTag}_header")
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DiagnosticsAccordionHeaderLead(
+                        title = title,
+                        summaryOneLine = summaryOneLine,
+                        icon = icon,
+                        severity = severity,
+                        accentColor = semanticAccent,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!resolvedBadgeText.isNullOrBlank()) {
+                        DiagnosticsAccordionBadge(
+                            text = resolvedBadgeText,
+                            backgroundColor = badgeBg,
+                            contentColor = badgeFg,
+                            modifier = Modifier.testTag("${testTag}_badge")
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Default.ExpandMore,
+                        contentDescription = toggleLabel,
+                        tint = semanticAccent,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .rotate(chevronRotation)
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 56.dp)
+                            .clickable(onClick = onToggle, onClickLabel = toggleLabel)
+                            .testTag("${testTag}_header")
+                            .padding(start = 14.dp, top = 11.dp, bottom = 11.dp, end = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        DiagnosticsAccordionHeaderLead(
+                            title = title,
+                            summaryOneLine = summaryOneLine,
+                            icon = icon,
+                            severity = severity,
+                            accentColor = semanticAccent,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier.padding(end = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        trailingHeaderContent()
+                    }
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 56.dp)
+                            .clickable(onClick = onToggle, onClickLabel = toggleLabel)
+                            .padding(start = 4.dp, end = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (!resolvedBadgeText.isNullOrBlank()) {
+                            DiagnosticsAccordionBadge(
+                                text = resolvedBadgeText,
+                                backgroundColor = badgeBg,
+                                contentColor = badgeFg,
+                                modifier = Modifier.testTag("${testTag}_badge")
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ExpandMore,
+                            contentDescription = toggleLabel,
+                            tint = semanticAccent,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .rotate(chevronRotation)
+                        )
+                    }
+                }
+            }
+
+            if (expanded) {
+                HorizontalDivider(color = colors.divider.copy(alpha = 0.55f))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = content
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsAccordionHeaderLead(
+    title: String,
+    summaryOneLine: String,
+    icon: ImageVector?,
+    severity: DiagnosticsRollupSeverity?,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (severity != null) {
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .clip(CircleShape)
+                    .background(accentColor)
+            )
+        }
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = accentColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = summaryOneLine,
+                fontFamily = MonoFontFamily,
+                fontSize = 11.sp,
+                color = colors.textSecondary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsAccordionBadge(
+    text: String,
+    backgroundColor: Color,
+    contentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = backgroundColor,
+        shape = RoundedCornerShape(6.dp),
+        modifier = modifier
+    ) {
+        Text(
+            text = text,
+            fontFamily = MonoFontFamily,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+        )
+    }
+}
+
 @Composable
 fun DiagnosticsPermissionsPowerCard(
     snapshot: DiagnosticsSystemSnapshot,
     modifier: Modifier = Modifier,
-    banditModeEnabled: Boolean = false
+    banditModeEnabled: Boolean = false,
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {}
 ) {
+    val items = snapshot.permissionsAndPowerItems
+    val warnItems = items.filter { !it.isOk }
+    val summaryOneLine = if (warnItems.isEmpty()) {
+        "${items.size}/${items.size} OK • ${snapshot.locationModeItem.value}"
+    } else {
+        "${warnItems.size} warn • ${warnItems.joinToString(", ") { it.label }}"
+    }
     DiagnosticsReadOnlyHealthCard(
         title = stringResource(
             if (banditModeEnabled) {
@@ -886,9 +1204,12 @@ fun DiagnosticsPermissionsPowerCard(
                 R.string.diagnostics_permissions_power_title
             }
         ),
+        summaryOneLine = summaryOneLine,
         icon = Icons.Default.Security,
-        items = snapshot.permissionsAndPowerItems,
+        items = items,
         testTag = "diagnostics_permissions_power_card",
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
         modifier = modifier
     )
 }
@@ -897,8 +1218,19 @@ fun DiagnosticsPermissionsPowerCard(
 fun DiagnosticsAutoClusterCard(
     snapshot: DiagnosticsSystemSnapshot,
     modifier: Modifier = Modifier,
-    banditModeEnabled: Boolean = false
+    banditModeEnabled: Boolean = false,
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {}
 ) {
+    val items = snapshot.aaAndClusterItems
+    val warnItems = items.filter { !it.isOk }
+    val sessionShort = snapshot.aaSessionItem.value.substringBefore(" (")
+    val vehicleShort = snapshot.activeVehicleItem.value.substringBefore(" •")
+    val summaryOneLine = if (warnItems.isEmpty()) {
+        "$sessionShort • $vehicleShort • ${items.size}/${items.size} OK"
+    } else {
+        "${warnItems.size} warn • $sessionShort • ${warnItems.first().label}"
+    }
     DiagnosticsReadOnlyHealthCard(
         title = stringResource(
             if (banditModeEnabled) {
@@ -907,9 +1239,12 @@ fun DiagnosticsAutoClusterCard(
                 R.string.diagnostics_aa_cluster_title
             }
         ),
+        summaryOneLine = summaryOneLine,
         icon = Icons.Default.DirectionsCar,
-        items = snapshot.aaAndClusterItems,
+        items = items,
         testTag = "diagnostics_aa_cluster_card",
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
         modifier = modifier
     )
 }
@@ -918,8 +1253,18 @@ fun DiagnosticsAutoClusterCard(
 fun DiagnosticsPhase5SensorsCard(
     snapshot: DiagnosticsSystemSnapshot,
     modifier: Modifier = Modifier,
-    banditModeEnabled: Boolean = false
+    banditModeEnabled: Boolean = false,
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {}
 ) {
+    val items = snapshot.phase5SensorItems
+    val warnItems = items.filter { !it.isOk }
+    val fifoShort = snapshot.fifoBufferUsageItem.value.substringBefore(" •")
+    val summaryOneLine = if (warnItems.isEmpty()) {
+        "${items.size}/${items.size} OK • FIFO $fifoShort"
+    } else {
+        "${warnItems.size} warn (${warnItems.first().label}) • FIFO $fifoShort"
+    }
     DiagnosticsReadOnlyHealthCard(
         title = stringResource(
             if (banditModeEnabled) {
@@ -928,9 +1273,12 @@ fun DiagnosticsPhase5SensorsCard(
                 R.string.diagnostics_phase5_sensors_title
             }
         ),
+        summaryOneLine = summaryOneLine,
         icon = Icons.Default.Sensors,
-        items = snapshot.phase5SensorItems,
+        items = items,
         testTag = "diagnostics_phase5_sensors_card",
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
         modifier = modifier
     )
 }
@@ -939,8 +1287,17 @@ fun DiagnosticsPhase5SensorsCard(
 fun DiagnosticsApiTileCacheCard(
     snapshot: DiagnosticsSystemSnapshot,
     modifier: Modifier = Modifier,
-    banditModeEnabled: Boolean = false
+    banditModeEnabled: Boolean = false,
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {}
 ) {
+    val items = snapshot.apiAndTileCacheItems.filterNot { it.label == "OSM Traffic Camera Cache" }
+    val warnItems = items.filter { !it.isOk }
+    val summaryOneLine = if (warnItems.isEmpty()) {
+        "${items.size}/${items.size} OK • ${snapshot.tileCacheSummaryItem.value}"
+    } else {
+        "${warnItems.size} warn • ${warnItems.joinToString(", ") { it.label }}"
+    }
     DiagnosticsReadOnlyHealthCard(
         title = stringResource(
             if (banditModeEnabled) {
@@ -949,9 +1306,12 @@ fun DiagnosticsApiTileCacheCard(
                 R.string.diagnostics_api_tile_cache_title
             }
         ),
+        summaryOneLine = summaryOneLine,
         icon = Icons.Default.Map,
-        items = snapshot.apiAndTileCacheItems.filterNot { it.label == "OSM Traffic Camera Cache" },
+        items = items,
         testTag = "diagnostics_api_tile_cache_card",
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
         modifier = modifier
     )
 }
@@ -959,103 +1319,65 @@ fun DiagnosticsApiTileCacheCard(
 @Composable
 private fun DiagnosticsReadOnlyHealthCard(
     title: String,
+    summaryOneLine: String,
     icon: ImageVector,
     items: List<DiagnosticsHealthItem>,
     testTag: String,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
     val allOk = items.all { it.isOk }
     val warnCount = items.count { !it.isOk }
-    val headerAccent = when {
-        !allOk -> RadarAmber
-        colors.isBanditMode -> colors.headerText
-        else -> ElectricCyan
-    }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(
-            width = colors.cardBorderWidth,
-            color = when {
-                !allOk -> RadarAmber.copy(alpha = 0.75f)
-                colors.isBanditMode -> colors.outline
-                else -> ElectricCyan.copy(alpha = 0.45f)
-            }
-        ),
-        shape = RoundedCornerShape(16.dp),
+    val severity = if (allOk) DiagnosticsRollupSeverity.OK else DiagnosticsRollupSeverity.WARN
+
+    DiagnosticsAccordionCard(
+        title = title,
+        summaryOneLine = summaryOneLine,
+        expanded = expanded,
+        onToggle = onToggleExpanded,
+        testTag = testTag,
+        icon = icon,
+        severity = severity,
+        statusBadgeText = if (allOk) "[OK]" else "[WARN $warnCount]",
         modifier = modifier
-            .fillMaxWidth()
-            .testTag(testTag)
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        items.forEachIndexed { index, item ->
+            if (index > 0) {
+                HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+            }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
                 ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = headerAccent,
-                        modifier = Modifier.size(18.dp)
+                    Text(
+                        text = item.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary
                     )
                     Text(
-                        text = title,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = headerAccent
+                        text = item.value,
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        color = colors.textSecondary
                     )
                 }
                 DiagnosticsStatusChip(
-                    text = if (allOk) "[OK]" else "[WARN $warnCount]",
-                    isOk = allOk
+                    text = item.badgeText,
+                    isOk = item.isOk
                 )
-            }
-
-            items.forEachIndexed { index, item ->
-                if (index > 0) {
-                    HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
-                    ) {
-                        Text(
-                            text = item.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
-                        )
-                        Text(
-                            text = item.value,
-                            fontFamily = MonoFontFamily,
-                            fontSize = 11.sp,
-                            lineHeight = 14.sp,
-                            color = if (colors.isDark) TextSecondary else Color(0xFF475569)
-                        )
-                    }
-                    DiagnosticsStatusChip(
-                        text = item.badgeText,
-                        isOk = item.isOk
-                    )
-                }
             }
         }
     }
@@ -1152,6 +1474,47 @@ fun DiagnosticsCollapsibleTraceHeader(
     }
 }
 
+private data class SafScriptReadResult(
+    val text: String? = null,
+    val errorMessage: String? = null
+)
+
+/**
+ * Zero-permission Storage Access Framework (SAF) UTF-8 reader capped at
+ * [LoopScriptSchema.MAX_SCRIPT_BYTES] (256 KB) to guard against oversized selections.
+ */
+private fun readBoundedLoopScriptUri(
+    context: Context,
+    uri: Uri,
+    maxBytes: Int = LoopScriptSchema.MAX_SCRIPT_BYTES
+): SafScriptReadResult {
+    return runCatching {
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: return SafScriptReadResult(errorMessage = "Unable to open selected document.")
+        stream.use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var totalBytes = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                totalBytes += read
+                if (totalBytes > maxBytes) {
+                    return SafScriptReadResult(
+                        errorMessage = "Script file exceeds 256 KB ($maxBytes bytes) limit."
+                    )
+                }
+                output.write(buffer, 0, read)
+            }
+            SafScriptReadResult(text = String(output.toByteArray(), StandardCharsets.UTF_8))
+        }
+    }.getOrElse { err ->
+        SafScriptReadResult(
+            errorMessage = "Failed to read script: ${err.localizedMessage ?: err.javaClass.simpleName}"
+        )
+    }
+}
+
 @Composable
 fun DiagnosticsSelfModeReplayCard(
     replayState: SelfModeReplayState,
@@ -1162,74 +1525,102 @@ fun DiagnosticsSelfModeReplayCard(
     onTriggerBriefReroute: () -> Unit,
     onTriggerGpsDropout: () -> Unit,
     onSelectBogeyPreset: (ReplayBogeyPreset) -> Unit,
-    onToggleOpenHeadunitLoop: () -> Unit = { com.example.service.SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
-    onSelectDetectorProfile: (LoopDetectorProfile) -> Unit = { com.example.service.SelfModeDriveReplayEngine.setLoopDetectorProfile(it) },
+    onToggleOpenHeadunitLoop: () -> Unit = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
+    onSelectDetectorProfile: (LoopDetectorProfile) -> Unit = { SelfModeDriveReplayEngine.setLoopDetectorProfile(it) },
+    onImportLoopScriptJson: (String) -> LoopParseOutcome = { SelfModeDriveReplayEngine.importLoopScriptJson(it) },
+    onResetLoopScriptToDefault: () -> Unit = { SelfModeDriveReplayEngine.resetLoopScriptToDefault() },
+    onSetLoopActionEnabled: (String, Boolean) -> Unit = { id, enabled ->
+        SelfModeDriveReplayEngine.setLoopActionEnabled(id, enabled)
+    },
+    onSkipToNextBeat: () -> Unit = { SelfModeDriveReplayEngine.skipToNextBeat() },
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {},
+    playCompliantAaLayoutEnabled: Boolean = false,
+    onTogglePlayCompliantAaLayout: (Boolean) -> Unit = {},
+    clusterPacketMirror: ClusterPacketMirrorSnapshot = ClusterPacketMirrorSnapshot(),
+    playCompliantSubExpanded: Boolean = false,
+    onTogglePlayCompliantSubExpanded: () -> Unit = {},
+    clusterMirrorSubExpanded: Boolean = false,
+    onToggleClusterMirrorSubExpanded: () -> Unit = {},
+    manualOverridesSubExpanded: Boolean = false,
+    onToggleManualOverridesSubExpanded: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    if (BuildConfig.IS_PLAY_STORE) return
+    val context = LocalContext.current
     val colors = RadarTheme.colors
     val primaryTextColor = colors.textPrimary
     val secondaryTextColor = colors.textSecondary
-    val anyReplayActive = replayState.isRunning || replayState.isSimulationLoopActive
-    val borderColor = when {
-        replayState.activeFault != ReplayFaultMode.NONE -> RadarAmber.copy(alpha = 0.75f)
-        anyReplayActive -> SignalEmerald.copy(alpha = 0.7f)
-        else -> colors.outline
+    var localSafImportError by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val openScriptLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val readResult = readBoundedLoopScriptUri(context = context, uri = uri)
+        if (readResult.errorMessage != null) {
+            localSafImportError = readResult.errorMessage
+        } else {
+            localSafImportError = null
+            onImportLoopScriptJson(readResult.text.orEmpty())
+        }
     }
-    val headerAccent = if (anyReplayActive) SignalEmerald else colors.headerText
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(colors.cardBorderWidth, borderColor),
-        shape = RoundedCornerShape(colors.cardCornerRadius),
+    val totalBeats = replayState.activeScript.actions.size
+    val enabledBeats = replayState.activeScript.enabledActions.size
+    val scriptSourceLabel = if (replayState.isCustomScriptImported) "Custom JSON" else "Default"
+    val beatCountSummary = if (enabledBeats == totalBeats) {
+        "$totalBeats beats"
+    } else {
+        "$enabledBeats/$totalBeats beats"
+    }
+    val headerSummary = when {
+        replayState.isSimulationLoopActive -> {
+            val activeLabel = replayState.activeBeatLabel?.takeIf { it.isNotBlank() }
+                ?: replayState.loopPhaseLabel
+            "LIVE • ${replayState.detectorProfile.label} • $activeLabel"
+        }
+        replayState.isRunning -> {
+            "REPLAY • ${replayState.detectorProfile.label} • ${replayState.corridorSegmentLabel}"
+        }
+        else -> {
+            "Idle • ${replayState.detectorProfile.label} • $scriptSourceLabel ($beatCountSummary)"
+        }
+    }
+    val effectiveImportError = localSafImportError ?: replayState.lastImportError
+    val canResetScript = replayState.isCustomScriptImported ||
+        effectiveImportError != null ||
+        replayState.scriptParseWarnings.isNotEmpty() ||
+        enabledBeats != totalBeats
+
+    DiagnosticsAccordionCard(
+        title = "AA TEST LOOP",
+        summaryOneLine = headerSummary,
+        expanded = expanded,
+        onToggle = onToggleExpanded,
+        testTag = "diagnostics_self_mode_replay_card",
+        icon = Icons.Default.DirectionsCar,
+        severity = null,
+        statusBadgeText = when {
+            replayState.isSimulationLoopActive -> "LIVE"
+            replayState.isRunning -> "REPLAY"
+            effectiveImportError != null -> "ERR"
+            else -> "IDLE"
+        },
         modifier = modifier
-            .fillMaxWidth()
-            .testTag("diagnostics_self_mode_replay_card")
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+        // 1. Primary Transport Row: Start/Stop Loop + Next Beat stepper
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DirectionsCar,
-                        contentDescription = null,
-                        tint = headerAccent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "SYNC 4A SELF-MODE DRIVE REPLAY",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = headerAccent
-                    )
-                }
-                DiagnosticsStatusChip(
-                    text = when {
-                        replayState.isSimulationLoopActive -> "HEADUNIT LOOP"
-                        replayState.isRunning && replayState.isFreeDrive -> "FREE-DRIVE"
-                        replayState.isRunning -> "ACTIVE"
-                        else -> "STANDBY"
-                    },
-                    isOk = anyReplayActive
-                )
-            }
-
-            // Prominent Open Headunit Continuous Scripted Loop Button + Phase/Timer Status Line
             FilledTonalButton(
                 onClick = onToggleOpenHeadunitLoop,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .weight(1f)
                     .heightIn(min = 48.dp)
                     .testTag("diagnostics_open_headunit_loop_button")
             ) {
@@ -1240,11 +1631,7 @@ fun DiagnosticsSelfModeReplayCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (replayState.isSimulationLoopActive) {
-                        "Stop Open Headunit Loop"
-                    } else {
-                        "Start Open Headunit Loop"
-                    },
+                    text = if (replayState.isSimulationLoopActive) "Stop Loop" else "Start Loop",
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -1252,29 +1639,88 @@ fun DiagnosticsSelfModeReplayCard(
                     fontWeight = FontWeight.Bold
                 )
             }
-
-            val activeProfileLabel = if (replayState.detectorProfile == LoopDetectorProfile.STANDALONE_GPS) {
-                "STANDALONE GPS (Ephemeral Mode)"
-            } else {
-                "${replayState.detectorProfile.shortLabel} LIVE (Ephemeral Mode)"
+            OutlinedButton(
+                onClick = onSkipToNextBeat,
+                enabled = replayState.isSimulationLoopActive,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("diagnostics_loop_next_beat_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.SkipNext,
+                    contentDescription = "Skip to next beat",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Next Beat",
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium
+                )
             }
-            Text(
-                text = if (replayState.isSimulationLoopActive) {
-                    "Loop Phase: ${replayState.loopPhaseLabel} • $activeProfileLabel"
-                } else {
-                    "Loop Status: ${replayState.loopPhaseLabel} • ${replayState.detectorProfile.label} • 150s Nav -> Arrival Gate -> 45s Free-Drive"
-                },
-                fontFamily = MonoFontFamily,
-                fontSize = 11.sp,
-                fontWeight = if (replayState.isSimulationLoopActive) FontWeight.Bold else FontWeight.Normal,
-                color = if (replayState.isSimulationLoopActive) SignalEmerald else secondaryTextColor,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.testTag("diagnostics_open_headunit_loop_status")
-            )
+        }
 
+        // Active beat & read-only loopback badge (one-way disarm safety invariant: zero Re-Arm UI)
+        val statusSummaryText = buildString {
+            if (replayState.isSimulationLoopActive) {
+                append(replayState.loopPhaseLabel)
+                replayState.activeBeatLabel?.takeIf { it.isNotBlank() }?.let {
+                    append(" • Beat: ")
+                    append(it)
+                }
+            } else {
+                append("Standby • ${replayState.detectorProfile.label} • ${replayState.activeScript.loopDurationSec}s cycle")
+            }
+        }
+        Text(
+            text = statusSummaryText,
+            fontFamily = MonoFontFamily,
+            fontSize = 11.sp,
+            fontWeight = if (replayState.isSimulationLoopActive) FontWeight.Bold else FontWeight.Normal,
+            color = if (replayState.isSimulationLoopActive) SignalEmerald else secondaryTextColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("diagnostics_open_headunit_loop_status")
+        )
+
+        replayState.lastLoopbackEvent?.takeIf { it.isNotBlank() }?.let { loopback ->
+            Surface(
+                color = colors.cardElevated,
+                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("diagnostics_loop_last_loopback_badge")
+            ) {
+                Text(
+                    text = "Loopback: $loopback",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.5.sp,
+                    color = colors.accent,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        val killSwitchBanner = replayState.killSwitchNotice
+        Text(
+            text = killSwitchBanner ?: "Real-Drive Kill-Switch armed: auto-stops if live GNSS > 5 mph or on restart",
+            fontFamily = MonoFontFamily,
+            fontSize = 10.sp,
+            color = if (killSwitchBanner != null) LaserCrimson else secondaryTextColor,
+            modifier = Modifier.testTag("diagnostics_replay_killswitch_notice")
+        )
+
+        // 2. Detector Profile Selector (R8W, R4W, R9W, V1 Gen2, Standalone GPS)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = "Loop Detector Profile",
+                text = "Detector Profile",
                 style = MaterialTheme.typography.labelSmall,
                 color = secondaryTextColor
             )
@@ -1314,11 +1760,264 @@ fun DiagnosticsSelfModeReplayCard(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
-                            .testTag("diagnostics_loop_detector_${profile.name.lowercase()}")
+                            .testTag("diagnostics_loop_detector_${profile.name.lowercase(Locale.US)}")
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+
+        // 3. Script Importer (Zero-Permission SAF) & Reset Row
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = replayState.activeScript.title,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = primaryTextColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                        .testTag("diagnostics_loop_script_title")
+                )
+                DiagnosticsAccordionBadge(
+                    text = scriptSourceLabel,
+                    backgroundColor = if (replayState.isCustomScriptImported) colors.warningBg else colors.accentContainer,
+                    contentColor = if (replayState.isCustomScriptImported) colors.onWarning else colors.onAccentContainer,
+                    modifier = Modifier.testTag("diagnostics_loop_script_source_badge")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        openScriptLauncher.launch(
+                            arrayOf("application/json", "text/plain", "*/*")
+                        )
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_loop_import_script_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FileOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Import Script",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        localSafImportError = null
+                        onResetLoopScriptToDefault()
+                    },
+                    enabled = canResetScript,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_loop_reset_script_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.RestartAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Reset to Default",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium
                     )
                 }
             }
 
+            if (!effectiveImportError.isNullOrBlank()) {
+                Surface(
+                    color = LaserCrimsonDim.copy(alpha = 0.22f),
+                    border = BorderStroke(1.dp, LaserCrimson.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_loop_import_error_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = LaserCrimson,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = effectiveImportError,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.sp,
+                            color = LaserCrimson,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            if (replayState.scriptParseWarnings.isNotEmpty()) {
+                Surface(
+                    color = RadarAmberDim.copy(alpha = 0.22f),
+                    border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_loop_import_warnings_banner")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Script Warnings (${replayState.scriptParseWarnings.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = RadarAmber
+                        )
+                        val visibleWarnings = replayState.scriptParseWarnings.take(3)
+                        visibleWarnings.forEach { warning ->
+                            Text(
+                                text = "• $warning",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 10.sp,
+                                lineHeight = 13.sp,
+                                color = RadarAmber,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (replayState.scriptParseWarnings.size > visibleWarnings.size) {
+                            Text(
+                                text = "+${replayState.scriptParseWarnings.size - visibleWarnings.size} more warning(s)",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 10.sp,
+                                color = RadarAmber
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+
+        // 4. Live Sequential Per-Action Checklist
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Live Beat Checklist",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.headerText
+                )
+                Text(
+                    text = "${replayState.completedBeatIds.size}/$enabledBeats done",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.5.sp,
+                    color = secondaryTextColor
+                )
+            }
+
+            Surface(
+                color = colors.cardElevated,
+                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("diagnostics_loop_beat_checklist")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    replayState.activeScript.actions.forEachIndexed { index, action ->
+                        if (index > 0) {
+                            HorizontalDivider(color = colors.divider.copy(alpha = 0.35f))
+                        }
+                        DiagnosticsLoopBeatRow(
+                            index = index,
+                            action = action,
+                            isActive = replayState.activeBeatId == action.id,
+                            isCompleted = action.id in replayState.completedBeatIds,
+                            onToggleEnabled = { checked -> onSetLoopActionEnabled(action.id, checked) }
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+
+        // 5. Folded AA Testing Sub-Tools (Play-Compliant Preview, Cluster TBT Mirror, Manual Overrides)
+        DiagnosticsNestedSubSection(
+            title = "Play-Compliant AA Layout (Preview)",
+            summaryOneLine = if (playCompliantAaLayoutEnabled) {
+                "PREVIEW ON • Play-compliant AA HUD active"
+            } else {
+                "CUSTOM HUD • Enthusiast AA HUD active"
+            },
+            icon = Icons.Default.DirectionsCar,
+            expanded = playCompliantSubExpanded,
+            onToggle = onTogglePlayCompliantSubExpanded,
+            testTag = "diagnostics_aa_layout_preview_subsection"
+        ) {
+            DiagnosticsPlayCompliantAaLayoutCard(
+                playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
+                onTogglePlayCompliantAaLayout = onTogglePlayCompliantAaLayout
+            )
+        }
+
+        DiagnosticsNestedSubSection(
+            title = "Cluster TBT Packet Mirror",
+            summaryOneLine = "${clusterPacketMirror.gateState.label} • ${clusterPacketMirror.maneuverLabel} • ${clusterPacketMirror.normalizedStreetName} (#${clusterPacketMirror.updateCount})",
+            icon = Icons.Default.Speed,
+            expanded = clusterMirrorSubExpanded,
+            onToggle = onToggleClusterMirrorSubExpanded,
+            testTag = "diagnostics_cluster_mirror_subsection"
+        ) {
+            DiagnosticsClusterPacketMirrorCard(snapshot = clusterPacketMirror)
+        }
+
+        DiagnosticsNestedSubSection(
+            title = "Manual Overrides & Bench Presets",
+            summaryOneLine = "${if (replayState.isRunning) "Replay ON" else "Standby"} • Fault: ${replayState.activeFault.label} • RF: ${replayState.bogeyPreset.label}",
+            icon = Icons.Default.Tune,
+            expanded = manualOverridesSubExpanded,
+            onToggle = onToggleManualOverridesSubExpanded,
+            testTag = "diagnostics_manual_overrides_subsection"
+        ) {
             Text(
                 text = "${replayState.corridorSegmentLabel} • ${replayState.simulatedSpeedMph.roundToInt()} mph • " +
                     "Step ${replayState.stepDistanceLabel} • Alt ${replayState.simulatedAltitudeFeet} ft",
@@ -1340,16 +2039,7 @@ fun DiagnosticsSelfModeReplayCard(
                 color = if (replayState.activeFault != ReplayFaultMode.NONE) RadarAmber else secondaryTextColor
             )
 
-            val killSwitchBanner = replayState.killSwitchNotice
-            Text(
-                text = killSwitchBanner ?: "Real-Drive Kill-Switch armed: auto-stops if live GNSS > 5 mph or on restart",
-                fontFamily = MonoFontFamily,
-                fontSize = 10.sp,
-                color = if (killSwitchBanner != null) LaserCrimson else secondaryTextColor,
-                modifier = Modifier.testTag("diagnostics_replay_killswitch_notice")
-            )
-
-            // Row 1: Start / Stop + Free-Drive Toggle
+            // Row 1: Start / Stop Replay + Free-Drive Toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1552,6 +2242,206 @@ fun DiagnosticsSelfModeReplayCard(
 }
 
 @Composable
+private fun DiagnosticsLoopBeatRow(
+    index: Int,
+    action: LoopBeatAction,
+    isActive: Boolean,
+    isCompleted: Boolean,
+    onToggleEnabled: (Boolean) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val rowBg = if (isActive) {
+        colors.accentContainer.copy(alpha = 0.55f)
+    } else {
+        Color.Transparent
+    }
+    val triggerText = buildString {
+        action.trigger.elapsedSec?.let { append("t=${it.roundToInt()}s") }
+            ?: action.trigger.segmentSec?.let { append("seg=${it.roundToInt()}s") }
+            ?: append("WP")
+        append(" • ")
+        append(action.category)
+        action.band?.let {
+            append(" • ")
+            append(it)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(rowBg)
+            .heightIn(min = 48.dp)
+            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+            .testTag("diagnostics_loop_beat_row_${action.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(22.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                isActive -> {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(SignalEmerald)
+                    )
+                }
+                isCompleted -> {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = "Beat completed",
+                        tint = SignalEmerald,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                else -> {
+                    Text(
+                        text = "${index + 1}",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textMuted
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = action.label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                color = when {
+                    isActive -> colors.onAccentContainer
+                    action.enabled -> colors.textPrimary
+                    else -> colors.textMuted
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (isActive) "ACTIVE • $triggerText" else triggerText,
+                fontFamily = MonoFontFamily,
+                fontSize = 10.sp,
+                color = if (isActive) SignalEmerald else colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Checkbox(
+            checked = action.enabled,
+            onCheckedChange = onToggleEnabled,
+            colors = CheckboxDefaults.colors(
+                checkedColor = colors.accent,
+                uncheckedColor = colors.textSecondary
+            ),
+            modifier = Modifier.testTag("diagnostics_loop_beat_toggle_${action.id}")
+        )
+    }
+}
+
+@Composable
+private fun DiagnosticsNestedSubSection(
+    title: String,
+    summaryOneLine: String,
+    icon: ImageVector,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    testTag: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val colors = RadarTheme.colors
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "diagnostics_nested_chevron_$testTag"
+    )
+    val toggleLabel = if (expanded) "Collapse $title" else "Expand $title"
+
+    Surface(
+        color = colors.cardElevated,
+        border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.75f)),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .animateContentSize(animationSpec = tween(durationMillis = 180))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable(onClick = onToggle, onClickLabel = toggleLabel)
+                    .testTag("${testTag}_header")
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.headerText,
+                    modifier = Modifier.size(16.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = summaryOneLine,
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = toggleLabel,
+                    tint = colors.headerText,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .rotate(chevronRotation)
+                )
+            }
+            if (expanded) {
+                HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    content = content
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun DiagnosticsClusterPacketMirrorCard(
     snapshot: ClusterPacketMirrorSnapshot,
     modifier: Modifier = Modifier
@@ -1649,138 +2539,113 @@ fun DiagnosticsCrashRingBufferCard(
     copiedNotice: Boolean,
     onCopyCrashLog: () -> Unit,
     onClearCrashLog: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {}
 ) {
     val colors = RadarTheme.colors
-    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
-    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val primaryTextColor = colors.textPrimary
+    val secondaryTextColor = colors.textSecondary
     val tsFormatter = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.US) }
     val hasCrashes = entries.isNotEmpty()
+    val latest = entries.firstOrNull()
+    val severity = if (hasCrashes) DiagnosticsRollupSeverity.WARN else DiagnosticsRollupSeverity.OK
+    val badgeText = "${entries.size}/${CrashRingBuffer.MAX_SLOTS}"
+    val summaryOneLine = if (latest == null) {
+        "Clean • Uncaught & HUD boundary guard active"
+    } else {
+        "[${latest.source}] ${tsFormatter.format(Date(latest.timestampMs))} • ${latest.exceptionSummary}"
+    }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(
-            1.dp,
-            if (hasCrashes) LaserCrimson.copy(alpha = 0.7f) else ElectricCyan.copy(alpha = 0.45f)
-        ),
-        shape = RoundedCornerShape(16.dp),
+    DiagnosticsAccordionCard(
+        title = "CRASH & EXCEPTION RING BUFFER",
+        summaryOneLine = summaryOneLine,
+        expanded = expanded,
+        onToggle = onToggleExpanded,
+        testTag = "diagnostics_crash_ring_buffer_card",
+        icon = Icons.Default.BugReport,
+        severity = severity,
+        statusBadgeText = badgeText,
         modifier = modifier
-            .fillMaxWidth()
-            .testTag("diagnostics_crash_ring_buffer_card")
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.BugReport,
-                        contentDescription = null,
-                        tint = if (hasCrashes) LaserCrimson else ElectricCyan,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "CRASH & EXCEPTION RING BUFFER",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = if (hasCrashes) LaserCrimson else ElectricCyan
-                    )
-                }
-                DiagnosticsStatusChip(
-                    text = "${entries.size}/${CrashRingBuffer.MAX_SLOTS} SLOTS",
-                    isOk = !hasCrashes
-                )
-            }
-
-            val latest = entries.firstOrNull()
-            if (latest == null) {
-                Text(
-                    text = "0/${CrashRingBuffer.MAX_SLOTS} slots used • Persisted uncaught & HUD boundary guard active.",
-                    fontFamily = MonoFontFamily,
-                    fontSize = 11.sp,
-                    color = secondaryTextColor
-                )
+        if (latest == null) {
+            Text(
+                text = "0/${CrashRingBuffer.MAX_SLOTS} slots used • Persisted uncaught & HUD boundary guard active.",
+                fontFamily = MonoFontFamily,
+                fontSize = 11.sp,
+                color = secondaryTextColor
+            )
+        } else {
+            val stepText = if (latest.activeRouteStepCount > 0) {
+                "Step ${latest.activeRouteStepIndex + 1}/${latest.activeRouteStepCount}"
             } else {
-                val stepText = if (latest.activeRouteStepCount > 0) {
-                    "Step ${latest.activeRouteStepIndex + 1}/${latest.activeRouteStepCount}"
-                } else {
-                    "Free-Drive"
-                }
-                Text(
-                    text = "[${latest.source}] ${tsFormatter.format(Date(latest.timestampMs))} • $stepText",
-                    fontFamily = MonoFontFamily,
-                    fontSize = 10.5.sp,
-                    color = RadarAmber
+                "Free-Drive"
+            }
+            Text(
+                text = "[${latest.source}] ${tsFormatter.format(Date(latest.timestampMs))} • $stepText",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.5.sp,
+                color = RadarAmber
+            )
+            Text(
+                text = latest.exceptionSummary,
+                fontFamily = MonoFontFamily,
+                fontSize = 11.sp,
+                color = primaryTextColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "HUD: ${latest.lastHudState}",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.sp,
+                color = secondaryTextColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = onCopyCrashLog,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("diagnostics_copy_crash_log_button")
+            ) {
+                Icon(
+                    imageVector = if (copiedNotice) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
                 )
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = latest.exceptionSummary,
-                    fontFamily = MonoFontFamily,
-                    fontSize = 11.sp,
-                    color = primaryTextColor,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "HUD: ${latest.lastHudState}",
-                    fontFamily = MonoFontFamily,
-                    fontSize = 10.sp,
-                    color = secondaryTextColor,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    text = if (copiedNotice) "Crash Log Copied" else "Copy Crash Log",
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium
                 )
             }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onCopyCrashLog,
+            if (hasCrashes) {
+                OutlinedButton(
+                    onClick = onClearCrashLog,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
-                        .weight(1f)
                         .heightIn(min = 48.dp)
-                        .testTag("diagnostics_copy_crash_log_button")
+                        .testTag("diagnostics_clear_crash_log_button")
                 ) {
                     Icon(
-                        imageVector = if (copiedNotice) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
-                        contentDescription = null,
+                        imageVector = Icons.Default.DeleteSweep,
+                        contentDescription = "Clear crash buffer",
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (copiedNotice) "Crash Log Copied" else "Copy Crash Log",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-                if (hasCrashes) {
-                    OutlinedButton(
-                        onClick = onClearCrashLog,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("diagnostics_clear_crash_log_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteSweep,
-                            contentDescription = "Clear crash buffer",
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
                 }
             }
         }
@@ -1806,7 +2671,9 @@ fun DiagnosticsAiRuntimeModelsCard(
     onSelectCopilotModel: (String) -> Unit,
     onSelectTaggingModel: (String) -> Unit,
     onResetToDefaults: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    expanded: Boolean = false,
+    onToggleExpanded: () -> Unit = {}
 ) {
     val colors = RadarTheme.colors
     val secondaryTextColor = colors.textSecondary
@@ -1821,153 +2688,122 @@ fun DiagnosticsAiRuntimeModelsCard(
     val isCustomOverride =
         normalizedCopilotId != AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID ||
             normalizedTaggingId != AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+    val severity = if (isCustomOverride) {
+        DiagnosticsRollupSeverity.WARN
+    } else {
+        DiagnosticsRollupSeverity.OK
+    }
+    val badgeText = stringResource(
+        if (isCustomOverride) {
+            R.string.diagnostics_ai_models_custom_badge
+        } else {
+            R.string.diagnostics_ai_models_default_badge
+        }
+    )
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(
-            width = colors.cardBorderWidth,
-            color = if (isCustomOverride) RadarAmber.copy(alpha = 0.65f) else colors.outline
-        ),
-        shape = RoundedCornerShape(colors.cardCornerRadius),
+    DiagnosticsAccordionCard(
+        title = stringResource(R.string.diagnostics_ai_models_title),
+        summaryOneLine = "Co-Pilot: $normalizedCopilotId • Tag: $normalizedTaggingId",
+        expanded = expanded,
+        onToggle = onToggleExpanded,
+        testTag = "diagnostics_ai_models_card",
+        icon = Icons.Default.AutoAwesome,
+        severity = severity,
+        statusBadgeText = badgeText,
         modifier = modifier
-            .fillMaxWidth()
-            .testTag("diagnostics_ai_models_card")
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+        Text(
+            text = stringResource(R.string.diagnostics_ai_models_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = secondaryTextColor
+        )
+
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isWideLayout = maxWidth >= 600.dp
+            if (isWideLayout) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = if (isCustomOverride) RadarAmber else colors.headerText,
-                        modifier = Modifier.size(18.dp)
+                    DiagnosticsAiRoleSelectorBlock(
+                        roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
+                        activeModelId = normalizedCopilotId,
+                        defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
+                        useGridLayout = true,
+                        accentColor = colors.onAccentContainer,
+                        selectedContainerColor = colors.accentContainer,
+                        roleTestTagPrefix = "diagnostics_ai_copilot",
+                        onSelectModel = onSelectCopilotModel,
+                        modifier = Modifier.weight(1f)
                     )
-                    Text(
-                        text = stringResource(R.string.diagnostics_ai_models_title),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isCustomOverride) RadarAmber else colors.headerText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    DiagnosticsAiRoleSelectorBlock(
+                        roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
+                        activeModelId = normalizedTaggingId,
+                        defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
+                        useGridLayout = true,
+                        accentColor = colors.onAccentContainer,
+                        selectedContainerColor = colors.accentContainer,
+                        roleTestTagPrefix = "diagnostics_ai_tagging",
+                        onSelectModel = onSelectTaggingModel,
+                        modifier = Modifier.weight(1f)
                     )
                 }
-                DiagnosticsStatusChip(
-                    text = stringResource(
-                        if (isCustomOverride) {
-                            R.string.diagnostics_ai_models_custom_badge
-                        } else {
-                            R.string.diagnostics_ai_models_default_badge
-                        }
-                    ),
-                    isOk = !isCustomOverride,
-                    modifier = Modifier.testTag("diagnostics_ai_models_status_chip")
-                )
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    DiagnosticsAiRoleSelectorBlock(
+                        roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
+                        activeModelId = normalizedCopilotId,
+                        defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
+                        useGridLayout = false,
+                        accentColor = colors.onAccentContainer,
+                        selectedContainerColor = colors.accentContainer,
+                        roleTestTagPrefix = "diagnostics_ai_copilot",
+                        onSelectModel = onSelectCopilotModel,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+                    DiagnosticsAiRoleSelectorBlock(
+                        roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
+                        activeModelId = normalizedTaggingId,
+                        defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
+                        useGridLayout = false,
+                        accentColor = colors.onAccentContainer,
+                        selectedContainerColor = colors.accentContainer,
+                        roleTestTagPrefix = "diagnostics_ai_tagging",
+                        onSelectModel = onSelectTaggingModel,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
+        }
 
-            Text(
-                text = stringResource(R.string.diagnostics_ai_models_subtitle),
-                style = MaterialTheme.typography.bodySmall,
-                color = secondaryTextColor
+        OutlinedButton(
+            onClick = onResetToDefaults,
+            enabled = isCustomOverride,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("diagnostics_ai_models_reset_button")
+        ) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
             )
-
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val isWideLayout = maxWidth >= 600.dp
-                if (isWideLayout) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        DiagnosticsAiRoleSelectorBlock(
-                            roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
-                            activeModelId = normalizedCopilotId,
-                            defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
-                            useGridLayout = true,
-                            accentColor = colors.onAccentContainer,
-                            selectedContainerColor = colors.accentContainer,
-                            roleTestTagPrefix = "diagnostics_ai_copilot",
-                            onSelectModel = onSelectCopilotModel,
-                            modifier = Modifier.weight(1f)
-                        )
-                        DiagnosticsAiRoleSelectorBlock(
-                            roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
-                            activeModelId = normalizedTaggingId,
-                            defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
-                            useGridLayout = true,
-                            accentColor = colors.onAccentContainer,
-                            selectedContainerColor = colors.accentContainer,
-                            roleTestTagPrefix = "diagnostics_ai_tagging",
-                            onSelectModel = onSelectTaggingModel,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                } else {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        DiagnosticsAiRoleSelectorBlock(
-                            roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
-                            activeModelId = normalizedCopilotId,
-                            defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
-                            useGridLayout = false,
-                            accentColor = colors.onAccentContainer,
-                            selectedContainerColor = colors.accentContainer,
-                            roleTestTagPrefix = "diagnostics_ai_copilot",
-                            onSelectModel = onSelectCopilotModel,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
-                        DiagnosticsAiRoleSelectorBlock(
-                            roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
-                            activeModelId = normalizedTaggingId,
-                            defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
-                            useGridLayout = false,
-                            accentColor = colors.onAccentContainer,
-                            selectedContainerColor = colors.accentContainer,
-                            roleTestTagPrefix = "diagnostics_ai_tagging",
-                            onSelectModel = onSelectTaggingModel,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-            }
-
-            OutlinedButton(
-                onClick = onResetToDefaults,
-                enabled = isCustomOverride,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("diagnostics_ai_models_reset_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = stringResource(R.string.diagnostics_ai_models_reset_defaults),
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelMedium
-                )
-            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = stringResource(R.string.diagnostics_ai_models_reset_defaults),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelMedium
+            )
         }
     }
 }

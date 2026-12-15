@@ -314,6 +314,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         _pendingExpandApiKeysSection.value = false
     }
 
+    private val _pendingExpandMapCamerasSection = MutableStateFlow(false)
+    val pendingExpandMapCamerasSection: StateFlow<Boolean> = _pendingExpandMapCamerasSection.asStateFlow()
+
+    fun requestExpandMapCamerasSection() {
+        _pendingExpandMapCamerasSection.value = true
+    }
+
+    fun consumeExpandMapCamerasSection() {
+        _pendingExpandMapCamerasSection.value = false
+    }
+
     suspend fun validateAndSaveGeminiApiKey(rawKey: String): com.example.service.ApiKeyVerificationStatus =
         com.example.service.ApiKeyVault.validateAndSaveGeminiApiKey(rawKey)
 

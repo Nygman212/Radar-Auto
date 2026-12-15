@@ -2,7 +2,8 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 86 (`86.11.15`)
+## Current Baseline: Build 87 (`87.11.15.1`)
+* **Build 87 (`87.11.15.1`):** Fixes to diagnostics and loop testing importer. See LOOP.md.
 * **Uniden R9W 8-Slot Parity & Deduplication:** Parses all 8 alert slots across both antenna groups (`0&0&0&0&...`), deduplicates repeated radar slots within `<= 3 MHz` and repeated laser slots by matching Gun ID while retaining the strongest copy and preserving locked-out (`3`) and `JAMMING` states, and ignores empty trailing 9th fields on radar slots 0 and 4.
 * **Lockout Parity, Dual Response Prefixes & Quiet-Ride Guards:** Applies the `+5000` MHz MRCD offset on `BTreqMMEM:1` and `BTreqMMEM:0` unlock commands (while keeping `Ka`/`Laser`/`POP` permanently protected), decodes both `BTdnGDEND`/`BTdnSDEND` and `RDrptMUTE`/`RDrptMMEM` frames (including `1=0` Quiet-Ride refusal and `4=1`/`3=1` jammer updates), enforces a `1,250 ms` / `<= 3 MHz` returning-lockout (`1 -> 3`) anti-flash cache, and blocks outbound mute TX during Quiet Ride (`6`).
 * **Laser Jammer Status & One-Way Disarm (`BTreqMUTE:4`):** Detects connected jammers on 9-field `LASER` frames, displays `JAMMING`, `DISARMED`, or `RECEIVE ONLY` (`RCV ONLY` compact) status alongside LIDAR Gun IDs (`DragonEye` variant collapse) and R9W laser arrows, omits minor-bogey arrows on `R4`/`R4W`, and provides one-way **DISARM** -> **MUTE** control with re-arming strictly on the physical detector.

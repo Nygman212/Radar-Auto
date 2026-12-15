@@ -775,6 +775,10 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                 if (!navController.popBackStack(ROUTE_DIAGNOSTICS, inclusive = true)) {
                                     navigateToTab(navController, HudTab.COCKPIT.route)
                                 }
+                            },
+                            onOpenMapCamerasSettings = {
+                                viewModel.requestExpandMapCamerasSection()
+                                navigateToTab(navController, HudTab.SETTINGS.route)
                             }
                         )
                     }

@@ -1,6 +1,7 @@
 package com.example.phone
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -49,6 +50,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -110,14 +112,12 @@ fun DiagnosticsOsmCameraCacheCard(
     osmSyncLogFeedback: String? = null,
     osmSyncLogFeedbackIsError: Boolean = false,
     onExportSyncLog: () -> Unit = {},
-    onDeleteSyncLog: () -> Unit = {}
+    onDeleteSyncLog: () -> Unit = {},
+    expanded: Boolean = true,
+    onToggleExpanded: () -> Unit = {},
+    onOpenMapCamerasSettings: (() -> Unit)? = null
 ) {
     val colors = RadarTheme.colors
-    val headerAccent = when {
-        !statusIsOk -> RadarAmber
-        colors.isBanditMode -> colors.headerText
-        else -> ElectricCyan
-    }
 
     val totalCount = if (cachedCameraCount > 0) cachedCameraCount else trafficCameraDbStatus.totalCameraCount
     val speedCount = trafficCameraDbStatus.speedCameraCount
@@ -151,6 +151,27 @@ fun DiagnosticsOsmCameraCacheCard(
             append(" • $totalCount Total")
         }
     }
+    val headerSummaryOneLine = remember(
+        trafficCameraDbStatus.isRefreshing,
+        trafficCameraDbStatus.lastRefreshWasError,
+        lastUpdatedLabel,
+        speedCount,
+        redLightCount,
+        combinedCount
+    ) {
+        val syncLabel = when {
+            trafficCameraDbStatus.isRefreshing -> "Syncing…"
+            trafficCameraDbStatus.lastRefreshWasError -> "Sync err • $lastUpdatedLabel"
+            else -> "Last synced: $lastUpdatedLabel"
+        }
+        val countsShort = buildString {
+            append("$speedCount SC / $redLightCount RLC")
+            if (combinedCount > 0) {
+                append(" / $combinedCount Dual")
+            }
+        }
+        "$syncLabel • $countsShort"
+    }
 
     val normalizedCustomEndpoint = remember(overpassEndpointUrl) {
         OverpassCameraClient.normalizeCustomEndpointUrl(overpassEndpointUrl)
@@ -180,76 +201,69 @@ fun DiagnosticsOsmCameraCacheCard(
     var apiKeyFeedback by remember { mutableStateOf<String?>(null) }
     var apiKeyFeedbackIsError by remember { mutableStateOf(false) }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(
-            width = colors.cardBorderWidth,
-            color = when {
-                !statusIsOk -> RadarAmber.copy(alpha = 0.75f)
-                colors.isBanditMode -> colors.outline
-                else -> ElectricCyan.copy(alpha = 0.45f)
+    DiagnosticsAccordionCard(
+        title = stringResource(R.string.diagnostics_osm_camera_cache_title),
+        summaryOneLine = headerSummaryOneLine,
+        expanded = expanded,
+        onToggle = onToggleExpanded,
+        testTag = "diagnostics_osm_camera_cache_card",
+        icon = Icons.Default.CameraAlt,
+        severity = null,
+        statusBadgeText = null,
+        trailingHeaderContent = onOpenMapCamerasSettings?.let { openSettings ->
+            {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = "Open Map, Cameras and Navigation Settings",
+                            onClick = openSettings
+                        )
+                        .testTag("diagnostics_osm_settings_chip")
+                ) {
+                    Surface(
+                        color = colors.accentContainer,
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "Settings ↗",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onAccentContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             }
-        ),
-        shape = RoundedCornerShape(16.dp),
+        },
         modifier = modifier
-            .fillMaxWidth()
-            .testTag("diagnostics_osm_camera_cache_card")
     ) {
-        Column(
+        // Cached Counts, Endpoint & Sync Summary Panel
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = colors.cardElevated,
+            border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .testTag("diagnostics_osm_status_summary_box")
         ) {
-            // Card Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CameraAlt,
-                        contentDescription = null,
-                        tint = headerAccent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.diagnostics_osm_camera_cache_title),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = headerAccent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                DiagnosticsStatusChip(
-                    text = statusBadgeText,
-                    isOk = statusIsOk,
-                    modifier = Modifier.testTag("diagnostics_osm_camera_status_chip")
-                )
-            }
-
-            // Cached Counts, Endpoint & Sync Summary Panel
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = colors.card,
-                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("diagnostics_osm_status_summary_box")
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = countsSummaryText,
@@ -259,8 +273,19 @@ fun DiagnosticsOsmCameraCacheCard(
                             fontFeatureSettings = "tnum"
                         ),
                         color = colors.textPrimary,
-                        modifier = Modifier.testTag("diagnostics_osm_counts_value")
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                            .testTag("diagnostics_osm_counts_value")
                     )
+                    DiagnosticsStatusChip(
+                        text = statusBadgeText,
+                        isOk = statusIsOk,
+                        modifier = Modifier.testTag("diagnostics_osm_camera_status_chip")
+                    )
+                }
                     DiagnosticsOsmStatusRow(
                         label = "Last Updated",
                         value = lastUpdatedLabel,
@@ -941,7 +966,6 @@ fun DiagnosticsOsmCameraCacheCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("diagnostics_osm_wzsabre_merge_note")
             )
-        }
     }
 }
 

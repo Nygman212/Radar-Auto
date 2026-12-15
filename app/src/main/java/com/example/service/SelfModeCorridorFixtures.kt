@@ -1,17 +1,18 @@
 package com.example.service
 
+import com.example.state.ActiveCameraAlert
 import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
 import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.DetectorCapabilities
 import com.example.state.DetectorSessionMode
-import com.example.uniden.V1EspPacketCodec
 import com.example.state.EnforcementRiskState
 import com.example.state.FilterMode
 import com.example.state.HeatMapCluster
 import com.example.state.LaneDirection
 import com.example.state.LaneGuidanceOption
+import com.example.state.LaserJammerState
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
@@ -21,19 +22,29 @@ import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
+import com.example.state.RadarMuteReason
 import com.example.state.RiskTier
 import com.example.state.RoadAlert
+import com.example.state.RoadControlSource
+import com.example.state.RoadControlStatus
+import com.example.state.RoadControlType
 import com.example.state.RouteDestination
 import com.example.state.SabreAlertType
 import com.example.state.TelemetryGaugeBucket
 import com.example.state.TrackedBogey
+import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraType
 import com.example.state.TripEncounterKind
 import com.example.state.TripEncounterPin
 import com.example.state.TripSummary
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.state.UpcomingHotspotAlert
+import com.example.state.UpcomingRoadControl
+import com.example.uniden.V1EspPacketCodec
+import java.nio.charset.StandardCharsets
 import java.util.Locale
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 internal data class CorridorKeyframe(
@@ -1700,4 +1711,630 @@ internal object SelfModeCorridorFixtures {
         elevationGainMeters = liveBucket.totalClimbMeters.takeIf { it > 0.0 } ?: 44.2,
         elevationLossMeters = liveBucket.totalDescentMeters.takeIf { it > 0.0 } ?: 30.5
     )
+
+    // =========================================================================
+    // Phase 11.15.1b — Authentic Raw 11.15 Packet Synthesis & Beat Fixtures
+    // =========================================================================
+
+    private val LOCKOUT_PROTECTED_RADAR_BANDS: Set<RadarBand> = setOf(
+        RadarBand.KA,
+        RadarBand.LASER,
+        RadarBand.POP
+    )
+
+    fun parseScriptBand(raw: String?, default: RadarBand = RadarBand.KA): RadarBand =
+        when (LoopScriptSchema.normalizeBand(raw)) {
+            "KA" -> RadarBand.KA
+            "K" -> RadarBand.K
+            "X" -> RadarBand.X
+            "LASER" -> RadarBand.LASER
+            "MRCD" -> RadarBand.MRCD
+            "GATSO" -> RadarBand.GATSO
+            "POP" -> RadarBand.POP
+            else -> default
+        }
+
+    fun parseScriptDirection(raw: String?, default: RadarDirection = RadarDirection.FRONT): RadarDirection =
+        when (LoopScriptSchema.normalizeDirection(raw)) {
+            "FRONT" -> RadarDirection.FRONT
+            "SIDE" -> RadarDirection.SIDE
+            "REAR" -> RadarDirection.REAR
+            "UNKNOWN" -> RadarDirection.UNKNOWN
+            else -> default
+        }
+
+    fun parseScriptLaserJammerState(
+        raw: String?,
+        default: LaserJammerState = LaserJammerState.NONE
+    ): LaserJammerState =
+        when (LoopScriptSchema.normalizeLaserJammerState(raw)) {
+            "JAMMING" -> LaserJammerState.JAMMING
+            "DISARMED" -> LaserJammerState.DISARMED
+            "RECEIVE_ONLY" -> LaserJammerState.RECEIVE_ONLY
+            "NONE" -> LaserJammerState.NONE
+            else -> default
+        }
+
+    private fun directionToCsvChar(direction: RadarDirection): String = when (direction) {
+        RadarDirection.FRONT -> "F"
+        RadarDirection.SIDE -> "S"
+        RadarDirection.REAR -> "R"
+        RadarDirection.UNKNOWN -> "F"
+    }
+
+    private fun bandToCsvToken(band: RadarBand): String = when (band) {
+        RadarBand.KA -> "KA"
+        RadarBand.K -> "K"
+        RadarBand.X -> "X"
+        RadarBand.LASER -> "LASER"
+        RadarBand.MRCD -> "MRCD"
+        RadarBand.GATSO -> "GATSO"
+        RadarBand.POP -> "POP"
+        RadarBand.UNKNOWN -> "KA"
+    }
+
+    private fun formatFreqGhz4(frequencyMhz: Int): String =
+        String.format(Locale.US, "%.4f", frequencyMhz / 1_000.0)
+
+    private fun barsToRawStrength(signalBars: Int): Int =
+        (signalBars.coerceIn(1, 8) * 11 + 10).coerceIn(20, 99)
+
+    private fun barsToV1RawStrength(signalBars: Int): Int {
+        if (signalBars <= 0) return 0
+        return (((signalBars.coerceIn(1, 8) - 1) * 254 + 6) / 7 + 1).coerceIn(1, 255)
+    }
+
+    private fun wrapUnidenSlots(profile: LoopDetectorProfile, slotEntries: List<String>): ByteArray {
+        val targetSlots = if (profile == LoopDetectorProfile.R9W) 8 else 4
+        val padded = ArrayList<String>(targetSlots)
+        for (i in 0 until targetSlots) {
+            padded += slotEntries.getOrNull(i)?.takeIf { it.isNotBlank() } ?: "0"
+        }
+        return padded.joinToString("&").toByteArray(StandardCharsets.US_ASCII)
+    }
+
+    /**
+     * Synthesizes an authentic Uniden Alert Clear packet (`0&0&0&0` for R4W/R8W,
+     * `0&0&0&0&0&0&0&0` for R9W) suitable for `UnidenAdapter.feedRawPacketForTest(bytes)`.
+     */
+    fun buildUnidenAlertClearPacket(profile: LoopDetectorProfile): ByteArray {
+        val slots = if (profile == LoopDetectorProfile.R9W) {
+            "0&0&0&0&0&0&0&0"
+        } else {
+            "0&0&0&0"
+        }
+        return slots.toByteArray(StandardCharsets.US_ASCII)
+    }
+
+    /**
+     * Synthesizes an authentic Uniden single-radar CSV frame (`6EB675AB` layout).
+     *
+     * Guardrails enforced:
+     * - `Ka`, `Laser`, and `POP` are permanently protected from lockout (`field[7] == 3` clamped to `1`).
+     * - On `R9W`, radar slot `0` (and optional slot `4` rear duplicate within `<= 3 MHz`) carry the
+     *   authentic trailing empty 9th field (`...,1,`) to exercise the strict LASER-only 9th-field guard.
+     */
+    fun buildUnidenSingleRadarPacket(
+        profile: LoopDetectorProfile,
+        band: RadarBand,
+        frequencyMhz: Int,
+        signalBars: Int,
+        direction: RadarDirection,
+        field7MuteCode: Int = 1,
+        includeR9wRearDuplicate: Boolean = false
+    ): ByteArray {
+        val safeField7 = if (band in LOCKOUT_PROTECTED_RADAR_BANDS && field7MuteCode == 3) {
+            1
+        } else {
+            field7MuteCode.coerceIn(1, 6)
+        }
+        val flagToken = if (safeField7 in 2..6) "01" else "00"
+        val bars = signalBars.coerceIn(1, 8)
+        val rawStrength = barsToRawStrength(bars)
+        val bandToken = bandToCsvToken(band)
+        val dirChar = directionToCsvChar(direction)
+        val freqText = formatFreqGhz4(frequencyMhz)
+        val r9Trailing = if (profile == LoopDetectorProfile.R9W) "," else ""
+        val slot0 = "1,$flagToken,$bandToken,$bars,$rawStrength,$freqText,$dirChar,$safeField7$r9Trailing"
+
+        if (profile == LoopDetectorProfile.R9W) {
+            val slot4 = if (includeR9wRearDuplicate && band != RadarBand.LASER) {
+                val dupBars = (bars - 2).coerceAtLeast(1)
+                val dupStrength = barsToRawStrength(dupBars)
+                val dupFreq = formatFreqGhz4(frequencyMhz + 2) // <= 3 MHz front/rear duplicate
+                "1,$flagToken,$bandToken,$dupBars,$dupStrength,$dupFreq,R,$safeField7,"
+            } else {
+                "0"
+            }
+            return wrapUnidenSlots(
+                profile = profile,
+                slotEntries = listOf(slot0, "0", "0", "0", slot4, "0", "0", "0")
+            )
+        }
+        return wrapUnidenSlots(profile = profile, slotEntries = listOf(slot0))
+    }
+
+    /**
+     * Synthesizes an authentic Uniden multi-bogey CSV frame:
+     * - `R9W`: 8-slot `&`-delimited CSV with empty trailing 9th fields on radar slots `0` and `4`
+     *   plus a duplicate Ka hit within `<= 3 MHz` across front/rear antenna groups (`+2 MHz`) so
+     *   `UnidenPacketParser` deduplicates 4 active antenna slots down to 3 unique bogeys.
+     * - `R8W` / `R4W`: 4-slot `&`-delimited CSV (`Ka 34.712 F`, `Ka 35.504 S`, `K 24.150 R`, `0`).
+     */
+    fun buildUnidenMultiBogeyPacket(
+        profile: LoopDetectorProfile,
+        primaryFreqMhz: Int = 34_712,
+        primaryBars: Int = 7,
+        isMuted: Boolean = false
+    ): ByteArray {
+        val flagToken = if (isMuted) "01" else "00"
+        val field7 = if (isMuted) 2 else 1
+        val clampedBars = primaryBars.coerceIn(1, 8)
+        val primaryStrength = barsToRawStrength(clampedBars)
+        val primaryFreqText = formatFreqGhz4(primaryFreqMhz)
+
+        if (profile == LoopDetectorProfile.R9W) {
+            val rearDupBars = (clampedBars - 2).coerceAtLeast(1)
+            val rearDupStrength = barsToRawStrength(rearDupBars)
+            val rearDupFreqText = formatFreqGhz4(primaryFreqMhz + 2) // 2 MHz <= 3 MHz tolerance
+            return wrapUnidenSlots(
+                profile = profile,
+                slotEntries = listOf(
+                    // Slot 0: Front antenna primary Ka with trailing empty 9th field
+                    "1,$flagToken,KA,$clampedBars,$primaryStrength,$primaryFreqText,F,$field7,",
+                    // Slot 1: Secondary Ka Side
+                    "1,$flagToken,KA,4,68,35.5040,S,$field7",
+                    "0",
+                    "0",
+                    // Slot 4: Rear antenna duplicate Ka within <= 3 MHz + trailing empty 9th field
+                    "1,$flagToken,KA,$rearDupBars,$rearDupStrength,$rearDupFreqText,R,$field7,",
+                    // Slot 5: Tertiary K Rear
+                    "1,$flagToken,K,2,46,24.1500,R,$field7",
+                    "0",
+                    "0"
+                )
+            )
+        }
+
+        return wrapUnidenSlots(
+            profile = profile,
+            slotEntries = listOf(
+                "1,$flagToken,KA,$clampedBars,$primaryStrength,$primaryFreqText,F,$field7",
+                "1,$flagToken,KA,4,68,35.5040,S,$field7",
+                "1,$flagToken,K,2,46,24.1500,R,$field7",
+                "0"
+            )
+        )
+    }
+
+    /**
+     * Synthesizes an authentic 9-field Uniden `LASER` jammer CSV frame
+     * (`1,02,LASER,8,99,<gunId>,<dir>,<field7>,0` for `JAMMING`, or `01` for `DISARMED`/`RECEIVE_ONLY`).
+     *
+     * Works across `R9W` (8-slot + directional arrows), `R4W` (4-slot omni; adapter strips arrows to
+     * `UNKNOWN` while preserving `laserJammerConnected = true` and Gun ID resolution), and `R8W`.
+     */
+    fun buildUnidenLaserJammerNineFieldPacket(
+        profile: LoopDetectorProfile,
+        jammerState: LaserJammerState,
+        gunIdToken: String?,
+        direction: RadarDirection = RadarDirection.FRONT,
+        isMuted: Boolean = false
+    ): ByteArray {
+        val field1 = when (jammerState) {
+            LaserJammerState.JAMMING -> "02"
+            LaserJammerState.DISARMED, LaserJammerState.RECEIVE_ONLY -> "01"
+            LaserJammerState.NONE -> "00"
+        }
+        val safeGun = gunIdToken?.trim()?.takeIf { it.isNotEmpty() } ?: "16"
+        val dirChar = directionToCsvChar(direction)
+        val field7 = if (isMuted) 2 else 1
+        // Strictly 9 comma-separated fields on LASER slot so `laserJammerConnected == true`
+        val laserSlot = "1,$field1,LASER,8,99,$safeGun,$dirChar,$field7,0"
+        return wrapUnidenSlots(profile = profile, slotEntries = listOf(laserSlot))
+    }
+
+    /**
+     * Synthesizes a simulated inbound `5987B4EF` Uniden RX command-response frame
+     * (e.g., `BTdnGDEND:4=1`, `BTdnGDEND:3=1`, `BTdnGDEND:1=1`, `BTdnGDEND:0=1`, `BTdnGDEND:1=0`).
+     */
+    fun buildUnidenCommandResponseRxPacket(rxText: String): ByteArray =
+        rxText.trim().toByteArray(StandardCharsets.UTF_8)
+
+    /**
+     * Synthesizes a valid Valentine One V1 Gen2 ESP alert table payload with optional `aux0` bit 6
+     * K-verifier junk retraction (`isJunked = true`).
+     */
+    fun buildV1MultiBogeyEspPayload(
+        primaryFreqMhz: Int = 34_712,
+        primaryBars: Int = 7,
+        isMuted: Boolean = false,
+        includeJunkK: Boolean = false
+    ): ByteArray {
+        val specs = mutableListOf(
+            LoopBogeyFrameSpec(
+                band = RadarBand.KA,
+                frequencyMhz = primaryFreqMhz,
+                signalBars = primaryBars.coerceIn(1, 8),
+                direction = RadarDirection.FRONT,
+                isPriority = true,
+                isJunked = false
+            ),
+            LoopBogeyFrameSpec(
+                band = RadarBand.KA,
+                frequencyMhz = 35_504,
+                signalBars = 4,
+                direction = RadarDirection.SIDE,
+                isPriority = false,
+                isJunked = false
+            ),
+            LoopBogeyFrameSpec(
+                band = RadarBand.K,
+                frequencyMhz = 24_150,
+                signalBars = 2,
+                direction = RadarDirection.REAR,
+                isPriority = false,
+                isJunked = false
+            )
+        )
+        if (includeJunkK) {
+            specs += LoopBogeyFrameSpec(
+                band = RadarBand.K,
+                frequencyMhz = 24_195,
+                signalBars = 2,
+                direction = RadarDirection.FRONT,
+                isPriority = false,
+                isJunked = true // Exercises aux0 bit 6 K-verifier junk retraction
+            )
+        }
+        val frames = ArrayList<ByteArray>(specs.size + 1)
+        frames += V1EspPacketCodec.encodeInfDisplayData(
+            isMuted = isMuted,
+            analyzerMode = RadarAppState.v1AnalyzerMode.value,
+            isLaserActive = false,
+            signalStrengthBarMask = 0x7F
+        )
+        specs.forEachIndexed { idx, spec ->
+            val raw = barsToV1RawStrength(spec.signalBars)
+            val isRear = spec.direction == RadarDirection.REAR
+            frames += V1EspPacketCodec.encodeInfAlertData(
+                index = idx + 1,
+                count = specs.size,
+                band = spec.band,
+                frequencyMhz = spec.frequencyMhz,
+                frontRawStrength = if (isRear) 0 else raw,
+                rearRawStrength = if (isRear) raw else 0,
+                direction = spec.direction,
+                isPriority = spec.isPriority,
+                isJunked = spec.isJunked
+            )
+        }
+        return V1EspPacketCodec.concatFrames(*frames.toTypedArray())
+    }
+
+    /**
+     * Synthesizes a single-alert Valentine One V1 Gen2 ESP payload (supporting Ka, K, X, Laser,
+     * and `isJunked` K-verifier retraction).
+     */
+    fun buildV1SingleAlertEspPayload(
+        band: RadarBand,
+        frequencyMhz: Int,
+        signalBars: Int,
+        direction: RadarDirection,
+        isMuted: Boolean,
+        isJunked: Boolean = false
+    ): ByteArray {
+        val normalizedBand = when (band) {
+            RadarBand.MRCD, RadarBand.GATSO -> RadarBand.K
+            RadarBand.POP -> RadarBand.KA
+            else -> band
+        }
+        val raw = barsToV1RawStrength(signalBars.coerceIn(1, 8))
+        val isRear = direction == RadarDirection.REAR
+        val display = V1EspPacketCodec.encodeInfDisplayData(
+            isMuted = isMuted,
+            analyzerMode = RadarAppState.v1AnalyzerMode.value,
+            isLaserActive = normalizedBand == RadarBand.LASER,
+            laserDirection = if (normalizedBand == RadarBand.LASER) direction else RadarDirection.UNKNOWN,
+            signalStrengthBarMask = if (isJunked) 0x00 else 0x7F
+        )
+        val alertFrame = V1EspPacketCodec.encodeInfAlertData(
+            index = 1,
+            count = 1,
+            band = normalizedBand,
+            frequencyMhz = if (normalizedBand == RadarBand.LASER) 0 else frequencyMhz,
+            frontRawStrength = if (isRear) 0 else raw,
+            rearRawStrength = if (isRear) raw else 0,
+            direction = direction,
+            isPriority = !isJunked,
+            isJunked = isJunked
+        )
+        return V1EspPacketCodec.concatFrames(display, alertFrame)
+    }
+
+    /**
+     * Builds ephemeral Road Controls (`TRAFFIC_LIGHT` + `STOP_SIGN`) and a co-located
+     * Red-Light / MRCD camera alert for `LoopActionType.ROAD_CONTROL_CAMERA` across all profiles
+     * (including `STANDALONE_GPS`).
+     */
+    fun buildRoadControlAndCameraFixtures(
+        action: LoopBeatAction,
+        carPoint: LatLngPoint,
+        headingDeg: Double,
+        nowMs: Long,
+        isStandaloneGps: Boolean
+    ): Pair<List<UpcomingRoadControl>, ActiveCameraAlert> {
+        val signalLat = action.lat ?: 40.7819
+        val signalLon = action.lon ?: -73.9762
+        val signalDistMeters = com.example.sabre.AheadFilter
+            .haversineMeters(carPoint, LatLngPoint(signalLat, signalLon))
+            .roundToInt()
+            .coerceIn(35, 320)
+
+        val stopLat = 40.7838
+        val stopLon = -73.9749
+        val stopDistMeters = com.example.sabre.AheadFilter
+            .haversineMeters(carPoint, LatLngPoint(stopLat, stopLon))
+            .roundToInt()
+            .coerceIn(70, 480)
+
+        val controls = listOf(
+            UpcomingRoadControl(
+                id = "sim_rc_signal_${action.id}",
+                controlType = RoadControlType.TRAFFIC_LIGHT,
+                latitude = signalLat,
+                longitude = signalLon,
+                distanceMeters = signalDistMeters,
+                headingDeg = headingDeg,
+                roadName = "W 79th St & Columbus Ave",
+                source = RoadControlSource.OSM,
+                status = RoadControlStatus.CONFIRMED
+            ),
+            UpcomingRoadControl(
+                id = "sim_rc_stop_${action.id}",
+                controlType = RoadControlType.STOP_SIGN,
+                latitude = stopLat,
+                longitude = stopLon,
+                distanceMeters = stopDistMeters,
+                headingDeg = headingDeg,
+                roadName = "Columbus Ave",
+                source = RoadControlSource.LEARNED,
+                status = RoadControlStatus.CONFIRMED
+            )
+        )
+
+        val camera = TrafficCamera(
+            id = "sim_cam_rlc_mrcd_${action.id}",
+            type = TrafficCameraType.RED_LIGHT_CAMERA,
+            lat = signalLat,
+            lng = signalLon,
+            bearingDeg = headingDeg,
+            speedLimitMph = 25,
+            roadName = "W 79th St & Columbus Ave",
+            source = "SIM_OSM",
+            updatedAtMs = nowMs
+        )
+        val cameraAlert = ActiveCameraAlert(
+            camera = camera,
+            distanceMeters = signalDistMeters,
+            announcedAtMs = nowMs,
+            isSuppressedByLockout = false,
+            matchedLockoutId = null,
+            mrcdConfirmed = !isStandaloneGps
+        )
+        return controls to cameraAlert
+    }
+
+    /**
+     * Builds stationary Waze Police / Hazard alert pinned directly over the ephemeral heatmap cluster.
+     */
+    fun buildWazeHazardOverHeatmapFixtures(
+        action: LoopBeatAction,
+        carPoint: LatLngPoint,
+        cycleStartedAtMs: Long
+    ): List<RoadAlert> {
+        val markerPt = LatLngPoint(action.lat ?: 40.7821, action.lon ?: -73.9766)
+        val distMeters = com.example.sabre.AheadFilter.haversineMeters(carPoint, markerPt)
+        return listOf(
+            RoadAlert(
+                id = "loop_waze_${action.id}",
+                type = SabreAlertType.POLICE,
+                label = "Police",
+                description = action.notes?.take(64) ?: "Police reported on W 79th St Transverse",
+                lat = markerPt.lat,
+                lng = markerPt.lng,
+                timestampSec = cycleStartedAtMs / 1000L,
+                confidenceThumbs = 6,
+                distanceMiles = distMeters / 1609.344,
+                roadName = "W 79th St Transverse",
+                source = "WAZE",
+                bearingDeg = 119.0
+            )
+        )
+    }
+
+    /**
+     * Builds an ephemeral Waze + Hotspot co-located stress bundle for multi-bogey correlation.
+     */
+    fun buildMultiThreatWazeAndHotspotFixtures(
+        carPoint: LatLngPoint,
+        headingDeg: Double,
+        elapsedInBeatSec: Int,
+        durationSec: Int,
+        nowMs: Long
+    ): Pair<List<RoadAlert>, UpcomingHotspotAlert> {
+        val waze = listOf(
+            RoadAlert(
+                id = "loop_waze_stress_police",
+                type = SabreAlertType.POLICE,
+                label = "Police",
+                description = "Police ahead on Columbus Ave",
+                lat = carPoint.lat + 0.0022,
+                lng = carPoint.lng + 0.0011,
+                timestampSec = nowMs / 1000L,
+                confidenceThumbs = 7,
+                distanceMiles = 0.17,
+                roadName = "Columbus Ave",
+                source = "WAZE",
+                bearingDeg = headingDeg
+            ),
+            RoadAlert(
+                id = "loop_waze_stress_traffic",
+                type = SabreAlertType.HAZARD,
+                label = "Heavy Traffic",
+                description = "Heavy Traffic Jam ahead",
+                lat = carPoint.lat + 0.0014,
+                lng = carPoint.lng + 0.0007,
+                timestampSec = nowMs / 1000L,
+                confidenceThumbs = 4,
+                distanceMiles = 0.11,
+                roadName = "Columbus Ave",
+                source = "WAZE",
+                bearingDeg = headingDeg
+            )
+        )
+        val frac = (elapsedInBeatSec.toDouble() / max(durationSec - 1, 1).toDouble()).coerceIn(0.0, 1.0)
+        val countdownFeet = (650.0 - 450.0 * frac).coerceAtLeast(100.0)
+        val hotspot = UpcomingHotspotAlert(
+            cluster = HeatMapCluster(
+                id = "loop_hotspot_stress_columbus",
+                centerLat = carPoint.lat + 0.0018,
+                centerLng = carPoint.lng + 0.0009,
+                roadName = "Columbus Ave • E 84th St",
+                encounterCount = 11,
+                threatScore = 92.0,
+                dominantBand = RadarBand.KA,
+                dominantFrequencyGhz = 34.712,
+                dominantTags = listOf(AlertClassTag.LEO_KA_STALKER_347),
+                peakHoursSummary = "07:00–10:00",
+                latestAiExplanation = null,
+                encounters = emptyList()
+            ),
+            distanceMeters = countdownFeet * FEET_TO_METERS
+        )
+        return waze to hotspot
+    }
+
+    /**
+     * Converts a normalized [Bogey] emitted by an ephemeral adapter into a HUD [UnidenAlert],
+     * preserving all 11.15 fields (`hardwareMuteCode`, `hardwareMuteReason`, `laserJammerConnected`,
+     * `laserJammerState`, `laserGunIdCode`, `laserGunName`, `isJunked`, and IO ghost tail fields).
+     */
+    fun bogeyToSimulatedUnidenAlert(
+        bogey: Bogey,
+        nowMs: Long,
+        isCorrelatedThreat: Boolean = false,
+        isInstantOnHit: Boolean = false,
+        isGhostTail: Boolean = false,
+        ghostTailRemainingSec: Int = 0,
+        overrideJammerState: LaserJammerState? = null
+    ): UnidenAlert {
+        val muteReason = when (bogey.hardwareMuteCode) {
+            2 -> RadarMuteReason.DETECTOR_MUTED
+            3, 5 -> RadarMuteReason.LOCKOUT
+            4 -> RadarMuteReason.AUTO_MUTE
+            6 -> RadarMuteReason.LOW_SPEED
+            else -> if (bogey.isMuted) RadarMuteReason.DETECTOR_MUTED else null
+        }
+        val effectiveJammerState = overrideJammerState ?: bogey.laserJammerState
+        return UnidenAlert(
+            id = bogey.id,
+            band = bogey.band,
+            frequencyGhz = bogey.frequencyGhz,
+            signalBars = bogey.signalStrength.coerceIn(1, 8),
+            maxBars = 8,
+            direction = bogey.direction,
+            isMuted = bogey.isMuted,
+            timestampMs = nowMs,
+            isCorrelatedThreat = isCorrelatedThreat,
+            isInstantOnHit = isInstantOnHit,
+            isGhostTail = isGhostTail,
+            ghostTailRemainingSec = ghostTailRemainingSec,
+            frequencyMhz = bogey.frequencyMhz,
+            isJunked = bogey.isJunked,
+            hardwareMuteReason = muteReason,
+            hardwareMuteCode = bogey.hardwareMuteCode,
+            laserJammerConnected = bogey.laserJammerConnected,
+            laserJammerState = effectiveJammerState,
+            laserGunIdCode = bogey.laserGunIdCode,
+            laserGunName = bogey.laserGunName
+        )
+    }
+
+    /**
+     * Projects normalized [Bogey] objects returned from an ephemeral adapter (`UnidenAdapter` or
+     * `V1Gen2Adapter`) directly onto `RadarAppState` HUD flows (`activeNormalizedBogeys`,
+     * `activeRadarAlert`, `trackedBogeys`, `rfIntelligence`).
+     */
+    fun publishNormalizedBogeysToHud(
+        bogeys: List<Bogey>,
+        nowMs: Long,
+        isCorrelatedThreat: Boolean = false,
+        isInstantOnHit: Boolean = false,
+        suppressionReason: String? = null,
+        overrideJammerState: LaserJammerState? = null
+    ): UnidenAlert? {
+        RadarAppState.updateActiveNormalizedBogeys(bogeys)
+        RadarAppState.pruneTrackedBogeys(nowMs = nowMs + 60_000L, ttlMs = 0L)
+
+        val liveBogeys = bogeys.filterNot { it.isJunked }
+        val priorityBogey = liveBogeys.firstOrNull { it.isPriority } ?: liveBogeys.firstOrNull()
+
+        bogeys.forEach { bogey ->
+            val keyFreq = bogey.frequencyMhz?.toString()
+                ?: bogey.laserGunIdCode?.let { "g$it" }
+                ?: "any"
+            val status = when {
+                bogey.isJunked -> BogeyTelemetryStatus.BSM
+                bogey.hardwareMuteCode == 3 || bogey.hardwareMuteCode == 5 -> BogeyTelemetryStatus.LOCKED_OUT
+                else -> BogeyTelemetryStatus.LIVE_THREAT
+            }
+            val detail = when {
+                bogey.isJunked -> "V1 Junked"
+                bogey.band == RadarBand.LASER && !bogey.laserGunName.isNullOrBlank() -> bogey.laserGunName
+                bogey.hardwareMuteCode == 6 -> "Quiet-Ride"
+                bogey.hardwareMuteCode == 3 -> "Lockout"
+                bogey.direction == RadarDirection.UNKNOWN -> "Omni"
+                else -> bogey.direction.displayName
+            }
+            RadarAppState.upsertTrackedBogey(
+                TrackedBogey(
+                    key = "${bogey.band.name}_${keyFreq}_${bogey.direction.name}",
+                    alertId = bogey.id,
+                    band = bogey.band,
+                    frequencyGhz = bogey.frequencyGhz,
+                    direction = bogey.direction,
+                    signalBars = bogey.signalStrength.coerceIn(1, 8),
+                    maxBars = 8,
+                    status = status,
+                    detailLabel = detail,
+                    isInstantOn = isInstantOnHit && bogey.id == priorityBogey?.id,
+                    isCorrelatedThreat = isCorrelatedThreat && bogey.id == priorityBogey?.id,
+                    isPriority = bogey.isPriority,
+                    isJunked = bogey.isJunked,
+                    lastSeenMs = nowMs
+                ),
+                nowMs = nowMs,
+                ttlMs = 30_000L
+            )
+        }
+
+        val primaryAlert = priorityBogey?.let {
+            bogeyToSimulatedUnidenAlert(
+                bogey = it,
+                nowMs = nowMs,
+                isCorrelatedThreat = isCorrelatedThreat,
+                isInstantOnHit = isInstantOnHit,
+                overrideJammerState = overrideJammerState
+            )
+        }
+        RadarAppState.updateActiveRadarAlert(primaryAlert)
+        RadarAppState.updateDetectorHardwareMuteReason(primaryAlert?.hardwareMuteReason)
+        RadarAppState.updateRfIntelligence(
+            bogeys = liveBogeys.size,
+            instantOn = isInstantOnHit,
+            suppressionReason = suppressionReason
+        )
+        return primaryAlert
+    }
 }
