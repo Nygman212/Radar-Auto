@@ -82,6 +82,7 @@ import com.example.ui.theme.RadarTheme
 internal const val SUPPORT_EMAIL: String = "radarhud@gmail.com"
 internal const val PAYPAL_DONATE_URL: String =
     "https://www.paypal.com/donate/?business=radarhud%40gmail.com&currency_code=USD"
+internal const val RDFORUM_URL: String = "https://www.rdforum.org/"
 
 /**
  * Deterministic 7-tap version row state machine (Phase 6, Step 2):
@@ -452,6 +453,7 @@ internal fun AboutHeaderCard(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
+    val context = LocalContext.current
     var creditsExpanded by remember { mutableStateOf(false) }
     val versionDisplay = stringResource(
         R.string.about_version_format,
@@ -640,12 +642,18 @@ internal fun AboutHeaderCard(
 
                     if (creditsExpanded) {
                         HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                        val vortexThanksText = stringResource(R.string.about_credits_vortex_thanks)
+                        val rdForumTitle = stringResource(R.string.about_credits_rdforum_title)
+                        val rdForumUrlLabel = stringResource(R.string.about_credits_rdforum_url)
+                        val rdForumCd = stringResource(R.string.about_credits_rdforum_cd)
+                        val rdForumNoBrowserToast = stringResource(R.string.about_credits_rdforum_no_browser_toast)
                         Text(
                             text = "Mapping & Live Routing: TomTom Maps, TomTom Orbis Live Traffic & Extended Routing.\n" +
                                 "Speed Limits & Camera Data: OpenStreetMap (OSM) & Overpass API contributors.\n" +
                                 "Radar Hardware Telemetry: Uniden R4/R8/R9 & Valentine One V1 Gen2 / V1 Gen1 ESP (V1connection LE) Bluetooth Low Energy (BLE) telemetry.\n" +
                                 "Crowdsourced Road Alerts: WzSabre (SABRE v1.2 IPC) police, speed trap, camera & hazard feed.\n" +
-                                "Weather & Aviation Overlays: Open-Meteo, NOAA / IEM NEXRAD weather radar & ADS-B Exchange.",
+                                "Weather & Aviation Overlays: Open-Meteo, NOAA / IEM NEXRAD weather radar & ADS-B Exchange.\n" +
+                                vortexThanksText,
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
                             softWrap = true,
@@ -654,6 +662,60 @@ internal fun AboutHeaderCard(
                                 .fillMaxWidth()
                                 .testTag("about_attribution_expanded_text")
                         )
+                        Surface(
+                            onClick = {
+                                openExternalWebPage(
+                                    context = context,
+                                    url = RDFORUM_URL,
+                                    fallbackToastMessage = rdForumNoBrowserToast
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.cardElevated,
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("about_credits_rdforum_link")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = rdForumTitle,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = rdForumUrlLabel,
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = rdForumCd,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -986,8 +1048,20 @@ private fun openPayPalDonatePage(
     context: Context,
     fallbackToastMessage: String
 ) {
+    openExternalWebPage(
+        context = context,
+        url = PAYPAL_DONATE_URL,
+        fallbackToastMessage = fallbackToastMessage
+    )
+}
+
+internal fun openExternalWebPage(
+    context: Context,
+    url: String,
+    fallbackToastMessage: String
+): Boolean {
     val launched = runCatching {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PAYPAL_DONATE_URL)).apply {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
@@ -995,4 +1069,5 @@ private fun openPayPalDonatePage(
     if (!launched) {
         Toast.makeText(context, fallbackToastMessage, Toast.LENGTH_SHORT).show()
     }
+    return launched
 }

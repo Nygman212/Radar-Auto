@@ -145,6 +145,12 @@ class UnidenTelemetryCoordinator(
         const val SPEED_LIMIT_MUTE_DWELL_MS: Long = 2_000L
         /** Global minimum cooldown between automatic outbound BTreqMUTE:1 / BTreqMUTE:0 writes across all automated callers. */
         const val AUTO_BLE_MUTE_COOLDOWN_MS: Long = com.example.uniden.RadarAdapterCoordinator.AUTO_BLE_MUTE_COOLDOWN_MS
+        /** Continuity window while moving before a returning same-band/frequency alert counts as a new distinct encounter. */
+        const val SESSION_HIT_CONTINUITY_GAP_MS: Long = 8_000L
+        /** Continuity window while stationary (< 3 mph) to coalesce stopped re-locks within the same encounter. */
+        const val SESSION_HIT_STATIONARY_GAP_MS: Long = 30_000L
+        private const val SESSION_HIT_STATIONARY_SPEED_MPH: Double = 3.0
+        private const val SESSION_HIT_FREQ_TOLERANCE_MHZ: Int = 15
         private const val ACTIVE_BOGEY_WATCHDOG_POLL_MS: Long = 400L
     }
 
@@ -152,6 +158,15 @@ class UnidenTelemetryCoordinator(
         val band: RadarBand,
         val frequencyMhz: Int,
         var recordedAtMs: Long
+    )
+
+    private data class ActiveSessionHitRecord(
+        val encounterKey: String,
+        val sigKey: String,
+        val band: RadarBand,
+        var frequencyMhz: Int?,
+        val firstSeenMs: Long,
+        var lastSeenMs: Long
     )
 
     private data class SpeedLimitHysteresisState(
@@ -178,6 +193,10 @@ class UnidenTelemetryCoordinator(
     private val bogeyFreshnessLock = Any()
     private val activeBogeyLastSeenMs = LinkedHashMap<String, Long>()
     private val activeNormalizedBogeysByKey = LinkedHashMap<String, Bogey>()
+    private val sessionHitLock = Any()
+    private val activeSessionRadarEncounters = ArrayList<ActiveSessionHitRecord>()
+    private var sessionHitTripStartedAtMs: Long = -1L
+    private var sessionHitSequence: Long = 0L
     private val returningLockoutCacheLock = Any()
     private val returningLockoutCache = ArrayList<ReturningLockoutCacheEntry>()
     @Volatile private var wasConnectedForLockoutCache: Boolean = false
@@ -753,29 +772,146 @@ class UnidenTelemetryCoordinator(
     }
 
     /**
-     * Reconciles finalized heatmap-eligible radar encounters (including Quiet-Ride `field[7] == 6`
-     * passes that closed before the visual persistence debounce elapsed) into `TripSessionTracker`
-     * so live `SESSION` band/total counts and Trip Summary `Radar` counts stay in strict 1:1 parity
-     * with persisted GPX/Heatmap encounters, while excluding BSM, junk, lockout, and weak hits.
+     * Increments the SESSION band counter (`MRCD`, `K`, `Ka`, `X`, `Laser`) exactly ONCE per
+     * distinct non-BSM radar encounter — including GPS-locked-out (`hardwareMuteCode == 4` or
+     * app GPS lockout), Quiet-Ride (`hardwareMuteCode == 6`), weak-signal, and short passes —
+     * while suppressing duplicate increments across continuous packets of the same encounter.
+     */
+    private fun recordNonBsmSessionRadarHit(
+        alert: UnidenAlert,
+        location: Location?,
+        speedMph: Double,
+        nowMs: Long,
+        markEncounterTracker: Boolean
+    ): Boolean {
+        if (alert.isJunked) return false
+        val freqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        val resolvedBand = resolveBandForFrequencyMhz(alert.band, freqMhz)
+        val sigKey = RadarSignalIntelligence.frequencyKeyMhz(resolvedBand, freqMhz)
+        val isStationary = speedMph.isFinite() && speedMph < SESSION_HIT_STATIONARY_SPEED_MPH
+        val continuityGapMs = if (isStationary) SESSION_HIT_STATIONARY_GAP_MS else SESSION_HIT_CONTINUITY_GAP_MS
+
+        var mintedEncounterKey: String? = null
+        synchronized(sessionHitLock) {
+            val currentTripStartMs = RadarAppState.activeTrip.value.startedAtMs
+            if (sessionHitTripStartedAtMs >= 0L && currentTripStartMs != sessionHitTripStartedAtMs) {
+                activeSessionRadarEncounters.clear()
+            }
+            sessionHitTripStartedAtMs = currentTripStartMs
+
+            val pruneWindowMs = maxOf(continuityGapMs, SESSION_HIT_STATIONARY_GAP_MS)
+            activeSessionRadarEncounters.removeAll { record ->
+                val ageMs = nowMs - record.lastSeenMs
+                ageMs < 0L || ageMs > pruneWindowMs
+            }
+
+            val existing = activeSessionRadarEncounters.firstOrNull { record ->
+                if (record.band != resolvedBand) return@firstOrNull false
+                val gapMs = nowMs - record.lastSeenMs
+                if (gapMs !in 0L..continuityGapMs) return@firstOrNull false
+                if (resolvedBand == RadarBand.LASER) return@firstOrNull true
+                if (record.sigKey == sigKey) return@firstOrNull true
+                val recMhz = record.frequencyMhz
+                recMhz != null && freqMhz != null && abs(recMhz - freqMhz) <= SESSION_HIT_FREQ_TOLERANCE_MHZ
+            }
+
+            if (existing != null) {
+                existing.lastSeenMs = nowMs
+                if (freqMhz != null && freqMhz > 0) {
+                    existing.frequencyMhz = freqMhz
+                }
+            } else {
+                val encounterKey = "session_${sigKey}_${++sessionHitSequence}"
+                activeSessionRadarEncounters.add(
+                    ActiveSessionHitRecord(
+                        encounterKey = encounterKey,
+                        sigKey = sigKey,
+                        band = resolvedBand,
+                        frequencyMhz = freqMhz,
+                        firstSeenMs = nowMs,
+                        lastSeenMs = nowMs
+                    )
+                )
+                mintedEncounterKey = encounterKey
+            }
+        }
+
+        if (markEncounterTracker) {
+            encounterTracker.markActiveSessionCountedInTrip(
+                band = resolvedBand,
+                frequencyMhz = freqMhz
+            )
+        }
+
+        val newKey = mintedEncounterKey ?: return false
+        val alertForLabel = if (resolvedBand != alert.band) alert.copy(band = resolvedBand) else alert
+        RadarAppState.updateActiveTrip(
+            tripTracker.onRadarAlert(
+                alertKey = newKey,
+                band = resolvedBand,
+                nowMs = nowMs,
+                lat = location?.latitude,
+                lng = location?.longitude,
+                label = formatBandAndFrequency(alertForLabel),
+                frequencyMhz = freqMhz,
+                speedMph = speedMph
+            )
+        )
+        synchronized(sessionHitLock) {
+            sessionHitTripStartedAtMs = RadarAppState.activeTrip.value.startedAtMs
+        }
+        return true
+    }
+
+    private fun hasRecentSessionRadarHit(
+        band: RadarBand,
+        frequencyMhz: Int?,
+        referenceMs: Long
+    ): Boolean {
+        val sigKey = RadarSignalIntelligence.frequencyKeyMhz(band, frequencyMhz)
+        return synchronized(sessionHitLock) {
+            activeSessionRadarEncounters.any { record ->
+                if (record.band != band) return@any false
+                val ageMs = abs(referenceMs - record.lastSeenMs)
+                if (ageMs > SESSION_HIT_STATIONARY_GAP_MS) return@any false
+                if (band == RadarBand.LASER) return@any true
+                if (record.sigKey == sigKey) return@any true
+                val recMhz = record.frequencyMhz
+                recMhz != null && frequencyMhz != null && abs(recMhz - frequencyMhz) <= SESSION_HIT_FREQ_TOLERANCE_MHZ
+            }
+        }
+    }
+
+    private fun clearActiveSessionRadarEncounters() {
+        synchronized(sessionHitLock) {
+            activeSessionRadarEncounters.clear()
+        }
+    }
+
+    /**
+     * Reconciles finalized non-BSM radar encounters into `TripSessionTracker` as a safety net
+     * if an encounter finalized without being counted live, while guaranteeing zero double-counts
+     * and continuing to exclude BSM-filtered and detector-junked falses.
      */
     private fun reconcileCompletedEncounterWithTripSession(
         encounter: AlertEncounter,
         autoMuteZones: List<AutoMuteZoneEntity> = lastCachedAutoMuteZones
     ) {
-        if (!AlertEncounterTracker.isHeatmapEligible(encounter)) return
+        if (encounter.isBsmFlagged || encounter.isJunked) return
         if (RadarAppState.isGpsLossRadarMuteActive()) return
-        if (AutoMuteIntelligenceEngine.findMatchingRadarEncounterMuteZone(encounter, autoMuteZones) != null) {
-            return
-        }
         if (encounterTracker.markAndCheckAlreadyCountedInTrip(encounter.id)) {
             return
         }
         val resolvedBand = resolveBandForFrequencyMhz(encounter.band, encounter.frequencyMhz)
+        val referenceMs = encounter.endedAtMs.takeIf { it > 0L } ?: clockMs()
+        if (hasRecentSessionRadarHit(resolvedBand, encounter.frequencyMhz, referenceMs)) {
+            return
+        }
         RadarAppState.updateActiveTrip(
             tripTracker.onRadarAlert(
                 alertKey = encounter.id,
                 band = resolvedBand,
-                nowMs = encounter.endedAtMs.takeIf { it > 0L } ?: clockMs(),
+                nowMs = referenceMs,
                 lat = encounter.lat,
                 lng = encounter.lng,
                 label = formatEncounterBandAndFrequency(encounter),
@@ -1098,23 +1234,13 @@ class UnidenTelemetryCoordinator(
                     ),
                     nowMs = nowMs
                 )
-                val secondaryAboveWeakThreshold = AlertEncounterTracker.isAboveWeakSignalThreshold(
-                    signalBars = b.signalStrength,
-                    maxBars = 8,
-                    weakSignalThresholdTen = settings.heatmapWeakSignalThresholdTen
-                )
-                if (!gpsLossMuted && !matchedSecondaryLockout && secondaryAboveWeakThreshold) {
-                    RadarAppState.updateActiveTrip(
-                        tripTracker.onRadarAlert(
-                            alertKey = secondaryAlert.id,
-                            band = b.band,
-                            nowMs = nowMs,
-                            lat = loc?.latitude,
-                            lng = loc?.longitude,
-                            label = formatBandAndFrequency(secondaryAlert),
-                            frequencyMhz = freqMhz,
-                            speedMph = speedMph
-                        )
+                if (!gpsLossMuted) {
+                    recordNonBsmSessionRadarHit(
+                        alert = secondaryAlert,
+                        location = loc,
+                        speedMph = speedMph,
+                        nowMs = nowMs,
+                        markEncounterTracker = false
                     )
                 }
             }
@@ -1416,10 +1542,24 @@ class UnidenTelemetryCoordinator(
             return
         }
 
+        // 2c. Count every distinct non-BSM radar encounter once in SESSION band counters
+        // (including GPS-locked-out `hardwareMuteCode == 4`, app GPS lockouts, Quiet-Ride
+        // `hardwareMuteCode == 6`, weak-bar non-BSM hits, and short passes during DEBOUNCING)
+        // while keeping BSM-filtered falses and X-band below threshold strictly excluded.
+        if (effectiveAlert != null) {
+            recordNonBsmSessionRadarHit(
+                alert = effectiveAlert,
+                location = loc,
+                speedMph = speedMph,
+                nowMs = nowMs,
+                markEncounterTracker = false
+            )
+        }
+
         // 3. Consistent Saved GPS Lockout & Geofenced Auto-Mute Zone handling across K, X, and MRCD.
-        // Evaluated BEFORE encounterTracker and tripTracker so LOCKOUT-muted falses never pollute
-        // GPX encounters or SESSION band counts across K/X/MRCD, while still exposing MUTED · LOCKOUT
-        // on the active radar card and ActiveThreatUiState (with LOCKOUT taking precedence over <= LIMIT).
+        // Evaluated BEFORE encounterTracker so LOCKOUT-muted falses never pollute GPX/Heatmap
+        // encounters across K/X/MRCD, while still exposing MUTED · LOCKOUT on the active radar
+        // card and ActiveThreatUiState (with LOCKOUT taking precedence over <= LIMIT).
         if (effectiveAlert != null &&
             settings.autoLockoutsEnabled &&
             !isCorrelatedThreat &&
@@ -1528,6 +1668,13 @@ class UnidenTelemetryCoordinator(
             nowMs = nowMs,
             weakSignalThresholdTen = weakThreshold
         )?.let { completed -> deliverCompletedEncounter(completed, onCompletedEncounter, cachedAutoMuteZones) }
+        if (effectiveAlert != null) {
+            val effectiveFreqMhz = effectiveAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(effectiveAlert.frequencyGhz)
+            encounterTracker.markActiveSessionCountedInTrip(
+                band = resolveBandForFrequencyMhz(effectiveAlert.band, effectiveFreqMhz),
+                frequencyMhz = effectiveFreqMhz
+            )
+        }
 
         // 4. SessionManager: 0ms IO Ka fast-path vs. 1,500ms persistence debounce vs. 6s GHOST_TAIL
         //    plus stationary (< 3 mph) dropout bridging & ±15 MHz / 30s / <25m re-lock coalescing
@@ -1900,32 +2047,16 @@ class UnidenTelemetryCoordinator(
             val withBand = if (promotedBand != base.band) base.copy(band = promotedBand) else base
             if (releasedFromSpeedSuppression && withBand.isMuted) withBand.copy(isMuted = false) else withBand
         }
-        val radarPinLabel = formatBandAndFrequency(promotedAlertWithBand)
-        val aboveWeakThreshold = AlertEncounterTracker.isAboveWeakSignalThreshold(
-            signalBars = promotedAlertWithBand.signalBars,
-            maxBars = promotedAlertWithBand.maxBars,
-            weakSignalThresholdTen = weakThreshold
-        )
         if (matchedLockoutMuted) {
             encounterTracker.markActiveSessionAsBsm(promotedBand)
-        } else if (aboveWeakThreshold) {
-            RadarAppState.updateActiveTrip(
-                tripTracker.onRadarAlert(
-                    alertKey = promotedAlertWithBand.id,
-                    band = promotedBand,
-                    nowMs = nowMs,
-                    lat = radarLoc?.latitude,
-                    lng = radarLoc?.longitude,
-                    label = radarPinLabel,
-                    frequencyMhz = promotedFreqMhz,
-                    speedMph = speedMph
-                )
-            )
-            encounterTracker.markActiveSessionCountedInTrip(
-                band = promotedBand,
-                frequencyMhz = promotedFreqMhz
-            )
         }
+        recordNonBsmSessionRadarHit(
+            alert = promotedAlertWithBand,
+            location = radarLoc,
+            speedMph = speedMph,
+            nowMs = nowMs,
+            markEncounterTracker = !matchedLockoutMuted
+        )
 
         val barsText = "${promotedAlertWithBand.signalBars}/${promotedAlertWithBand.maxBars}"
         val gunHint = if (promotedAlertWithBand.band == RadarBand.LASER) {
@@ -2668,6 +2799,7 @@ class UnidenTelemetryCoordinator(
         activeBogeyWatchdogJob?.cancel()
         activeBogeyWatchdogJob = null
         clearTrackedActiveBogeyMap()
+        clearActiveSessionRadarEncounters()
         clearReturningLockoutCache()
         cancelGhostTailTicker()
     }

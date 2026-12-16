@@ -67,6 +67,7 @@ class SettingsStore(private val context: Context) {
         val RISK_SCORE_ENABLED = booleanPreferencesKey("risk_score_enabled")
         val AVERAGE_SPEED_ZONES_ENABLED = booleanPreferencesKey("average_speed_zones_enabled")
         val SPEED_AUTO_ZOOM_ENABLED = booleanPreferencesKey("speed_auto_zoom_enabled")
+        val HIGHWAY_FOLLOW_ZOOM_MODE = stringPreferencesKey("highway_follow_zoom_mode")
         val SPEED_THRESHOLD_SUPPRESSION_ENABLED = booleanPreferencesKey("speed_threshold_suppression_enabled")
         val SPEED_THRESHOLD_MARGIN_PERCENT = intPreferencesKey("speed_threshold_margin_percent")
         val XK_AUTO_MUTE_DELAY_SEC = intPreferencesKey("xk_auto_mute_delay_sec")
@@ -309,6 +310,7 @@ class SettingsStore(private val context: Context) {
             riskScoreEnabled = prefs[Keys.RISK_SCORE_ENABLED] ?: true,
             averageSpeedZonesEnabled = prefs[Keys.AVERAGE_SPEED_ZONES_ENABLED] ?: true,
             speedAutoZoomEnabled = prefs[Keys.SPEED_AUTO_ZOOM_ENABLED] ?: true,
+            highwayFollowZoomMode = HighwayFollowZoomMode.fromStorageName(prefs[Keys.HIGHWAY_FOLLOW_ZOOM_MODE]),
             speedThresholdSuppressionEnabled = prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] ?: true,
             speedThresholdMarginPercent = (prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] ?: 3).coerceIn(-15, 25),
             xKAutoMuteDelaySec = (prefs[Keys.XK_AUTO_MUTE_DELAY_SEC] ?: 4).coerceIn(0, 20),
@@ -779,6 +781,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.RISK_SCORE_ENABLED] = settings.riskScoreEnabled
         prefs[Keys.AVERAGE_SPEED_ZONES_ENABLED] = settings.averageSpeedZonesEnabled
         prefs[Keys.SPEED_AUTO_ZOOM_ENABLED] = settings.speedAutoZoomEnabled
+        prefs[Keys.HIGHWAY_FOLLOW_ZOOM_MODE] = settings.highwayFollowZoomMode.name
         prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] = settings.speedThresholdSuppressionEnabled
         prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] = settings.speedThresholdMarginPercent.coerceIn(-15, 25)
         prefs[Keys.XK_AUTO_MUTE_DELAY_SEC] = settings.xKAutoMuteDelaySec.coerceIn(0, 20)

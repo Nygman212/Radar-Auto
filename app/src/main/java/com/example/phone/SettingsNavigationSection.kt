@@ -1,6 +1,12 @@
 package com.example.phone
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,6 +58,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -66,6 +74,7 @@ import com.example.service.TrafficCameraRepository
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
+import com.example.state.HighwayFollowZoomMode
 import com.example.state.MachEHeadlightMode
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
@@ -290,6 +299,23 @@ internal fun SettingsMapCamerasAndNavigationContent(
             onCheckedChange = { viewModel.saveSettings(settings.copy(speedAutoZoomEnabled = it)) },
             testTag = "settings_toggle_speed_auto_zoom"
         )
+        AnimatedVisibility(
+            visible = settings.speedAutoZoomEnabled,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            HighwayFollowZoomSelector(
+                selectedMode = settings.highwayFollowZoomMode,
+                isMotionLocked = isMotionLocked,
+                onSelectMode = { mode ->
+                    if (isMotionLocked) {
+                        onRequirePassengerConfirm()
+                    } else if (mode != settings.highwayFollowZoomMode) {
+                        viewModel.saveSettings(settings.copy(highwayFollowZoomMode = mode))
+                    }
+                }
+            )
+        }
         ToggleSettingRow(
             icon = Icons.AutoMirrored.Filled.AltRoute,
             title = stringResource(R.string.avoid_tolls_label),
@@ -561,6 +587,104 @@ internal fun SettingsMapCamerasAndNavigationContent(
                 viewModel = viewModel,
                 settings = settings
             )
+        }
+    }
+}
+
+@Composable
+private fun HighwayFollowZoomSelector(
+    selectedMode: HighwayFollowZoomMode,
+    isMotionLocked: Boolean,
+    onSelectMode: (HighwayFollowZoomMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val options = listOf(
+        HighwayFollowZoomMode.WIDE to stringResource(R.string.highway_follow_zoom_wide),
+        HighwayFollowZoomMode.TIGHT to stringResource(R.string.highway_follow_zoom_tight)
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 28.dp, top = 2.dp, bottom = 4.dp)
+            .testTag("settings_highway_follow_zoom_section"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.highway_follow_zoom_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (isMotionLocked) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = colors.warningAccent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.highway_follow_zoom_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = colors.cardElevated,
+            border = BorderStroke(1.dp, colors.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_highway_follow_zoom_pill")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                options.forEach { (mode, label) ->
+                    val isSelected = selectedMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (isSelected) colors.accent else Color.Transparent)
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.RadioButton,
+                                onClick = { onSelectMode(mode) }
+                            )
+                            .testTag("settings_highway_follow_zoom_${mode.name.lowercase()}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) contrastSafeOnAccent(colors.accent) else colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }

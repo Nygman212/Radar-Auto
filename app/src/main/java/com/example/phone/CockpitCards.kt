@@ -680,6 +680,31 @@ internal fun formatCockpitEvArrivalSummary(
     return "⚡ $body"
 }
 
+internal fun formatCockpitEvEfficiencySummary(
+    evTelemetry: EvTelemetryState?,
+    useMetricUnits: Boolean,
+    nowMs: Long = System.currentTimeMillis()
+): String {
+    if (!isCockpitEvTelemetryFresh(evTelemetry, nowMs)) return ""
+    val state = evTelemetry ?: return ""
+    val unit = if (useMetricUnits) "km/kWh" else "mi/kWh"
+    val tripAvgPart = state.tripAvgMiPerKwh
+        ?.takeIf { it.isFinite() && it > 0.0 }
+        ?.let { raw ->
+            val scaled = if (useMetricUnits) raw * COCKPIT_EV_KM_PER_MILE else raw
+            "Avg ${String.format(Locale.US, "%.1f", scaled)}"
+        }
+    val recentPart = state.recentWindowMiPerKwh
+        ?.takeIf { it.isFinite() && it > 0.0 }
+        ?.let { raw ->
+            val scaled = if (useMetricUnits) raw * COCKPIT_EV_KM_PER_MILE else raw
+            "Rec ${String.format(Locale.US, "%.1f", scaled)}"
+        }
+    val parts = listOfNotNull(tripAvgPart, recentPart)
+    if (parts.isEmpty()) return ""
+    return "${parts.joinToString(" • ")} $unit"
+}
+
 internal fun resolveCockpitEvRangeTier(
     rangeMiles: Double?,
     upstreamTier: EvRangeAlertTier,
@@ -744,6 +769,7 @@ internal fun CockpitActiveTripInfoBar(
 
     val currentEvSummary = formatCockpitEvCurrentSummary(evTelemetry, useMetricUnits)
     val arrivalEvSummary = formatCockpitEvArrivalSummary(evTelemetry, useMetricUnits)
+    val efficiencyEvSummary = formatCockpitEvEfficiencySummary(evTelemetry, useMetricUnits)
     val currentEvTier = resolveCockpitEvRangeTier(
         rangeMiles = evTelemetry.currentRangeMiles,
         upstreamTier = evTelemetry.freeDriveAlertTier,
@@ -865,35 +891,43 @@ internal fun CockpitActiveTripInfoBar(
                 )
             }
 
-            if (currentEvSummary.isNotEmpty()) {
+            if (currentEvSummary.isNotEmpty() || efficiencyEvSummary.isNotEmpty()) {
                 HorizontalDivider(thickness = 1.dp, color = tc.divider)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("cockpit_trip_ev_row"),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CockpitTripInfoCell(
-                        label = "EV BATTERY",
-                        value = currentEvSummary,
-                        valueColor = cockpitEvTierTint(currentEvTier, tc.textPrimary),
-                        valueTestTag = "cockpit_trip_ev_current",
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (arrivalEvSummary.isNotEmpty()) {
-                        VerticalDivider(
-                            modifier = Modifier.height(30.dp),
-                            thickness = 1.dp,
-                            color = tc.divider
-                        )
+                if (currentEvSummary.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cockpit_trip_ev_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         CockpitTripInfoCell(
-                            label = "EST. ARRIVAL",
-                            value = arrivalEvSummary,
-                            valueColor = cockpitEvTierTint(arrivalEvTier, tc.accent),
-                            valueTestTag = "cockpit_trip_ev_arrival",
+                            label = "EV BATTERY",
+                            value = currentEvSummary,
+                            valueColor = cockpitEvTierTint(currentEvTier, tc.textPrimary),
+                            valueTestTag = "cockpit_trip_ev_current",
                             modifier = Modifier.weight(1f)
                         )
+                        if (arrivalEvSummary.isNotEmpty()) {
+                            VerticalDivider(
+                                modifier = Modifier.height(30.dp),
+                                thickness = 1.dp,
+                                color = tc.divider
+                            )
+                            CockpitTripInfoCell(
+                                label = "EST. ARRIVAL",
+                                value = arrivalEvSummary,
+                                valueColor = cockpitEvTierTint(arrivalEvTier, tc.accent),
+                                valueTestTag = "cockpit_trip_ev_arrival",
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
+                }
+                if (efficiencyEvSummary.isNotEmpty()) {
+                    CockpitEvEfficiencySubRow(
+                        summary = efficiencyEvSummary,
+                        testTag = "cockpit_trip_ev_efficiency"
+                    )
                 }
             }
         }
@@ -920,7 +954,8 @@ internal fun CockpitEvTelemetryCard(
     val resolvedMetric = useMetricUnits ?: liveSettings.useMetricUnits
 
     val currentSummary = formatCockpitEvCurrentSummary(resolvedEv, resolvedMetric)
-    if (currentSummary.isEmpty()) return
+    val efficiencySummary = formatCockpitEvEfficiencySummary(resolvedEv, resolvedMetric)
+    if (currentSummary.isEmpty() && efficiencySummary.isEmpty()) return
 
     val arrivalSummary = formatCockpitEvArrivalSummary(resolvedEv, resolvedMetric)
     val currentTier = resolveCockpitEvRangeTier(
@@ -1013,33 +1048,68 @@ internal fun CockpitEvTelemetryCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CockpitTripInfoCell(
-                    label = "CURRENT",
-                    value = currentSummary,
-                    valueColor = cockpitEvTierTint(currentTier, tc.textPrimary),
-                    valueTestTag = "cockpit_ev_card_current",
-                    modifier = Modifier.weight(1f)
-                )
-                if (arrivalSummary.isNotEmpty()) {
-                    VerticalDivider(
-                        modifier = Modifier.height(30.dp),
-                        thickness = 1.dp,
-                        color = tc.divider
-                    )
+            if (currentSummary.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     CockpitTripInfoCell(
-                        label = "EST. ARRIVAL",
-                        value = arrivalSummary,
-                        valueColor = cockpitEvTierTint(arrivalTier, tc.accent),
-                        valueTestTag = "cockpit_ev_card_arrival",
+                        label = "CURRENT",
+                        value = currentSummary,
+                        valueColor = cockpitEvTierTint(currentTier, tc.textPrimary),
+                        valueTestTag = "cockpit_ev_card_current",
                         modifier = Modifier.weight(1f)
                     )
+                    if (arrivalSummary.isNotEmpty()) {
+                        VerticalDivider(
+                            modifier = Modifier.height(30.dp),
+                            thickness = 1.dp,
+                            color = tc.divider
+                        )
+                        CockpitTripInfoCell(
+                            label = "EST. ARRIVAL",
+                            value = arrivalSummary,
+                            valueColor = cockpitEvTierTint(arrivalTier, tc.accent),
+                            valueTestTag = "cockpit_ev_card_arrival",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
+            if (efficiencySummary.isNotEmpty()) {
+                CockpitEvEfficiencySubRow(
+                    summary = efficiencySummary,
+                    testTag = "cockpit_ev_card_efficiency"
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun CockpitEvEfficiencySubRow(
+    summary: String,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag(testTag),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = summary,
+            fontFamily = MonoFontFamily,
+            fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+            color = tc.textSecondary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

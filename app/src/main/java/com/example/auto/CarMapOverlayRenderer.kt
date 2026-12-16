@@ -2130,19 +2130,27 @@ class CarMapOverlayRenderer {
         val DEAD_RECKONING_PREVIEW_COLOR_ARGB: Int = Color.argb(175, 125, 211, 252)
         const val DEAD_RECKONING_PREVIEW_WIDTH_DP: Float = 2.6f
 
-        /** Heatmap opacity tiers: vivid in Free Drive and clearly visible at street zoom during active navigation. */
+        /** Heatmap opacity tiers: vivid in Free Drive, balanced in active nav, and dimmed (~28%) in route overview. */
         const val HEATMAP_FREE_DRIVE_ALPHA: Int = 245
         const val HEATMAP_ACTIVE_NAV_ALPHA: Int = 168
+        const val HEATMAP_ROUTE_OVERVIEW_ALPHA: Int = HeatmapOsmdroidOverlay.ROUTE_OVERVIEW_DIMMED_ALPHA
 
         fun applyActiveNavigationHeatmapAlpha(
             rfHeatmapOverlay: HeatmapOsmdroidOverlay?,
             sabreHeatmapOverlay: HeatmapOsmdroidOverlay?,
-            isNavigating: Boolean
+            isNavigating: Boolean,
+            isRouteOverview: Boolean? = null
         ): Int {
-            val targetAlpha = if (isNavigating) HEATMAP_ACTIVE_NAV_ALPHA else HEATMAP_FREE_DRIVE_ALPHA
-            setHeatmapOverlayAlpha(rfHeatmapOverlay, targetAlpha)
-            setHeatmapOverlayAlpha(sabreHeatmapOverlay, targetAlpha)
-            return targetAlpha
+            val baseAlpha = if (isNavigating) HEATMAP_ACTIVE_NAV_ALPHA else HEATMAP_FREE_DRIVE_ALPHA
+            setHeatmapOverlayAlpha(rfHeatmapOverlay, baseAlpha)
+            setHeatmapOverlayAlpha(sabreHeatmapOverlay, baseAlpha)
+            if (isRouteOverview != null) {
+                rfHeatmapOverlay?.setRouteOverviewDimmed(dimmed = isRouteOverview)
+                sabreHeatmapOverlay?.setRouteOverviewDimmed(dimmed = isRouteOverview)
+            }
+            val effectiveDimmed = isRouteOverview
+                ?: (rfHeatmapOverlay?.isRouteOverviewDimmed == true || sabreHeatmapOverlay?.isRouteOverviewDimmed == true)
+            return if (effectiveDimmed) HEATMAP_ROUTE_OVERVIEW_ALPHA else baseAlpha
         }
 
         private val heatmapBitmapPaintField: Field? by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -3143,12 +3151,15 @@ class CarMapOverlayRenderer {
             zoneBadgeOverlay: Overlay? = null,
             vehicleMarker: Overlay? = null,
             routeOverviewPillMarkers: Collection<Overlay> = emptyList(),
-            isActiveNavigation: Boolean = routeOverlays.isNotEmpty()
+            isActiveNavigation: Boolean = routeOverlays.isNotEmpty(),
+            isRouteOverview: Boolean? = null
         ) {
+            val resolvedOverviewDimming = isRouteOverview ?: if (routeOverviewPillMarkers.isNotEmpty()) true else null
             applyActiveNavigationHeatmapAlpha(
                 rfHeatmapOverlay = rfHeatmapOverlay,
                 sabreHeatmapOverlay = sabreHeatmapOverlay,
-                isNavigating = isActiveNavigation
+                isNavigating = isActiveNavigation,
+                isRouteOverview = resolvedOverviewDimming
             )
 
             val scratch = layerOrderScratchLocal.get()!!

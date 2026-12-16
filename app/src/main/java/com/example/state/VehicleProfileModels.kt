@@ -1818,7 +1818,9 @@ data class EvTelemetryState(
     val tripStartBatteryPercent: Float? = null,
     val tripBatteryUsedPercent: Int? = null,
     val effectiveMilesPerPercent: Double? = null,
-    val lastKnownBatteryPercent: Float? = null
+    val lastKnownBatteryPercent: Float? = null,
+    val tripAvgMiPerKwh: Double? = null,
+    val recentWindowMiPerKwh: Double? = null
 )
 
 /**
@@ -1850,6 +1852,17 @@ object EvRangeEstimator {
     const val MIN_COMPLETED_TRIP_MILES_FOR_EFFICIENCY: Double = 2.0
     const val MIN_COMPLETED_TRIP_USED_PCT_FOR_EFFICIENCY: Int = 1
 
+    const val MIN_PLAUSIBLE_MI_PER_KWH: Double = 0.5
+    const val MAX_PLAUSIBLE_MI_PER_KWH: Double = 12.0
+    const val MIN_TRIP_AVG_MILES_FOR_EFFICIENCY: Double = 1.0
+    const val MIN_TRIP_AVG_BATTERY_DROP_PCT: Double = 1.0
+    const val RECENT_EFFICIENCY_MIN_MILES: Double = 2.0
+    const val RECENT_EFFICIENCY_MIN_TIMED_MILES: Double = 1.0
+    const val RECENT_EFFICIENCY_MIN_WINDOW_MS: Long = 60_000L
+    const val RECENT_EFFICIENCY_MIN_BATTERY_DROP_PCT: Double = 0.5
+    const val RECENT_EFFICIENCY_SAMPLE_SOC_EPSILON: Float = 0.05f
+    const val RECENT_EFFICIENCY_MAX_SAMPLES: Int = 32
+
     private const val ARRIVAL_EMA_ALPHA: Double = 0.35
     private const val ARRIVAL_HYSTERESIS_PCT: Double = 0.35
     private const val ARRIVAL_SNAP_DELTA_PCT: Double = 5.0
@@ -1862,6 +1875,35 @@ object EvRangeEstimator {
     )
 
     /**
+     * Lightweight real `EnergyLevel` + trip-distance transition sample used to compute
+     * rolling recent EV efficiency over the most recent ~2–3 mi or 60–90 s window without
+     * synthetic 15 s noise between 1% battery steps.
+     */
+    data class EvEfficiencySample(
+        val tripDistanceMiles: Double,
+        val batteryPercent: Float,
+        val timestampMs: Long
+    )
+
+    /**
+     * Signed EV battery-percent comparison between an alternative route and the primary route
+     * for on-map route-overview pills (`+/- X.X%`).
+     *
+     * Sign convention matches EV arrival SoC impact (`primaryUsedPct - alternativeUsedPct`):
+     * - Positive (`+1.4%`): alternative route uses less energy (higher arrival SoC).
+     * - Negative (`-1.4%`): alternative route uses more energy (lower arrival SoC).
+     * - Zero (`0.0%`): negligible difference (`abs(delta) < 0.05%`).
+     */
+    data class RouteEvBatteryDelta(
+        val signedDeltaPercent: Double,
+        val formattedSignedLabel: String,
+        val isBatterySaving: Boolean,
+        val isNegligible: Boolean
+    ) {
+        fun formatCompactPillLabel(): String = "⚡ $formattedSignedLabel"
+    }
+
+    /**
      * Single-source-of-truth per-route EV battery usage & arrival prediction shared across
      * Android Auto route cards (`⚡ -6% • 74%`) and Phone route suggestions
      * (`⚡ ~6% used • 74% arrival (~180 mi)`).
@@ -1871,7 +1913,8 @@ object EvRangeEstimator {
         val estimatedArrivalPercent: Int,
         val estimatedArrivalRangeMiles: Double,
         val estimatedArrivalRangeDisplay: String,
-        val isEstimateBaseline: Boolean
+        val isEstimateBaseline: Boolean,
+        val rawUsedPercent: Double = estimatedUsedPercent.toDouble()
     ) {
         fun formatAutoCompactLabel(): String =
             "⚡ -${estimatedUsedPercent}% • ${estimatedArrivalPercent}%"
@@ -1922,7 +1965,8 @@ object EvRangeEstimator {
         profile: VehicleProfile,
         liveRangeMiles: Double? = null,
         liveBatteryPercent: Float? = null,
-        carHardwareIsElectric: Boolean? = null
+        carHardwareIsElectric: Boolean? = null,
+        fallbackRollingMilesPerPercent: Double? = null
     ): Pair<Double, Boolean>? {
         if (!profile.isResolvedElectricVehicle(carHardwareIsElectric)) return null
         val liveRange = liveRangeMiles?.takeIf { it.isFinite() && it > 0.0 }
@@ -1936,11 +1980,116 @@ object EvRangeEstimator {
         }
         val persistedRolling = profile.evRollingMilesPerPercent?.takeIf {
             it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT
+        } ?: fallbackRollingMilesPerPercent?.takeIf {
+            it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT
         }
         if (persistedRolling != null) {
             return persistedRolling to false
         }
         return resolveBaselineMilesPerPercent(profile.toEvConfig(), profile.avatarModel) to true
+    }
+
+    /**
+     * Computes session average EV efficiency (`mi/kWh`) from trip distance driven and battery `%`
+     * consumed multiplied by usable pack capacity (`usableBatteryKwh`).
+     * Falls back cleanly to `null` until valid distance, energy drop, and pack capacity exist.
+     */
+    fun computeTripAvgMiPerKwh(
+        tripDrivenMiles: Double,
+        startBatteryPercent: Float?,
+        currentBatteryPercent: Float?,
+        usableBatteryKwh: Double?
+    ): Double? {
+        if (!tripDrivenMiles.isFinite() || tripDrivenMiles < MIN_TRIP_AVG_MILES_FOR_EFFICIENCY) {
+            return null
+        }
+        val start = startBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f } ?: return null
+        val current = currentBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f } ?: return null
+        val packKwh = usableBatteryKwh?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+        val dropPct = start.toDouble() - current.toDouble()
+        if (dropPct < MIN_TRIP_AVG_BATTERY_DROP_PCT) return null
+        val usedKwh = (dropPct / 100.0) * packKwh
+        if (!usedKwh.isFinite() || usedKwh <= 0.0) return null
+        val miPerKwh = tripDrivenMiles / usedKwh
+        return miPerKwh.takeIf { it.isFinite() && it in MIN_PLAUSIBLE_MI_PER_KWH..MAX_PLAUSIBLE_MI_PER_KWH }
+    }
+
+    /**
+     * Appends a real `EnergyLevel` + distance transition sample to the bounded rolling buffer.
+     *
+     * Duplicate readings with no battery `%` change (`< 0.05%`) are ignored so flat periods
+     * between 1% battery steps never pollute the window or introduce synthetic 15 s noise.
+     * Charging rises (`>= CHARGING_RESET_RISE_PCT`) or trip distance resets re-anchor the buffer.
+     */
+    fun appendEfficiencySample(
+        samples: List<EvEfficiencySample>,
+        tripDistanceMiles: Double,
+        batteryPercent: Float?,
+        timestampMs: Long,
+        maxSamples: Int = RECENT_EFFICIENCY_MAX_SAMPLES
+    ): List<EvEfficiencySample> {
+        val cleanDist = tripDistanceMiles.takeIf { it.isFinite() && it >= 0.0 } ?: return samples
+        val cleanSoc = batteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f) ?: return samples
+        val limit = maxSamples.coerceAtLeast(2)
+        val candidate = EvEfficiencySample(
+            tripDistanceMiles = cleanDist,
+            batteryPercent = cleanSoc,
+            timestampMs = timestampMs.coerceAtLeast(0L)
+        )
+        if (samples.isEmpty()) {
+            return listOf(candidate)
+        }
+        val last = samples.last()
+        if (cleanDist < last.tripDistanceMiles || (cleanSoc - last.batteryPercent) >= CHARGING_RESET_RISE_PCT) {
+            return listOf(candidate)
+        }
+        if (kotlin.math.abs(cleanSoc - last.batteryPercent) < RECENT_EFFICIENCY_SAMPLE_SOC_EPSILON) {
+            return samples
+        }
+        val combined = ArrayList<EvEfficiencySample>(minOf(samples.size + 1, limit))
+        val dropCount = (samples.size + 1 - limit).coerceAtLeast(0)
+        for (i in dropCount until samples.size) {
+            combined.add(samples[i])
+        }
+        combined.add(candidate)
+        return combined
+    }
+
+    /**
+     * Computes rolling recent EV efficiency (`mi/kWh`) over the most recent valid transition span
+     * covering either `>= 2.0 mi` or `>= 60 s` (with `>= 1.0 mi` and `>= 0.5%` battery drop).
+     * Returns `null` cleanly when insufficient real distance/energy delta exists (e.g., regen or early trip).
+     */
+    fun computeRecentWindowMiPerKwh(
+        samples: List<EvEfficiencySample>,
+        usableBatteryKwh: Double?
+    ): Double? {
+        if (samples.size < 2) return null
+        val packKwh = usableBatteryKwh?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+        val latest = samples.last()
+        for (i in samples.lastIndex - 1 downTo 0) {
+            val anchor = samples[i]
+            val deltaMiles = latest.tripDistanceMiles - anchor.tripDistanceMiles
+            if (!deltaMiles.isFinite() || deltaMiles <= 0.0) continue
+            val deltaBattPct = anchor.batteryPercent.toDouble() - latest.batteryPercent.toDouble()
+            if (!deltaBattPct.isFinite() || deltaBattPct < RECENT_EFFICIENCY_MIN_BATTERY_DROP_PCT) continue
+            val deltaTimeMs = if (latest.timestampMs > 0L && anchor.timestampMs > 0L) {
+                (latest.timestampMs - anchor.timestampMs).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val meetsDistanceWindow = deltaMiles >= RECENT_EFFICIENCY_MIN_MILES
+            val meetsTimedWindow = deltaTimeMs >= RECENT_EFFICIENCY_MIN_WINDOW_MS &&
+                deltaMiles >= RECENT_EFFICIENCY_MIN_TIMED_MILES
+            if (!meetsDistanceWindow && !meetsTimedWindow) continue
+            val usedKwh = (deltaBattPct / 100.0) * packKwh
+            if (!usedKwh.isFinite() || usedKwh <= 0.0) continue
+            val miPerKwh = deltaMiles / usedKwh
+            if (miPerKwh.isFinite() && miPerKwh in MIN_PLAUSIBLE_MI_PER_KWH..MAX_PLAUSIBLE_MI_PER_KWH) {
+                return miPerKwh
+            }
+        }
+        return null
     }
 
     /**
@@ -2028,7 +2177,57 @@ object EvRangeEstimator {
             estimatedArrivalPercent = estimatedArrivalPercent,
             estimatedArrivalRangeMiles = estimatedArrivalRangeMiles,
             estimatedArrivalRangeDisplay = estimatedArrivalRangeDisplay,
-            isEstimateBaseline = isBaseline
+            isEstimateBaseline = isBaseline,
+            rawUsedPercent = rawUsedPct.coerceIn(0.0, 100.0)
+        )
+    }
+
+    /**
+     * Computes the signed EV battery-percent delta (`+/- X.X%`) between an alternative route and
+     * the primary route for on-map pills, using arrival-SoC sign convention:
+     * positive (`+X.X%`) when the alternative saves battery, negative (`-X.X%`) when it uses more.
+     */
+    fun computeRouteBatteryDelta(
+        primaryDistanceMeters: Int,
+        alternativeDistanceMeters: Int,
+        milesPerPercent: Double?
+    ): RouteEvBatteryDelta? {
+        val validMiPerPct = milesPerPercent?.takeIf {
+            it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT
+        } ?: return null
+        val primaryMiles = primaryDistanceMeters.coerceAtLeast(0).toDouble() / METERS_PER_MILE
+        val altMiles = alternativeDistanceMeters.coerceAtLeast(0).toDouble() / METERS_PER_MILE
+        val rawDeltaPct = ((primaryMiles - altMiles) / validMiPerPct).coerceIn(-100.0, 100.0)
+        return buildRouteBatteryDelta(rawDeltaPct)
+    }
+
+    /**
+     * Computes the signed EV battery-percent delta (`+/- X.X%`) from two precomputed
+     * [RouteEvUsageEstimate] values (`primaryEstimate.rawUsedPercent - alternativeEstimate.rawUsedPercent`).
+     */
+    fun computeRouteBatteryDelta(
+        primaryEstimate: RouteEvUsageEstimate?,
+        alternativeEstimate: RouteEvUsageEstimate?
+    ): RouteEvBatteryDelta? {
+        if (primaryEstimate == null || alternativeEstimate == null) return null
+        val primaryUsed = primaryEstimate.rawUsedPercent.takeIf { it.isFinite() } ?: return null
+        val altUsed = alternativeEstimate.rawUsedPercent.takeIf { it.isFinite() } ?: return null
+        return buildRouteBatteryDelta((primaryUsed - altUsed).coerceIn(-100.0, 100.0))
+    }
+
+    private fun buildRouteBatteryDelta(rawDeltaPercent: Double): RouteEvBatteryDelta {
+        val roundedTenths = kotlin.math.round(rawDeltaPercent * 10.0) / 10.0
+        val normalized = if (kotlin.math.abs(roundedTenths) < 0.05) 0.0 else roundedTenths
+        val label = when {
+            normalized > 0.0 -> String.format(java.util.Locale.US, "+%.1f%%", normalized)
+            normalized < 0.0 -> String.format(java.util.Locale.US, "-%.1f%%", kotlin.math.abs(normalized))
+            else -> "0.0%"
+        }
+        return RouteEvBatteryDelta(
+            signedDeltaPercent = normalized,
+            formattedSignedLabel = label,
+            isBatterySaving = normalized > 0.0,
+            isNegligible = normalized == 0.0
         )
     }
 
@@ -2046,7 +2245,8 @@ object EvRangeEstimator {
         previousSmoothedArrivalPercent: Double? = null,
         updatedAtMs: Long = 0L,
         persistedRollingMilesPerPercent: Double? = null,
-        persistedLastKnownBatteryPercent: Float? = null
+        persistedLastKnownBatteryPercent: Float? = null,
+        recentEfficiencySamples: List<EvEfficiencySample> = emptyList()
     ): EvTelemetryState = computeWithSmoothing(
         batteryPercent = batteryPercent,
         rangeRemainingMeters = rangeRemainingMeters,
@@ -2061,7 +2261,8 @@ object EvRangeEstimator {
         previousSmoothedArrivalPercent = previousSmoothedArrivalPercent,
         updatedAtMs = updatedAtMs,
         persistedRollingMilesPerPercent = persistedRollingMilesPerPercent,
-        persistedLastKnownBatteryPercent = persistedLastKnownBatteryPercent
+        persistedLastKnownBatteryPercent = persistedLastKnownBatteryPercent,
+        recentEfficiencySamples = recentEfficiencySamples
     ).state
 
     fun computeWithSmoothing(
@@ -2078,7 +2279,8 @@ object EvRangeEstimator {
         previousSmoothedArrivalPercent: Double? = null,
         updatedAtMs: Long = 0L,
         persistedRollingMilesPerPercent: Double? = null,
-        persistedLastKnownBatteryPercent: Float? = null
+        persistedLastKnownBatteryPercent: Float? = null,
+        recentEfficiencySamples: List<EvEfficiencySample> = emptyList()
     ): EstimateWithSmoothing {
         val normConfig = evConfig.normalized()
         val resolvedIsElectric = normConfig.isResolvedElectric(
@@ -2268,6 +2470,16 @@ object EvRangeEstimator {
         }
         val cleanStartBatt = tripStartBatteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
         val tripUsedPct = computeTripBatteryUsedPercent(cleanStartBatt, cleanBatt)
+        val tripAvgMiPerKwh = computeTripAvgMiPerKwh(
+            tripDrivenMiles = tripDrivenMiles,
+            startBatteryPercent = cleanStartBatt,
+            currentBatteryPercent = cleanBatt,
+            usableBatteryKwh = effectiveUsableKwh
+        )
+        val recentWindowMiPerKwh = computeRecentWindowMiPerKwh(
+            samples = recentEfficiencySamples,
+            usableBatteryKwh = effectiveUsableKwh
+        )
 
         return EstimateWithSmoothing(
             state = EvTelemetryState(
@@ -2282,7 +2494,9 @@ object EvRangeEstimator {
                 tripStartBatteryPercent = cleanStartBatt,
                 tripBatteryUsedPercent = tripUsedPct,
                 effectiveMilesPerPercent = liveEffectiveMiPerPct,
-                lastKnownBatteryPercent = cleanBatt ?: cleanPersistedSoc
+                lastKnownBatteryPercent = cleanBatt ?: cleanPersistedSoc,
+                tripAvgMiPerKwh = tripAvgMiPerKwh,
+                recentWindowMiPerKwh = recentWindowMiPerKwh
             ),
             smoothedArrivalPercent = nextSmoothedArrivalPct
         )

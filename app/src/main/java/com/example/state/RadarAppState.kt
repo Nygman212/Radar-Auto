@@ -663,6 +663,10 @@ object RadarAppState {
     private var evLastTripStartedAtMs: Long = 0L
     private var evSmoothedArrivalPercent: Double? = null
     private var pendingCompletedTripEvBatteryUsedPercent: Int? = null
+    private var evRecentEfficiencySamples: List<EvRangeEstimator.EvEfficiencySample> = emptyList()
+    private val evCachedLastKnownSocByProfileId = LinkedHashMap<String, Float>()
+    private val evCachedLastKnownSocUpdatedAtByProfileId = LinkedHashMap<String, Long>()
+    private val evCachedRollingMiPerPctByProfileId = LinkedHashMap<String, Double>()
 
     private val _clusterHandedOffToExternalNav = MutableStateFlow(false)
     val clusterHandedOffToExternalNav: StateFlow<Boolean> = _clusterHandedOffToExternalNav.asStateFlow()
@@ -1391,12 +1395,17 @@ object RadarAppState {
             isGarageInitialized = garageInitialized
         )
         _vehicleProfiles.value = ensured
+        synchronized(evTelemetryLock) {
+            recordProfileEvCachesLocked(ensured.values)
+        }
         val nextActive = ensured[activeId]
             ?: ensured[VehicleProfile.PRESET_MACH_E_ID]
             ?: ensured[VehicleProfile.DEFAULT_STANDALONE_ID]
             ?: ensured.values.firstOrNull()
         if (nextActive != null && nextActive != _activeVehicleProfile.value) {
             applyActiveVehicleProfile(nextActive)
+        } else {
+            recomputeEvTelemetry()
         }
     }
 
@@ -1459,6 +1468,11 @@ object RadarAppState {
             rawCarEnergyUpdatedAtMs = updatedAtMs
 
             if (cleanBatt != null) {
+                val activeProfileId = _activeVehicleProfile.value.id
+                evCachedLastKnownSocByProfileId[activeProfileId] = cleanBatt
+                val prevCachedAt = evCachedLastKnownSocUpdatedAtByProfileId[activeProfileId] ?: 0L
+                evCachedLastKnownSocUpdatedAtByProfileId[activeProfileId] = maxOf(prevCachedAt, updatedAtMs)
+
                 val trip = _activeTrip.value
                 val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
                 val tripRestarted = tripMiles < evTripStartDistanceMiles ||
@@ -1473,8 +1487,15 @@ object RadarAppState {
                     evTripStartDistanceMiles = tripMiles
                     if (chargingResetDetected || tripRestarted) {
                         evSmoothedArrivalPercent = null
+                        evRecentEfficiencySamples = emptyList()
                     }
                 }
+                evRecentEfficiencySamples = EvRangeEstimator.appendEfficiencySample(
+                    samples = evRecentEfficiencySamples,
+                    tripDistanceMiles = tripMiles,
+                    batteryPercent = cleanBatt,
+                    timestampMs = updatedAtMs
+                )
                 evLastBatteryPercent = cleanBatt
                 if (trip.startedAtMs > 0L) {
                     evLastTripStartedAtMs = trip.startedAtMs
@@ -1498,15 +1519,23 @@ object RadarAppState {
             evSmoothedArrivalPercent = null
             if (!clearEnergyReadings && reanchorFromCurrentBattery && rawCarBatteryPercent != null) {
                 val trip = _activeTrip.value
+                val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
                 evTripStartBatteryPercent = rawCarBatteryPercent
-                evTripStartDistanceMiles = trip.distanceMiles.coerceAtLeast(0.0)
+                evTripStartDistanceMiles = tripMiles
                 evLastBatteryPercent = rawCarBatteryPercent
                 evLastTripStartedAtMs = trip.startedAtMs
+                evRecentEfficiencySamples = EvRangeEstimator.appendEfficiencySample(
+                    samples = emptyList(),
+                    tripDistanceMiles = tripMiles,
+                    batteryPercent = rawCarBatteryPercent,
+                    timestampMs = rawCarEnergyUpdatedAtMs
+                )
             } else {
                 evTripStartBatteryPercent = null
                 evTripStartDistanceMiles = 0.0
                 evLastBatteryPercent = null
                 evLastTripStartedAtMs = 0L
+                evRecentEfficiencySamples = emptyList()
             }
             recomputeEvTelemetryLocked()
         }
@@ -1545,34 +1574,122 @@ object RadarAppState {
 
     /**
      * Single-source-of-truth per-route EV battery usage & arrival prediction for the active vehicle.
-     * Uses live CarHardware SoC & efficiency when connected, falling back to the EV profile's
-     * persisted `lastKnownEvBatteryPercent` and rolling `evRollingMilesPerPercent` (or rated/250 mi baseline).
+     * Uses live CarHardware SoC & efficiency when connected, falling back immediately and
+     * consistently to the EV profile's persisted/cached `lastKnownEvBatteryPercent` and rolling
+     * `evRollingMilesPerPercent` (or rated/250 mi baseline) without flickering to `null` while a
+     * fresh `EnergyLevel` tick is pending.
      * Strictly returns `null` for non-EV (ICE/hybrid) vehicles or when no SoC has ever been recorded.
      */
     fun estimateRouteEvUsage(
         distanceMeters: Int,
         useMetricUnits: Boolean = _settings.value.useMetricUnits
     ): EvRangeEstimator.RouteEvUsageEstimate? {
-        val profile = _activeVehicleProfile.value
-        val hwIsElectric = _carHardwareIsElectric.value
-        if (!profile.isResolvedElectricVehicle(hwIsElectric)) return null
-        val telemetry = _evTelemetryState.value
-        val currentSoc = telemetry.batteryPercent
-            ?: telemetry.lastKnownBatteryPercent
-            ?: profile.lastKnownEvBatteryPercent
-            ?: return null
-        val resolvedEfficiency = EvRangeEstimator.resolveEffectiveMilesPerPercent(
+        synchronized(evTelemetryLock) {
+            val profile = _activeVehicleProfile.value
+            val hwIsElectric = _carHardwareIsElectric.value
+            if (!profile.isResolvedElectricVehicle(hwIsElectric)) return null
+            val telemetry = _evTelemetryState.value
+            val liveSoc = telemetry.batteryPercent?.takeIf { it.isFinite() && it in 0f..100f }
+                ?: rawCarBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }
+            val currentSoc = liveSoc
+                ?: telemetry.lastKnownBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }
+                ?: resolvedCachedSocLocked(profile)
+                ?: return null
+            val resolvedEfficiency = resolveStableEffectiveMilesPerPercentLocked(
+                profile = profile,
+                telemetry = telemetry,
+                liveSoc = liveSoc,
+                hwIsElectric = hwIsElectric
+            ) ?: return null
+            return EvRangeEstimator.estimateRouteEvUsage(
+                distanceMeters = distanceMeters,
+                currentSocPct = currentSoc,
+                milesPerPercent = resolvedEfficiency.first,
+                useMetricUnits = useMetricUnits,
+                isBaselineFallback = resolvedEfficiency.second
+            )
+        }
+    }
+
+    /**
+     * Computes the signed EV battery-percent delta (`+/- X.X%`) between an alternative route and
+     * the primary route for on-map pills using the same stable EV efficiency resolution as
+     * [estimateRouteEvUsage]. Returns `null` for non-EV vehicles.
+     */
+    fun computeAlternativeRouteEvBatteryDelta(
+        primaryDistanceMeters: Int,
+        alternativeDistanceMeters: Int
+    ): EvRangeEstimator.RouteEvBatteryDelta? {
+        synchronized(evTelemetryLock) {
+            val profile = _activeVehicleProfile.value
+            val hwIsElectric = _carHardwareIsElectric.value
+            if (!profile.isResolvedElectricVehicle(hwIsElectric)) return null
+            val telemetry = _evTelemetryState.value
+            val liveSoc = telemetry.batteryPercent?.takeIf { it.isFinite() && it in 0f..100f }
+                ?: rawCarBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }
+            val resolvedEfficiency = resolveStableEffectiveMilesPerPercentLocked(
+                profile = profile,
+                telemetry = telemetry,
+                liveSoc = liveSoc,
+                hwIsElectric = hwIsElectric
+            ) ?: return null
+            return EvRangeEstimator.computeRouteBatteryDelta(
+                primaryDistanceMeters = primaryDistanceMeters,
+                alternativeDistanceMeters = alternativeDistanceMeters,
+                milesPerPercent = resolvedEfficiency.first
+            )
+        }
+    }
+
+    private fun recordProfileEvCachesLocked(profiles: Iterable<VehicleProfile>) {
+        val rollingRange = EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
+        for (p in profiles) {
+            p.lastKnownEvBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }?.let { soc ->
+                val prevAt = evCachedLastKnownSocUpdatedAtByProfileId[p.id] ?: 0L
+                if (!evCachedLastKnownSocByProfileId.containsKey(p.id) || p.lastKnownEvBatteryUpdatedAtMs >= prevAt) {
+                    evCachedLastKnownSocByProfileId[p.id] = soc
+                    evCachedLastKnownSocUpdatedAtByProfileId[p.id] = p.lastKnownEvBatteryUpdatedAtMs
+                }
+            }
+            p.evRollingMilesPerPercent?.takeIf { it.isFinite() && it in rollingRange }?.let { rolling ->
+                evCachedRollingMiPerPctByProfileId[p.id] = rolling
+            }
+        }
+    }
+
+    private fun resolvedCachedSocLocked(profile: VehicleProfile): Float? {
+        val profileSoc = profile.lastKnownEvBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }
+        val storedSoc = _vehicleProfiles.value[profile.id]?.lastKnownEvBatteryPercent
+            ?.takeIf { it.isFinite() && it in 0f..100f }
+        val cachedSoc = evCachedLastKnownSocByProfileId[profile.id]
+            ?.takeIf { it.isFinite() && it in 0f..100f }
+        val cachedAtMs = evCachedLastKnownSocUpdatedAtByProfileId[profile.id] ?: 0L
+        if (cachedSoc != null && cachedAtMs > profile.lastKnownEvBatteryUpdatedAtMs) {
+            return cachedSoc
+        }
+        return profileSoc ?: storedSoc ?: cachedSoc
+    }
+
+    private fun resolvedCachedRollingMiPerPctLocked(profile: VehicleProfile): Double? {
+        val rollingRange = EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
+        return profile.evRollingMilesPerPercent?.takeIf { it.isFinite() && it in rollingRange }
+            ?: _vehicleProfiles.value[profile.id]?.evRollingMilesPerPercent?.takeIf { it.isFinite() && it in rollingRange }
+            ?: evCachedRollingMiPerPctByProfileId[profile.id]?.takeIf { it.isFinite() && it in rollingRange }
+    }
+
+    private fun resolveStableEffectiveMilesPerPercentLocked(
+        profile: VehicleProfile,
+        telemetry: EvTelemetryState,
+        liveSoc: Float?,
+        hwIsElectric: Boolean?
+    ): Pair<Double, Boolean>? {
+        val liveRangeForEfficiency = if (liveSoc != null) telemetry.currentRangeMiles else null
+        return EvRangeEstimator.resolveEffectiveMilesPerPercent(
             profile = profile,
-            liveRangeMiles = telemetry.currentRangeMiles,
-            liveBatteryPercent = telemetry.batteryPercent,
-            carHardwareIsElectric = hwIsElectric
-        ) ?: return null
-        return EvRangeEstimator.estimateRouteEvUsage(
-            distanceMeters = distanceMeters,
-            currentSocPct = currentSoc,
-            milesPerPercent = resolvedEfficiency.first,
-            useMetricUnits = useMetricUnits,
-            isBaselineFallback = resolvedEfficiency.second
+            liveRangeMiles = liveRangeForEfficiency,
+            liveBatteryPercent = liveSoc,
+            carHardwareIsElectric = hwIsElectric,
+            fallbackRollingMilesPerPercent = resolvedCachedRollingMiPerPctLocked(profile)
         )
     }
 
@@ -1629,8 +1746,9 @@ object RadarAppState {
             },
             previousSmoothedArrivalPercent = evSmoothedArrivalPercent,
             updatedAtMs = timestampMs,
-            persistedRollingMilesPerPercent = profile.evRollingMilesPerPercent,
-            persistedLastKnownBatteryPercent = profile.lastKnownEvBatteryPercent
+            persistedRollingMilesPerPercent = resolvedCachedRollingMiPerPctLocked(profile),
+            persistedLastKnownBatteryPercent = resolvedCachedSocLocked(profile),
+            recentEfficiencySamples = evRecentEfficiencySamples
         )
         evSmoothedArrivalPercent = computed.smoothedArrivalPercent
         if (_evTelemetryState.value != computed.state) {
@@ -1648,8 +1766,15 @@ object RadarAppState {
         val normalized = profile
             .withAvatarAppearance(appearance)
             .withEvConfig(profile.toEvConfig())
-        _activeVehicleProfile.value = normalized
-        recomputeEvTelemetry()
+        synchronized(evTelemetryLock) {
+            val profileChanged = _activeVehicleProfile.value.id != normalized.id
+            _activeVehicleProfile.value = normalized
+            if (profileChanged) {
+                evRecentEfficiencySamples = emptyList()
+            }
+            recordProfileEvCachesLocked(listOf(normalized))
+            recomputeEvTelemetryLocked()
+        }
         val cur = _settings.value
         val projected = cur.copy(
             vehicleAvatarModel = appearance.model,
@@ -3863,11 +3988,29 @@ object RadarAppState {
                 evLastBatteryPercent = rawCarBatteryPercent
                 evLastTripStartedAtMs = trip.startedAtMs
                 evSmoothedArrivalPercent = null
+                evRecentEfficiencySamples = if (rawCarBatteryPercent != null) {
+                    EvRangeEstimator.appendEfficiencySample(
+                        samples = emptyList(),
+                        tripDistanceMiles = tripMiles,
+                        batteryPercent = rawCarBatteryPercent,
+                        timestampMs = rawCarEnergyUpdatedAtMs
+                    )
+                } else {
+                    emptyList()
+                }
             } else {
                 if (evTripStartBatteryPercent == null && rawCarBatteryPercent != null && trip.isActive) {
                     evTripStartBatteryPercent = rawCarBatteryPercent
                     evTripStartDistanceMiles = tripMiles
                     evLastBatteryPercent = rawCarBatteryPercent
+                    if (evRecentEfficiencySamples.isEmpty()) {
+                        evRecentEfficiencySamples = EvRangeEstimator.appendEfficiencySample(
+                            samples = emptyList(),
+                            tripDistanceMiles = tripMiles,
+                            batteryPercent = rawCarBatteryPercent,
+                            timestampMs = rawCarEnergyUpdatedAtMs
+                        )
+                    }
                 }
                 if (evLastTripStartedAtMs == 0L && trip.startedAtMs > 0L) {
                     evLastTripStartedAtMs = trip.startedAtMs
@@ -4474,6 +4617,10 @@ object RadarAppState {
             evLastBatteryPercent = null
             evLastTripStartedAtMs = 0L
             evSmoothedArrivalPercent = null
+            evRecentEfficiencySamples = emptyList()
+            evCachedLastKnownSocByProfileId.clear()
+            evCachedLastKnownSocUpdatedAtByProfileId.clear()
+            evCachedRollingMiPerPctByProfileId.clear()
             _evTelemetryState.value = EvTelemetryState()
         }
         _clusterHandedOffToExternalNav.value = false

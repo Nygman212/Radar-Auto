@@ -52,6 +52,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.sabre.AheadFilter
+import com.example.state.EvRangeAlertTier
+import com.example.state.EvRangeEstimator
+import com.example.state.EvTelemetryState
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteSlotType
 import com.example.state.LatLngPoint
@@ -59,6 +62,7 @@ import com.example.state.MapStyleMode
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RoutingFallbackNotice
+import com.example.state.VehicleProfile
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import java.util.Locale
@@ -120,6 +124,24 @@ fun NavigateScreen(
     ) {
         { distanceMeters: Int? ->
             resolvePhoneRouteEvBadge(
+                distanceMeters = distanceMeters,
+                activeProfile = activeVehicleProfile,
+                evTelemetry = evTelemetryState,
+                carHardwareIsElectric = carHardwareIsElectric,
+                carSessionActive = carSessionActive,
+                useMetricUnits = settings.useMetricUnits
+            )
+        }
+    }
+    val routeEvArrivalForDistance = remember(
+        activeVehicleProfile,
+        evTelemetryState,
+        carHardwareIsElectric,
+        carSessionActive,
+        settings.useMetricUnits
+    ) {
+        { distanceMeters: Int? ->
+            resolvePhoneRouteEvArrivalModel(
                 distanceMeters = distanceMeters,
                 activeProfile = activeVehicleProfile,
                 evTelemetry = evTelemetryState,
@@ -231,14 +253,14 @@ fun NavigateScreen(
             )
         }
 
-        // 2c) Selectable Phone route option cards with ETA, distance, via-road, and per-route EV badge
+        // 2c) Selectable Phone route option cards with ETA, distance, per-route EV arrival, and via-road
         if (isRouteInProgress && routeAlternatives.isNotEmpty() && !isSimulationLoopActive) {
             PhoneRouteAlternativesStrip(
                 routes = routeAlternatives,
                 selectedIndex = selectedRouteIndex,
                 useMetricUnits = settings.useMetricUnits,
                 isExpandedWidth = isExpandedWidth,
-                evBadgeForDistance = evBadgeForDistance,
+                evArrivalForDistance = routeEvArrivalForDistance,
                 onSelectRoute = { idx -> viewModel.selectRouteAlternative(idx) },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -577,13 +599,123 @@ private fun FloatingOverviewSearchBar(
     }
 }
 
+internal data class PhoneRouteEvArrivalModel(
+    val label: String,
+    val alertTier: EvRangeAlertTier,
+    val isLiveCarHardwareSoc: Boolean
+)
+
+internal fun formatPhoneRouteEvArrivalLabel(
+    estimate: EvRangeEstimator.RouteEvUsageEstimate,
+    useMetricUnits: Boolean,
+    isLiveCarHardwareSoc: Boolean
+): String {
+    val tilde = if (isLiveCarHardwareSoc) "" else "~"
+    val arrivalPctPart = estimate.estimatedArrivalPercent
+        .takeIf { it in 0..100 }
+        ?.let { "$it%" }
+    val cleanDisplay = estimate.estimatedArrivalRangeDisplay.trim()
+    val expectedSuffix = if (useMetricUnits) "km" else "mi"
+    val rangePart = when {
+        cleanDisplay.isNotEmpty() && cleanDisplay.endsWith(expectedSuffix, ignoreCase = true) ->
+            cleanDisplay
+        estimate.estimatedArrivalRangeMiles.isFinite() && estimate.estimatedArrivalRangeMiles >= 0.0 -> {
+            if (useMetricUnits) {
+                val km = (estimate.estimatedArrivalRangeMiles * EvRangeEstimator.KM_PER_MILE)
+                    .roundToInt()
+                    .coerceAtLeast(0)
+                "$km km"
+            } else {
+                val mi = estimate.estimatedArrivalRangeMiles.roundToInt().coerceAtLeast(0)
+                "$mi mi"
+            }
+        }
+        cleanDisplay.isNotEmpty() -> cleanDisplay
+        else -> null
+    }
+    val body = listOfNotNull(arrivalPctPart, rangePart).joinToString(" • ")
+    return if (body.isEmpty()) "" else "⚡ $tilde$body"
+}
+
+internal fun resolvePhoneRouteEvArrivalModel(
+    distanceMeters: Int?,
+    activeProfile: VehicleProfile,
+    evTelemetry: EvTelemetryState,
+    carHardwareIsElectric: Boolean?,
+    carSessionActive: Boolean,
+    useMetricUnits: Boolean
+): PhoneRouteEvArrivalModel? {
+    if (distanceMeters == null || distanceMeters <= 0) return null
+    if (!activeProfile.isResolvedElectricVehicle(carHardwareIsElectric)) return null
+    val estimate = RadarAppState.estimateRouteEvUsage(
+        distanceMeters = distanceMeters,
+        useMetricUnits = useMetricUnits
+    ) ?: return null
+
+    val isLiveCarHardwareSoc =
+        carSessionActive && evTelemetry.batteryPercent != null && evTelemetry.isElectricSourceActive
+    val label = formatPhoneRouteEvArrivalLabel(
+        estimate = estimate,
+        useMetricUnits = useMetricUnits,
+        isLiveCarHardwareSoc = isLiveCarHardwareSoc
+    )
+    if (label.isEmpty()) return null
+
+    val normEv = activeProfile.toEvConfig().normalized()
+    val alertTier = EvRangeEstimator.classifyRangeTier(
+        rangeMiles = estimate.estimatedArrivalRangeMiles,
+        amberMiles = normEv.evAmberRangeMiles,
+        redMiles = normEv.evRedRangeMiles
+    )
+
+    return PhoneRouteEvArrivalModel(
+        label = label,
+        alertTier = alertTier,
+        isLiveCarHardwareSoc = isLiveCarHardwareSoc
+    )
+}
+
+@Composable
+private fun PhoneRouteEvArrivalChip(
+    model: PhoneRouteEvArrivalModel,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val tint = when (model.alertTier) {
+        EvRangeAlertTier.RED -> tc.dangerAccent
+        EvRangeAlertTier.AMBER -> tc.warningAccent
+        EvRangeAlertTier.NORMAL -> tc.successAccent
+    }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = tint.copy(alpha = if (model.alertTier == EvRangeAlertTier.NORMAL) 0.13f else 0.17f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = tint.copy(alpha = if (model.alertTier == EvRangeAlertTier.NORMAL) 0.45f else 0.65f)
+        ),
+        modifier = modifier
+    ) {
+        Text(
+            text = model.label,
+            fontFamily = MonoFontFamily,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
+}
+
 @Composable
 private fun PhoneRouteAlternativesStrip(
     routes: List<OpenRoutePlan>,
     selectedIndex: Int,
     useMetricUnits: Boolean,
     isExpandedWidth: Boolean,
-    evBadgeForDistance: (Int?) -> PhoneRouteEvBadgeModel?,
+    evArrivalForDistance: (Int?) -> PhoneRouteEvArrivalModel?,
     onSelectRoute: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -598,8 +730,7 @@ private fun PhoneRouteAlternativesStrip(
             fastestDurationSec = fastestDurationSec,
             showDeltaChip = false,
             useMetricUnits = useMetricUnits,
-            isExpandedWidth = isExpandedWidth,
-            evBadge = evBadgeForDistance(routes[0].totalDistanceMeters),
+            evArrival = evArrivalForDistance(routes[0].totalDistanceMeters),
             onClick = { onSelectRoute(0) },
             modifier = modifier
                 .widthIn(max = 560.dp)
@@ -619,8 +750,7 @@ private fun PhoneRouteAlternativesStrip(
                     fastestDurationSec = fastestDurationSec,
                     showDeltaChip = true,
                     useMetricUnits = useMetricUnits,
-                    isExpandedWidth = isExpandedWidth,
-                    evBadge = evBadgeForDistance(plan.totalDistanceMeters),
+                    evArrival = evArrivalForDistance(plan.totalDistanceMeters),
                     onClick = { onSelectRoute(idx) },
                     modifier = Modifier.widthIn(
                         min = if (isExpandedWidth) 260.dp else 210.dp,
@@ -640,8 +770,7 @@ private fun PhoneRouteOptionCard(
     fastestDurationSec: Int,
     showDeltaChip: Boolean,
     useMetricUnits: Boolean,
-    isExpandedWidth: Boolean,
-    evBadge: PhoneRouteEvBadgeModel?,
+    evArrival: PhoneRouteEvArrivalModel?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -713,6 +842,12 @@ private fun PhoneRouteOptionCard(
                     }
                 }
             }
+            if (evArrival != null) {
+                PhoneRouteEvArrivalChip(
+                    model = evArrival,
+                    modifier = Modifier.testTag("phone_route_option_ev_badge_$index")
+                )
+            }
             Text(
                 text = viaText,
                 style = MaterialTheme.typography.bodySmall,
@@ -720,13 +855,6 @@ private fun PhoneRouteOptionCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            if (evBadge != null) {
-                PhoneEvRouteEstimateBadge(
-                    badge = evBadge,
-                    compact = !isExpandedWidth,
-                    modifier = Modifier.testTag("phone_route_option_ev_badge_$index")
-                )
-            }
         }
     }
 }

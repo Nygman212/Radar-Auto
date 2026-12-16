@@ -811,13 +811,16 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         if (marker != null && !overlays.contains(marker)) {
             overlays.add(marker)
         }
-        if (isRouteOverviewMode && routeOverviewPillMarkers.isNotEmpty()) {
+        val inRouteOverview = isRouteOverviewMode
+        if (inRouteOverview && routeOverviewPillMarkers.isNotEmpty()) {
             routeOverviewPillMarkers.forEach { pillMarker ->
                 if (!overlays.contains(pillMarker)) {
                     overlays.add(pillMarker)
                 }
             }
         }
+        heatmapOverlay.setRouteOverviewDimmed(dimmed = inRouteOverview, mapView = map)
+        sabreHeatmapOverlay.setRouteOverviewDimmed(dimmed = inRouteOverview, mapView = map)
         val activeRoutePolylines = buildList<Overlay> {
             addAll(overlayRenderer.routeOverlayList())
             routeOverviewMapOverlays.forEach { ov ->
@@ -849,7 +852,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             routeOverlays = activeRoutePolylines,
             zoneBadgeOverlay = zoneBadgeOverlay.takeIf { it.currentBadges().isNotEmpty() },
             vehicleMarker = marker,
-            routeOverviewPillMarkers = if (isRouteOverviewMode) routeOverviewPillMarkers else emptyList(),
+            routeOverviewPillMarkers = if (inRouteOverview) routeOverviewPillMarkers else emptyList(),
             isActiveNavigation = isNavigatingNow
         )
     }

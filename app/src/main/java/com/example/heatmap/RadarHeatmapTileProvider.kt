@@ -901,6 +901,8 @@ class HeatmapOsmdroidOverlay(
         const val LAYER_ID_SABRE_TRAP = "sabre_trap_heatmap_layer"
         const val MAX_TILES_PER_FRAME = 96
         const val VIEWPORT_REFRESH_THROTTLE_MS = 350L
+        /** Dimmed opacity (~28% = 71/255) during Android Auto route-selection overview. */
+        const val ROUTE_OVERVIEW_DIMMED_ALPHA: Int = 71
         private const val MAX_PARENT_FALLBACK_ZOOM_DELTA = 3
         private const val TRANSITION_ZOOM_JUMP_THRESHOLD = 2
 
@@ -976,6 +978,9 @@ class HeatmapOsmdroidOverlay(
     private val emptyKeys = Collections.synchronizedSet(HashSet<Long>())
     private val inFlightKeys = Collections.synchronizedSet(HashSet<Long>())
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 255 }
+    private val effectiveDrawPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 255 }
+    @Volatile
+    private var routeOverviewDimmed: Boolean = false
     private val nwPoint = android.graphics.Point()
     private val sePoint = android.graphics.Point()
     private val nwGeo = GeoPoint(0.0, 0.0)
@@ -1043,6 +1048,33 @@ class HeatmapOsmdroidOverlay(
     }
 
     fun hasDataset(): Boolean = tileProvider.hasData()
+
+    val isRouteOverviewDimmed: Boolean
+        get() = routeOverviewDimmed
+
+    /**
+     * Returns the effective canvas draw alpha (`0..255`), pinning to [ROUTE_OVERVIEW_DIMMED_ALPHA]
+     * (~28%) while route-selection overview is active and immediately restoring normal Active-Nav /
+     * Free-Drive opacity ([bitmapPaint.alpha]) otherwise.
+     */
+    fun currentEffectiveDrawAlpha(): Int {
+        return if (routeOverviewDimmed) {
+            ROUTE_OVERVIEW_DIMMED_ALPHA
+        } else {
+            bitmapPaint.alpha.coerceIn(0, 255)
+        }
+    }
+
+    /**
+     * Toggles ~28% route-selection dimming without evicting cached tiles or fighting external
+     * Active-Nav / Free-Drive [bitmapPaint] alpha updates. Returns `true` when state changed.
+     */
+    fun setRouteOverviewDimmed(dimmed: Boolean, mapView: MapView? = null): Boolean {
+        if (routeOverviewDimmed == dimmed) return false
+        routeOverviewDimmed = dimmed
+        mapView?.postInvalidate()
+        return true
+    }
 
     /**
      * Synchronizes this overlay's in-memory tile cache with [RadarHeatmapTileProvider.cacheGeneration]
@@ -1137,6 +1169,10 @@ class HeatmapOsmdroidOverlay(
         val providerGen = tileProvider.cacheGeneration
         val projection = mapView.projection
         val activeScope = ensureRenderScope()
+        val drawAlpha = currentEffectiveDrawAlpha()
+        if (effectiveDrawPaint.alpha != drawAlpha) {
+            effectiveDrawPaint.alpha = drawAlpha
+        }
 
         for (ty in minTy..maxTy) {
             val latN = tileYToLat(ty, n)
@@ -1235,7 +1271,7 @@ class HeatmapOsmdroidOverlay(
             max(nwPoint.y, sePoint.y)
         )
         if (!destRect.isEmpty) {
-            canvas.drawBitmap(bitmap, sourceRect, destRect, bitmapPaint)
+            canvas.drawBitmap(bitmap, sourceRect, destRect, effectiveDrawPaint)
         }
     }
 

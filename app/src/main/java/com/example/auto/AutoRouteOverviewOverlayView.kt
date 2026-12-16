@@ -2,6 +2,7 @@ package com.example.auto
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -17,6 +18,7 @@ import com.example.phone.RouteOverviewSnapshot
 import com.example.state.EvRangeAlertTier
 import com.example.state.EvRangeEstimator
 import com.example.state.OpenRoutePlan
+import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -86,6 +88,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
     private var lastAlternatives: List<OpenRoutePlan> = emptyList()
     private var lastEvAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
     private var lastHasEvChip: Boolean = false
+    private val etaRowFitPaint = Paint()
 
     val goButtonText: String get() = goButtonView.text.toString()
     val destinationText: String get() = destinationTitleView.text.toString()
@@ -135,7 +138,16 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             includeFontPadding = false
         }
 
-        primaryEtaRow = LinearLayout(context).apply {
+        primaryEtaRow = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0 && evUsageChipView.visibility == View.VISIBLE) {
+                    fitPrimaryEtaAndEvChip(availW)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(
@@ -331,6 +343,58 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         }
     }
 
+    private fun fitPrimaryEtaAndEvChip(availWidthPx: Int) {
+        val etaTextStr = primaryEtaDistanceView.text?.toString().orEmpty()
+        val chipTextStr = evUsageChipView.text?.toString().orEmpty()
+        if (etaTextStr.isEmpty() || chipTextStr.isEmpty() || availWidthPx <= 0) return
+
+        val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
+            topHudFontScale = AutoHudTextFit.STANDARD_TEXT_SCALE,
+            isCompactLowDpi = isCompactLowDpiMode
+        )
+        val baseEtaSp = if (isCompactLowDpiMode) PRIMARY_ETA_COMPACT_TEXT_SIZE_SP else PRIMARY_ETA_TEXT_SIZE_SP
+        val desiredEtaPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            baseEtaSp * effectiveScale,
+            resources.displayMetrics
+        )
+        val desiredChipPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            EV_CHIP_TEXT_SIZE_SP * effectiveScale,
+            resources.displayMetrics
+        )
+        val chipLp = evUsageChipView.layoutParams as? LayoutParams
+        val chipExtrasPx = evUsageChipView.paddingLeft + evUsageChipView.paddingRight +
+            (chipLp?.marginStart ?: 0) + (chipLp?.marginEnd ?: 0) + dp(2f)
+
+        etaRowFitPaint.set(primaryEtaDistanceView.paint)
+        etaRowFitPaint.textSize = desiredEtaPx
+        val desiredEtaW = etaRowFitPaint.measureText(etaTextStr)
+
+        etaRowFitPaint.set(evUsageChipView.paint)
+        etaRowFitPaint.textSize = desiredChipPx
+        val desiredChipW = etaRowFitPaint.measureText(chipTextStr)
+
+        val totalDesiredPx = desiredEtaW + desiredChipW + chipExtrasPx
+        var targetEtaPx = desiredEtaPx
+        var targetChipPx = desiredChipPx
+        if (totalDesiredPx > availWidthPx && totalDesiredPx > 0f) {
+            val minEtaPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12.5f, resources.displayMetrics)
+            val minChipPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 9.5f, resources.displayMetrics)
+            val usableTextPx = (availWidthPx - chipExtrasPx).coerceAtLeast(1).toFloat()
+            val desiredTextSum = (desiredEtaW + desiredChipW).coerceAtLeast(1f)
+            val scale = (usableTextPx / desiredTextSum * 0.97f).coerceIn(0.65f, 1f)
+            targetEtaPx = (desiredEtaPx * scale).coerceIn(minEtaPx.coerceAtMost(desiredEtaPx), desiredEtaPx)
+            targetChipPx = (desiredChipPx * scale).coerceIn(minChipPx.coerceAtMost(desiredChipPx), desiredChipPx)
+        }
+        if (kotlin.math.abs(primaryEtaDistanceView.textSize - targetEtaPx) > 0.4f) {
+            primaryEtaDistanceView.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetEtaPx)
+        }
+        if (kotlin.math.abs(evUsageChipView.textSize - targetChipPx) > 0.4f) {
+            evUsageChipView.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetChipPx)
+        }
+    }
+
     fun updateState(
         destination: RouteDestination,
         alternatives: List<OpenRoutePlan>,
@@ -379,19 +443,52 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             summarySubtitleView.visibility = View.GONE
         }
 
-        if (selectedEntry != null && evUsageEstimate != null) {
+        val resolvedEvEstimate = evUsageEstimate ?: selectedPlan?.let { plan ->
+            RadarAppState.estimateRouteEvUsage(
+                distanceMeters = plan.totalDistanceMeters,
+                useMetricUnits = useMetricUnits
+            )
+        }
+        val resolvedEvTier = if (resolvedEvEstimate != null) {
+            if (evUsageEstimate != null) {
+                evAlertTier
+            } else {
+                val normEvConfig = RadarAppState.activeVehicleProfile.value.toEvConfig().normalized()
+                EvRangeEstimator.classifyRangeTier(
+                    rangeMiles = resolvedEvEstimate.estimatedArrivalRangeMiles,
+                    amberMiles = normEvConfig.evAmberRangeMiles,
+                    redMiles = normEvConfig.evRedRangeMiles
+                )
+            }
+        } else {
+            EvRangeAlertTier.NORMAL
+        }
+
+        if (selectedEntry != null && resolvedEvEstimate != null) {
             lastHasEvChip = true
-            lastEvAlertTier = evAlertTier
-            evUsageChipView.text = evUsageEstimate.formatAutoCompactLabel()
+            lastEvAlertTier = resolvedEvTier
+            val chipLabel = formatRouteEvArrivalChip(
+                estimate = resolvedEvEstimate,
+                useMetricUnits = useMetricUnits
+            )
+            if (evUsageChipView.text != chipLabel) {
+                evUsageChipView.text = chipLabel
+            }
             evUsageChipView.contentDescription =
-                "Estimated EV battery usage ${evUsageEstimate.estimatedUsedPercent} percent, arrival ${evUsageEstimate.estimatedArrivalPercent} percent"
-            evUsageChipView.visibility = View.VISIBLE
+                "Estimated EV arrival ${resolvedEvEstimate.estimatedArrivalPercent} percent, ${resolvedEvEstimate.estimatedArrivalRangeDisplay} remaining"
+            if (evUsageChipView.visibility != View.VISIBLE) {
+                evUsageChipView.visibility = View.VISIBLE
+            }
         } else {
             lastHasEvChip = false
             lastEvAlertTier = EvRangeAlertTier.NORMAL
-            evUsageChipView.text = ""
+            if (evUsageChipView.text.isNotEmpty()) {
+                evUsageChipView.text = ""
+            }
             evUsageChipView.contentDescription = null
-            evUsageChipView.visibility = View.GONE
+            if (evUsageChipView.visibility != View.GONE) {
+                evUsageChipView.visibility = View.GONE
+            }
         }
 
         goButtonView.text = autoStartSnapshot.formatGoButtonLabel()
@@ -627,5 +724,40 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         const val PRIMARY_ETA_COMPACT_TEXT_SIZE_SP: Float = 18.5f
         const val EV_CHIP_TEXT_SIZE_SP: Float = 13f
         const val SECONDARY_SUMMARY_TEXT_SIZE_SP: Float = 13f
+
+        /**
+         * Formats the Android Auto Route Overview EV chip with both estimated arrival battery %
+         * and arrival remaining range (e.g. `"⚡ 78% • 192 mi"` or `"⚡ 78% • 309 km"` in Metric).
+         */
+        fun formatRouteEvArrivalChip(
+            estimate: EvRangeEstimator.RouteEvUsageEstimate,
+            useMetricUnits: Boolean = false
+        ): String {
+            val cleanDisplay = estimate.estimatedArrivalRangeDisplay.trim()
+            val expectedSuffix = if (useMetricUnits) "km" else "mi"
+            val rangeText = if (
+                cleanDisplay.isNotEmpty() &&
+                cleanDisplay.endsWith(expectedSuffix, ignoreCase = true)
+            ) {
+                cleanDisplay
+            } else if (estimate.estimatedArrivalRangeMiles.isFinite() && estimate.estimatedArrivalRangeMiles >= 0.0) {
+                if (useMetricUnits) {
+                    val km = (estimate.estimatedArrivalRangeMiles * EvRangeEstimator.KM_PER_MILE)
+                        .roundToInt()
+                        .coerceAtLeast(0)
+                    "$km km"
+                } else {
+                    val mi = estimate.estimatedArrivalRangeMiles.roundToInt().coerceAtLeast(0)
+                    "$mi mi"
+                }
+            } else {
+                cleanDisplay
+            }
+            return if (rangeText.isNotEmpty()) {
+                "⚡ ${estimate.estimatedArrivalPercent}% • $rangeText"
+            } else {
+                "⚡ ${estimate.estimatedArrivalPercent}%"
+            }
+        }
     }
 }

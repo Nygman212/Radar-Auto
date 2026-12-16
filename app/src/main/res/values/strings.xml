@@ -657,4 +657,13 @@
     <string name="cockpit_laser_jammer_mute_cd">Mute laser alert</string>
     <string name="cockpit_laser_jammer_disarming_feedback">Disarm command sent</string>
     <string name="cockpit_confirmed_badge">CONFIRMED</string>
+    <string name="highway_follow_zoom_title">Highway Follow-Zoom</string>
+    <string name="highway_follow_zoom_subtitle">Wide lookahead vs. Tight close-up above 45 mph</string>
+    <string name="highway_follow_zoom_wide">Wide</string>
+    <string name="highway_follow_zoom_tight">Tight</string>
+    <string name="about_credits_vortex_thanks">Bench Testing &amp; Community: Special thanks to Vortex for bench testing and feedback, and to the RDForum community.</string>
+    <string name="about_credits_rdforum_title">RDForum Community</string>
+    <string name="about_credits_rdforum_url">https://www.rdforum.org/</string>
+    <string name="about_credits_rdforum_cd">Open RDForum website in browser</string>
+    <string name="about_credits_rdforum_no_browser_toast">No web browser available to open rdforum.org</string>
 </resources>

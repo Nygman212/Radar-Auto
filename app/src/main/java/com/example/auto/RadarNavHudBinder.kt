@@ -39,6 +39,7 @@ import com.example.state.EvRangeEstimator
 import com.example.state.HeatMapCluster
 import com.example.state.LaserJammerState
 import com.example.state.LatLngPoint
+import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
@@ -404,6 +405,10 @@ internal class RadarNavHudBinder(
     private var podBottomRowView: LinearLayout? = null
     private var laserJammerStateObserverJob: Job? = null
     private var evTelemetryStateObserverJob: Job? = null
+    private var lastAppliedTopLeftEvExpanded: Boolean = false
+    private var cachedRouteOverviewEvKey: String? = null
+    private var cachedRouteOverviewEvEstimate: EvRangeEstimator.RouteEvUsageEstimate? = null
+    private var cachedRouteOverviewEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isSyncingHudSafeZones: Boolean = false
     private var isSyncingBottomHudLayout: Boolean = false
@@ -611,6 +616,9 @@ internal class RadarNavHudBinder(
             onDismissWazeAlert = { handleWazeBannerTap() }
             visibility = View.GONE
         }
+        val expandLeftForEv = TurnSubPillBinder.hasActiveEvEfficiencyReadout(RadarAppState.evTelemetryState.value)
+        val playCompliantClamp = RadarAppState.playCompliantAaLayoutEnabled.value
+        lastAppliedTopLeftEvExpanded = expandLeftForEv
         val turnStack = TopLeftCascadingTurnStackView(
             context = carContext,
             primaryTurnView = turnCard,
@@ -618,7 +626,11 @@ internal class RadarNavHudBinder(
             hazardAlertView = wazeHazardCard,
             thenPillView = thenPill
         ).apply {
-            applyViewportConstraints(screen.viewportMetrics)
+            applyViewportConstraints(
+                metrics = screen.viewportMetrics,
+                expandForEvTelemetry = expandLeftForEv,
+                playCompliantClamp = playCompliantClamp
+            )
         }
         screen.topLeftTurnStackView = turnStack
         screen.startupDestinationChipsView = turnStack.startupChipsView
@@ -1103,10 +1115,18 @@ internal class RadarNavHudBinder(
                     maxOf(screen.viewportMetrics.topRowInterCardGapPx, minTurnSessionGapPx)
             }
         }
-        screen.topLeftTurnStackView?.layoutParams = buildTopLeftTurnColumnLayoutParams()
+        val expandLeftForEv = TurnSubPillBinder.hasActiveEvEfficiencyReadout(RadarAppState.evTelemetryState.value)
+        val playCompliantClamp = RadarAppState.playCompliantAaLayoutEnabled.value
+        lastAppliedTopLeftEvExpanded = expandLeftForEv
+        screen.topLeftTurnStackView?.layoutParams = buildTopLeftTurnColumnLayoutParams(
+            expandForEvTelemetry = expandLeftForEv,
+            playCompliantClamp = playCompliantClamp
+        )
         screen.topLeftTurnStackView?.applyViewportConstraints(
             metrics = screen.viewportMetrics,
-            measuredBottomControlsHeightPx = screen.bottomLeftContainer?.height ?: 0
+            measuredBottomControlsHeightPx = screen.bottomLeftContainer?.height ?: 0,
+            expandForEvTelemetry = expandLeftForEv,
+            playCompliantClamp = playCompliantClamp
         )
         screen.drivingSessionPanelView?.layoutParams = buildTopRightSessionCardLayoutParams()
         screen.topRightContainer?.requestLayout()
@@ -2357,10 +2377,17 @@ internal class RadarNavHudBinder(
         }
     }
 
-    internal fun buildTopLeftTurnColumnLayoutParams(): LinearLayout.LayoutParams {
+    internal fun buildTopLeftTurnColumnLayoutParams(
+        expandForEvTelemetry: Boolean = TurnSubPillBinder.hasActiveEvEfficiencyReadout(RadarAppState.evTelemetryState.value),
+        playCompliantClamp: Boolean = RadarAppState.playCompliantAaLayoutEnabled.value
+    ): LinearLayout.LayoutParams {
         val metrics = screen.viewportMetrics
-        val targetWidth = if (metrics.surfaceWidthPx > 0 && metrics.topLeftTurnColumnMaxWidthPx > 0) {
-            metrics.topLeftTurnColumnMaxWidthPx
+        val targetWidth = if (metrics.surfaceWidthPx > 0) {
+            TopLeftCascadingTurnStackView.resolveConstrainedWidthPx(
+                metrics = metrics,
+                expandForEvTelemetry = expandForEvTelemetry,
+                playCompliantClamp = playCompliantClamp
+            )
         } else {
             0
         }
@@ -2776,11 +2803,22 @@ internal class RadarNavHudBinder(
         }
         val weather = screen.ambientWeatherSnapshot ?: RadarAppState.ambientWeather.value
         val evTelemetry = RadarAppState.evTelemetryState.value
+        val expandLeftForEv = TurnSubPillBinder.hasActiveEvEfficiencyReadout(evTelemetry)
+        val playCompliantClamp = RadarAppState.playCompliantAaLayoutEnabled.value
 
         if (stack != null) {
+            if (lastAppliedTopLeftEvExpanded != expandLeftForEv) {
+                lastAppliedTopLeftEvExpanded = expandLeftForEv
+                stack.layoutParams = buildTopLeftTurnColumnLayoutParams(
+                    expandForEvTelemetry = expandLeftForEv,
+                    playCompliantClamp = playCompliantClamp
+                )
+            }
             stack.applyViewportConstraints(
                 metrics = screen.viewportMetrics,
-                measuredBottomControlsHeightPx = screen.bottomLeftContainer?.height ?: 0
+                measuredBottomControlsHeightPx = screen.bottomLeftContainer?.height ?: 0,
+                expandForEvTelemetry = expandLeftForEv,
+                playCompliantClamp = playCompliantClamp
             )
             stack.bindActiveNavigationState(
                 navState = effectiveNavState,
@@ -3769,10 +3807,52 @@ internal class RadarNavHudBinder(
         }
     }
 
+    private fun clearCachedRouteOverviewEvEstimate() {
+        cachedRouteOverviewEvKey = null
+        cachedRouteOverviewEvEstimate = null
+        cachedRouteOverviewEvTier = EvRangeAlertTier.NORMAL
+    }
+
+    private fun resolveRouteOverviewEvState(
+        selectedPlan: OpenRoutePlan?,
+        useMetricUnits: Boolean
+    ): Pair<EvRangeEstimator.RouteEvUsageEstimate?, EvRangeAlertTier> {
+        val plan = selectedPlan ?: return null to EvRangeAlertTier.NORMAL
+        val profile = RadarAppState.activeVehicleProfile.value
+        val hwIsElectric = RadarAppState.carHardwareIsElectric.value
+        if (!profile.isResolvedElectricVehicle(hwIsElectric)) {
+            clearCachedRouteOverviewEvEstimate()
+            return null to EvRangeAlertTier.NORMAL
+        }
+        val routeKey = "${profile.id}:${plan.totalDistanceMeters}:$useMetricUnits"
+        val freshEstimate = RadarAppState.estimateRouteEvUsage(
+            distanceMeters = plan.totalDistanceMeters,
+            useMetricUnits = useMetricUnits
+        )
+        if (freshEstimate != null) {
+            val normEvConfig = profile.toEvConfig().normalized()
+            val freshTier = EvRangeEstimator.classifyRangeTier(
+                rangeMiles = freshEstimate.estimatedArrivalRangeMiles,
+                amberMiles = normEvConfig.evAmberRangeMiles,
+                redMiles = normEvConfig.evRedRangeMiles
+            )
+            cachedRouteOverviewEvKey = routeKey
+            cachedRouteOverviewEvEstimate = freshEstimate
+            cachedRouteOverviewEvTier = freshTier
+            return freshEstimate to freshTier
+        }
+        return if (cachedRouteOverviewEvKey == routeKey && cachedRouteOverviewEvEstimate != null) {
+            cachedRouteOverviewEvEstimate to cachedRouteOverviewEvTier
+        } else {
+            null to EvRangeAlertTier.NORMAL
+        }
+    }
+
     internal fun updateRouteOverviewOverlay() {
         val overlay = screen.routeOverviewOverlay ?: return
         val dest = screen.routeOverviewPendingDestination
         if (screen.completedTripSummary != null || dest == null) {
+            clearCachedRouteOverviewEvEstimate()
             overlay.visibility = View.GONE
             screen.routeOverviewFallbackNoticeView?.visibility = View.GONE
             if (screen.completedTripSummary == null) {
@@ -3798,22 +3878,10 @@ internal class RadarNavHudBinder(
             selectedIndex = screen.selectedRouteIndex
         )
         val selectedPlan = screen.routeAlternatives.getOrNull(canonicalSnapshot.selectedIndex)
-        val evUsageEstimate = selectedPlan?.let { plan ->
-            RadarAppState.estimateRouteEvUsage(
-                distanceMeters = plan.totalDistanceMeters,
-                useMetricUnits = useMetricUnits
-            )
-        }
-        val evAlertTier = if (evUsageEstimate != null) {
-            val normEvConfig = RadarAppState.activeVehicleProfile.value.toEvConfig().normalized()
-            EvRangeEstimator.classifyRangeTier(
-                rangeMiles = evUsageEstimate.estimatedArrivalRangeMiles,
-                amberMiles = normEvConfig.evAmberRangeMiles,
-                redMiles = normEvConfig.evRedRangeMiles
-            )
-        } else {
-            EvRangeAlertTier.NORMAL
-        }
+        val (evUsageEstimate, evAlertTier) = resolveRouteOverviewEvState(
+            selectedPlan = selectedPlan,
+            useMetricUnits = useMetricUnits
+        )
         overlay.updateState(
             destination = dest,
             alternatives = screen.routeAlternatives,
@@ -3901,9 +3969,15 @@ internal class RadarNavHudBinder(
                 }
                 screen.routeOverviewPendingDestination?.let { dest ->
                     val tickIsNight = resolveOverlayIsNight()
+                    val useMetricUnits = RadarAppState.settings.value.useMetricUnits
                     val canonicalSnapshot = RouteOverviewGeometry.computeRouteOverviewSnapshot(
                         alternatives = screen.routeAlternatives,
                         selectedIndex = screen.selectedRouteIndex
+                    )
+                    val selectedPlan = screen.routeAlternatives.getOrNull(canonicalSnapshot.selectedIndex)
+                    val (evUsageEstimate, evAlertTier) = resolveRouteOverviewEvState(
+                        selectedPlan = selectedPlan,
+                        useMetricUnits = useMetricUnits
                     )
                     screen.routeOverviewOverlay?.updateState(
                         destination = dest,
@@ -3911,7 +3985,10 @@ internal class RadarNavHudBinder(
                         selectedIndex = screen.selectedRouteIndex,
                         autoStartSnapshot = snap,
                         isNight = tickIsNight,
-                        precomputedSnapshot = canonicalSnapshot
+                        precomputedSnapshot = canonicalSnapshot,
+                        evUsageEstimate = evUsageEstimate,
+                        evAlertTier = evAlertTier,
+                        useMetricUnits = useMetricUnits
                     )
                     updateRouteOverviewFallbackNoticeView(isNight = tickIsNight)
                 }
@@ -4473,6 +4550,8 @@ internal class RadarNavHudBinder(
         laserJammerStateObserverJob = null
         evTelemetryStateObserverJob?.cancel()
         evTelemetryStateObserverJob = null
+        clearCachedRouteOverviewEvEstimate()
+        lastAppliedTopLeftEvExpanded = false
         screen.hotspotCountdownAlertView?.stopFlashing()
         screen.hotspotCountdownAlertView = null
         screen.topRightAlertView?.onDisarmLaserJammer = null

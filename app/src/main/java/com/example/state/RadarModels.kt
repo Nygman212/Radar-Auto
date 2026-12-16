@@ -850,6 +850,25 @@ enum class BsmManufacturer(
     }
 }
 
+enum class HighwayFollowZoomMode(
+    val label: String,
+    val shortLabel: String
+) {
+    WIDE("Wide (Lookahead)", "Wide"),
+    TIGHT("Tight (Close-Up)", "Tight");
+
+    fun next(): HighwayFollowZoomMode = when (this) {
+        WIDE -> TIGHT
+        TIGHT -> WIDE
+    }
+
+    companion object {
+        fun fromStorageName(raw: String?): HighwayFollowZoomMode {
+            return entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: WIDE
+        }
+    }
+}
+
 data class RadarHudSettings(
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val alertThresholdMiles: Float = 1.5f,
@@ -896,6 +915,7 @@ data class RadarHudSettings(
     val riskScoreEnabled: Boolean = true,
     val averageSpeedZonesEnabled: Boolean = true,
     val speedAutoZoomEnabled: Boolean = true,
+    val highwayFollowZoomMode: HighwayFollowZoomMode = HighwayFollowZoomMode.WIDE,
     val speedThresholdSuppressionEnabled: Boolean = true,
     val speedThresholdMarginPercent: Int = 3,
     val xKAutoMuteDelaySec: Int = 4,

@@ -3,6 +3,7 @@ package com.example.auto
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -54,8 +55,9 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             ThreatDistanceFormatter.formatDistanceFeet(distanceFeet)
 
         /**
-         * Formats the compact, non-clipping hotspot telemetry subtitle as `<BAND> <FREQ> • <N>×`
-         * (e.g., `MRCD 24.1 • 7×`, `Ka 34.7 • 3×`, or `Laser • 4×` when frequency is absent).
+         * Formats the compact, non-clipping hotspot telemetry subtitle as `<BAND> <FREQ> GHz • <N>×`
+         * (e.g., `MRCD 24.119 GHz • 7×`, `Ka 35.074 GHz • 3×`, or `Laser • 4×` when frequency is absent)
+         * matching the R8w and active radar alert card 3-decimal frequency precision.
          * Drops the redundant street name already displayed on the top-left HUD card so zero
          * mid-word clipping occurs on SYNC 4A and compact SYNC 3 displays.
          */
@@ -65,7 +67,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             encounterCount: Int
         ): String {
             val validFreqGhz = sanitizeFrequencyGhzForBand(band, frequencyGhz)
-            val freqPart = validFreqGhz?.let { String.format(Locale.US, " %.1f", it) }.orEmpty()
+            val freqPart = validFreqGhz?.let { String.format(Locale.US, " %.3f GHz", it) }.orEmpty()
             val safeCount = encounterCount.coerceAtLeast(1)
             return "${band.displayName}$freqPart • ${safeCount}×"
         }
@@ -169,6 +171,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     private var staticHighContrastMode: Boolean = false
     private var flashFraction: Float = 1f
     private var pulseAnimator: ValueAnimator? = null
+    private val textFitPaint = Paint()
 
     val headerText: String get() = headerView.text.toString()
     val subtitleText: String get() = subtitleView.text.toString()
@@ -188,7 +191,20 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         clipToPadding = true
         background = cardDrawable
 
-        textCol = LinearLayout(context).apply {
+        textCol = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0) {
+                    if (isCompactStripMode) {
+                        fitSingleLineHotspotText(headerView, 11f, availW)
+                    } else if (subtitleView.visibility == View.VISIBLE) {
+                        fitSingleLineHotspotText(subtitleView, 11.5f, availW)
+                    }
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6f)
@@ -307,6 +323,40 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             countdownView.setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
         }
         requestLayout()
+    }
+
+    private fun fitSingleLineHotspotText(
+        textView: TextView,
+        baseSp: Float,
+        availWidthPx: Int
+    ) {
+        val label = textView.text?.toString().orEmpty()
+        if (label.isEmpty() || availWidthPx <= 0) return
+        val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
+            topHudFontScale = topHudFontScale,
+            isCompactLowDpi = isCompactLowDpiMode
+        )
+        val desiredPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            baseSp * effectiveScale,
+            resources.displayMetrics
+        )
+        val minPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            8.0f,
+            resources.displayMetrics
+        ).coerceAtMost(desiredPx)
+        textFitPaint.set(textView.paint)
+        val fittedPx = AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = textFitPaint,
+            text = label,
+            desiredSizePx = desiredPx,
+            minSizePx = minPx,
+            maxWidthPx = availWidthPx.toFloat()
+        )
+        if (kotlin.math.abs(textView.textSize - fittedPx) > 0.4f) {
+            textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, fittedPx)
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

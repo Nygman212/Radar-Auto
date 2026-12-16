@@ -65,10 +65,32 @@ object OsmCameraSyncLogger {
     @Volatile
     private var cachedAppContext: Context? = null
 
+    @Volatile
+    private var hasHydratedFromDisk: Boolean = false
+
+    @Volatile
+    private var lastObservedFileLength: Long = -1L
+
+    @Volatile
+    private var lastObservedFileModifiedMs: Long = -1L
+
     private val _stats = MutableStateFlow(OsmCameraSyncLogStats())
     val stats: StateFlow<OsmCameraSyncLogStats> = _stats.asStateFlow()
 
     fun cachedApplicationContext(): Context? = cachedAppContext
+
+    /**
+     * Captures the application [Context] in memory without performing disk I/O (safe on main thread).
+     */
+    fun bindApplicationContext(context: Context): Context = rememberAppContext(context)
+
+    /**
+     * Resolves the best available non-null application [Context], falling back to the cached
+     * context when callers omit a local [Context] parameter.
+     */
+    fun resolveContext(context: Context?): Context? {
+        return context?.let { rememberAppContext(it) } ?: cachedAppContext
+    }
 
     private fun rememberAppContext(context: Context): Context {
         val appCtx = context.applicationContext ?: context
@@ -98,14 +120,45 @@ object OsmCameraSyncLogger {
 
     fun init(context: Context): OsmCameraSyncLogStats = refreshStats(rememberAppContext(context))
 
+    /**
+     * Hydrates persisted sync log stats from disk if not yet hydrated on this process launch
+     * or if the underlying log file's size/timestamp has changed on disk.
+     */
+    fun ensureInitialized(context: Context): OsmCameraSyncLogStats {
+        val appCtx = rememberAppContext(context)
+        synchronized(ioLock) {
+            val file = getLogFile(appCtx)
+            val diskExists = file.exists() && file.isFile
+            val diskLen = if (diskExists) file.length().coerceAtLeast(0L) else 0L
+            val diskMtime = if (diskExists) file.lastModified() else 0L
+            if (hasHydratedFromDisk &&
+                diskLen == lastObservedFileLength &&
+                diskMtime == lastObservedFileModifiedMs
+            ) {
+                return _stats.value
+            }
+            val computed = computeStatsLocked(file)
+            updateObservedDiskStateLocked(file, computed)
+            return computed
+        }
+    }
+
     fun refreshStats(context: Context): OsmCameraSyncLogStats {
         val appCtx = rememberAppContext(context)
         synchronized(ioLock) {
             val file = getLogFile(appCtx)
             val computed = computeStatsLocked(file)
-            _stats.value = computed
+            updateObservedDiskStateLocked(file, computed)
             return computed
         }
+    }
+
+    private fun updateObservedDiskStateLocked(file: File, stats: OsmCameraSyncLogStats) {
+        val diskExists = file.exists() && file.isFile
+        lastObservedFileLength = if (diskExists) file.length().coerceAtLeast(0L) else 0L
+        lastObservedFileModifiedMs = if (diskExists) file.lastModified() else 0L
+        hasHydratedFromDisk = true
+        _stats.value = stats
     }
 
     /**
@@ -253,7 +306,9 @@ object OsmCameraSyncLogger {
             runCatching {
                 val file = getLogFile(appCtx)
                 file.parentFile?.let { parent ->
-                    if (!parent.exists()) parent.mkdirs()
+                    if (!parent.exists()) {
+                        parent.mkdirs()
+                    }
                 }
                 FileOutputStream(file, true).use { fos ->
                     fos.write(line.toByteArray(Charsets.UTF_8))
@@ -261,7 +316,8 @@ object OsmCameraSyncLogger {
                     runCatching { fos.fd.sync() }
                 }
                 enforceFifoCapLocked(file)
-                _stats.value = computeStatsLocked(file)
+                val computed = computeStatsLocked(file)
+                updateObservedDiskStateLocked(file, computed)
             }.onFailure { err ->
                 logStorageFailure("append", err)
             }
@@ -291,13 +347,13 @@ object OsmCameraSyncLogger {
         overpassEndpointUrl: String = RadarAppState.settings.value.overpassEndpointUrl,
         nowMs: Long = System.currentTimeMillis()
     ): File {
-        val appCtx = context.applicationContext
+        val appCtx = rememberAppContext(context)
         val logStats: OsmCameraSyncLogStats
         val rawBody: String
         synchronized(ioLock) {
             val file = getLogFile(appCtx)
             logStats = computeStatsLocked(file)
-            _stats.value = logStats
+            updateObservedDiskStateLocked(file, logStats)
             rawBody = if (file.exists() && file.isFile) {
                 runCatching { file.readText(Charsets.UTF_8) }
                     .onFailure { err -> logStorageFailure("exportRead", err) }
@@ -345,7 +401,11 @@ object OsmCameraSyncLogger {
         }
         val stamp = formatFileStamp(nowMs)
         val outFile = File(exportDir, "osm_camera_sync_${stamp}.txt")
-        outFile.writeText(exportText, Charsets.UTF_8)
+        FileOutputStream(outFile, false).use { fos ->
+            fos.write(exportText.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
         return outFile
     }
 
@@ -385,8 +445,16 @@ object OsmCameraSyncLogger {
                 logStorageFailure("clear", err)
             }
             val cleared = OsmCameraSyncLogStats(entryCount = 0, sizeBytes = 0L, exists = false)
-            _stats.value = cleared
+            updateObservedDiskStateLocked(file, cleared)
             return cleared
+        }
+    }
+
+    private fun writeBytesDurablyLocked(target: File, data: ByteArray) {
+        FileOutputStream(target, false).use { fos ->
+            fos.write(data)
+            fos.flush()
+            runCatching { fos.fd.sync() }
         }
     }
 
@@ -409,9 +477,9 @@ object OsmCameraSyncLogger {
         }
         val tempFile = File(file.parentFile, "$LOG_FILE_NAME.tmp")
         runCatching {
-            tempFile.writeBytes(remaining)
+            writeBytesDurablyLocked(tempFile, remaining)
             if (!tempFile.renameTo(file)) {
-                file.writeBytes(remaining)
+                writeBytesDurablyLocked(file, remaining)
                 tempFile.delete()
             }
         }.onFailure { err ->
@@ -419,7 +487,7 @@ object OsmCameraSyncLogger {
             runCatching { tempFile.delete() }.onFailure { delErr ->
                 logStorageFailure("fifoTempCleanup", delErr)
             }
-            runCatching { file.writeBytes(remaining) }.onFailure { fallbackErr ->
+            runCatching { writeBytesDurablyLocked(file, remaining) }.onFailure { fallbackErr ->
                 logStorageFailure("fifoFallbackWrite", fallbackErr)
             }
         }

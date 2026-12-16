@@ -456,7 +456,10 @@ object OverpassCameraClient {
         val maxDistanceMeters = safeRadiusMi * MILES_TO_METERS
         val centerPt = LatLngPoint(lat, lng)
         val cleanApiKey = ApiKeyVault.sanitizeApiKey(apiKey)
-        val effectiveLogContext = logContext?.applicationContext ?: OsmCameraSyncLogger.cachedApplicationContext()
+        val effectiveLogContext = OsmCameraSyncLogger.resolveContext(logContext)
+        if (effectiveLogContext != null) {
+            runCatching { OsmCameraSyncLogger.ensureInitialized(effectiveLogContext) }
+        }
         val attempts = mutableListOf<OverpassMirrorAttempt>()
         var lastErrorMessage = "Overpass request failed"
 
@@ -980,9 +983,13 @@ class TrafficCameraRepository(
     },
     private val appContext: Context? = null
 ) {
+    init {
+        appContext?.let { OsmCameraSyncLogger.bindApplicationContext(it) }
+    }
+
     constructor(context: Context) : this(
         dao = RadarAlertDatabase.getInstance(context).trafficCameraDao(),
-        appContext = context.applicationContext
+        appContext = context.applicationContext ?: context
     )
 
     companion object {
@@ -1271,6 +1278,9 @@ class TrafficCameraRepository(
     }
 
     suspend fun loadCachedCameras(): List<TrafficCamera> = withContext(Dispatchers.IO) {
+        OsmCameraSyncLogger.resolveContext(appContext)?.let { ctx ->
+            runCatching { OsmCameraSyncLogger.ensureInitialized(ctx) }
+        }
         loadMergedDeduplicatedCameras()
     }
 
@@ -1307,10 +1317,9 @@ class TrafficCameraRepository(
             customEndpointUrl = customUrl,
             defaultMirrors = mirrors
         )
-        val activeLogContext = logContext?.applicationContext
-            ?: appContext?.applicationContext
-            ?: OsmCameraSyncLogger.cachedApplicationContext()
+        val activeLogContext = OsmCameraSyncLogger.resolveContext(logContext ?: appContext)
         if (activeLogContext != null) {
+            runCatching { OsmCameraSyncLogger.init(activeLogContext) }
             OsmCameraSyncLogger.logSyncStart(
                 context = activeLogContext,
                 isWeeklyAutoRefresh = isWeeklyAutoRefresh,
@@ -1357,6 +1366,7 @@ class TrafficCameraRepository(
                     totalCount = counts.totalCameraCount,
                     mirrorLabel = resolvedLabel
                 )
+                runCatching { OsmCameraSyncLogger.refreshStats(activeLogContext) }
             }
             runCatching {
                 RadarAppState.updateTrafficCameraDbStatus(
@@ -1394,6 +1404,7 @@ class TrafficCameraRepository(
                     cachedCount = counts.totalCameraCount,
                     failureSummary = failureSummary
                 )
+                runCatching { OsmCameraSyncLogger.refreshStats(activeLogContext) }
             }
             runCatching {
                 RadarAppState.updateTrafficCameraDbStatus(
@@ -1434,6 +1445,10 @@ class TrafficCameraRepository(
         centerSourceLabel: String = "GPS",
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult? = withContext(Dispatchers.IO) {
+        val effectiveLogCtx = OsmCameraSyncLogger.resolveContext(appContext ?: context)
+        if (effectiveLogCtx != null) {
+            runCatching { OsmCameraSyncLogger.init(effectiveLogCtx) }
+        }
         val isUnmeteredWifi = isUnmeteredWifiProvider(context)
         val eligible = shouldRunWeeklyAutoRefresh(
             weeklyWifiAutoRefreshEnabled = weeklyWifiAutoRefreshEnabled,
@@ -1448,10 +1463,6 @@ class TrafficCameraRepository(
             return@withContext null
         }
         lastAutoRefreshAttemptAtMs = nowMs
-        val effectiveLogCtx = (appContext ?: context).applicationContext
-        if (OsmCameraSyncLogger.cachedApplicationContext() == null) {
-            runCatching { OsmCameraSyncLogger.init(effectiveLogCtx) }
-        }
         refreshRegionalCamerasNow(
             location = location,
             radiusMiles = radiusMiles,

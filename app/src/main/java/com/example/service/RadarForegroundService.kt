@@ -375,6 +375,7 @@ class RadarForegroundService : Service() {
     private var lastKnownCity: String = ""
     private var lastKnownState: String = ""
     private var lastActiveSnappedStreetKey: String = ""
+    private val streetSwitchDebouncer = AddressDisplayFormatter.LowSpeedStreetSwitchDebouncer()
     private var lastResidentialGeocodeAtMs: Long = 0L
     private var lastResidentialGeocodeLocation: Location? = null
     private var wasAboveResidentialSpeedThreshold: Boolean = false
@@ -2324,26 +2325,41 @@ class RadarForegroundService : Service() {
             resolved.formattedAddress?.takeIf { it.isNotBlank() }
                 ?: resolved.roadName?.takeIf { it.isNotBlank() }
         }
-        val activeNavRoad = RadarAppState.activeNavigationState.value
-            .takeIf { it.isActive }
-            ?.currentRoad
-            ?.takeIf { it.isNotBlank() }
+        val currentLoc = RadarAppState.currentLocation.value
+        val routeStartLegStreet = resolveRouteStartLegStreet(currentLoc)
+        val activeNavRoad = routeStartLegStreet
+            ?: RadarAppState.activeNavigationState.value
+                .takeIf { it.isActive }
+                ?.currentRoad
+                ?.takeIf { it.isNotBlank() }
         val crossCheckedStreet = AddressDisplayFormatter.crossCheckReverseGeocodedStreet(
             candidateAddress = preferredStreet,
             activeSnappedStreet = activeNavRoad
-        )
+        ) ?: routeStartLegStreet
         if (!crossCheckedStreet.isNullOrBlank()) {
-            val sameAsCurrent = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, crossCheckedStreet)
-            val keepExistingNumberedStreet = sameAsCurrent &&
-                !isExplicitHighway &&
-                AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
-                !AddressDisplayFormatter.hasLeadingHouseNumber(crossCheckedStreet)
-            if (!keepExistingNumberedStreet) {
-                lastKnownStreet = crossCheckedStreet
-            }
-            val resolvedKey = AddressDisplayFormatter.normalizeStreetNameForComparison(crossCheckedStreet)
-            if (resolvedKey.isNotEmpty()) {
-                lastActiveSnappedStreetKey = resolvedKey
+            val debouncedStreet = applyStreetCandidateWithDrivewayDebounce(
+                candidateStreet = crossCheckedStreet,
+                location = currentLoc,
+                speedMph = arbitrated.speedMph,
+                nowMs = nowMs,
+                routeStartLegStreet = routeStartLegStreet
+            )
+            if (debouncedStreet.isNotBlank()) {
+                val acceptedCandidate = AddressDisplayFormatter.doStreetNamesMatch(debouncedStreet, crossCheckedStreet)
+                val sameAsCurrent = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
+                val keepExistingNumberedStreet = sameAsCurrent &&
+                    !isExplicitHighway &&
+                    AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
+                    !AddressDisplayFormatter.hasLeadingHouseNumber(debouncedStreet)
+                if (!keepExistingNumberedStreet) {
+                    lastKnownStreet = debouncedStreet
+                }
+                if (acceptedCandidate) {
+                    val resolvedKey = AddressDisplayFormatter.normalizeStreetNameForComparison(debouncedStreet)
+                    if (resolvedKey.isNotEmpty()) {
+                        lastActiveSnappedStreetKey = resolvedKey
+                    }
+                }
             }
         }
         if (crossCheckedStreet != null || activeNavRoad == null) {
@@ -2359,6 +2375,63 @@ class RadarForegroundService : Service() {
         val city: String?,
         val state: String?
     )
+
+    private fun resolveRouteStartLegStreet(location: Location?): String? {
+        val navState = RadarAppState.activeNavigationState.value
+        if (!navState.isActive) return null
+        val loc = location ?: RadarAppState.currentLocation.value ?: return null
+        val routeStart = RadarAppState.activeRoutePlan.value?.points?.firstOrNull()
+            ?: RadarAppState.routePoints.value.firstOrNull()
+            ?: return null
+        return AddressDisplayFormatter.resolveRouteStartPreferredStreet(
+            currentLat = loc.latitude,
+            currentLng = loc.longitude,
+            routeStartLat = routeStart.lat,
+            routeStartLng = routeStart.lng,
+            activeNavCurrentRoad = navState.currentRoad,
+            activeStepRoadName = navState.activeStep?.roadName,
+            firstStepRoadName = navState.steps.firstOrNull()?.roadName
+                ?: RadarAppState.activeRoutePlan.value?.steps?.firstOrNull()?.roadName
+        )
+    }
+
+    private fun resolveBearingForStreetDebounce(location: Location?): Double? {
+        if (location != null && location.hasBearing() && location.bearing.isFinite()) {
+            val bearing = location.bearing.toDouble()
+            if (bearing > 0.0 || (location.hasSpeed() && location.speed > 0.5f)) {
+                return bearing
+            }
+        }
+        return lastValidHeadingDeg
+    }
+
+    private fun applyStreetCandidateWithDrivewayDebounce(
+        candidateStreet: String,
+        location: Location?,
+        speedMph: Double,
+        nowMs: Long,
+        routeStartLegStreet: String? = resolveRouteStartLegStreet(location)
+    ): String {
+        if (!routeStartLegStreet.isNullOrBlank()) {
+            // Within 20 m of active route start, prefer the active route's current leg street name
+            // over a noisy reverse-geocode cross-street while preserving any same-street house number.
+            streetSwitchDebouncer.reset()
+            return if (AddressDisplayFormatter.doStreetNamesMatch(candidateStreet, routeStartLegStreet)) {
+                candidateStreet
+            } else {
+                routeStartLegStreet
+            }
+        }
+        return streetSwitchDebouncer.evaluate(
+            currentStreet = lastKnownStreet,
+            candidateStreet = candidateStreet,
+            speedMph = speedMph,
+            lat = location?.latitude,
+            lng = location?.longitude,
+            bearingDeg = resolveBearingForStreetDebounce(location),
+            nowMs = nowMs
+        )
+    }
 
     private fun resolveActiveSnappedStreetName(): String? {
         val navState = RadarAppState.activeNavigationState.value
@@ -2377,19 +2450,39 @@ class RadarForegroundService : Service() {
         nowMs: Long
     ) {
         if (isSimulationIsolationActive()) return
-        val activeSnappedStreet = resolveActiveSnappedStreetName()
-        val activeStreetKey = AddressDisplayFormatter.normalizeStreetNameForComparison(activeSnappedStreet)
-        val streetChanged = activeStreetKey.isNotEmpty() && activeStreetKey != lastActiveSnappedStreetKey
+        val routeStartLegStreet = resolveRouteStartLegStreet(location)
+        val rawSnappedStreet = resolveActiveSnappedStreetName()
+        val effectiveSnappedStreet = when {
+            !routeStartLegStreet.isNullOrBlank() &&
+                (rawSnappedStreet.isNullOrBlank() ||
+                    !AddressDisplayFormatter.doStreetNamesMatch(rawSnappedStreet, routeStartLegStreet)) ->
+                routeStartLegStreet
+            else -> rawSnappedStreet
+        }
+        val activeStreetKey = AddressDisplayFormatter.normalizeStreetNameForComparison(effectiveSnappedStreet)
+        val rawStreetChanged = activeStreetKey.isNotEmpty() && activeStreetKey != lastActiveSnappedStreetKey
+        var committedStreetChanged = false
 
-        if (streetChanged) {
-            lastActiveSnappedStreetKey = activeStreetKey
-            if (!activeSnappedStreet.isNullOrBlank() &&
-                (lastKnownStreet.isBlank() ||
-                    !AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, activeSnappedStreet))
-            ) {
-                // Immediately evict stale previous-street house-number pin when turning onto a new street
-                lastKnownStreet = activeSnappedStreet
-                publishFreeDriveLocationInfo(nowMs)
+        if (rawStreetChanged && !effectiveSnappedStreet.isNullOrBlank()) {
+            val debouncedStreet = applyStreetCandidateWithDrivewayDebounce(
+                candidateStreet = effectiveSnappedStreet,
+                location = location,
+                speedMph = speedMph,
+                nowMs = nowMs,
+                routeStartLegStreet = routeStartLegStreet
+            )
+            val switchCommitted = debouncedStreet.isNotBlank() &&
+                AddressDisplayFormatter.doStreetNamesMatch(debouncedStreet, effectiveSnappedStreet)
+            if (switchCommitted) {
+                lastActiveSnappedStreetKey = activeStreetKey
+                committedStreetChanged = true
+                if (lastKnownStreet.isBlank() ||
+                    !AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
+                ) {
+                    // Immediately evict stale previous-street house-number pin once street switch commits
+                    lastKnownStreet = debouncedStreet
+                    publishFreeDriveLocationInfo(nowMs)
+                }
             }
         }
 
@@ -2397,11 +2490,16 @@ class RadarForegroundService : Service() {
             speedMph < RESIDENTIAL_REFRESH_SPEED_THRESHOLD_MPH
         wasAboveResidentialSpeedThreshold = speedMph >= RESIDENTIAL_REFRESH_SPEED_THRESHOLD_MPH
 
+        val activeStreetForGeocode = if (rawStreetChanged && !committedStreetChanged && lastKnownStreet.isNotBlank()) {
+            AddressDisplayFormatter.stripHouseNumber(lastKnownStreet).ifBlank { effectiveSnappedStreet }
+        } else {
+            effectiveSnappedStreet
+        }
         maybeRefreshResidentialHouseNumber(
             location = location,
             speedMph = speedMph,
-            activeSnappedStreet = activeSnappedStreet,
-            streetChanged = streetChanged,
+            activeSnappedStreet = activeStreetForGeocode,
+            streetChanged = committedStreetChanged,
             speedDroppedBelow25 = speedDroppedBelow25,
             nowMs = nowMs
         )
@@ -2519,16 +2617,30 @@ class RadarForegroundService : Service() {
                 activeSnappedStreet = latestSnappedStreet
             ) ?: return@launch
 
-            val sameAsPinned = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, verifiedAgainstLiveStreet)
+            val completionNowMs = System.currentTimeMillis()
+            val latestLoc = RadarAppState.currentLocation.value ?: snapshotLoc
+            val latestSpeedMph = RadarAppState.currentSpeedMph.value
+            val routeStartLegStreet = resolveRouteStartLegStreet(latestLoc)
+            val debouncedStreet = applyStreetCandidateWithDrivewayDebounce(
+                candidateStreet = verifiedAgainstLiveStreet,
+                location = latestLoc,
+                speedMph = latestSpeedMph,
+                nowMs = completionNowMs,
+                routeStartLegStreet = routeStartLegStreet
+            )
+            if (debouncedStreet.isBlank()) return@launch
+            val sameAsPinned = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
             val preserveExistingHouseNum = sameAsPinned &&
                 AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
-                !AddressDisplayFormatter.hasLeadingHouseNumber(verifiedAgainstLiveStreet)
+                !AddressDisplayFormatter.hasLeadingHouseNumber(debouncedStreet)
             if (!preserveExistingHouseNum) {
-                lastKnownStreet = verifiedAgainstLiveStreet
+                lastKnownStreet = debouncedStreet
             }
-            if (!resolvedCity.isNullOrBlank()) lastKnownCity = resolvedCity
-            if (!resolvedState.isNullOrBlank()) lastKnownState = resolvedState
-            publishFreeDriveLocationInfo(System.currentTimeMillis())
+            if (AddressDisplayFormatter.doStreetNamesMatch(debouncedStreet, verifiedAgainstLiveStreet)) {
+                if (!resolvedCity.isNullOrBlank()) lastKnownCity = resolvedCity
+                if (!resolvedState.isNullOrBlank()) lastKnownState = resolvedState
+            }
+            publishFreeDriveLocationInfo(completionNowMs)
         }
     }
 
@@ -2817,6 +2929,7 @@ class RadarForegroundService : Service() {
         val snapshotLoc = location?.let { Location(it) }
         cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
+                runCatching { OsmCameraSyncLogger.init(applicationContext) }
                 val center = resolveCameraDownloadCenter(snapshotLoc) ?: return@launch
                 val radiusMi = settings.clampedCameraDownloadRadiusMi
                 val result = trafficCameraRepository.maybeRefreshWeeklyOnWifi(
@@ -2888,6 +3001,7 @@ class RadarForegroundService : Service() {
         )
         cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
+                runCatching { OsmCameraSyncLogger.init(applicationContext) }
                 val center = resolveCameraDownloadCenter(RadarAppState.currentLocation.value)
                 if (center == null) {
                     RadarAppState.updateTrafficCameraRefreshState(

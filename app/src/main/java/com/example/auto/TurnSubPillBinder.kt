@@ -222,9 +222,58 @@ internal object TurnSubPillBinder {
     }
 
     /**
-     * Formats the Free-Drive EV telemetry line (e.g. `"⚡ 86% • 210 mi"` or `"⚡ 86% • 338 km"`).
+     * Formats Trip Average and Recent rolling EV efficiency (`Avg 3.6 • Rec 3.9 mi/kWh` or
+     * `km/kWh` when [useMetricUnits] is true) directly from [EvTelemetryState.tripAvgMiPerKwh]
+     * and [EvTelemetryState.recentWindowMiPerKwh].
+     *
+     * Individually omits `Avg` or `Rec` while `null` (never renders `--` placeholders) so trip
+     * start remains compact and each metric appends cleanly as soon as it populates.
+     */
+    fun formatEvEfficiencySummary(
+        evTelemetry: EvTelemetryState?,
+        useMetricUnits: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
+        val state = evTelemetry ?: return ""
+        val unit = if (useMetricUnits) "km/kWh" else "mi/kWh"
+        val tripAvgPart = state.tripAvgMiPerKwh
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { raw ->
+                val scaled = if (useMetricUnits) raw * KM_PER_MILE else raw
+                "Avg ${String.format(Locale.US, "%.1f", scaled)}"
+            }
+        val recentPart = state.recentWindowMiPerKwh
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { raw ->
+                val scaled = if (useMetricUnits) raw * KM_PER_MILE else raw
+                "Rec ${String.format(Locale.US, "%.1f", scaled)}"
+            }
+        val parts = listOfNotNull(tripAvgPart, recentPart)
+        if (parts.isEmpty()) return ""
+        return "${parts.joinToString(" • ")} $unit"
+    }
+
+    /**
+     * Returns true when fresh EV telemetry currently includes at least one populated Trip Avg or
+     * Recent rolling efficiency value so the top-left HUD column can safely claim available slack.
+     */
+    fun hasActiveEvEfficiencyReadout(
+        evTelemetry: EvTelemetryState?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!isEvTelemetryFresh(evTelemetry, nowMs)) return false
+        val state = evTelemetry ?: return false
+        val hasTrip = state.tripAvgMiPerKwh?.let { it.isFinite() && it > 0.0 } == true
+        val hasRecent = state.recentWindowMiPerKwh?.let { it.isFinite() && it > 0.0 } == true
+        return hasTrip || hasRecent
+    }
+
+    /**
+     * Formats the Free-Drive EV telemetry line (e.g. `"⚡ 85% • 209 mi"` at trip start, expanding
+     * cleanly to `"⚡ 85% • 209 mi • Avg 3.6 • Rec 3.9 mi/kWh"` or `km` / `km/kWh` in Metric).
      * Returns an empty string when not driving an EV (`!isElectricSourceActive`), when telemetry
-     * is stale, or when neither battery percentage nor remaining range is available.
+     * is stale, or when no battery, range, or efficiency metrics are available.
      */
     fun formatFreeDriveEvTelemetry(
         evTelemetry: EvTelemetryState?,
@@ -247,7 +296,12 @@ internal object TurnSubPillBinder {
                     "${rangeMiles.roundToInt().coerceAtLeast(0)} mi"
                 }
             }
-        val body = listOfNotNull(battText, rangeText).joinToString(" • ")
+        val efficiencyText = formatEvEfficiencySummary(
+            evTelemetry = state,
+            useMetricUnits = useMetricUnits,
+            nowMs = nowMs
+        ).takeIf { it.isNotEmpty() }
+        val body = listOfNotNull(battText, rangeText, efficiencyText).joinToString(" • ")
         if (body.isEmpty()) return ""
         return "⚡ $body"
     }
@@ -294,16 +348,26 @@ internal object TurnSubPillBinder {
     }
 
     /**
-     * Formats the Active-Trip EV arrival estimate as percentage ONLY (e.g. `"⚡ 84%"`).
-     * Never appends destination miles, km, or kWh values on the Android Auto HUD.
+     * Formats the Active-Trip EV arrival & efficiency readout inside the ETA column:
+     * - Trip start (before efficiency locks): `"⚡ 84%"`
+     * - Once Trip Avg / Recent populate: `"⚡ 84% • Avg 3.6 • Rec 3.9 mi/kWh"` (or `km/kWh` in Metric)
+     * Individually omits `Avg` / `Rec` when `null` so no `--` placeholders appear.
      */
     fun formatActiveTripArrivalEvPercent(
         evTelemetry: EvTelemetryState?,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        useMetricUnits: Boolean = false
     ): String {
         if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
-        val arrivalPct = evTelemetry?.estimatedArrivalPercent ?: return ""
-        return "⚡ ${arrivalPct.coerceIn(0, 99)}%"
+        val arrivalPart = evTelemetry?.estimatedArrivalPercent?.let { "${it.coerceIn(0, 99)}%" }
+        val efficiencyPart = formatEvEfficiencySummary(
+            evTelemetry = evTelemetry,
+            useMetricUnits = useMetricUnits,
+            nowMs = nowMs
+        ).takeIf { it.isNotEmpty() }
+        val body = listOfNotNull(arrivalPart, efficiencyPart).joinToString(" • ")
+        if (body.isEmpty()) return ""
+        return "⚡ $body"
     }
 
     /**
@@ -1334,6 +1398,49 @@ class TopLeftCascadingTurnStackView(
         const val MIN_BOTTOM_CLEARANCE_DP: Float = 12f
         const val STACK_GAP_STANDARD_DP: Float = 6f
         const val STACK_GAP_COMPACT_DP: Float = 4f
+        const val EV_EFFICIENCY_WIDTH_BONUS_DP: Float = 72f
+        const val EV_EFFICIENCY_PLAY_COMPLIANT_BONUS_DP: Float = 48f
+
+        /**
+         * Resolves the top-left stack width cap inside [metrics], optionally widening smoothly
+         * when EV efficiency telemetry (`Avg` / `Rec mi/kWh`) is active on non-compact displays
+         * while strictly preserving `topRightSessionCardMaxWidthPx`, `minCenterGapPx` (`>= 16dp`),
+         * `68dp` ActionStrip clearance, `>= 8dp` right-rail gap, `playCompliantAaLayoutEnabled`
+         * 1.0x clamping, and compact/low-DPI (`<= 520px || <= 160 dpi`) safety.
+         */
+        fun resolveConstrainedWidthPx(
+            metrics: AutoViewportMetrics,
+            expandForEvTelemetry: Boolean = false,
+            playCompliantClamp: Boolean = false
+        ): Int {
+            val effDensity = metrics.surfaceDensity.coerceAtLeast(1f)
+            val stableW = metrics.stableRect.width()
+            val baseCapPx = if (metrics.topLeftTurnColumnMaxWidthPx > 0) {
+                metrics.topLeftTurnColumnMaxWidthPx
+            } else if (metrics.topMergedBarMaxWidthPx > 0) {
+                metrics.topMergedBarMaxWidthPx.coerceAtLeast((200f * effDensity).roundToInt())
+            } else {
+                0
+            }
+            if (baseCapPx <= 0) return 0
+            val expandedCapPx = if (expandForEvTelemetry && !metrics.isCompactLowDpi) {
+                val safeMaxLeftPx = (
+                    metrics.availableTopRowWidthPx -
+                        metrics.topRightSessionCardMaxWidthPx -
+                        metrics.minCenterGapPx
+                    ).coerceAtLeast(baseCapPx)
+                val bonusDp = if (playCompliantClamp) {
+                    EV_EFFICIENCY_PLAY_COMPLIANT_BONUS_DP
+                } else {
+                    EV_EFFICIENCY_WIDTH_BONUS_DP
+                }
+                val desiredExpandedPx = baseCapPx + (bonusDp * effDensity).roundToInt()
+                minOf(desiredExpandedPx, safeMaxLeftPx)
+            } else {
+                baseCapPx
+            }
+            return if (stableW > 0) expandedCapPx.coerceAtMost(stableW) else expandedCapPx
+        }
     }
 
     private val density = context.resources.displayMetrics.density
@@ -1453,24 +1560,18 @@ class TopLeftCascadingTurnStackView(
      */
     fun applyViewportConstraints(
         metrics: AutoViewportMetrics,
-        measuredBottomControlsHeightPx: Int = 0
+        measuredBottomControlsHeightPx: Int = 0,
+        expandForEvTelemetry: Boolean = false,
+        playCompliantClamp: Boolean = false
     ) {
         val effDensity = metrics.surfaceDensity.coerceAtLeast(1f)
-        val stableW = metrics.stableRect.width()
         val stableH = metrics.stableRect.height()
 
-        val columnCapPx = if (metrics.topLeftTurnColumnMaxWidthPx > 0) {
-            metrics.topLeftTurnColumnMaxWidthPx
-        } else if (metrics.topMergedBarMaxWidthPx > 0) {
-            metrics.topMergedBarMaxWidthPx.coerceAtLeast((200f * effDensity).roundToInt())
-        } else {
-            0
-        }
-        maxConstrainedWidthPx = if (stableW > 0 && columnCapPx > 0) {
-            columnCapPx.coerceAtMost(stableW)
-        } else {
-            columnCapPx
-        }
+        maxConstrainedWidthPx = resolveConstrainedWidthPx(
+            metrics = metrics,
+            expandForEvTelemetry = expandForEvTelemetry,
+            playCompliantClamp = playCompliantClamp
+        )
 
         if (stableH > 0) {
             val topOffsetInsideStable = (metrics.topContainerTopMarginPx - metrics.stableRect.top)

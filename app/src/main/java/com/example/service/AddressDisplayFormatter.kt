@@ -1,6 +1,12 @@
 package com.example.service
 
 import org.json.JSONObject
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Shared address formatter ensuring street addresses display `[House Number] [Street Name]`
@@ -9,6 +15,26 @@ import org.json.JSONObject
  * designations (e.g., `"I-90"`, `"US-20"`, `"Route 18"`, `"NY-104"`).
  */
 object AddressDisplayFormatter {
+
+    /** Below this speed, cross-street name switches are debounced to prevent driveway/intersection snap noise. */
+    const val LOW_SPEED_STREET_DEBOUNCE_MAX_MPH: Double = 10.0
+
+    /** Minimum continuous stable-heading duration required to commit a low-speed cross-street switch. */
+    const val LOW_SPEED_HEADING_STABLE_MS: Long = 2_500L
+
+    /** Maximum heading drift (degrees) allowed while evaluating low-speed heading stability. */
+    const val LOW_SPEED_HEADING_STABLE_TOLERANCE_DEG: Double = 22.0
+
+    /** Minimum displacement along the new bearing required to commit a low-speed cross-street switch. */
+    const val LOW_SPEED_SWITCH_DISPLACEMENT_METERS: Double = 25.0
+
+    /** Maximum angle between actual displacement vector and reported bearing to count as travel along the new bearing. */
+    const val LOW_SPEED_TRAVEL_ALIGNMENT_MAX_DEG: Double = 45.0
+
+    /** Distance radius from active route start within which the route's current leg street name is preferred. */
+    const val ROUTE_START_PREFERENCE_RADIUS_METERS: Double = 20.0
+
+    private const val EARTH_RADIUS_METERS: Double = 6_371_000.0
 
     private val LEADING_HOUSE_NUMBER_REGEX =
         Regex("""^(\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?)\s+(.+)$""")
@@ -871,6 +897,189 @@ object AddressDisplayFormatter {
             }
         }
         return keys
+    }
+
+    /**
+     * When active navigation has just started (vehicle within [maxDistanceFromStartMeters] of
+     * the route start coordinate), returns the active route's current leg street name so noisy
+     * reverse-geocode cross-streets near a driveway exit cannot override the starting leg.
+     */
+    fun resolveRouteStartPreferredStreet(
+        currentLat: Double?,
+        currentLng: Double?,
+        routeStartLat: Double?,
+        routeStartLng: Double?,
+        activeNavCurrentRoad: String?,
+        activeStepRoadName: String?,
+        firstStepRoadName: String?,
+        maxDistanceFromStartMeters: Double = ROUTE_START_PREFERENCE_RADIUS_METERS
+    ): String? {
+        if (currentLat == null || currentLng == null || routeStartLat == null || routeStartLng == null) {
+            return null
+        }
+        if (!currentLat.isFinite() || !currentLng.isFinite() || !routeStartLat.isFinite() || !routeStartLng.isFinite()) {
+            return null
+        }
+        val distMeters = haversineMeters(currentLat, currentLng, routeStartLat, routeStartLng)
+        if (distMeters > maxDistanceFromStartMeters) {
+            return null
+        }
+        return listOf(activeNavCurrentRoad, activeStepRoadName, firstStepRoadName)
+            .map { normalizeWhitespace(it) }
+            .firstOrNull { it.isNotEmpty() }
+    }
+
+    /**
+     * Stateful driveway-exit street-switch debouncer.
+     *
+     * Below [LOW_SPEED_STREET_DEBOUNCE_MAX_MPH] (`10.0 mph`), holds the current street name
+     * instead of snapping to an adjacent cross-street until EITHER:
+     * - vehicle heading remains stable (within ±[LOW_SPEED_HEADING_STABLE_TOLERANCE_DEG]°) for
+     *   at least [LOW_SPEED_HEADING_STABLE_MS] (`2.5 s`), OR
+     * - displacement reaches at least [LOW_SPEED_SWITCH_DISPLACEMENT_METERS] (`25 m`) along the
+     *   new bearing.
+     *
+     * Same-street refinements (such as adding a leading house number on the current street) and
+     * normal-speed (`>= 10 mph`) turns pass through immediately without delay.
+     */
+    class LowSpeedStreetSwitchDebouncer(
+        private val lowSpeedMaxMph: Double = LOW_SPEED_STREET_DEBOUNCE_MAX_MPH,
+        private val headingStableMs: Long = LOW_SPEED_HEADING_STABLE_MS,
+        private val headingToleranceDeg: Double = LOW_SPEED_HEADING_STABLE_TOLERANCE_DEG,
+        private val switchDisplacementMeters: Double = LOW_SPEED_SWITCH_DISPLACEMENT_METERS,
+        private val travelAlignmentMaxDeg: Double = LOW_SPEED_TRAVEL_ALIGNMENT_MAX_DEG
+    ) {
+        private var pendingStreetKey: String = ""
+        private var anchorLat: Double? = null
+        private var anchorLng: Double? = null
+        private var anchorBearingDeg: Double? = null
+        private var headingStableSinceMs: Long = 0L
+
+        fun reset() {
+            pendingStreetKey = ""
+            anchorLat = null
+            anchorLng = null
+            anchorBearingDeg = null
+            headingStableSinceMs = 0L
+        }
+
+        fun evaluate(
+            currentStreet: String,
+            candidateStreet: String,
+            speedMph: Double,
+            lat: Double?,
+            lng: Double?,
+            bearingDeg: Double?,
+            nowMs: Long
+        ): String {
+            val cleanedCurrent = normalizeWhitespace(currentStreet)
+            val cleanedCandidate = normalizeWhitespace(candidateStreet)
+            if (cleanedCandidate.isEmpty()) return cleanedCurrent
+            if (cleanedCurrent.isEmpty() || doStreetNamesMatch(cleanedCurrent, cleanedCandidate)) {
+                reset()
+                return cleanedCandidate
+            }
+            if (!speedMph.isFinite() || speedMph >= lowSpeedMaxMph) {
+                reset()
+                return cleanedCandidate
+            }
+
+            val candidateKey = normalizeStreetNameForComparison(cleanedCandidate)
+            if (candidateKey.isEmpty()) return cleanedCurrent
+
+            val validLat = lat?.takeIf { it.isFinite() }
+            val validLng = lng?.takeIf { it.isFinite() }
+            val validBearing = normalizeBearingDeg(bearingDeg)
+
+            if (candidateKey != pendingStreetKey) {
+                pendingStreetKey = candidateKey
+                anchorLat = validLat
+                anchorLng = validLng
+                anchorBearingDeg = validBearing
+                headingStableSinceMs = if (validBearing != null) nowMs else 0L
+                return cleanedCurrent
+            }
+
+            if (anchorLat == null && validLat != null && validLng != null) {
+                anchorLat = validLat
+                anchorLng = validLng
+            }
+
+            var headingConfirmed = false
+            if (validBearing != null) {
+                val prevAnchorBearing = anchorBearingDeg
+                if (prevAnchorBearing == null || headingStableSinceMs <= 0L) {
+                    anchorBearingDeg = validBearing
+                    headingStableSinceMs = nowMs
+                } else if (angularDeltaDegrees(validBearing, prevAnchorBearing) <= headingToleranceDeg) {
+                    val stableDurationMs = (nowMs - headingStableSinceMs).coerceAtLeast(0L)
+                    if (stableDurationMs >= headingStableMs) {
+                        headingConfirmed = true
+                    }
+                } else {
+                    anchorBearingDeg = validBearing
+                    headingStableSinceMs = nowMs
+                }
+            } else {
+                anchorBearingDeg = null
+                headingStableSinceMs = 0L
+            }
+
+            var displacementConfirmed = false
+            val startLat = anchorLat
+            val startLng = anchorLng
+            if (startLat != null && startLng != null && validLat != null && validLng != null) {
+                val movedMeters = haversineMeters(startLat, startLng, validLat, validLng)
+                if (movedMeters >= switchDisplacementMeters) {
+                    val travelBearing = bearingBetweenDegrees(startLat, startLng, validLat, validLng)
+                    val alignedWithBearing = validBearing == null ||
+                        angularDeltaDegrees(travelBearing, validBearing) <= travelAlignmentMaxDeg ||
+                        (anchorBearingDeg != null &&
+                            angularDeltaDegrees(travelBearing, anchorBearingDeg!!) <= travelAlignmentMaxDeg)
+                    if (alignedWithBearing) {
+                        displacementConfirmed = true
+                    }
+                }
+            }
+
+            if (headingConfirmed || displacementConfirmed) {
+                reset()
+                return cleanedCandidate
+            }
+            return cleanedCurrent
+        }
+    }
+
+    private fun normalizeBearingDeg(bearingDeg: Double?): Double? {
+        if (bearingDeg == null || !bearingDeg.isFinite()) return null
+        return ((bearingDeg % 360.0) + 360.0) % 360.0
+    }
+
+    private fun angularDeltaDegrees(aDeg: Double, bDeg: Double): Double {
+        val raw = abs(((aDeg - bDeg) % 360.0 + 540.0) % 360.0 - 180.0)
+        return raw.coerceIn(0.0, 180.0)
+    }
+
+    private fun haversineMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLng = Math.toRadians(lng2 - lng1)
+        val rLat1 = Math.toRadians(lat1)
+        val rLat2 = Math.toRadians(lat2)
+        val sinLat = sin(dLat / 2.0)
+        val sinLng = sin(dLng / 2.0)
+        val a = (sinLat * sinLat) + cos(rLat1) * cos(rLat2) * (sinLng * sinLng)
+        val c = 2.0 * atan2(sqrt(a.coerceIn(0.0, 1.0)), sqrt((1.0 - a).coerceIn(0.0, 1.0)))
+        return EARTH_RADIUS_METERS * c
+    }
+
+    private fun bearingBetweenDegrees(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val phi1 = Math.toRadians(lat1)
+        val phi2 = Math.toRadians(lat2)
+        val dLambda = Math.toRadians(lng2 - lng1)
+        val y = sin(dLambda) * cos(phi2)
+        val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLambda)
+        val deg = atan2(y, x) * (180.0 / PI)
+        return ((deg % 360.0) + 360.0) % 360.0
     }
 
     private fun buildLocalityTail(addr: JSONObject): String {

@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -319,12 +320,24 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             isLowEnergy = isLowEnergy
         )
 
+        fun formatEvEfficiencySummary(
+            evTelemetry: EvTelemetryState?,
+            useMetricUnits: Boolean = false,
+            nowMs: Long = System.currentTimeMillis()
+        ): String = TurnSubPillBinder.formatEvEfficiencySummary(
+            evTelemetry = evTelemetry,
+            useMetricUnits = useMetricUnits,
+            nowMs = nowMs
+        )
+
         fun formatActiveTripArrivalEvPercent(
             evTelemetry: EvTelemetryState?,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            useMetricUnits: Boolean = false
         ): String = TurnSubPillBinder.formatActiveTripArrivalEvPercent(
             evTelemetry = evTelemetry,
-            nowMs = nowMs
+            nowMs = nowMs,
+            useMetricUnits = useMetricUnits
         )
 
         fun resolveArrivalEvAlertTier(evTelemetry: EvTelemetryState?): EvRangeAlertTier =
@@ -419,6 +432,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal var lastDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
     internal var lastFreeDriveEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
     internal var lastArrivalEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
+    internal var lastFreeDriveEvBaseSp: Float = 12.5f
+    internal var lastArrivalEvBaseSp: Float = 12f
+    private val evFitMeasurePaint = Paint()
 
     val distanceText: String get() = distanceView.text.toString()
     val exitBadgeText: String get() = exitBadgeView.text.toString()
@@ -628,10 +644,20 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
-        etaArrivalEvView = TextView(context).apply {
+        etaArrivalEvView = object : TextView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0 && text.isNotEmpty()) {
+                    fitSingleLineEvTextView(this, lastArrivalEvBaseSp, availW)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             text = ""
             textSize = 12f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
             maxLines = 1
             isSingleLine = true
             ellipsize = null
@@ -646,7 +672,33 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
-        etaContainer = LinearLayout(context).apply {
+        etaContainer = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val hasEfficiencyText = etaArrivalEvView.visibility == View.VISIBLE &&
+                    etaArrivalEvView.text.contains("•")
+                val parentWidth = (parent as? View)?.let { p ->
+                    val measured = p.measuredWidth
+                    if (measured > 0) measured else MeasureSpec.getSize(widthMeasureSpec)
+                } ?: MeasureSpec.getSize(widthMeasureSpec)
+                if (hasEfficiencyText && parentWidth > 0) {
+                    val maxRatio = if (isCompactLowDpiMode) 0.46f else 0.50f
+                    val maxEtaPx = (parentWidth * maxRatio).roundToInt()
+                        .coerceAtLeast(minimumWidth)
+                    val mode = MeasureSpec.getMode(widthMeasureSpec)
+                    val specSize = MeasureSpec.getSize(widthMeasureSpec)
+                    val cappedSpec = when (mode) {
+                        MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(minOf(specSize, maxEtaPx), MeasureSpec.EXACTLY)
+                        MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(minOf(specSize, maxEtaPx), MeasureSpec.AT_MOST)
+                        else -> MeasureSpec.makeMeasureSpec(maxEtaPx, MeasureSpec.AT_MOST)
+                    }
+                    val innerAvailW = (maxEtaPx - paddingLeft - paddingRight).coerceAtLeast(1)
+                    fitSingleLineEvTextView(etaArrivalEvView, lastArrivalEvBaseSp, innerAvailW)
+                    super.onMeasure(cappedSpec, heightMeasureSpec)
+                } else {
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
+            }
+        }.apply {
             orientation = VERTICAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             minimumWidth = dp(ETA_COLUMN_MIN_WIDTH_DP)
@@ -872,12 +924,23 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
-        freeDriveEvTelemetryView = TextView(context).apply {
+        freeDriveEvTelemetryView = object : TextView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0 && text.isNotEmpty()) {
+                    fitSingleLineEvTextView(this, lastFreeDriveEvBaseSp, availW)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             text = ""
             textSize = 12.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            isSingleLine = true
+            ellipsize = null
             includeFontPadding = false
             visibility = View.GONE
             layoutParams = LayoutParams(
@@ -945,21 +1008,60 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         applyEvHudTypography()
     }
 
+    private fun fitSingleLineEvTextView(
+        textView: TextView,
+        baseSp: Float,
+        availWidthPx: Int
+    ) {
+        val label = textView.text?.toString().orEmpty()
+        if (label.isEmpty() || availWidthPx <= 0) return
+        val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
+            topHudFontScale = topHudFontScale,
+            isCompactLowDpi = isCompactLowDpiMode
+        )
+        val desiredPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            baseSp * effectiveScale,
+            resources.displayMetrics
+        )
+        val minSp = if (isCompactLowDpiMode) 7.5f else 8.0f
+        val minPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            minSp,
+            resources.displayMetrics
+        ).coerceAtMost(desiredPx)
+        evFitMeasurePaint.set(textView.paint)
+        val fittedPx = AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = evFitMeasurePaint,
+            text = label,
+            desiredSizePx = desiredPx,
+            minSizePx = minPx,
+            maxWidthPx = availWidthPx.toFloat()
+        )
+        if (kotlin.math.abs(textView.textSize - fittedPx) > 0.4f) {
+            textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, fittedPx)
+        }
+    }
+
     private fun applyEvHudTypography() {
         val freeDriveSp = if (compactTopBarMode) 11.5f else 12.5f
-        val arrivalSp = if (compactTopBarMode) 10.5f else 12f
+        val arrivalSp = if (compactTopBarMode) 10.5f else 11.5f
+        lastFreeDriveEvBaseSp = freeDriveSp
+        lastArrivalEvBaseSp = arrivalSp
         AutoHudTextFit.applyScaledSingleLineText(
             freeDriveEvTelemetryView,
             freeDriveSp,
             isCompactLowDpiMode,
             topHudFontScale = topHudFontScale
         )
+        freeDriveEvTelemetryView.ellipsize = null
         AutoHudTextFit.applyScaledSingleLineText(
             etaArrivalEvView,
             arrivalSp,
             isCompactLowDpiMode,
             topHudFontScale = topHudFontScale
         )
+        etaArrivalEvView.ellipsize = null
     }
 
     private fun applyEvHudColors(isNight: Boolean) {
@@ -1337,7 +1439,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 }
             }
             val arrivalEvText = if (!step.isRecalculating) {
-                formatActiveTripArrivalEvPercent(evTelemetry)
+                formatActiveTripArrivalEvPercent(
+                    evTelemetry = evTelemetry,
+                    useMetricUnits = useMetricUnits
+                )
             } else {
                 ""
             }

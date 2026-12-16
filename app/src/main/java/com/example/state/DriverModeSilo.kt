@@ -761,6 +761,7 @@ object DriverModeSilo {
         json.put("riskScoreEnabled", settings.riskScoreEnabled)
         json.put("averageSpeedZonesEnabled", settings.averageSpeedZonesEnabled)
         json.put("speedAutoZoomEnabled", settings.speedAutoZoomEnabled)
+        json.put("highwayFollowZoomMode", settings.highwayFollowZoomMode.name)
         json.put("speedThresholdSuppressionEnabled", settings.speedThresholdSuppressionEnabled)
         json.put("speedThresholdMarginPercent", settings.speedThresholdMarginPercent)
         json.put("xKAutoMuteDelaySec", settings.xKAutoMuteDelaySec)
@@ -926,6 +927,13 @@ object DriverModeSilo {
                 riskScoreEnabled = json.optBoolean("riskScoreEnabled", fallback.riskScoreEnabled),
                 averageSpeedZonesEnabled = json.optBoolean("averageSpeedZonesEnabled", fallback.averageSpeedZonesEnabled),
                 speedAutoZoomEnabled = json.optBoolean("speedAutoZoomEnabled", fallback.speedAutoZoomEnabled),
+                highwayFollowZoomMode = json.optString(
+                    "highwayFollowZoomMode",
+                    fallback.highwayFollowZoomMode.name
+                ).let { name ->
+                    HighwayFollowZoomMode.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+                        ?: fallback.highwayFollowZoomMode
+                },
                 speedThresholdSuppressionEnabled = json.optBoolean("speedThresholdSuppressionEnabled", fallback.speedThresholdSuppressionEnabled),
                 speedThresholdMarginPercent = json.optInt("speedThresholdMarginPercent", fallback.speedThresholdMarginPercent).coerceIn(-15, 25),
                 xKAutoMuteDelaySec = json.optInt("xKAutoMuteDelaySec", fallback.xKAutoMuteDelaySec).coerceIn(0, 20),

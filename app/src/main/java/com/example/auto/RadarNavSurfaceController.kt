@@ -7,6 +7,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -31,6 +33,7 @@ import com.example.overlays.ProximityRingStyle
 import com.example.overlays.TomTomVectorLabelOverlay
 import com.example.overlays.WzSabreMarkerDrawables
 import com.example.overlays.ZoneLabelBadgeOverlay
+import com.example.phone.RouteDeltaPillModel
 import com.example.phone.RouteOverviewGeometry
 import com.example.phone.RouteOverviewMarkerDrawables
 import com.example.sabre.AheadFilter
@@ -39,7 +42,9 @@ import com.example.service.MapsConfig
 import com.example.service.SpeedAutoZoomController
 import com.example.service.WzSabreBannerManager
 import com.example.state.DriverModeSilo
+import com.example.state.EvRangeEstimator
 import com.example.state.GpsLossMuteState
+import com.example.state.HighwayFollowZoomMode
 import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
 import com.example.state.MysteryAnimationFrame
@@ -161,13 +166,251 @@ internal class RadarNavSurfaceController(
             )
     )
 
-    private companion object {
+    internal companion object {
         private const val HEATMAP_ZOOM_SETTLE_DELAY_MS = 450L
         private const val HEADING_LOCK_MIN_SPEED_MPH = 3.0
         private const val REROUTE_SWAP_HEADING_LOCK_MS = 2_500L
         private const val REROUTE_SWAP_HEADING_LOCK_MAX_SPEED_MPH = 5.0
         private const val CAR_LOC_BEARING_MAX_AGE_MS = 5_000L
         private const val CAR_LOC_BEARING_MAX_ACCURACY_METERS = 25.0f
+
+        internal const val TIGHT_HIGHWAY_ZOOM_RAMP_START_MPH: Double = 45.0
+        internal const val TIGHT_HIGHWAY_ZOOM_RAMP_END_MPH: Double = 50.0
+        internal const val TIGHT_HIGHWAY_ZOOM_FLOOR: Double = 14.8
+
+        internal const val ENLARGED_ROUTE_PILL_TEXT_SIZE_SP: Float = 25.0f
+        internal const val ENLARGED_ROUTE_PILL_H_PAD_DP: Float = 24f
+        internal const val ENLARGED_ROUTE_PILL_V_PAD_DP: Float = 13f
+        internal const val ENLARGED_ROUTE_PILL_MIN_WIDTH_DP: Float = 122f
+        internal const val ENLARGED_ROUTE_PILL_MIN_HEIGHT_DP: Float = 56f
+        private const val ENLARGED_ROUTE_PILL_MAX_CACHE: Int = 48
+
+        private val enlargedRoutePillBitmapCache = LinkedHashMap<String, Bitmap>(32, 0.75f, true)
+
+        /**
+         * Resolves the effective `zoomOffset` passed to [SpeedAutoZoomController] for the active
+         * [HighwayFollowZoomMode].
+         *
+         * - [HighwayFollowZoomMode.WIDE] (default): returns [baseZoomOffset] verbatim so `v90.11.17`
+         *   auto-zoom behavior is 100% unchanged.
+         * - [HighwayFollowZoomMode.TIGHT]: smoothly ramps in across `45..50 mph` to hold a
+         *   [TIGHT_HIGHWAY_ZOOM_FLOOR] (`14.8`) floor during highway cruising (`>= 50 mph`) while
+         *   preserving urban/street zoom (`< 45 mph`), turn anticipation, satellite ceilings, and
+         *   compact/low-DPI layout safety.
+         */
+        internal fun resolveEffectiveZoomOffset(
+            speedMph: Double,
+            baseZoomOffset: Double,
+            highwayFollowZoomMode: HighwayFollowZoomMode,
+            isSatelliteMode: Boolean = false,
+            isCompactLowDpi: Boolean = false
+        ): Double {
+            if (highwayFollowZoomMode != HighwayFollowZoomMode.TIGHT) {
+                return baseZoomOffset
+            }
+            val clampedSpeed = speedMph.coerceIn(0.0, 120.0)
+            if (clampedSpeed <= TIGHT_HIGHWAY_ZOOM_RAMP_START_MPH) {
+                return baseZoomOffset
+            }
+            val ramp = ((clampedSpeed - TIGHT_HIGHWAY_ZOOM_RAMP_START_MPH) /
+                (TIGHT_HIGHWAY_ZOOM_RAMP_END_MPH - TIGHT_HIGHWAY_ZOOM_RAMP_START_MPH))
+                .coerceIn(0.0, 1.0)
+            val wideBaselineZoom = SpeedAutoZoomController.targetZoomForSpeed(
+                speedMph = clampedSpeed,
+                distanceToNextTurnMeters = null,
+                isSatelliteMode = isSatelliteMode,
+                zoomOffset = baseZoomOffset,
+                isCompactLowDpi = isCompactLowDpi
+            )
+            val targetFloor = if (isCompactLowDpi) {
+                (TIGHT_HIGHWAY_ZOOM_FLOOR + baseZoomOffset.coerceAtMost(0.0))
+                    .coerceAtLeast(SpeedAutoZoomController.MIN_ZOOM)
+            } else {
+                TIGHT_HIGHWAY_ZOOM_FLOOR
+            }
+            val requiredBoost = (targetFloor - wideBaselineZoom).coerceAtLeast(0.0)
+            return baseZoomOffset + (requiredBoost * ramp)
+        }
+
+        /**
+         * Combines a route callout pill's time label with an optional EV battery-percent delta
+         * (`+3 min • ⚡ +0.5%`, `+2 min • ⚡ -1.5%`). Omits negligible (`0.0%`) deltas to reduce clutter.
+         */
+        internal fun formatRouteOverviewPillLabel(
+            baseLabel: String,
+            evBatteryDelta: EvRangeEstimator.RouteEvBatteryDelta?
+        ): String {
+            if (evBatteryDelta == null || evBatteryDelta.isNegligible) return baseLabel
+            return "$baseLabel • ${evBatteryDelta.formatCompactPillLabel()}"
+        }
+
+        /**
+         * Renders an enlarged, high-contrast Android Auto on-map route callout capsule legible at a
+         * glance on SYNC 4A for both the selected primary route (`40 min`) and alternative routes
+         * (`+3 min • ⚡ +0.5%`), with two-tone semantic accent coloring for non-negligible EV deltas.
+         */
+        internal fun createEnlargedRoutePillBitmap(
+            pill: RouteDeltaPillModel,
+            evBatteryDelta: EvRangeEstimator.RouteEvBatteryDelta? = null,
+            isDarkMap: Boolean = true,
+            density: Float = 1.5f,
+            textScaleMultiplier: Float = 1.0f
+        ): Bitmap {
+            val d = density.coerceAtLeast(1f)
+            val scale = textScaleMultiplier.coerceIn(1.0f, 1.28f)
+            val activeDelta = evBatteryDelta?.takeUnless { it.isNegligible }
+            val evCompact = activeDelta?.formatCompactPillLabel()
+            val cacheKey = "aa_enlarged_v2|${pill.text}|${evCompact.orEmpty()}|" +
+                "${activeDelta?.isBatterySaving == true}|${pill.isSelected}|${pill.isFaster}|" +
+                "${pill.isSameEta}|$isDarkMap|${(d * 10f).roundToInt()}|${(scale * 100f).roundToInt()}"
+            synchronized(enlargedRoutePillBitmapCache) {
+                enlargedRoutePillBitmapCache[cacheKey]?.takeIf { !it.isRecycled }?.let { return it }
+            }
+
+            val textSizePx = ENLARGED_ROUTE_PILL_TEXT_SIZE_SP * scale * d
+            val textTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            val baseTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = textSizePx
+                typeface = textTypeface
+                color = Color.WHITE
+                isSubpixelText = true
+            }
+            val sepTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = textSizePx
+                typeface = textTypeface
+                color = Color.rgb(203, 213, 225) // #CBD5E1
+                isSubpixelText = true
+            }
+            val evTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = textSizePx
+                typeface = textTypeface
+                color = if (activeDelta?.isBatterySaving == true) {
+                    Color.rgb(74, 222, 128) // #4ADE80 vivid emerald
+                } else {
+                    Color.rgb(251, 191, 36) // #FBBF24 vivid amber
+                }
+                isSubpixelText = true
+            }
+            val textHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = textSizePx
+                typeface = textTypeface
+                color = Color.argb(245, 2, 6, 23)
+                style = Paint.Style.STROKE
+                strokeWidth = (2.8f * d).coerceAtLeast(2.4f)
+                strokeJoin = Paint.Join.ROUND
+                isSubpixelText = true
+            }
+
+            val baseText = pill.text
+            val sepText = if (evCompact != null) " • " else ""
+            val baseW = baseTextPaint.measureText(baseText)
+            val sepW = if (sepText.isNotEmpty()) sepTextPaint.measureText(sepText) else 0f
+            val evW = if (evCompact != null) evTextPaint.measureText(evCompact) else 0f
+            val totalTextWidth = baseW + sepW + evW
+            val fm = baseTextPaint.fontMetrics
+            val textHeight = fm.descent - fm.ascent
+
+            val hPad = ENLARGED_ROUTE_PILL_H_PAD_DP * d
+            val vPad = ENLARGED_ROUTE_PILL_V_PAD_DP * d
+            val pillW = (totalTextWidth + hPad * 2f).coerceAtLeast(ENLARGED_ROUTE_PILL_MIN_WIDTH_DP * d)
+            val pillH = (textHeight + vPad * 2f).coerceAtLeast(ENLARGED_ROUTE_PILL_MIN_HEIGHT_DP * d)
+
+            val marginX = 10f * d
+            val marginY = kotlin.math.max(10f * d, (64f * d - pillH) * 0.5f)
+            val totalW = (pillW + marginX * 2f).roundToInt().coerceAtLeast((128f * d).roundToInt())
+            val totalH = (pillH + marginY * 2f).roundToInt().coerceAtLeast((64f * d).roundToInt())
+
+            val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+
+            val pillLeft = (totalW - pillW) * 0.5f
+            val pillTop = (totalH - pillH) * 0.5f
+            val pillRect = RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+            val cornerRadius = pillH * 0.5f
+
+            val shadowRect = RectF(pillRect).apply { offset(0f, 4.2f * d) }
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(240, 0, 0, 0)
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
+
+            val outerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(245, 2, 6, 23)
+                style = Paint.Style.STROKE
+                strokeWidth = (6.0f * d).coerceAtLeast(5.0f)
+            }
+            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, outerHaloPaint)
+
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (pill.isSelected) {
+                    Color.argb(255, 2, 132, 199) // Vivid Ocean Cyan #0284C7
+                } else {
+                    Color.argb(255, 6, 11, 22)   // High-Contrast Deep Obsidian #060B16
+                }
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, bgPaint)
+
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = when {
+                    pill.isSelected -> Color.rgb(56, 229, 255)   // #38E5FF
+                    pill.isFaster -> Color.rgb(34, 197, 94)      // #22C55E
+                    pill.isSameEta -> Color.rgb(248, 250, 252)   // #F8FAFC
+                    else -> Color.rgb(251, 191, 36)              // #FBBF24
+                }
+                style = Paint.Style.STROKE
+                strokeWidth = (3.8f * d).coerceAtLeast(3.4f)
+            }
+            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, borderPaint)
+
+            var cursorX = pillRect.centerX() - totalTextWidth * 0.5f
+            val textBaselineY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(baseText, cursorX, textBaselineY, textHaloPaint)
+            canvas.drawText(baseText, cursorX, textBaselineY, baseTextPaint)
+            if (evCompact != null) {
+                cursorX += baseW
+                canvas.drawText(sepText, cursorX, textBaselineY, textHaloPaint)
+                canvas.drawText(sepText, cursorX, textBaselineY, sepTextPaint)
+                cursorX += sepW
+                canvas.drawText(evCompact, cursorX, textBaselineY, textHaloPaint)
+                canvas.drawText(evCompact, cursorX, textBaselineY, evTextPaint)
+            }
+
+            synchronized(enlargedRoutePillBitmapCache) {
+                enlargedRoutePillBitmapCache[cacheKey] = bmp
+                while (enlargedRoutePillBitmapCache.size > ENLARGED_ROUTE_PILL_MAX_CACHE) {
+                    val eldestKey = enlargedRoutePillBitmapCache.keys.firstOrNull() ?: break
+                    enlargedRoutePillBitmapCache.remove(eldestKey)
+                }
+            }
+            return bmp
+        }
+
+        internal fun createEnlargedRoutePillDrawable(
+            context: Context,
+            pill: RouteDeltaPillModel,
+            evBatteryDelta: EvRangeEstimator.RouteEvBatteryDelta? = null,
+            isDarkMap: Boolean = true,
+            densityOverride: Float? = null,
+            textScaleMultiplier: Float = 1.0f
+        ): Drawable {
+            val d = (densityOverride ?: context.resources.displayMetrics.density).coerceAtLeast(1f)
+            return BitmapDrawable(
+                context.resources,
+                createEnlargedRoutePillBitmap(
+                    pill = pill,
+                    evBatteryDelta = evBatteryDelta,
+                    isDarkMap = isDarkMap,
+                    density = d,
+                    textScaleMultiplier = textScaleMultiplier
+                )
+            ).apply {
+                isFilterBitmap = true
+                paint.isFilterBitmap = true
+                paint.isAntiAlias = true
+            }
+        }
     }
 
     private val surfaceHandler = Handler(Looper.getMainLooper())
@@ -182,6 +425,8 @@ internal class RadarNavSurfaceController(
     private var lastRouteCorridorSignature: Long = 0L
     private var lastPolylineSwapAtMs: Long = 0L
     private var lastObservedRouteAltIndex: Int = -1
+    private var autoZoomMirrorSmoothedSpeedMph: Double? = null
+    private var lastAppliedHighwayFollowZoomMode: HighwayFollowZoomMode? = null
 
     private fun computeRoutePolylineSignature(points: List<LatLngPoint>): Long {
         if (points.isEmpty()) return 0L
@@ -347,10 +592,20 @@ internal class RadarNavSurfaceController(
                 initialStack.baseTileSource
             )
             val initialIsSatellite = initialSettings.mapViewTheme == MapViewTheme.SATELLITE
-            val initialZoom = SpeedAutoZoomController.targetZoomForSpeed(
-                speedMph = resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value),
+            val initialSpeedMph = resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value)
+            autoZoomMirrorSmoothedSpeedMph = null
+            lastAppliedHighwayFollowZoomMode = initialSettings.highwayFollowZoomMode
+            val initialZoomOffset = resolveEffectiveZoomOffset(
+                speedMph = initialSpeedMph,
+                baseZoomOffset = screen.viewportMetrics.zoomOffset,
+                highwayFollowZoomMode = initialSettings.highwayFollowZoomMode,
                 isSatelliteMode = initialIsSatellite,
-                zoomOffset = screen.viewportMetrics.zoomOffset,
+                isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
+            )
+            val initialZoom = SpeedAutoZoomController.targetZoomForSpeed(
+                speedMph = initialSpeedMph,
+                isSatelliteMode = initialIsSatellite,
+                zoomOffset = initialZoomOffset,
                 isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
             )
             screen.currentZoomLevel = initialZoom
@@ -657,13 +912,24 @@ internal class RadarNavSurfaceController(
         val map = screen.osmMapView
         val currentSettings = RadarAppState.settings.value
         if (currentSettings.speedAutoZoomEnabled) {
+            val recenterSpeedMph = resolveLiveVehicleSpeedMph(loc)
+            val isSatellite = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
+            autoZoomMirrorSmoothedSpeedMph = recenterSpeedMph.coerceIn(0.0, 140.0)
+            lastAppliedHighwayFollowZoomMode = currentSettings.highwayFollowZoomMode
+            val effectiveZoomOffset = resolveEffectiveZoomOffset(
+                speedMph = autoZoomMirrorSmoothedSpeedMph ?: recenterSpeedMph,
+                baseZoomOffset = screen.viewportMetrics.zoomOffset,
+                highwayFollowZoomMode = currentSettings.highwayFollowZoomMode,
+                isSatelliteMode = isSatellite,
+                isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
+            )
             val resumedZoom = screen.speedAutoZoomController.computeNextZoom(
-                rawSpeedMph = resolveLiveVehicleSpeedMph(loc),
+                rawSpeedMph = recenterSpeedMph,
                 enabled = true,
                 distanceToNextTurnMeters = screen.navStepPreview?.distanceMeters,
                 force = true,
-                isSatelliteMode = currentSettings.mapViewTheme == MapViewTheme.SATELLITE,
-                zoomOffset = screen.viewportMetrics.zoomOffset,
+                isSatelliteMode = isSatellite,
+                zoomOffset = effectiveZoomOffset,
                 isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
             )
             if (resumedZoom != null) {
@@ -1150,17 +1416,40 @@ internal class RadarNavSurfaceController(
         ) {
             val currentSettings = RadarAppState.settings.value
             if (currentSettings.speedAutoZoomEnabled) {
-                val nextZoom = screen.speedAutoZoomController.computeNextZoom(
-                    rawSpeedMph = effectiveMph,
-                    enabled = true,
-                    distanceToNextTurnMeters = screen.navStepPreview?.distanceMeters,
-                    isSatelliteMode = currentSettings.mapViewTheme == MapViewTheme.SATELLITE,
-                    zoomOffset = screen.viewportMetrics.zoomOffset,
-                    isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
-                )
-                if (nextZoom != null) {
-                    screen.currentZoomLevel = nextZoom
-                    map.controller.setZoom(nextZoom)
+                val followMode = currentSettings.highwayFollowZoomMode
+                val followModeChanged = lastAppliedHighwayFollowZoomMode != null &&
+                    lastAppliedHighwayFollowZoomMode != followMode
+                lastAppliedHighwayFollowZoomMode = followMode
+                if (!screen.speedAutoZoomController.isPausedByUser) {
+                    val isSatellite = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
+                    val clampedRawSpeed = effectiveMph.coerceIn(0.0, 140.0)
+                    val prevMirror = autoZoomMirrorSmoothedSpeedMph
+                    val nextMirrorSpeed = if (prevMirror == null || followModeChanged) {
+                        clampedRawSpeed
+                    } else {
+                        prevMirror * 0.72 + clampedRawSpeed * 0.28
+                    }
+                    autoZoomMirrorSmoothedSpeedMph = nextMirrorSpeed
+                    val effectiveZoomOffset = resolveEffectiveZoomOffset(
+                        speedMph = nextMirrorSpeed,
+                        baseZoomOffset = screen.viewportMetrics.zoomOffset,
+                        highwayFollowZoomMode = followMode,
+                        isSatelliteMode = isSatellite,
+                        isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
+                    )
+                    val nextZoom = screen.speedAutoZoomController.computeNextZoom(
+                        rawSpeedMph = effectiveMph,
+                        enabled = true,
+                        distanceToNextTurnMeters = screen.navStepPreview?.distanceMeters,
+                        force = followModeChanged,
+                        isSatelliteMode = isSatellite,
+                        zoomOffset = effectiveZoomOffset,
+                        isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
+                    )
+                    if (nextZoom != null) {
+                        screen.currentZoomLevel = nextZoom
+                        map.controller.setZoom(nextZoom)
+                    }
                 }
             }
             val prevCenter = screen.lastCameraCenterPoint
@@ -1369,18 +1658,19 @@ internal class RadarNavSurfaceController(
         val map = screen.osmMapView ?: return null
         val projection = map.projection ?: return null
         val density = screen.carContext.resources.displayMetrics.density
-        val tagRadiusPx = 44f * density
+        val tagHalfWidthPx = 84f * density
+        val tagHalfHeightPx = 42f * density
         val pt = android.graphics.Point()
 
         var bestIdx: Int? = null
-        var bestDistSq = tagRadiusPx * tagRadiusPx
+        var bestNormDistSq = 1.0f
         for ((altIdx, geo) in screen.routeOverviewDeltaTagAnchors) {
             projection.toPixels(geo, pt)
-            val dx = screenX - pt.x
-            val dy = screenY - pt.y
-            val distSq = dx * dx + dy * dy
-            if (distSq <= bestDistSq) {
-                bestDistSq = distSq
+            val nx = (screenX - pt.x) / tagHalfWidthPx
+            val ny = (screenY - pt.y) / tagHalfHeightPx
+            val normDistSq = nx * nx + ny * ny
+            if (normDistSq <= bestNormDistSq) {
+                bestNormDistSq = normDistSq
                 bestIdx = altIdx
             }
         }
@@ -1420,10 +1710,16 @@ internal class RadarNavSurfaceController(
         screen.routeOverviewMapOverlays.clear()
         screen.routeOverviewPillMarkers.clear()
         screen.routeOverviewDeltaTagAnchors.clear()
+        if (!screen.isRouteOverviewMode) {
+            screen.heatmapOverlay.setRouteOverviewDimmed(dimmed = false, mapView = map)
+            screen.sabreHeatmapOverlay.setRouteOverviewDimmed(dimmed = false, mapView = map)
+        }
     }
 
     internal fun renderRouteOverviewMapOverlays(map: MapView) {
         clearRouteOverviewMapOverlays()
+        screen.heatmapOverlay.setRouteOverviewDimmed(dimmed = true, mapView = map)
+        screen.sabreHeatmapOverlay.setRouteOverviewDimmed(dimmed = true, mapView = map)
         val isDark = screen.hudBinder.resolveOverlayIsNight()
         val metrics = screen.viewportMetrics
         val density = metrics.surfaceDensity.coerceAtLeast(1f)
@@ -1548,9 +1844,10 @@ internal class RadarNavSurfaceController(
                 val primaryPillMarker = Marker(map).apply {
                     position = geo
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    icon = CarMapOverlayRenderer.createAutoRouteDeltaPillDrawable(
+                    icon = createEnlargedRoutePillDrawable(
                         context = screen.carContext,
                         pill = selectedEntry.mapPill,
+                        evBatteryDelta = null,
                         isDarkMap = isDark,
                         densityOverride = density,
                         textScaleMultiplier = metrics.hudTextScaleMultiplier
@@ -1573,17 +1870,22 @@ internal class RadarNavSurfaceController(
                 placedCallouts.add(anchorPt)
                 val geo = GeoPoint(anchorPt.lat, anchorPt.lng)
                 screen.routeOverviewDeltaTagAnchors.add(entry.routeIndex to geo)
+                val evBatteryDelta = RadarAppState.computeAlternativeRouteEvBatteryDelta(
+                    primaryDistanceMeters = activePlan.totalDistanceMeters,
+                    alternativeDistanceMeters = altPlan.totalDistanceMeters
+                )?.takeUnless { it.isNegligible }
                 val tagMarker = Marker(map).apply {
                     position = geo
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    icon = CarMapOverlayRenderer.createAutoRouteDeltaPillDrawable(
+                    icon = createEnlargedRoutePillDrawable(
                         context = screen.carContext,
                         pill = entry.mapPill,
+                        evBatteryDelta = evBatteryDelta,
                         isDarkMap = isDark,
                         densityOverride = density,
                         textScaleMultiplier = metrics.hudTextScaleMultiplier
                     )
-                    title = entry.mapPill.text
+                    title = formatRouteOverviewPillLabel(entry.mapPill.text, evBatteryDelta)
                     setInfoWindow(null)
                 }
                 screen.routeOverviewPillMarkers.add(tagMarker)
@@ -1765,6 +2067,10 @@ internal class RadarNavSurfaceController(
         lastRouteCorridorSignature = 0L
         lastPolylineSwapAtMs = 0L
         lastObservedRouteAltIndex = -1
+        autoZoomMirrorSmoothedSpeedMph = null
+        lastAppliedHighwayFollowZoomMode = null
+        screen.heatmapOverlay.setRouteOverviewDimmed(dimmed = false)
+        screen.sabreHeatmapOverlay.setRouteOverviewDimmed(dimmed = false)
         circleDrawableCache.clear()
         MachEVehicleDrawable.clearCache()
         WzSabreMarkerDrawables.clearCache()
