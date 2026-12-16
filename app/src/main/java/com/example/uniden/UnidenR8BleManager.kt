@@ -389,14 +389,6 @@ class UnidenR8BleManager(
     var isExternalAdapterConnected: (() -> Boolean)? = null
 
     /**
-     * Optional hook invoked for every decoded `5987B4EF` command response (`RDrptMUTE:*`,
-     * `RDrptMMEM:*`, `BTdnGDEND:*`, `BTdnSDEND:*`, `RDrespACK`, `RDrespNAK`) so downstream
-     * adapters (`11.15b-1`) can consume `jammerModeReport`, `isHardwareJammerRearmed`,
-     * `isMuteRefused`, and `mmemUnlock` reports cleanly.
-     */
-    var onCommandResponseReceived: ((UnidenPacketParser.R8wCommandResponse) -> Unit)? = null
-
-    /**
      * Optional hook invoked specifically when `5987B4EF` reports a laser jammer mode transition:
      * `4=1` -> `(LaserJammerState.RECEIVE_ONLY, false)` or RX-only physical button `3=1` -> `(null, true)`.
      */
@@ -1709,6 +1701,7 @@ class UnidenR8BleManager(
         allWritableVendorCharacteristics = emptyList()
         notifyCharacteristic = null
         r8wGpsColdLockFilter.reset()
+        RadarAdapterCoordinator.clearPostMuteTxSilenceHoldover()
         RadarAppState.updateDetectorGpsPois(emptyList())
         RadarAppState.updateDetectorGpsLocked(null)
         RadarAppState.updateDetectorHardwareMuteReason(null)
@@ -1933,6 +1926,7 @@ class UnidenR8BleManager(
                 allWritableVendorCharacteristics = emptyList()
                 notifyCharacteristic = null
                 r8wGpsColdLockFilter.reset()
+                RadarAdapterCoordinator.clearPostMuteTxSilenceHoldover()
                 RadarAppState.updateDetectorGpsPois(emptyList())
                 RadarAppState.updateDetectorGpsLocked(null)
                 RadarAppState.updateDetectorHardwareMuteReason(null)
@@ -1970,6 +1964,7 @@ class UnidenR8BleManager(
             cccdCompleted = false
             mtuCompleted = false
             isGattReady = false
+            RadarAdapterCoordinator.clearPostMuteTxSilenceHoldover()
 
             val descriptors = g.services.flatMap { service ->
                 service.characteristics.map { ch ->
@@ -2037,18 +2032,37 @@ class UnidenR8BleManager(
                 return
             }
 
-            // Enqueue primary notify characteristic + any extra vendor notify/indicate characteristics
-            // sequentially so missed characteristics still surface in the Hex console.
+            // Explicitly locate the Uniden 5987B4EF command-response notify characteristic
+            // (PROPERTY_READ | PROPERTY_NOTIFY) across all discovered services so it is ALWAYS
+            // queued immediately after the primary alert channel on every Uniden connect
+            // (R4, R4W, R8, R8W, R9, R9W) and never skipped due to PROPERTY_READ or service ordering.
+            val cmdRespChar = g.services
+                .flatMap { it.characteristics }
+                .firstOrNull { UnidenPacketParser.isR8wCommandRespCharacteristic(it.uuid) }
+
+            // Enqueue primary notify characteristic + guaranteed 5987B4EF command-response channel +
+            // any remaining vendor notify/indicate characteristics sequentially (deduplicated by UUID).
             val extraVendorNotifies = g.services
                 .filterNot { UnidenPacketParser.isStandardSystemService(it.uuid) }
                 .flatMap { it.characteristics }
                 .filter { ch ->
                     ch.uuid != foundNotify?.uuid &&
+                        ch.uuid != cmdRespChar?.uuid &&
                         UnidenPacketParser.isNotifiableProperty(ch.properties)
                 }
             val toSubscribe = buildList {
-                if (foundNotify != null) add(foundNotify)
-                addAll(extraVendorNotifies)
+                val queuedUuids = HashSet<UUID>()
+                if (foundNotify != null && queuedUuids.add(foundNotify.uuid)) {
+                    add(foundNotify)
+                }
+                if (cmdRespChar != null && queuedUuids.add(cmdRespChar.uuid)) {
+                    add(cmdRespChar)
+                }
+                extraVendorNotifies.forEach { ch ->
+                    if (queuedUuids.add(ch.uuid)) {
+                        add(ch)
+                    }
+                }
             }
             if (toSubscribe.isNotEmpty()) {
                 enqueueCccdSubscriptions(g, toSubscribe)
@@ -2288,7 +2302,7 @@ class UnidenR8BleManager(
         }
 
         // 1. R8w / R4w / R9w Command Response notify channel (5987B4EF):
-        // RDrespACK / RDrespNAK / RDrptMUTE / RDrptMMEM / BTdnGDEND / BTdnSDEND -> structured CMD_RESP
+        // RDrespACK / RDrespNAK / RDrptMUTE / RDrptMMEM / RDrptSETC / BTdnGDEND / BTdnSDEND -> structured CMD_RESP
         if (UnidenPacketParser.isR8wCommandRespCharacteristic(characteristic.uuid)) {
             packetCounter++
             unidenAdapter.onExternalValidHeartbeat(nowMs)
@@ -2308,13 +2322,18 @@ class UnidenR8BleManager(
             if (resp.isNak) {
                 RadarAdapterCoordinator.recordAutomatedBleMuteNakBackoff(nowMs)
             }
-            if (resp.isMuteReport && !resp.isMuteRefused && resp.reportedMuted != null) {
+            if (!resp.isSettingsReport &&
+                resp.isMuteReport &&
+                !resp.isMuteRefused &&
+                resp.jammerModeReport == null &&
+                !resp.isHardwareJammerRearmed &&
+                resp.reportedMuted != null
+            ) {
                 unidenAdapter.onHardwareMuteReport(resp.reportedMuted)
             }
-            if (resp.jammerModeReport != null || resp.isHardwareJammerRearmed) {
+            if (!resp.isSettingsReport && (resp.jammerModeReport != null || resp.isHardwareJammerRearmed)) {
                 onLaserJammerModeReport?.invoke(resp.jammerModeReport, resp.isHardwareJammerRearmed)
             }
-            onCommandResponseReceived?.invoke(resp)
             RadarAppState.recordTelemetryPacket(isAlert = false)
             return
         }
@@ -2578,14 +2597,26 @@ class UnidenR8BleManager(
     @SuppressLint("MissingPermission")
     private fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean {
         g.setCharacteristicNotification(ch, true)
-        val desc = ch.getDescriptor(UnidenPacketParser.CCCD_UUID) ?: return false
-        val enableValue = if (
+        val desc = ch.getDescriptor(UnidenPacketParser.CCCD_UUID)
+        if (desc == null) {
+            if (UnidenPacketParser.isR8wCommandRespCharacteristic(ch.uuid)) {
+                val short = BlePacketLogger.shortUuid(ch.uuid)
+                BlePacketLogger.logEvent(
+                    summary = "CCCD 0x2902 missing on $short",
+                    characteristicLabel = short
+                )
+                RadarAppState.appendLog("R8 BLE", "CCCD 0x2902 missing on $short", isWarning = true)
+            }
+            return false
+        }
+        val enableValue = when {
+            UnidenPacketParser.isR8wCommandRespCharacteristic(ch.uuid) ->
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0 &&
-            (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-        ) {
-            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-        } else {
-            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 ->
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            else ->
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
         }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             g.writeDescriptor(desc, enableValue) == android.bluetooth.BluetoothStatusCodes.SUCCESS

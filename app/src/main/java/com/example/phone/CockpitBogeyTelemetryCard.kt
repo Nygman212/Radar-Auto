@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.BluetoothConnected
@@ -68,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.RadarBandMeterRenderer
+import com.example.auto.TopRightAlertHudView
 import com.example.state.AdapterType
 import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
@@ -104,43 +106,68 @@ private val LaserJammerReceiveOnlySlateLight = Color(0xFFCBD5E1)
 private val LaserJammerReceiveOnlyDarkBg = Color(0xFF334155)
 private val LaserJammerReceiveOnlyLightInk = Color(0xFF1E293B)
 
+internal fun isUnidenPhoneDetectorCapabilities(
+    capabilities: DetectorCapabilities
+): Boolean = TopRightAlertHudView.isUnidenDetectorCapabilities(capabilities)
+
+internal fun shouldSuppressPhoneUnidenLaserMeterAndArrows(
+    capabilities: DetectorCapabilities,
+    band: RadarBand
+): Boolean = TopRightAlertHudView.shouldSuppressUnidenLaserMeterAndArrows(capabilities, band)
+
 internal fun normalizePhoneLaserGunLabel(
     laserGunName: String?,
     laserGunIdCode: Int? = null
-): String {
-    val trimmed = laserGunName?.trim().orEmpty()
-    if (trimmed.isNotEmpty()) {
-        if (trimmed.contains("DRAGONEYE", ignoreCase = true) ||
-            trimmed.contains("DRAGON EYE", ignoreCase = true)
-        ) {
-            return "DragonEye"
-        }
-        return trimmed
-    }
-    if (laserGunIdCode != null && laserGunIdCode > 0) {
-        return "LIDAR #$laserGunIdCode"
-    }
-    return ""
-}
+): String = TopRightAlertHudView.normalizeLaserGunDisplayLabel(laserGunName, laserGunIdCode)
 
-internal fun resolvePhoneLaserJammerStatusLabel(state: LaserJammerState): String = when (state) {
-    LaserJammerState.JAMMING -> "JAMMING"
-    LaserJammerState.DISARMED -> "DISARMED"
-    LaserJammerState.RECEIVE_ONLY -> "RECEIVE ONLY"
-    LaserJammerState.NONE -> ""
-}
+internal fun resolvePhoneLaserJammerStatusLabel(state: LaserJammerState): String =
+    TopRightAlertHudView.resolveLaserJammerStatusLabel(state, compact = false)
 
 internal fun resolvePhoneLaserJammerActionLabel(
     laserJammerConnected: Boolean,
-    state: LaserJammerState
+    state: LaserJammerState,
+    isMuted: Boolean = false,
+    hasActiveLaserAlert: Boolean = false
+): String = TopRightAlertHudView.resolveLaserJammerActionLabel(
+    laserJammerConnected = laserJammerConnected,
+    state = state,
+    isMuted = isMuted,
+    hasActiveLaserAlert = hasActiveLaserAlert
+)
+
+internal fun formatCockpitLastHitSummary(
+    record: R8TelemetryRecord,
+    nowMs: Long,
+    supportsArrows: Boolean,
+    detectorCapabilities: DetectorCapabilities
 ): String {
-    if (!laserJammerConnected) return ""
-    return when (state) {
-        LaserJammerState.JAMMING -> "DISARM"
-        LaserJammerState.DISARMED,
-        LaserJammerState.RECEIVE_ONLY -> "MUTE"
-        LaserJammerState.NONE -> ""
+    val hit = record.alert
+    val ageSec = ((nowMs - record.recordedAtMs).coerceAtLeast(0L) / 1_000L).toInt()
+    val ageLabel = when {
+        ageSec < 60 -> "${ageSec}s ago"
+        ageSec < 3600 -> "${ageSec / 60}m ago"
+        else -> "${ageSec / 3600}h ago"
     }
+    if (shouldSuppressPhoneUnidenLaserMeterAndArrows(detectorCapabilities, hit.band)) {
+        val gunLabel = normalizePhoneLaserGunLabel(
+            laserGunName = hit.laserGunName,
+            laserGunIdCode = hit.laserGunIdCode
+        )
+        val detail = gunLabel.ifBlank { "904 nm" }
+        return "${hit.band.displayName} • $detail • $ageLabel"
+    }
+    val freqText = when {
+        hit.band == RadarBand.LASER -> "904 nm"
+        hit.frequencyGhz != null && hit.frequencyGhz > 0.0 ->
+            String.format(Locale.US, "%.3f GHz", hit.frequencyGhz)
+        else -> hit.band.displayName
+    }
+    val dirSegment = if (supportsArrows && hit.direction != RadarDirection.UNKNOWN) {
+        " • ${hit.direction.displayName}"
+    } else {
+        ""
+    }
+    return "${hit.band.displayName} $freqText$dirSegment • ${hit.signalBars}/${hit.maxBars} • $ageLabel"
 }
 
 /**
@@ -172,11 +199,13 @@ internal fun ActiveBandBogeyTelemetryCard(
     activeRadarAlert: UnidenAlert? = null,
     laserJammerState: LaserJammerState? = null,
     onDisarmLaserJammer: () -> Unit = { RadarAppState.disarmLaserJammer() },
+    onUnmuteLaserAlert: () -> Unit = { RadarAppState.unmuteAllAndSyncHardware() },
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
     val isConnected = connectionState is UnidenConnectionState.Connected
     val connectedDeviceName = (connectionState as? UnidenConnectionState.Connected)?.deviceName
+    val isUnidenDetector = isUnidenPhoneDetectorCapabilities(detectorCapabilities)
     val supportsArrows = detectorCapabilities.supportsArrows
     val supportsFrequency = detectorCapabilities.supportsFrequency
     val observedActiveRadarAlert by RadarAppState.activeRadarAlert.collectAsStateWithLifecycle()
@@ -238,6 +267,7 @@ internal fun ActiveBandBogeyTelemetryCard(
     val prioritySortedBogeys = remember(
         trackedBogeys,
         cleanNormalizedBogeys,
+        isUnidenDetector,
         supportsArrows,
         supportsFrequency,
         activeGhostAlert
@@ -269,7 +299,8 @@ internal fun ActiveBandBogeyTelemetryCard(
                 } else {
                     null
                 }
-                val effectiveDir = if (supportsArrows) {
+                val suppressUnidenLaserDir = isUnidenDetector && resolvedBand == RadarBand.LASER
+                val effectiveDir = if (supportsArrows && !suppressUnidenLaserDir) {
                     matchingNorm?.direction?.takeIf { it != RadarDirection.UNKNOWN } ?: bogey.direction
                 } else {
                     RadarDirection.UNKNOWN
@@ -283,6 +314,7 @@ internal fun ActiveBandBogeyTelemetryCard(
             }
             cleanNormalized.isNotEmpty() -> cleanNormalized.map { norm ->
                 val resolvedBand = com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz)
+                val suppressUnidenLaserDir = isUnidenDetector && resolvedBand == RadarBand.LASER
                 TrackedBogey(
                     key = norm.id,
                     alertId = norm.id,
@@ -292,7 +324,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                     } else {
                         null
                     },
-                    direction = if (supportsArrows) norm.direction else RadarDirection.UNKNOWN,
+                    direction = if (supportsArrows && !suppressUnidenLaserDir) norm.direction else RadarDirection.UNKNOWN,
                     signalBars = norm.signalStrength.coerceIn(1, 8),
                     maxBars = 8,
                     status = if (norm.isMuted) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT,
@@ -312,7 +344,12 @@ internal fun ActiveBandBogeyTelemetryCard(
             } else {
                 null
             }
-            val ghostDir = if (supportsArrows) activeGhostAlert.direction else RadarDirection.UNKNOWN
+            val suppressGhostUnidenLaserDir = isUnidenDetector && ghostBand == RadarBand.LASER
+            val ghostDir = if (supportsArrows && !suppressGhostUnidenLaserDir) {
+                activeGhostAlert.direction
+            } else {
+                RadarDirection.UNKNOWN
+            }
             val ghostMaxBars = activeGhostAlert.maxBars.coerceAtLeast(1)
             val ghostPeakBars = activeGhostAlert.signalBars.coerceIn(1, ghostMaxBars)
             val matchedIndex = baseBogeys.indexOfFirst { matchesGhostTailAlert(it, activeGhostAlert) }
@@ -322,7 +359,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                         existing.copy(
                             band = ghostBand,
                             frequencyGhz = ghostFreqGhz ?: existing.frequencyGhz,
-                            direction = if (supportsArrows) {
+                            direction = if (supportsArrows && !suppressGhostUnidenLaserDir) {
                                 ghostDir.takeIf { it != RadarDirection.UNKNOWN } ?: existing.direction
                             } else {
                                 RadarDirection.UNKNOWN
@@ -662,8 +699,10 @@ internal fun ActiveBandBogeyTelemetryCard(
                                 isDisarmFeedbackPending = isOptimisticallyDisarmed,
                                 showMuteAction = displayedJammerState == LaserJammerState.DISARMED ||
                                     displayedJammerState == LaserJammerState.RECEIVE_ONLY,
+                                isAlertMuted = isMuted || activeMuteRemainingSec > 0,
                                 onDisarmLaserJammer = handleDisarmLaserJammer,
                                 onMuteAction = { RadarAppState.sendR8Mute() },
+                                onUnmuteAction = onUnmuteLaserAlert,
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
@@ -680,6 +719,10 @@ internal fun ActiveBandBogeyTelemetryCard(
                                 resolvedActiveRadarAlert != null &&
                                 matchesGhostTailAlert(bogey, resolvedActiveRadarAlert)
                             val isLaserRow = bogey.band == RadarBand.LASER
+                            val suppressUnidenLaserChrome = shouldSuppressPhoneUnidenLaserMeterAndArrows(
+                                capabilities = detectorCapabilities,
+                                band = bogey.band
+                            )
                             val rowNormLaser = if (isLaserRow) {
                                 cleanNormalizedBogeys.firstOrNull { norm ->
                                     com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz) == RadarBand.LASER &&
@@ -710,9 +753,17 @@ internal fun ActiveBandBogeyTelemetryCard(
                             } else {
                                 LaserJammerState.NONE
                             }
+                            val rowIsMuted = isMuted ||
+                                activeMuteRemainingSec > 0 ||
+                                bogey.status == BogeyTelemetryStatus.LOCKED_OUT ||
+                                (isLaserRow && (
+                                    rowNormLaser?.isMuted == true ||
+                                        cleanActiveAlert?.takeIf { it.band == RadarBand.LASER }?.isMuted == true
+                                    ))
                             TrackedBogeyRow(
                                 bogey = bogey,
-                                supportsArrows = supportsArrows,
+                                supportsArrows = supportsArrows && !suppressUnidenLaserChrome,
+                                showSignalMeter = !suppressUnidenLaserChrome,
                                 activeMuteRemainingSec = if (
                                     bogey.status == BogeyTelemetryStatus.LIVE_THREAT &&
                                     rowGhostRemainingSec <= 0
@@ -721,6 +772,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                                 } else {
                                     0
                                 },
+                                isAlertMuted = rowIsMuted,
                                 ghostTailRemainingSec = rowGhostRemainingSec,
                                 suppressStaleIoBadge = suppressStaleGhostIo,
                                 laserJammerConnected = rowJammerConnected,
@@ -728,6 +780,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                                 laserGunLabel = rowLaserGunLabel,
                                 isDisarmFeedbackPending = isLaserRow && isOptimisticallyDisarmed,
                                 onTapBogey = { onMuteBogey(bogey) },
+                                onUnmuteAlert = onUnmuteLaserAlert,
                                 onDisarmLaserJammer = handleDisarmLaserJammer,
                                 onLockoutActive = onLockoutActive
                             )
@@ -737,6 +790,8 @@ internal fun ActiveBandBogeyTelemetryCard(
                     ClearTelemetryStandbyPanel(
                         isConnected = isConnected,
                         supportsArrows = supportsArrows,
+                        detectorCapabilities = detectorCapabilities,
+                        isMuted = isMuted || activeMuteRemainingSec > 0,
                         settings = settings,
                         automationState = automationState,
                         currentSpeedMph = currentSpeedMph,
@@ -747,7 +802,8 @@ internal fun ActiveBandBogeyTelemetryCard(
                         laserGunLabel = resolvedLaserGunLabel,
                         isDisarmFeedbackPending = isOptimisticallyDisarmed,
                         onDisarmLaserJammer = handleDisarmLaserJammer,
-                        onMuteStandby = { RadarAppState.sendR8Mute() }
+                        onMuteStandby = { RadarAppState.sendR8Mute() },
+                        onUnmuteStandby = onUnmuteLaserAlert
                     )
                 }
             }
@@ -759,6 +815,8 @@ internal fun ActiveBandBogeyTelemetryCard(
 private fun ClearTelemetryStandbyPanel(
     isConnected: Boolean,
     supportsArrows: Boolean,
+    detectorCapabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+    isMuted: Boolean = false,
     settings: RadarHudSettings,
     automationState: UnidenAutomationState,
     currentSpeedMph: Double,
@@ -769,7 +827,8 @@ private fun ClearTelemetryStandbyPanel(
     laserGunLabel: String = "",
     isDisarmFeedbackPending: Boolean = false,
     onDisarmLaserJammer: () -> Unit = {},
-    onMuteStandby: () -> Unit = {}
+    onMuteStandby: () -> Unit = {},
+    onUnmuteStandby: () -> Unit = { RadarAppState.unmuteAllAndSyncHardware() }
 ) {
     val tc = RadarTheme.colors
     val baseThreshold = settings.bsmSuppressionThreshold.coerceIn(1, 8)
@@ -793,8 +852,10 @@ private fun ClearTelemetryStandbyPanel(
                 isDisarmFeedbackPending = isDisarmFeedbackPending,
                 showMuteAction = laserJammerState == LaserJammerState.DISARMED ||
                     laserJammerState == LaserJammerState.RECEIVE_ONLY,
+                isAlertMuted = isMuted,
                 onDisarmLaserJammer = onDisarmLaserJammer,
                 onMuteAction = onMuteStandby,
+                onUnmuteAction = onUnmuteStandby,
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -957,26 +1018,14 @@ private fun ClearTelemetryStandbyPanel(
                         color = tc.textMuted
                     )
                     if (lastHitRecord != null) {
-                        val hit = lastHitRecord.alert
-                        val freqText = when {
-                            hit.band == RadarBand.LASER -> "904 nm"
-                            hit.frequencyGhz != null && hit.frequencyGhz > 0.0 ->
-                                String.format(Locale.US, "%.3f GHz", hit.frequencyGhz)
-                            else -> hit.band.displayName
-                        }
-                        val ageSec = ((nowMs - lastHitRecord.recordedAtMs).coerceAtLeast(0L) / 1_000L).toInt()
-                        val ageLabel = when {
-                            ageSec < 60 -> "${ageSec}s ago"
-                            ageSec < 3600 -> "${ageSec / 60}m ago"
-                            else -> "${ageSec / 3600}h ago"
-                        }
-                        val dirSegment = if (supportsArrows && hit.direction != RadarDirection.UNKNOWN) {
-                            " • ${hit.direction.displayName}"
-                        } else {
-                            ""
-                        }
+                        val lastHitText = formatCockpitLastHitSummary(
+                            record = lastHitRecord,
+                            nowMs = nowMs,
+                            supportsArrows = supportsArrows,
+                            detectorCapabilities = detectorCapabilities
+                        )
                         Text(
-                            text = "${hit.band.displayName} $freqText$dirSegment • ${hit.signalBars}/${hit.maxBars} • $ageLabel",
+                            text = lastHitText,
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelMedium,
                             color = tc.textPrimary,
@@ -1000,7 +1049,9 @@ private fun ClearTelemetryStandbyPanel(
 private fun TrackedBogeyRow(
     bogey: TrackedBogey,
     supportsArrows: Boolean,
+    showSignalMeter: Boolean = true,
     activeMuteRemainingSec: Int,
+    isAlertMuted: Boolean = false,
     ghostTailRemainingSec: Int = 0,
     suppressStaleIoBadge: Boolean = false,
     laserJammerConnected: Boolean = false,
@@ -1008,6 +1059,7 @@ private fun TrackedBogeyRow(
     laserGunLabel: String = "",
     isDisarmFeedbackPending: Boolean = false,
     onTapBogey: () -> Unit,
+    onUnmuteAlert: () -> Unit = { RadarAppState.unmuteAllAndSyncHardware() },
     onDisarmLaserJammer: () -> Unit = {},
     onLockoutActive: () -> Unit
 ) {
@@ -1019,10 +1071,7 @@ private fun TrackedBogeyRow(
     val isLaserJamming = isLaserRow && laserJammerConnected && laserJammerState == LaserJammerState.JAMMING
     val isLaserDisarmed = isLaserRow && laserJammerConnected && laserJammerState == LaserJammerState.DISARMED
     val isLaserReceiveOnly = isLaserRow && laserJammerConnected && laserJammerState == LaserJammerState.RECEIVE_ONLY
-    val showLaserContextStrip = isLaserRow && (
-        (laserJammerConnected && laserJammerState != LaserJammerState.NONE) ||
-            laserGunLabel.isNotBlank()
-        )
+    val showLaserContextStrip = isLaserRow
     val rowAccent = when {
         isLaserJamming -> LaserJammerActiveRed
         isLaserDisarmed -> LaserJammerDisarmedAmber
@@ -1067,11 +1116,11 @@ private fun TrackedBogeyRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = isLive || isLaserJamming) {
-                if (isLaserJamming) {
-                    onDisarmLaserJammer()
-                } else {
-                    onTapBogey()
+            .clickable(enabled = isLive || isLaserJamming || (isLaserRow && isAlertMuted)) {
+                when {
+                    isLaserJamming -> onDisarmLaserJammer()
+                    isLaserRow && isAlertMuted -> onUnmuteAlert()
+                    else -> onTapBogey()
                 }
             }
             .testTag("tracked_bogey_row_${bogey.key}")
@@ -1134,103 +1183,113 @@ private fun TrackedBogeyRow(
                     laserJammerState = laserJammerState,
                     laserGunLabel = laserGunLabel,
                     isDisarmFeedbackPending = isDisarmFeedbackPending,
-                    showMuteAction = laserJammerConnected && (
-                        laserJammerState == LaserJammerState.DISARMED ||
-                            laserJammerState == LaserJammerState.RECEIVE_ONLY
-                        ),
+                    showMuteAction = !isLaserJamming,
+                    isAlertMuted = isAlertMuted,
                     onDisarmLaserJammer = onDisarmLaserJammer,
                     onMuteAction = onTapBogey,
+                    onUnmuteAction = onUnmuteAlert,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
 
-            // Middle row: Front/Side/Rear direction arrow (when supportsArrows) + signal bar readout + CONFIRMED / I/O / Mute / Lock Out
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FlowWrapRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalSpacing = 6.dp,
-                    verticalSpacing = 6.dp
+            // Middle row: Front/Side/Rear direction arrow (when supportsArrows) + signal bar readout (when showSignalMeter) + CONFIRMED / I/O / Mute / Lock Out
+            val showDirectionPill = supportsArrows && bogey.direction != RadarDirection.UNKNOWN
+            val showMiddleBadges = bogey.isCorrelatedThreat ||
+                isGhostTailRow ||
+                (bogey.isInstantOn && !suppressStaleIoBadge) ||
+                activeMuteRemainingSec > 0
+            if (showDirectionPill || showSignalMeter || showMiddleBadges || canLockOut) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (supportsArrows && bogey.direction != RadarDirection.UNKNOWN) {
-                        BogeyDirectionPill(direction = bogey.direction, accent = rowAccent)
-                    }
-                    Text(
-                        text = "${bogey.signalBars}/${bogey.maxBars} BARS",
-                        fontFamily = MonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isLive) tc.textPrimary else tc.textMuted,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(vertical = 3.dp)
-                    )
-                    if (bogey.isCorrelatedThreat) {
-                        SolidStatusBadge(
-                            text = stringResource(R.string.cockpit_confirmed_badge),
-                            containerColor = tc.dangerBg,
-                            contentColor = tc.onDanger,
-                            modifier = Modifier.testTag("cockpit_confirmed_threat_badge")
-                        )
-                    }
-                    if (isGhostTailRow) {
-                        SolidStatusBadge(
-                            text = "IO HIT • ${activeGhostSec}s",
-                            containerColor = tc.dangerBg,
-                            contentColor = tc.onDanger,
-                            modifier = Modifier.testTag("cockpit_io_hit_ghost_tail_badge")
-                        )
-                    } else if (bogey.isInstantOn && !suppressStaleIoBadge) {
-                        SolidStatusBadge(
-                            text = "I/O",
-                            containerColor = tc.dangerBg,
-                            contentColor = tc.onDanger,
-                            modifier = Modifier.testTag("cockpit_io_hit_badge")
-                        )
-                    }
-                    if (activeMuteRemainingSec > 0) {
-                        SolidStatusBadge(
-                            text = "MUTED ${activeMuteRemainingSec}s",
-                            containerColor = tc.warningBg,
-                            contentColor = tc.onWarning
-                        )
-                    }
-                }
-
-                if (canLockOut) {
-                    OutlinedButton(
-                        onClick = onLockoutActive,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("lockout_active_button")
+                    FlowWrapRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalSpacing = 6.dp,
+                        verticalSpacing = 6.dp
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Lock Out",
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        if (showDirectionPill) {
+                            BogeyDirectionPill(direction = bogey.direction, accent = rowAccent)
+                        }
+                        if (showSignalMeter) {
+                            Text(
+                                text = "${bogey.signalBars}/${bogey.maxBars} BARS",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isLive) tc.textPrimary else tc.textMuted,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(vertical = 3.dp)
+                            )
+                        }
+                        if (bogey.isCorrelatedThreat) {
+                            SolidStatusBadge(
+                                text = stringResource(R.string.cockpit_confirmed_badge),
+                                containerColor = tc.dangerBg,
+                                contentColor = tc.onDanger,
+                                modifier = Modifier.testTag("cockpit_confirmed_threat_badge")
+                            )
+                        }
+                        if (isGhostTailRow) {
+                            SolidStatusBadge(
+                                text = "IO HIT • ${activeGhostSec}s",
+                                containerColor = tc.dangerBg,
+                                contentColor = tc.onDanger,
+                                modifier = Modifier.testTag("cockpit_io_hit_ghost_tail_badge")
+                            )
+                        } else if (bogey.isInstantOn && !suppressStaleIoBadge) {
+                            SolidStatusBadge(
+                                text = "I/O",
+                                containerColor = tc.dangerBg,
+                                contentColor = tc.onDanger,
+                                modifier = Modifier.testTag("cockpit_io_hit_badge")
+                            )
+                        }
+                        if (activeMuteRemainingSec > 0) {
+                            SolidStatusBadge(
+                                text = "MUTED ${activeMuteRemainingSec}s",
+                                containerColor = tc.warningBg,
+                                contentColor = tc.onWarning
+                            )
+                        }
+                    }
+
+                    if (canLockOut) {
+                        OutlinedButton(
+                            onClick = onLockoutActive,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("lockout_active_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Lock Out",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
 
-            // Segmented signal bar meter
-            BogeySignalMeter(
-                bars = bogey.signalBars,
-                maxBars = bogey.maxBars,
-                activeColor = rowAccent,
-                isSuppressed = !isLive
-            )
+            // Segmented signal bar meter (omitted cleanly on Uniden LASER rows; preserved on V1 Gen2 & all radar bands)
+            if (showSignalMeter) {
+                BogeySignalMeter(
+                    bars = bogey.signalBars,
+                    maxBars = bogey.maxBars,
+                    activeColor = rowAccent,
+                    isSuppressed = !isLive
+                )
+            }
 
             // Optional detail caption (gun family, BSM OEM, or lockout zone) — avoid repeating shown LIDAR Gun ID
             val detailCaption = bogey.detailLabel?.takeIf {
@@ -1257,8 +1316,10 @@ private fun LaserJammerControlStrip(
     laserGunLabel: String,
     isDisarmFeedbackPending: Boolean,
     showMuteAction: Boolean,
+    isAlertMuted: Boolean = false,
     onDisarmLaserJammer: () -> Unit,
     onMuteAction: () -> Unit,
+    onUnmuteAction: () -> Unit = { RadarAppState.unmuteAllAndSyncHardware() },
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
@@ -1295,7 +1356,13 @@ private fun LaserJammerControlStrip(
         border = BorderStroke(width = if (isJamming) 1.5.dp else 1.dp, color = stripBorder),
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = isJamming, onClick = onDisarmLaserJammer)
+            .clickable(enabled = isJamming || (showMuteAction && isAlertMuted)) {
+                if (isJamming) {
+                    onDisarmLaserJammer()
+                } else if (isAlertMuted) {
+                    onUnmuteAction()
+                }
+            }
             .testTag("cockpit_laser_jammer_strip")
     ) {
         Column(
@@ -1342,7 +1409,11 @@ private fun LaserJammerControlStrip(
                 }
 
                 val centerLabel = laserGunLabel.ifBlank {
-                    if (statusText.isNotEmpty()) stringResource(R.string.cockpit_laser_jammer_label) else ""
+                    when {
+                        statusText.isNotEmpty() -> stringResource(R.string.cockpit_laser_jammer_label)
+                        isAlertMuted -> "Alert Muted"
+                        else -> "LIDAR Alert"
+                    }
                 }
                 if (centerLabel.isNotEmpty()) {
                     Text(
@@ -1394,28 +1465,58 @@ private fun LaserJammerControlStrip(
                             softWrap = false
                         )
                     }
-                } else if (showMuteAction && (isDisarmed || isReceiveOnly)) {
+                } else if (showMuteAction) {
+                    val actionButtonBorderColor = when {
+                        isAlertMuted -> tc.accent
+                        isDisarmed -> LaserJammerDisarmedAmber
+                        isReceiveOnly -> LaserJammerReceiveOnlySlate
+                        else -> tc.outline
+                    }
+                    val actionIconTint = when {
+                        isAlertMuted -> tc.accent
+                        isDisarmed -> LaserJammerDisarmedAmber
+                        isReceiveOnly -> LaserJammerReceiveOnlySlate
+                        else -> tc.textSecondary
+                    }
                     OutlinedButton(
-                        onClick = onMuteAction,
+                        onClick = if (isAlertMuted) onUnmuteAction else onMuteAction,
                         border = BorderStroke(
                             width = 1.dp,
-                            color = if (isDisarmed) LaserJammerDisarmedAmber else LaserJammerReceiveOnlySlate
+                            color = actionButtonBorderColor
                         ),
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
-                            .testTag("cockpit_laser_jammer_mute_button")
+                            .testTag(
+                                if (isAlertMuted) {
+                                    "cockpit_laser_jammer_unmute_button"
+                                } else {
+                                    "cockpit_laser_jammer_mute_button"
+                                }
+                            )
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.VolumeOff,
-                            contentDescription = stringResource(R.string.cockpit_laser_jammer_mute_cd),
-                            tint = if (isDisarmed) LaserJammerDisarmedAmber else LaserJammerReceiveOnlySlate,
+                            imageVector = if (isAlertMuted) {
+                                Icons.AutoMirrored.Filled.VolumeUp
+                            } else {
+                                Icons.AutoMirrored.Filled.VolumeOff
+                            },
+                            contentDescription = if (isAlertMuted) {
+                                "Unmute laser alert"
+                            } else {
+                                stringResource(R.string.cockpit_laser_jammer_mute_cd)
+                            },
+                            tint = actionIconTint,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = stringResource(R.string.cockpit_laser_jammer_action_mute),
+                            text = if (isAlertMuted) {
+                                "UNMUTE"
+                            } else {
+                                stringResource(R.string.cockpit_laser_jammer_action_mute)
+                            },
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,

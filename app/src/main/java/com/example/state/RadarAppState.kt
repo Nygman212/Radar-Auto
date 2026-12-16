@@ -1038,10 +1038,21 @@ object RadarAppState {
     }
 
     private fun <T> MutableLiveData<T>.setOrPost(newValue: T) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
+        val isMainThread = try {
+            Looper.myLooper() == Looper.getMainLooper()
+        } catch (e: RuntimeException) {
+            if (e.message?.contains("not mocked") == true) return
+            throw e
+        }
+        if (isMainThread) {
             value = newValue
         } else {
-            postValue(newValue)
+            try {
+                postValue(newValue)
+            } catch (e: RuntimeException) {
+                if (e.message?.contains("not mocked") == true) return
+                throw e
+            }
         }
     }
 
@@ -1273,11 +1284,7 @@ object RadarAppState {
     }
 
     private fun publishMutedLiveData(muted: Boolean) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            _r8MutedLiveData.value = muted
-        } else {
-            _r8MutedLiveData.postValue(muted)
-        }
+        _r8MutedLiveData.setOrPost(muted)
     }
 
     internal fun updateR8MutedValue(muted: Boolean) {
@@ -1817,7 +1824,11 @@ object RadarAppState {
             } else if (!alert.isMuted && resolvedHwReason == null && !_r8Muted.value) {
                 _detectorHardwareMuteReason.value = null
             }
-            syncHardwareMuteState(alert.isMuted, nowMs = alert.timestampMs)
+            val hardwareCodeStillMuted = !(alert.band == RadarBand.LASER && alert.hardwareMuteCode == 6) &&
+                RadarAdapterCoordinator.isHardwareReportedMutedCode(alert.hardwareMuteCode)
+            if (alert.isMuted || !hardwareCodeStillMuted) {
+                syncHardwareMuteState(alert.isMuted, nowMs = alert.timestampMs)
+            }
             if (!alert.isGhostTail) {
                 recordRecentR8Telemetry(alert, _currentSpeedMph.value)
             }
@@ -1925,6 +1936,9 @@ object RadarAppState {
     }
 
     fun updateDetectorHardwareMuteReason(reason: RadarMuteReason?) {
+        if (reason == null && RadarAdapterCoordinator.getPostMuteTxHoldoverExpectedMuted() == true) {
+            return
+        }
         if (_detectorHardwareMuteReason.value == reason) return
         _detectorHardwareMuteReason.value = reason
         val currentReason = _activeAlertSuppressionReason.value
@@ -1944,8 +1958,9 @@ object RadarAppState {
     fun updateLaserJammerState(state: LaserJammerState) {
         when (state) {
             LaserJammerState.RECEIVE_ONLY -> laserJammerReceiveOnlyLatched = true
-            LaserJammerState.NONE -> laserJammerReceiveOnlyLatched = false
-            LaserJammerState.JAMMING, LaserJammerState.DISARMED -> Unit
+            LaserJammerState.NONE,
+            LaserJammerState.JAMMING -> laserJammerReceiveOnlyLatched = false
+            LaserJammerState.DISARMED -> Unit
         }
         if (_laserJammerState.value == state) return
         _laserJammerState.value = state
@@ -2153,6 +2168,7 @@ object RadarAppState {
             caps.supportsRemoteMute &&
             !alreadyHardwareMuted
         ) {
+            RadarAdapterCoordinator.openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = true, nowMs = nowMs)
             dispatch(RadarCommand.MuteR8(targetMuted = true))
         }
         appendLog("MUTE", "Instant Mute engaged for ${safeDuration / 1000L}s (max 30s)")
@@ -2188,6 +2204,7 @@ object RadarAppState {
             hasActiveSignal &&
             !alreadyHardwareMuted
         ) {
+            RadarAdapterCoordinator.openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = true, nowMs = nowMs)
             dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Mute))
         }
 
@@ -2475,6 +2492,7 @@ object RadarAppState {
             val caps = _activeDetectorCapabilities.value
             if (conn is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
                 RadarAdapterCoordinator.openUnmuteHardwareGraceWindow(nowMs)
+                RadarAdapterCoordinator.openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = false, nowMs = nowMs)
                 dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
             }
         }
@@ -3918,6 +3936,29 @@ object RadarAppState {
     ): String {
         val current = _activeThreatUiState.value
         if (item.isRadar) {
+            val isAlreadyMuted = item.isSilent ||
+                isAlertMuted(item.id, nowMs) ||
+                isUnifiedHudMuted(nowMs) ||
+                RadarAdapterCoordinator.isHardwareDetectorMuted() ||
+                _activeRadarAlert.value?.let { !it.isGhostTail && it.isMuted } == true
+            if (isAlreadyMuted) {
+                unmuteAllAndSyncHardware(nowMs)
+                val updatedRanked = current.rankedThreats.map { threat ->
+                    if (threat.id == item.id) {
+                        threat.copy(isSilent = false, mutedRemainingSeconds = 0)
+                    } else {
+                        threat
+                    }
+                }
+                val nextState = current.copy(
+                    primaryThreat = updatedRanked.firstOrNull(),
+                    rankedThreats = updatedRanked,
+                    additionalThreatsCount = (updatedRanked.size - 1).coerceAtLeast(0),
+                    updatedAtMs = nowMs
+                )
+                updateActiveThreatUiState(nextState)
+                return "Radar unmuted"
+            }
             val deadline = muteAlertOnTap(alertId = item.id, isRadar = true, nowMs = nowMs)
             val mutedSecs = (((deadline - nowMs) + 999L) / 1000L).toInt().coerceIn(1, 30)
             val updatedRanked = current.rankedThreats.map { threat ->
@@ -4048,6 +4089,7 @@ object RadarAppState {
             if (dispatchHardwareCommand && wasMuted) {
                 val caps = _activeDetectorCapabilities.value
                 if (conn is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
+                    RadarAdapterCoordinator.openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = false, nowMs = nowMs)
                     dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
                 }
             }

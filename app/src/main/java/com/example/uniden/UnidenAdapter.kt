@@ -610,7 +610,7 @@ class UnidenAdapter(
         val caps = capabilities
 
         // 0. Uniden command acknowledgments / reports (5987B4EF: RDrespACK, RDrespNAK,
-        //    RDrptMUTE / BTdnGDEND, RDrptMMEM / BTdnSDEND)
+        //    RDrptMUTE / BTdnGDEND, RDrptMMEM / BTdnSDEND, RDrptSETC)
         if (UnidenPacketParser.isR8wCommandRespCharacteristic(characteristicUuid) ||
             UnidenPacketParser.isR8wCommandResponseFrame(bytes)
         ) {
@@ -627,10 +627,15 @@ class UnidenAdapter(
                     "R8 CMD_RESP",
                     "${resp.rawText} (${resp.statusLabel} — Quiet-Ride mute refusal ignored)"
                 )
-            } else if (resp.isMuteReport && resp.reportedMuted != null) {
+            } else if (!resp.isSettingsReport &&
+                resp.isMuteReport &&
+                resp.jammerModeReport == null &&
+                !resp.isHardwareJammerRearmed &&
+                resp.reportedMuted != null
+            ) {
                 onHardwareMuteReport(resp.reportedMuted)
             }
-            if (resp.jammerModeReport != null || resp.isHardwareJammerRearmed) {
+            if (!resp.isSettingsReport && (resp.jammerModeReport != null || resp.isHardwareJammerRearmed)) {
                 onHardwareLaserJammerModeReport(resp.jammerModeReport, resp.isHardwareJammerRearmed)
             }
             RadarAppState.recordTelemetryPacket(isAlert = false)
@@ -699,10 +704,13 @@ class UnidenAdapter(
                         } else {
                             UnidenPacketParser.ParsedSlotMetadata()
                         }
-                    // Preserve R9W LASER arrows (`F`/`R`/`S`) when `supportsArrows == true`, and force
-                    // `RadarDirection.UNKNOWN` on non-arrow detectors (R4/R4W) without suppressing
-                    // R4W laser jammer status, Gun ID, or `laserJammerConnected`.
-                    val normalizedDirection = if (caps.supportsArrows) {
+                    // Force non-directional `RadarDirection.UNKNOWN` for ALL Uniden LASER alerts
+                    // (even when `caps.supportsArrows == true` on R8/R8W/R9/R9W), while preserving
+                    // `caps.supportsArrows` for all radar bands and never suppressing
+                    // `laserJammerConnected`, `laserJammerState`, `laserGunIdCode`, or `laserGunName`.
+                    val normalizedDirection = if (slotAlert.band == RadarBand.LASER) {
+                        RadarDirection.UNKNOWN
+                    } else if (caps.supportsArrows) {
                         slotAlert.direction
                     } else {
                         RadarDirection.UNKNOWN

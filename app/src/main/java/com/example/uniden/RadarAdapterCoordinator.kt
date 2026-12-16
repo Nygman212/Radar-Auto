@@ -62,6 +62,8 @@ class RadarAdapterCoordinator(
     companion object {
         private const val UNMUTE_HARDWARE_GRACE_MS = 3_000L
         private const val MUTE_HARDWARE_SETTLE_MS = 1_500L
+        /** Post-mute/unmute TX silence holdover window to survive R4/R8 ~2s notification gap & 0&0&0&0. */
+        const val POST_MUTE_TX_SILENCE_HOLDOVER_MS = 4_000L
         /** Global automated outbound BTreqMUTE:1 / BTreqMUTE:0 cooldown across all automated callers. */
         const val AUTO_BLE_MUTE_COOLDOWN_MS = 1_500L
         /** Automated outbound BTreqMUTE TX backoff applied when R8w returns RDrespNAK on 5987B4EF. */
@@ -81,6 +83,12 @@ class RadarAdapterCoordinator(
 
         @Volatile
         private var unmuteGraceUntilMs: Long = 0L
+
+        @Volatile
+        private var postMuteTxHoldoverUntilMs: Long = 0L
+
+        @Volatile
+        private var postMuteTxHoldoverExpectedMuted: Boolean? = null
 
         @Volatile
         private var lastAutomatedBleMuteTxAtMs: Long = 0L
@@ -192,12 +200,59 @@ class RadarAdapterCoordinator(
             suppressPostGraceHardwareRelatch = false
             manualMuteTimestampMs = 0L
             unmuteGraceUntilMs = 0L
+            postMuteTxHoldoverUntilMs = 0L
+            postMuteTxHoldoverExpectedMuted = null
             lastAutomatedBleMuteTxAtMs = 0L
             automatedBleMuteNakBackoffUntilMs = 0L
         }
 
         fun clearManualMuteLatch() {
             manualMuteLatched = false
+        }
+
+        private fun hasActiveUnidenAlertForHoldover(): Boolean {
+            if (RadarAppState.activeDetectorCapabilities.value.adapterType != AdapterType.UNIDEN) {
+                return false
+            }
+            val activeAlert = RadarAppState.activeRadarAlert.value
+            if (activeAlert != null && !activeAlert.isGhostTail) return true
+            return RadarAppState.activeNormalizedBogeys.value.any { !it.isJunked }
+        }
+
+        /**
+         * Opens the clock-injectable post-mute/unmute TX silence holdover window (`4,000 ms`)
+         * whenever an outbound Uniden `BTreqMUTE:1` or `BTreqMUTE:0` write is dispatched while an
+         * alert is active, keeping the active alert and mute state intact across the detector's
+         * ~2s silence gap and transient `0&0&0&0` frame.
+         */
+        fun openPostMuteTxSilenceHoldover(
+            expectedMuted: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ) {
+            postMuteTxHoldoverUntilMs = nowMs + POST_MUTE_TX_SILENCE_HOLDOVER_MS
+            postMuteTxHoldoverExpectedMuted = expectedMuted
+        }
+
+        fun openPostMuteTxSilenceHoldoverIfAlertActive(
+            expectedMuted: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (!hasActiveUnidenAlertForHoldover()) return false
+            openPostMuteTxSilenceHoldover(expectedMuted = expectedMuted, nowMs = nowMs)
+            return true
+        }
+
+        fun isPostMuteTxSilenceHoldoverActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+            val until = postMuteTxHoldoverUntilMs
+            return until > 0L && nowMs < until
+        }
+
+        fun getPostMuteTxHoldoverExpectedMuted(nowMs: Long = System.currentTimeMillis()): Boolean? =
+            if (isPostMuteTxSilenceHoldoverActive(nowMs)) postMuteTxHoldoverExpectedMuted else null
+
+        fun clearPostMuteTxSilenceHoldover() {
+            postMuteTxHoldoverUntilMs = 0L
+            postMuteTxHoldoverExpectedMuted = null
         }
 
         /**
@@ -210,6 +265,16 @@ class RadarAdapterCoordinator(
             suppressPostGraceHardwareRelatch = true
             manualMuteTimestampMs = nowMs
             unmuteGraceUntilMs = nowMs + UNMUTE_HARDWARE_GRACE_MS
+        }
+
+        /**
+         * Closes an active post-unmute hardware grace window early (`F-06`) as soon as a live
+         * hardware packet confirms unmuted (`field[7] == 1` or `RDrptMUTE:0=1`), so an immediate
+         * subsequent physical front-panel mute (`field[7] == 2`) is honored without delay.
+         */
+        fun closeUnmuteHardwareGraceWindow() {
+            unmuteGraceUntilMs = 0L
+            suppressPostGraceHardwareRelatch = false
         }
 
         fun isUnmuteGraceWindowActive(nowMs: Long = System.currentTimeMillis()): Boolean =
@@ -274,7 +339,7 @@ class RadarAdapterCoordinator(
             val livePriorityAlert = RadarAppState.activeRadarAlert.value?.takeIf { !it.isGhostTail }
             return livePriorityAlert != null &&
                 !livePriorityAlert.isMuted &&
-                bandMutePriorityRank(livePriorityAlert.band) >= bandMutePriorityRank(highestPriority.band)
+                bandMutePriorityRank(livePriorityAlert.band) > bandMutePriorityRank(highestPriority.band)
         }
 
         internal fun isExplicitUserMuteActive(nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -315,11 +380,15 @@ class RadarAdapterCoordinator(
             }
 
             // Hardware reports unmuted (`field[7] == 1` or `RDrptMUTE:0=...`):
-            // Re-arm hardware mute sync once hardware confirms unmuted, and clear mute cleanly
-            // whenever no manual HUD latch is held OR after the brief app-side mute settle window
-            // (even when `prevHw` was not previously true).
-            suppressPostGraceHardwareRelatch = false
+            // F-06 early grace-window exit: close any active post-unmute grace window immediately
+            // once hardware confirms unmuted so a subsequent physical front-panel mute (`field[7]==2`)
+            // is honored without delay, while preserving MUTE_HARDWARE_SETTLE_MS after app mute.
             val pastSettleWindow = (nowMs - manualMuteTimestampMs) > MUTE_HARDWARE_SETTLE_MS
+            if (!manualMuteLatched || pastSettleWindow) {
+                closeUnmuteHardwareGraceWindow()
+            } else {
+                suppressPostGraceHardwareRelatch = false
+            }
             val hardwareExplicitlyUnmuted = (manualMuteLatched || prevHw) && pastSettleWindow
             if (!manualMuteLatched || hardwareExplicitlyUnmuted) {
                 manualMuteLatched = false
@@ -330,6 +399,7 @@ class RadarAdapterCoordinator(
                     RadarAppState.clearMutedAlertDeadlines()
                     RadarAppState.clearManualAlertSuppressionReason()
                 }
+                RadarAppState.updateDetectorHardwareMuteReason(null)
                 RadarAppState.updateR8MutedValue(false)
                 RadarAppState.syncConnectedMuteFlag(false)
                 RadarAppState.syncActiveAlertMuteFlag(false)
@@ -353,7 +423,12 @@ class RadarAdapterCoordinator(
             RadarAppState.syncConnectedMuteFlag(true)
             RadarAppState.syncActiveAlertMuteFlag(true)
 
+            val conn = RadarAppState.unidenConnectionState.value
+            val isConnected = conn is UnidenConnectionState.Connected
             if (!alreadyHwMuted && !quietRideMuted) {
+                if (isConnected && RadarAppState.activeDetectorCapabilities.value.supportsRemoteMute) {
+                    openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = true, nowMs = nowMs)
+                }
                 RadarAppState.dispatch(RadarCommand.MuteR8(targetMuted = true))
             } else if (quietRideMuted) {
                 RadarAppState.appendLog(
@@ -361,8 +436,6 @@ class RadarAdapterCoordinator(
                     "App audio silenced • skipped BTreqMUTE:1 (Quiet-Ride field[7]==6 active)"
                 )
             }
-            val conn = RadarAppState.unidenConnectionState.value
-            val isConnected = conn is UnidenConnectionState.Connected
             val shortLabel = if (isConnected) {
                 RadarAppState.activeDetectorCapabilities.value.shortName.ifBlank { "Radar" }
             } else {
@@ -420,6 +493,7 @@ class RadarAdapterCoordinator(
             val caps = RadarAppState.activeDetectorCapabilities.value
             val shortLabel = if (isConnected) caps.shortName.ifBlank { "Radar" } else "Radar"
             if (isConnected && caps.supportsRemoteMute) {
+                openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = false, nowMs = nowMs)
                 RadarAppState.dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
             }
 
@@ -592,7 +666,12 @@ class RadarAdapterCoordinator(
         onBogeyFrameReceived = { bogeys ->
             if (activeAdapter === bleManager.unidenAdapter) {
                 val reconciledBogeys = reconcileMixedMutePriorityOrder(bogeys)
-                reconcileLaserJammerStateFromBogeys(reconciledBogeys)
+                val holdoverAbsorbsEmpty = reconciledBogeys.isEmpty() &&
+                    isPostMuteTxSilenceHoldoverActive() &&
+                    RadarAppState.activeRadarAlert.value?.let { !it.isGhostTail } == true
+                if (!holdoverAbsorbsEmpty) {
+                    reconcileLaserJammerStateFromBogeys(reconciledBogeys)
+                }
                 reconcileMixedBogeyPriorityMuteState(reconciledBogeys, preHandleFrame = true)
                 telemetryCoordinator.handleBogeyFrame(
                     bogeys = reconciledBogeys,
@@ -864,6 +943,7 @@ class RadarAdapterCoordinator(
         } else {
             previousAdapter.disconnect()
         }
+        clearPostMuteTxSilenceHoldover()
         handleRawUnidenAlert(null)
         RadarAppState.updateActiveNormalizedBogeys(emptyList())
         bindActiveAdapter(targetAdapter, teardownPrevious = false)
@@ -880,6 +960,7 @@ class RadarAdapterCoordinator(
                 if (state == DetectorAdapterState.DISCONNECTED ||
                     state == DetectorAdapterState.STALE
                 ) {
+                    clearPostMuteTxSilenceHoldover()
                     resetLaserJammerSessionState()
                     handleRawUnidenAlert(null)
                     onEvaluateStandaloneLockoutCue()
@@ -958,6 +1039,11 @@ class RadarAdapterCoordinator(
             .map { it.laserJammerState }
             .maxByOrNull { jammerSeverityRank(it) }
             ?: LaserJammerState.NONE
+        when (bestLiveState) {
+            LaserJammerState.RECEIVE_ONLY -> latchedReceiveOnlyMode = true
+            LaserJammerState.JAMMING -> latchedReceiveOnlyMode = false
+            LaserJammerState.DISARMED, LaserJammerState.NONE -> Unit
+        }
         liveLaserBogeyJammerState = bestLiveState
         recomputeAndPublishLaserJammerState()
     }
@@ -984,7 +1070,13 @@ class RadarAdapterCoordinator(
         if (RadarAppState.isSimulationLoopActive.value) return true
         val current = activeAdapter
         return if (current === bleManager.unidenAdapter) {
-            bleManager.sendDetectorCommand(command)
+            val sent = bleManager.sendDetectorCommand(command)
+            if (sent && (command == DetectorCommand.Mute || command == DetectorCommand.Unmute)) {
+                openPostMuteTxSilenceHoldoverIfAlertActive(
+                    expectedMuted = command == DetectorCommand.Mute
+                )
+            }
+            sent
         } else {
             current.sendCommand(command)
         }
@@ -999,6 +1091,7 @@ class RadarAdapterCoordinator(
             RadarAppState.unidenConnectionState.collect { state ->
                 if (isSimulationIsolationActive()) return@collect
                 if (state is UnidenConnectionState.Disconnected) {
+                    clearPostMuteTxSilenceHoldover()
                     resetLaserJammerSessionState()
                     speedSourceArbitrator.clearR8Telemetry()
                     val resolved = speedSourceArbitrator.resolve(
@@ -1465,6 +1558,7 @@ class RadarAdapterCoordinator(
      * Cleanly disconnects the active BLE detector and resets adapter listeners & heartbeat watchdogs.
      */
     fun disconnectDetector(teardownListeners: Boolean = false) {
+        clearPostMuteTxSilenceHoldover()
         clearTransientHardwareMuteState()
         resetLaserJammerSessionState()
         clearUnidenLaserJammerCallbacks()

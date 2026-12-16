@@ -687,10 +687,10 @@ internal class RadarNavHudBinder(
 
         // ── 1.2b Right-Side Multi-Bogey Radar Card + Play-Compliant Waze Slot + Hotspot Countdown Column (below SESSION) ──
         val radarAlertCard = TopRightAlertHudView(carContext).apply {
-            supportsArrows = screen.detectorSupportsArrows
-            detectorShortName = screen.detectorShortName
+            applyCapabilities(screen.activeDetectorCapabilities)
             onDisarmLaserJammer = { dispatchOneWayLaserJammerDisarm() }
             onMuteAlert = { dispatchRadarAlertMuteFromCard() }
+            onUnmuteAlert = { dispatchRadarAlertUnmuteFromCard() }
             visibility = View.GONE
         }
         laserJammerStateObserverJob?.cancel()
@@ -2095,6 +2095,8 @@ internal class RadarNavHudBinder(
             if (radarAlertCard.isLaserJammerActivelyJamming) {
                 // Safety invariant: one-way laser jammer disarm (BTreqMUTE:4 only; zero Re-Arm)
                 radarAlertCard.triggerOneWayLaserJammerDisarm()
+            } else if (radarAlertCard.isShowingSilent) {
+                dispatchRadarAlertUnmuteFromCard()
             } else {
                 dispatchRadarAlertMuteFromCard()
             }
@@ -2131,15 +2133,68 @@ internal class RadarNavHudBinder(
         screen.invalidateTemplateIfChanged()
     }
 
+    /**
+     * Dispatches hardware unmute (`BTreqMUTE:0`) via [RadarAppState.dismissPrimaryThreatOnTap] /
+     * [RadarAppState.unmuteAllAndSyncHardware] when tapping any muted alert card (Laser, Ka, K, X,
+     * MRCD, or Gatso) while not actively `JAMMING`.
+     */
+    private fun dispatchRadarAlertUnmuteFromCard() {
+        val nowMs = System.currentTimeMillis()
+        val primaryRadarThreat = screen.activeThreatUiState.primaryThreat?.takeIf { it.isRadar }
+            ?: screen.activeThreatUiState.rankedThreats.firstOrNull { it.isRadar }
+        val toastLabel = if (primaryRadarThreat != null) {
+            RadarAppState.dismissPrimaryThreatOnTap(
+                item = primaryRadarThreat.copy(isSilent = true),
+                nowMs = nowMs
+            ).also {
+                screen.activeThreatUiState = RadarAppState.activeThreatUiState.value
+                screen.enforcementRisk = screen.activeThreatUiState.enforcementRisk
+            }
+        } else {
+            RadarAppState.unmuteAllAndSyncHardware(nowMs)
+            "Radar unmuted"
+        }
+        screen.activeRadar = RadarAppState.activeRadarAlert.value
+        CarToast.makeText(screen.carContext, toastLabel, CarToast.LENGTH_SHORT).show()
+        updateTopRightAlertOverlay()
+        updateTopCornerBadges()
+        updateHudOverlay()
+        screen.invalidateTemplateIfChanged()
+    }
+
     private fun dispatchRadarAlertMuteFromCard() {
         val nowMs = System.currentTimeMillis()
         val radarId = screen.activeRadar?.id
             ?: screen.activeTrackedBogeys.firstOrNull()?.alertId
             ?: "radar_primary"
-        val deadline = RadarAppState.muteAlertOnTap(alertId = radarId, isRadar = true, nowMs = nowMs)
-        val mutedSecs = (((deadline - nowMs) + 999L) / 1000L).toInt().coerceIn(1, 30)
-        CarToast.makeText(screen.carContext, "Radar muted for ${mutedSecs}s", CarToast.LENGTH_SHORT).show()
+        val isCurrentlyMuted = screen.topRightAlertView?.isShowingSilent == true ||
+            RadarAppState.isAlertMuted(radarId, nowMs) ||
+            RadarAppState.isUnifiedHudMuted(nowMs) ||
+            RadarAppState.r8Muted.value ||
+            screen.activeRadar?.let { !it.isGhostTail && it.isMuted } == true
+        if (isCurrentlyMuted) {
+            dispatchRadarAlertUnmuteFromCard()
+            return
+        }
+        val primaryRadarThreat = screen.activeThreatUiState.primaryThreat?.takeIf { it.isRadar }
+            ?: screen.activeThreatUiState.rankedThreats.firstOrNull { it.isRadar }
+        val toastLabel = if (primaryRadarThreat != null) {
+            RadarAppState.dismissPrimaryThreatOnTap(
+                item = primaryRadarThreat.copy(isSilent = false),
+                nowMs = nowMs
+            ).also {
+                screen.activeThreatUiState = RadarAppState.activeThreatUiState.value
+                screen.enforcementRisk = screen.activeThreatUiState.enforcementRisk
+            }
+        } else {
+            val deadline = RadarAppState.muteAlertOnTap(alertId = radarId, isRadar = true, nowMs = nowMs)
+            val mutedSecs = (((deadline - nowMs) + 999L) / 1000L).toInt().coerceIn(1, 30)
+            "Radar muted for ${mutedSecs}s"
+        }
+        screen.activeRadar = RadarAppState.activeRadarAlert.value
+        CarToast.makeText(screen.carContext, toastLabel, CarToast.LENGTH_SHORT).show()
         updateTopRightAlertOverlay()
+        updateTopCornerBadges()
         updateHudOverlay()
         screen.invalidateTemplateIfChanged()
     }
@@ -3231,16 +3286,15 @@ internal class RadarNavHudBinder(
         val resolvedLaserGunIdCode = cleanActiveRadar?.laserGunIdCode ?: laserNormalizedBogey?.laserGunIdCode
         val resolvedLaserGunName = cleanActiveRadar?.laserGunName?.takeIf { it.isNotBlank() }
             ?: laserNormalizedBogey?.laserGunName?.takeIf { it.isNotBlank() }
+        val liveCapabilities = screen.activeDetectorCapabilities
+        val isUnidenDetector = TopRightAlertHudView.isUnidenDetectorCapabilities(liveCapabilities)
         val hasLaserBogey = liveBogeys.any { it.band == RadarBand.LASER } || laserNormalizedBogey != null
         val jammerRowExtraPx = if (
             (resolvedJammerConnected && resolvedJammerState == LaserJammerState.JAMMING) ||
-            (hasLaserBogey && (
-                (resolvedJammerConnected && resolvedJammerState != LaserJammerState.NONE) ||
-                    !resolvedLaserGunName.isNullOrBlank() ||
-                    (resolvedLaserGunIdCode != null && resolvedLaserGunIdCode > 0)
-                ))
+            hasLaserBogey
         ) {
-            (24f * density).roundToInt()
+            val netExtraDp = if (isUnidenDetector && primaryBogey?.band == RadarBand.LASER) 14f else 24f
+            (netExtraDp * density).roundToInt()
         } else {
             0
         }
@@ -3254,7 +3308,7 @@ internal class RadarNavHudBinder(
             effectiveAvailForRadarPx < (104f * density).roundToInt() -> 1
             else -> TopRightAlertHudView.MAX_SECONDARY_BOGEY_ROWS
         }
-        val liveCapabilities = screen.activeDetectorCapabilities
+        radarCard?.applyCapabilities(liveCapabilities)
         radarCard?.updateRadarBogeys(
             isDetectorConnected = isDetectorConnected,
             activeBogeys = liveBogeys,
@@ -4556,6 +4610,7 @@ internal class RadarNavHudBinder(
         screen.hotspotCountdownAlertView = null
         screen.topRightAlertView?.onDisarmLaserJammer = null
         screen.topRightAlertView?.onMuteAlert = null
+        screen.topRightAlertView?.onUnmuteAlert = null
         screen.topRightAlertView = null
         screen.tripSummaryOverlay?.removeOnLayoutChangeListener(arrivalSummaryLayoutListener)
         screen.tripSummaryOverlay?.cancelAutoDismiss()
