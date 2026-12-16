@@ -307,9 +307,9 @@ internal class PooledRoadControlLayerState {
             runCatching { marker.closeInfoWindow() }
             marker.setOnMarkerClickListener(null)
             marker.setInfoWindow(null)
-            marker.icon = null
             marker.relatedObject = null
             overlays.remove(marker)
+            runCatching { marker.onDetach(mapView) }
         }
         pool.clear()
         drawableCache.clear()
@@ -383,9 +383,9 @@ internal class PooledSabreLayerState {
             runCatching { marker.closeInfoWindow() }
             marker.setOnMarkerClickListener(null)
             marker.setInfoWindow(null)
-            marker.icon = null
             marker.relatedObject = null
             overlays.remove(marker)
+            runCatching { marker.onDetach(mapView) }
         }
         pool.clear()
         drawableCache.clear()
