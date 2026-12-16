@@ -68,6 +68,10 @@ object SessionGeospatialExporter {
     private const val MIN_ESTIMATED_SPEED_MPS = 2.0
     private const val MAX_ESTIMATED_SPEED_MPS = 40.0
     private const val DEFAULT_ESTIMATED_SPEED_MPS = 13.4112 // ~30 mph
+    private const val SAWTOOTH_SPIKE_SPEED_MPS = 38.0 // ~85 mph implied sub-second spike threshold
+    private const val SAWTOOTH_BURST_MAX_DT_MS = 1_600L
+    private const val SAWTOOTH_SUBSECOND_DT_MS = 950L
+    private const val SAWTOOTH_SPEED_RATIO_THRESHOLD = 1.65
 
     private fun coordsMatch(lat1: Double, lng1: Double, lat2: Double, lng2: Double, epsilon: Double): Boolean {
         return abs(lat1 - lat2) <= epsilon && abs(lng1 - lng2) <= epsilon
@@ -117,10 +121,196 @@ object SessionGeospatialExporter {
         return DEFAULT_ESTIMATED_SPEED_MPS
     }
 
+    private fun isInteriorVertexOutOfSpatialOrder(
+        prevLat: Double,
+        prevLng: Double,
+        midLat: Double,
+        midLng: Double,
+        nextLat: Double,
+        nextLng: Double
+    ): Boolean {
+        val prevPt = com.example.state.LatLngPoint(prevLat, prevLng)
+        val midPt = com.example.state.LatLngPoint(midLat, midLng)
+        val nextPt = com.example.state.LatLngPoint(nextLat, nextLng)
+        val chordDist = com.example.sabre.AheadFilter.haversineMeters(prevPt, nextPt)
+        val d1 = com.example.sabre.AheadFilter.haversineMeters(prevPt, midPt)
+        val d2 = com.example.sabre.AheadFilter.haversineMeters(midPt, nextPt)
+        if (!chordDist.isFinite() || !d1.isFinite() || !d2.isFinite()) return false
+        if (chordDist < 1.0) return true
+
+        val midLatRad = Math.toRadians((prevLat + nextLat) * 0.5)
+        val mPerDegLat = 111_320.0
+        val mPerDegLng = (111_320.0 * kotlin.math.cos(midLatRad)).coerceAtLeast(1.0)
+        val ax = (nextLng - prevLng) * mPerDegLng
+        val ay = (nextLat - prevLat) * mPerDegLat
+        val axisLen = kotlin.math.hypot(ax, ay)
+        if (axisLen >= 1.0) {
+            val px = (midLng - prevLng) * mPerDegLng
+            val py = (midLat - prevLat) * mPerDegLat
+            val projAlong = (px * ax + py * ay) / axisLen
+            // Backtrack behind prevPt or overshoot past nextPt
+            if (projAlong < -0.5 || projAlong > axisLen + 0.5) {
+                return true
+            }
+        }
+        // Short lateral sawtooth bounce (snapped vs. raw offset)
+        if (chordDist < 45.0 && (d1 + d2) > chordDist * 1.15) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Removes oscillating snapped-vs-raw interior sawtooth vertices and smoothly redistributes
+     * timestamps by cumulative haversine arc length across sub-second / uneven speed bursts so
+     * GPX tracks never exhibit half-second fast/slow oscillations or >85 mph implied spikes.
+     */
+    internal fun sanitizeSawtoothAndRedistributeTimestamps(
+        rawPts: List<Triple<Double, Double, Long>>
+    ): List<Triple<Double, Double, Long>> {
+        if (rawPts.size < 3) return rawPts
+        var pts = rawPts.toMutableList()
+
+        // Pass 1: Collapse interior spatial reversals and alternating snapped/raw sawtooth spikes
+        repeat(3) {
+            if (pts.size < 3) return@repeat
+            val filtered = ArrayList<Triple<Double, Double, Long>>(pts.size)
+            filtered.add(pts.first())
+            var droppedAny = false
+            for (i in 1 until pts.lastIndex) {
+                val a = filtered.last()
+                val b = pts[i]
+                val c = pts[i + 1]
+                val dtAB = b.third - a.third
+                val dtBC = c.third - b.third
+                val dtAC = c.third - a.third
+                val dAB = com.example.sabre.AheadFilter.haversineMeters(
+                    com.example.state.LatLngPoint(a.first, a.second),
+                    com.example.state.LatLngPoint(b.first, b.second)
+                ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                val dBC = com.example.sabre.AheadFilter.haversineMeters(
+                    com.example.state.LatLngPoint(b.first, b.second),
+                    com.example.state.LatLngPoint(c.first, c.second)
+                ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                val dAC = com.example.sabre.AheadFilter.haversineMeters(
+                    com.example.state.LatLngPoint(a.first, a.second),
+                    com.example.state.LatLngPoint(c.first, c.second)
+                ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+
+                val speedAB = if (dtAB > 0L) dAB / (dtAB / 1_000.0) else Double.POSITIVE_INFINITY
+                val speedBC = if (dtBC > 0L) dBC / (dtBC / 1_000.0) else Double.POSITIVE_INFINITY
+                val speedAC = if (dtAC > 0L) dAC / (dtAC / 1_000.0) else 0.0
+
+                val outOfOrder = dtAC <= 5_000L && isInteriorVertexOutOfSpatialOrder(
+                    a.first, a.second, b.first, b.second, c.first, c.second
+                )
+                val shortStepSpike = (dtAB <= SAWTOOTH_BURST_MAX_DT_MS || dtBC <= SAWTOOTH_BURST_MAX_DT_MS) &&
+                    maxOf(speedAB, speedBC) > SAWTOOTH_SPIKE_SPEED_MPS &&
+                    speedAC <= SAWTOOTH_SPIKE_SPEED_MPS &&
+                    maxOf(speedAB, speedBC) > maxOf(speedAC * 1.35, SAWTOOTH_SPIKE_SPEED_MPS)
+
+                if (outOfOrder || shortStepSpike) {
+                    droppedAny = true
+                    continue
+                }
+                filtered.add(b)
+            }
+            filtered.add(pts.last())
+            pts = filtered
+            if (!droppedAny) return@repeat
+        }
+
+        if (pts.size < 3) return pts
+
+        // Pass 2: Smoothly redistribute timestamps by cumulative arc length across contiguous
+        // sub-second or oscillating-speed runs (anchoring on outer endpoints of each burst).
+        val n = pts.size
+        val stepDist = DoubleArray(n - 1)
+        val stepDtMs = LongArray(n - 1)
+        val stepSpeedMps = DoubleArray(n - 1)
+        for (i in 0 until n - 1) {
+            val d = com.example.sabre.AheadFilter.haversineMeters(
+                com.example.state.LatLngPoint(pts[i].first, pts[i].second),
+                com.example.state.LatLngPoint(pts[i + 1].first, pts[i + 1].second)
+            ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val dt = (pts[i + 1].third - pts[i].third).coerceAtLeast(1L)
+            stepDist[i] = d
+            stepDtMs[i] = dt
+            stepSpeedMps[i] = d / (dt / 1_000.0)
+        }
+
+        val needsSmoothStep = BooleanArray(n - 1)
+        for (i in 0 until n - 1) {
+            if (stepDtMs[i] <= SAWTOOTH_SUBSECOND_DT_MS ||
+                (stepDtMs[i] <= SAWTOOTH_BURST_MAX_DT_MS && stepSpeedMps[i] > SAWTOOTH_SPIKE_SPEED_MPS)
+            ) {
+                needsSmoothStep[i] = true
+            }
+            if (i > 0 &&
+                stepDtMs[i] <= SAWTOOTH_BURST_MAX_DT_MS &&
+                stepDtMs[i - 1] <= SAWTOOTH_BURST_MAX_DT_MS
+            ) {
+                val hi = maxOf(stepSpeedMps[i], stepSpeedMps[i - 1])
+                val lo = minOf(stepSpeedMps[i], stepSpeedMps[i - 1]).coerceAtLeast(0.5)
+                if (hi > 28.0 && (hi / lo) >= SAWTOOTH_SPEED_RATIO_THRESHOLD) {
+                    needsSmoothStep[i - 1] = true
+                    needsSmoothStep[i] = true
+                }
+            }
+        }
+
+        var idx = 0
+        while (idx < n - 1) {
+            if (!needsSmoothStep[idx]) {
+                idx++
+                continue
+            }
+            val startNode = idx
+            var endNode = idx + 1
+            while (endNode < n - 1 && needsSmoothStep[endNode]) {
+                endNode++
+            }
+            // Include one trailing neighbor step when only a single sub-second spike step exists
+            if (endNode - startNode == 1 && endNode < n - 1 && stepDtMs[endNode] <= 3_000L) {
+                endNode++
+            }
+            if (endNode - startNode >= 2) {
+                val tStart = pts[startNode].third
+                val tEnd = pts[endNode].third
+                val totalDt = tEnd - tStart
+                val segCount = endNode - startNode
+                if (totalDt > segCount.toLong()) {
+                    val cum = DoubleArray(segCount + 1)
+                    for (k in 0 until segCount) {
+                        cum[k + 1] = cum[k] + stepDist[startNode + k]
+                    }
+                    val totalArc = cum.last()
+                    if (totalArc > 0.0) {
+                        var lastTs = tStart
+                        for (k in 1 until segCount) {
+                            val node = startNode + k
+                            val frac = (cum[k] / totalArc).coerceIn(0.0, 1.0)
+                            val minAllowed = lastTs + 1L
+                            val maxAllowed = tEnd - (segCount - k).toLong()
+                            val targetTs = (tStart + kotlin.math.round(frac * totalDt.toDouble()).toLong())
+                                .coerceIn(minAllowed, maxAllowed)
+                            val cur = pts[node]
+                            pts[node] = Triple(cur.first, cur.second, targetTs)
+                            lastTs = targetTs
+                        }
+                    }
+                }
+            }
+            idx = endNode
+        }
+        return pts
+    }
+
     /**
      * Materializes a continuous breadcrumb chain into deduplicated (`>= 0.5 m`), strictly increasing
      * `(lat, lng, epochMs)` trackpoints with pace-estimated opening/post-gap start timestamps
-     * (never emitting synthetic `1 ms` leaps `> 5 m` in `<= 5 ms`).
+     * (never emitting synthetic `1 ms` leaps `> 5 m` in `<= 5 ms` or alternating snapped/raw
+     * sub-second sawtooth spikes).
      */
     internal fun materializeSanitizedTrackpoints(
         chainCrumbs: List<RouteBreadcrumbEntity>
@@ -158,22 +348,33 @@ object SessionGeospatialExporter {
                         trkPts.add(Triple(seg.startLat, seg.startLng, segTsMs))
                     }
                 } else if (willAlsoEmitEnd && segTsMs > prevPt.third + 1L) {
-                    // Post-gap interior start vertex: interpolate proportionally inside (prevTs, segTs)
-                    val gapDistMeters = com.example.sabre.AheadFilter.haversineMeters(
-                        com.example.state.LatLngPoint(prevPt.first, prevPt.second),
-                        com.example.state.LatLngPoint(seg.startLat, seg.startLng)
-                    ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-                    val availDtMs = segTsMs - prevPt.third
-                    val totalDist = (gapDistMeters + segDistMeters).coerceAtLeast(0.001)
-                    val rawStartTsMs = prevPt.third + kotlin.math.round((gapDistMeters / totalDist) * availDtMs.toDouble()).toLong()
-                    val dt1 = rawStartTsMs - prevPt.third
-                    val dt2 = segTsMs - rawStartTsMs
-                    if (dt1 > 0L &&
-                        dt2 > 0L &&
-                        !isArtificialMicroLeap(gapDistMeters, dt1) &&
-                        !isArtificialMicroLeap(segDistMeters, dt2)
-                    ) {
-                        trkPts.add(Triple(seg.startLat, seg.startLng, rawStartTsMs))
+                    // Suppress interior seg.start if it backtracks or introduces a raw-vs-snapped sawtooth
+                    val startOutOfOrder = isInteriorVertexOutOfSpatialOrder(
+                        prevLat = prevPt.first,
+                        prevLng = prevPt.second,
+                        midLat = seg.startLat,
+                        midLng = seg.startLng,
+                        nextLat = seg.endLat,
+                        nextLng = seg.endLng
+                    )
+                    if (!startOutOfOrder) {
+                        // Post-gap interior start vertex: interpolate proportionally inside (prevTs, segTs)
+                        val gapDistMeters = com.example.sabre.AheadFilter.haversineMeters(
+                            com.example.state.LatLngPoint(prevPt.first, prevPt.second),
+                            com.example.state.LatLngPoint(seg.startLat, seg.startLng)
+                        ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                        val availDtMs = segTsMs - prevPt.third
+                        val totalDist = (gapDistMeters + segDistMeters).coerceAtLeast(0.001)
+                        val rawStartTsMs = prevPt.third + kotlin.math.round((gapDistMeters / totalDist) * availDtMs.toDouble()).toLong()
+                        val dt1 = rawStartTsMs - prevPt.third
+                        val dt2 = segTsMs - rawStartTsMs
+                        if (dt1 > 0L &&
+                            dt2 > 0L &&
+                            !isArtificialMicroLeap(gapDistMeters, dt1) &&
+                            !isArtificialMicroLeap(segDistMeters, dt2)
+                        ) {
+                            trkPts.add(Triple(seg.startLat, seg.startLng, rawStartTsMs))
+                        }
                     }
                 }
             }
@@ -205,39 +406,33 @@ object SessionGeospatialExporter {
                 }
             }
         }
-        return trkPts
+        return sanitizeSawtoothAndRedistributeTimestamps(trkPts)
     }
 
     /**
      * Sorts breadcrumb segments chronologically while preserving true forward traversal order
      * for multi-segment batches sharing identical [RouteBreadcrumbEntity.recordedAtMs] timestamps
-     * (never reversed by `ORDER BY recordedAtMs DESC` + stable sort).
+     * (never reversed by `ORDER BY recordedAtMs DESC` + stable sort), without artificially
+     * segregating stationary session-ID transitions that belong to one continuous drive.
      */
     fun orderBreadcrumbsForward(breadcrumbs: List<RouteBreadcrumbEntity>): List<RouteBreadcrumbEntity> {
         if (breadcrumbs.size <= 1) return breadcrumbs
 
-        val bySession = breadcrumbs.groupBy { it.tripSessionId.ifBlank { "default" } }
-        val orderedSessions = bySession.values.sortedBy { group ->
-            group.minOfOrNull { it.recordedAtMs } ?: Long.MAX_VALUE
-        }
+        val groupedByTime = breadcrumbs.groupBy { it.recordedAtMs }.toSortedMap()
         val result = ArrayList<RouteBreadcrumbEntity>(breadcrumbs.size)
+        var prevEndLat: Double? = null
+        var prevEndLng: Double? = null
 
-        for (sessionCrumbs in orderedSessions) {
-            val groupedByTime = sessionCrumbs.groupBy { it.recordedAtMs }.toSortedMap()
-            var prevEndLat: Double? = null
-            var prevEndLng: Double? = null
-
-            for ((_, batch) in groupedByTime) {
-                val orderedBatch = if (batch.size == 1) {
-                    batch
-                } else {
-                    orderEqualTimestampBatchForward(batch, prevEndLat, prevEndLng)
-                }
-                result.addAll(orderedBatch)
-                orderedBatch.lastOrNull()?.let { tail ->
-                    prevEndLat = tail.endLat
-                    prevEndLng = tail.endLng
-                }
+        for ((_, batch) in groupedByTime) {
+            val orderedBatch = if (batch.size == 1) {
+                batch
+            } else {
+                orderEqualTimestampBatchForward(batch, prevEndLat, prevEndLng)
+            }
+            result.addAll(orderedBatch)
+            orderedBatch.lastOrNull()?.let { tail ->
+                prevEndLat = tail.endLat
+                prevEndLng = tail.endLng
             }
         }
         return result
@@ -340,26 +535,59 @@ object SessionGeospatialExporter {
         return ordered
     }
 
+    private fun computeChainArcLengthMeters(chain: List<RouteBreadcrumbEntity>): Double {
+        var total = 0.0
+        for (seg in chain) {
+            val d = com.example.sabre.AheadFilter.haversineMeters(
+                com.example.state.LatLngPoint(seg.startLat, seg.startLng),
+                com.example.state.LatLngPoint(seg.endLat, seg.endLng)
+            )
+            if (d.isFinite() && d > 0.0) total += d
+        }
+        return total
+    }
+
+    private fun isTinyArrivalTailChain(chain: List<RouteBreadcrumbEntity>): Boolean {
+        if (chain.isEmpty()) return true
+        val durationMs = (chain.last().recordedAtMs - chain.first().recordedAtMs).coerceAtLeast(0L)
+        val arcMeters = computeChainArcLengthMeters(chain)
+        return durationMs < RouteBreadcrumbRepository.ARRIVAL_TAIL_MAX_DURATION_MS &&
+            arcMeters < RouteBreadcrumbRepository.ARRIVAL_TAIL_MAX_DISTANCE_METERS
+    }
+
+    private fun isTinyArrivalTailTrackpoints(pts: List<Triple<Double, Double, Long>>): Boolean {
+        if (pts.size < RouteBreadcrumbRepository.MIN_CHAIN_POINTS) return true
+        val durationMs = (pts.last().third - pts.first().third).coerceAtLeast(0L)
+        if (durationMs >= RouteBreadcrumbRepository.ARRIVAL_TAIL_MAX_DURATION_MS) return false
+        var arcMeters = 0.0
+        for (i in 1 until pts.size) {
+            val d = com.example.sabre.AheadFilter.haversineMeters(
+                com.example.state.LatLngPoint(pts[i - 1].first, pts[i - 1].second),
+                com.example.state.LatLngPoint(pts[i].first, pts[i].second)
+            )
+            if (d.isFinite() && d > 0.0) arcMeters += d
+        }
+        return arcMeters < RouteBreadcrumbRepository.ARRIVAL_TAIL_MAX_DISTANCE_METERS
+    }
+
     /**
-     * Splits ordered breadcrumbs into strictly continuous same-trip chains where consecutive segments
-     * stay within `< 40 m`, `< 30 s`, and `< 45°` heading delta, discarding orphan stub chains with
-     * fewer than 3 vertices (`< 2` segments) so GPX/GeoJSON exports never bridge opposing passes or
-     * emit crisscross artifacts.
+     * Splits ordered breadcrumbs into continuous driving chains (`< 120 s`, `<= 250 m`, bridging
+     * stationary `< 120 s` / `<= 25 m` session-ID reselections such as red-light Route Overview),
+     * merging adjacent tiny arrival tails and discarding orphan stub chains with `< 3` vertices
+     * or standalone tiny `< 15 s` / `< 30 m` arrival tail stubs.
      */
     internal fun splitIntoContinuousChains(
         orderedBreadcrumbs: List<RouteBreadcrumbEntity>
     ): List<List<RouteBreadcrumbEntity>> {
         if (orderedBreadcrumbs.isEmpty()) return emptyList()
-        val chains = ArrayList<List<RouteBreadcrumbEntity>>()
+        val rawChains = ArrayList<MutableList<RouteBreadcrumbEntity>>()
         var current = ArrayList<RouteBreadcrumbEntity>()
         var prevSeg: RouteBreadcrumbEntity? = null
         var prevHeading: Double? = null
 
         fun flushCurrent() {
-            // A chain of N connected segments has at least N + 1 distinct vertices;
-            // discard orphan stub chains with < 3 vertices (< 2 segments).
-            if (current.size >= 2) {
-                chains.add(current)
+            if (current.isNotEmpty()) {
+                rawChains.add(current)
             }
             current = ArrayList()
         }
@@ -393,7 +621,33 @@ object SessionGeospatialExporter {
             prevHeading = segHeading
         }
         flushCurrent()
-        return chains
+
+        // Merge tiny arrival tail chains into an adjacent prior chain when within < 120s and <= 25m,
+        // and suppress standalone orphan stubs (< 2 segments) or tiny < 15s / < 30m arrival tails.
+        val mergedChains = ArrayList<MutableList<RouteBreadcrumbEntity>>(rawChains.size)
+        for (chain in rawChains) {
+            val prevChain = mergedChains.lastOrNull()
+            if (prevChain != null && isTinyArrivalTailChain(chain)) {
+                val tailPrev = prevChain.last()
+                val headCur = chain.first()
+                val gapMs = headCur.recordedAtMs - tailPrev.recordedAtMs
+                val gapMeters = com.example.sabre.AheadFilter.haversineMeters(
+                    com.example.state.LatLngPoint(tailPrev.endLat, tailPrev.endLng),
+                    com.example.state.LatLngPoint(headCur.startLat, headCur.startLng)
+                )
+                if (gapMs in 0L until RouteBreadcrumbRepository.MAX_GAP_DURATION_MS &&
+                    gapMeters.isFinite() &&
+                    gapMeters <= RouteBreadcrumbRepository.STATIONARY_SESSION_BRIDGE_MAX_DIST_METERS
+                ) {
+                    prevChain.addAll(chain)
+                    continue
+                }
+            }
+            if (chain.size >= 2 && !(mergedChains.isNotEmpty() && isTinyArrivalTailChain(chain))) {
+                mergedChains.add(chain)
+            }
+        }
+        return mergedChains
     }
 
     /**
@@ -411,9 +665,16 @@ object SessionGeospatialExporter {
         // count of emitted <trkpt> vertices.
         val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
         val continuousChains = splitIntoContinuousChains(sortedCrumbs)
-        val validTrackSegments = continuousChains
+        val materialized = continuousChains
             .map { materializeSanitizedTrackpoints(it) }
             .filter { it.size >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS }
+        val validTrackSegments = if (materialized.size > 1) {
+            materialized.filterIndexed { index, pts ->
+                index == 0 || !isTinyArrivalTailTrackpoints(pts)
+            }
+        } else {
+            materialized
+        }
         val emittedTrackpointCount = validTrackSegments.sumOf { it.size }
 
         val sb = StringBuilder(4096)
@@ -524,41 +785,48 @@ object SessionGeospatialExporter {
     ): String {
         val features = JSONArray()
 
-        // 1. LineString feature per continuous same-trip chain (>= 3 sanitized vertices)
+        // 1. LineString feature per continuous driving chain (>= 3 sanitized vertices, suppressing trailing tiny arrival tails)
         val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
         val continuousChains = splitIntoContinuousChains(sortedCrumbs)
-        var emittedVertexCount = 0
-        continuousChains.forEach { chainCrumbs ->
-            val sessionId = chainCrumbs.first().tripSessionId.ifBlank { "default" }
-            val sanitizedPts = materializeSanitizedTrackpoints(chainCrumbs)
-            if (sanitizedPts.size >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS) {
-                val coords = JSONArray()
-                sanitizedPts.forEach { (lat, lng, _) ->
-                    coords.put(JSONArray().put(lng).put(lat))
-                }
-                emittedVertexCount += sanitizedPts.size
-                val feature = JSONObject().apply {
-                    put("type", "Feature")
-                    put(
-                        "geometry",
-                        JSONObject().apply {
-                            put("type", "LineString")
-                            put("coordinates", coords)
-                        }
-                    )
-                    put(
-                        "properties",
-                        JSONObject().apply {
-                            put("feature_type", "route_breadcrumbs")
-                            put("trip_session_id", sessionId)
-                            put("segment_count", chainCrumbs.size)
-                            put("started_at", formatIsoUtc(sanitizedPts.first().third))
-                            put("ended_at", formatIsoUtc(sanitizedPts.last().third))
-                        }
-                    )
-                }
-                features.put(feature)
+        val materializedChains = continuousChains
+            .map { chainCrumbs -> chainCrumbs to materializeSanitizedTrackpoints(chainCrumbs) }
+            .filter { (_, pts) -> pts.size >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS }
+        val emittedChains = if (materializedChains.size > 1) {
+            materializedChains.filterIndexed { index, (_, pts) ->
+                index == 0 || !isTinyArrivalTailTrackpoints(pts)
             }
+        } else {
+            materializedChains
+        }
+        var emittedVertexCount = 0
+        emittedChains.forEach { (chainCrumbs, sanitizedPts) ->
+            val sessionId = chainCrumbs.first().tripSessionId.ifBlank { "default" }
+            val coords = JSONArray()
+            sanitizedPts.forEach { (lat, lng, _) ->
+                coords.put(JSONArray().put(lng).put(lat))
+            }
+            emittedVertexCount += sanitizedPts.size
+            val feature = JSONObject().apply {
+                put("type", "Feature")
+                put(
+                    "geometry",
+                    JSONObject().apply {
+                        put("type", "LineString")
+                        put("coordinates", coords)
+                    }
+                )
+                put(
+                    "properties",
+                    JSONObject().apply {
+                        put("feature_type", "route_breadcrumbs")
+                        put("trip_session_id", sessionId)
+                        put("segment_count", chainCrumbs.size)
+                        put("started_at", formatIsoUtc(sanitizedPts.first().third))
+                        put("ended_at", formatIsoUtc(sanitizedPts.last().third))
+                    }
+                )
+            }
+            features.put(feature)
         }
 
         // 2. Point features: Recorded Uniden R8 Encounters

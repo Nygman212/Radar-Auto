@@ -2,13 +2,18 @@ package com.example.service
 
 import android.location.Location
 import android.os.SystemClock
+import com.example.sabre.AheadFilter
+import com.example.state.LatLngPoint
 import com.example.state.RadarAppState
+import com.example.state.SpeedLimitJumpDebouncer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 data class ResolvedRoadLimit(
@@ -42,11 +47,48 @@ class SpeedLimitProvider(
         private const val KPH_TO_MPH = 0.62137119
         const val HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH: Double = 45.0
         const val PARALLEL_LOCAL_MAX_REJECT_LIMIT_MPH: Int = 35
+        const val SPATIAL_CACHE_MAX_ENTRIES: Int = 256
+        const val SAME_ROAD_STALE_HOLD_MAX_AGE_MS: Long = 90_000L
+        const val SAME_ROAD_STALE_HOLD_MAX_DISTANCE_METERS: Double = 1_207.0 // 0.75 mi
+        private const val SPATIAL_BUCKET_LAT_DEG: Double = 0.0009 // ~100 m
+        const val RESIDENTIAL_FALLBACK_MIN_INTERVAL_MS: Long = 6_000L
+        const val RESIDENTIAL_FALLBACK_MIN_DISPLACEMENT_METERS: Float = 40.0f
+        private const val RESIDENTIAL_FALLBACK_STREET_CHANGE_FLOOR_MS: Long = 1_500L
     }
+
+    internal data class SpatialSpeedLimitKey(
+        val normalizedRoadName: String,
+        val latBucket: Int,
+        val lonBucket: Int
+    )
+
+    internal data class CachedSpeedLimitEntry(
+        val limitMph: Int,
+        val normalizedRoadName: String,
+        val rawRoadName: String?,
+        val lat: Double,
+        val lng: Double,
+        val updatedAtMs: Long
+    )
+
+    private val cacheLock = Any()
+    private val spatialLimitCache = object : LinkedHashMap<SpatialSpeedLimitKey, CachedSpeedLimitEntry>(
+        SPATIAL_CACHE_MAX_ENTRIES + 1,
+        0.75f,
+        true
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<SpatialSpeedLimitKey, CachedSpeedLimitEntry>?
+        ): Boolean = size > SPATIAL_CACHE_MAX_ENTRIES
+    }
+    private var lastValidLimitEntry: CachedSpeedLimitEntry? = null
+    private val jumpDebouncer = SpeedLimitJumpDebouncer()
 
     private var lastQueryLocation: Location? = null
     private var lastQueryTimeMs: Long = 0L
     private var lastFailureTimeMs: Long = 0L
+    private var lastResidentialFallbackLocation: Location? = null
+    private var lastResidentialFallbackTimeMs: Long = 0L
     private var lastResolvedLimitMph: Int? = null
     private var lastResolvedRoadName: String? = null
     private var lastResolvedRoadUseTags: List<String> = emptyList()
@@ -58,6 +100,145 @@ class SpeedLimitProvider(
     private var lastConfirmedHighwayRoadName: String? = null
     private var lastConfirmedHighwayRoadUseTags: List<String> = emptyList()
     private var consecutiveEmptyCount: Int = 0
+
+    internal fun buildSpatialKeyFromNormalized(
+        normalizedRoadKey: String,
+        lat: Double,
+        lng: Double
+    ): SpatialSpeedLimitKey? {
+        val cleanKey = normalizedRoadKey.trim().lowercase(Locale.US)
+        if (cleanKey.isEmpty() || !lat.isFinite() || !lng.isFinite()) return null
+        val latBucket = floor(lat / SPATIAL_BUCKET_LAT_DEG).toInt()
+        val lonStep = SPATIAL_BUCKET_LAT_DEG / cos(Math.toRadians(lat)).coerceAtLeast(0.2)
+        val lonBucket = floor(lng / lonStep).toInt()
+        return SpatialSpeedLimitKey(cleanKey, latBucket, lonBucket)
+    }
+
+    internal fun recordCachedLimit(
+        limitMph: Int,
+        roadName: String?,
+        lat: Double,
+        lng: Double,
+        nowMs: Long
+    ) {
+        if (!lat.isFinite() || !lng.isFinite()) return
+        val normalizedKey = AddressDisplayFormatter.primaryRoadKeyForSpeedLimit(roadName)
+        val entry = CachedSpeedLimitEntry(
+            limitMph = limitMph,
+            normalizedRoadName = normalizedKey,
+            rawRoadName = roadName,
+            lat = lat,
+            lng = lng,
+            updatedAtMs = nowMs
+        )
+        synchronized(cacheLock) {
+            lastValidLimitEntry = entry
+            val spatialKey = buildSpatialKeyFromNormalized(normalizedKey, lat, lng)
+            if (spatialKey != null) {
+                spatialLimitCache[spatialKey] = entry
+            }
+        }
+    }
+
+    internal fun lookupRetainedLimitForRoad(
+        location: Location,
+        candidateRoadName: String?,
+        nowMs: Long
+    ): Pair<Int, String>? {
+        val candidateKey = AddressDisplayFormatter.primaryRoadKeyForSpeedLimit(candidateRoadName)
+        synchronized(cacheLock) {
+            val effectiveKey = candidateKey.ifEmpty { lastValidLimitEntry?.normalizedRoadName.orEmpty() }
+            if (effectiveKey.isNotEmpty()) {
+                val spatialKey = buildSpatialKeyFromNormalized(
+                    normalizedRoadKey = effectiveKey,
+                    lat = location.latitude,
+                    lng = location.longitude
+                )
+                val spatialEntry = spatialKey?.let { spatialLimitCache[it] }
+                if (spatialEntry != null) {
+                    val ageMs = (nowMs - spatialEntry.updatedAtMs).coerceAtLeast(0L)
+                    val distMeters = AheadFilter.haversineMeters(
+                        LatLngPoint(spatialEntry.lat, spatialEntry.lng),
+                        LatLngPoint(location.latitude, location.longitude)
+                    )
+                    if (ageMs <= SAME_ROAD_STALE_HOLD_MAX_AGE_MS &&
+                        distMeters <= SAME_ROAD_STALE_HOLD_MAX_DISTANCE_METERS
+                    ) {
+                        return spatialEntry.limitMph to "SPATIAL_CACHE"
+                    }
+                }
+            }
+
+            val lastEntry = lastValidLimitEntry ?: return null
+            val sameRoad = candidateKey.isEmpty() ||
+                lastEntry.normalizedRoadName.isEmpty() ||
+                candidateKey == lastEntry.normalizedRoadName
+            if (!sameRoad) return null
+            val ageMs = (nowMs - lastEntry.updatedAtMs).coerceAtLeast(0L)
+            if (ageMs > SAME_ROAD_STALE_HOLD_MAX_AGE_MS) return null
+            val distMeters = AheadFilter.haversineMeters(
+                LatLngPoint(lastEntry.lat, lastEntry.lng),
+                LatLngPoint(location.latitude, location.longitude)
+            )
+            if (distMeters > SAME_ROAD_STALE_HOLD_MAX_DISTANCE_METERS) return null
+            return lastEntry.limitMph to "HELD_SAME_ROAD"
+        }
+    }
+
+    internal fun applyLimitDebounceAndCache(
+        candidate: ResolvedRoadLimit,
+        location: Location,
+        nowMs: Long
+    ): ResolvedRoadLimit {
+        val effectiveRoadName = candidate.roadName ?: lastResolvedRoadName
+        val roadKey = AddressDisplayFormatter.primaryRoadKeyForSpeedLimit(effectiveRoadName)
+        if (candidate.limitMph != null) {
+            val debounced = synchronized(cacheLock) {
+                jumpDebouncer.evaluate(
+                    candidateLimitMph = candidate.limitMph,
+                    normalizedRoadKey = roadKey,
+                    nowMs = nowMs
+                )
+            }
+            if (debounced.wasDebounced) {
+                val heldLimit = debounced.effectiveLimitMph ?: lastResolvedLimitMph
+                if (heldLimit != null) {
+                    lastResolvedLimitMph = heldLimit
+                }
+                return candidate.copy(limitMph = heldLimit, source = "DEBOUNCED_HELD")
+            }
+            val confirmedLimit = debounced.effectiveLimitMph ?: candidate.limitMph
+            consecutiveEmptyCount = 0
+            lastResolvedLimitMph = confirmedLimit
+            recordCachedLimit(
+                limitMph = confirmedLimit,
+                roadName = effectiveRoadName,
+                lat = location.latitude,
+                lng = location.longitude,
+                nowMs = nowMs
+            )
+            return candidate.copy(limitMph = confirmedLimit)
+        }
+
+        consecutiveEmptyCount++
+        val retained = lookupRetainedLimitForRoad(
+            location = location,
+            candidateRoadName = candidate.roadName,
+            nowMs = nowMs
+        )
+        if (retained != null) {
+            lastResolvedLimitMph = retained.first
+            return candidate.copy(limitMph = retained.first, source = retained.second)
+        }
+        return if (consecutiveEmptyCount < 2 && lastResolvedLimitMph != null) {
+            candidate.copy(limitMph = lastResolvedLimitMph, source = "HELD")
+        } else {
+            lastResolvedLimitMph = null
+            candidate
+        }
+    }
+
+    internal fun spatialCacheSizeForTest(): Int = synchronized(cacheLock) { spatialLimitCache.size }
 
     fun shouldQuery(
         location: Location,
@@ -90,9 +271,11 @@ class SpeedLimitProvider(
         currentSpeedMphOverride: Double? = null
     ): Result<ResolvedRoadLimit> = withContext(Dispatchers.IO) {
         if (!shouldQuery(location, nowMs, minRefreshIntervalMs)) {
+            val cachedLimit = lastResolvedLimitMph
+                ?: lookupRetainedLimitForRoad(location, lastResolvedRoadName, nowMs)?.first
             return@withContext Result.success(
                 ResolvedRoadLimit(
-                    limitMph = lastResolvedLimitMph,
+                    limitMph = cachedLimit,
                     roadName = lastResolvedRoadName,
                     source = "CACHE",
                     roadUseTags = lastResolvedRoadUseTags,
@@ -192,19 +375,11 @@ class SpeedLimitProvider(
                     lastResolvedRoadUseTags = resolved.roadUseTags
                 }
 
-                if (resolved.limitMph != null) {
-                    consecutiveEmptyCount = 0
-                    lastResolvedLimitMph = resolved.limitMph
-                    resolved
-                } else {
-                    consecutiveEmptyCount++
-                    if (consecutiveEmptyCount < 2 && lastResolvedLimitMph != null) {
-                        resolved.copy(limitMph = lastResolvedLimitMph, source = "HELD")
-                    } else {
-                        lastResolvedLimitMph = null
-                        resolved
-                    }
-                }
+                applyLimitDebounceAndCache(
+                    candidate = resolved,
+                    location = location,
+                    nowMs = nowMs
+                )
             }
         }
         if (attempt.isFailure) {
@@ -216,8 +391,126 @@ class SpeedLimitProvider(
                     endpoint = "SpeedLimit"
                 )
             }
+            val retained = lookupRetainedLimitForRoad(
+                location = location,
+                candidateRoadName = lastResolvedRoadName,
+                nowMs = nowMs
+            )
+            if (retained != null) {
+                lastResolvedLimitMph = retained.first
+                return@withContext Result.success(
+                    ResolvedRoadLimit(
+                        limitMph = retained.first,
+                        roadName = lastResolvedRoadName,
+                        source = retained.second,
+                        roadUseTags = lastResolvedRoadUseTags,
+                        city = lastResolvedCity,
+                        state = lastResolvedState,
+                        streetNumber = lastResolvedStreetNumber,
+                        formattedAddress = lastResolvedFormattedAddress
+                    )
+                )
+            }
         }
         attempt
+    }
+
+    /**
+     * Throttled residential reverse-geocode fallback reusing this provider's existing OkHttp
+     * client and [buildReverseGeocodeUrl] path when Android Geocoder omits `subThoroughfare`
+     * on local streets (`speed < 35 mph`).
+     */
+    suspend fun fetchResidentialAddressFallback(
+        location: Location,
+        currentSpeedMph: Double,
+        nowMs: Long = System.currentTimeMillis(),
+        forceOnStreetChange: Boolean = false,
+        apiKeyOverride: String? = null
+    ): ResolvedRoadLimit? = withContext(Dispatchers.IO) {
+        if (lastFailureTimeMs > 0L && (nowMs - lastFailureTimeMs) < FAILURE_COOLDOWN_MS) {
+            return@withContext null
+        }
+        val prevLoc = lastResidentialFallbackLocation
+        val elapsedMs = if (lastResidentialFallbackTimeMs > 0L) {
+            (nowMs - lastResidentialFallbackTimeMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
+        val movedMeters = prevLoc?.distanceTo(location) ?: Float.MAX_VALUE
+        if (forceOnStreetChange) {
+            if (elapsedMs < RESIDENTIAL_FALLBACK_STREET_CHANGE_FLOOR_MS) {
+                return@withContext null
+            }
+        } else if (prevLoc != null &&
+            elapsedMs < RESIDENTIAL_FALLBACK_MIN_INTERVAL_MS &&
+            movedMeters < RESIDENTIAL_FALLBACK_MIN_DISPLACEMENT_METERS
+        ) {
+            return@withContext null
+        }
+
+        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey())
+            ?: return@withContext null
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(nowMs)) {
+            return@withContext null
+        }
+
+        val headingDeg = location.takeIf { it.hasBearing() && it.bearing.isFinite() }?.bearing?.toDouble()
+        val url = buildReverseGeocodeUrl(location.latitude, location.longitude, apiKey, headingDeg)
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Accept", "application/json")
+            .get()
+            .build()
+
+        val startMs = SystemClock.elapsedRealtime()
+        var recordedHttpStatus = false
+        val fetched = runCatching {
+            client.newCall(request).execute().use { response ->
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                recordedHttpStatus = true
+                if (apiKeyOverride == null && (response.code == 401 || response.code == 403)) {
+                    MapsConfig.recordUnauthorizedResponse(nowMs)
+                }
+                RadarAppState.recordTomTomApiResult(
+                    httpCode = response.code,
+                    latencyMs = elapsed,
+                    endpoint = "ResidentialGeocode"
+                )
+                if (!response.isSuccessful) {
+                    return@use null
+                }
+                val body = response.body?.string().orEmpty()
+                val parsed = parseTomTomReverseGeocodeJson(
+                    rawJson = body,
+                    currentSpeedMph = currentSpeedMph,
+                    isHighwayContext = false
+                )
+                lastResidentialFallbackLocation = Location(location)
+                lastResidentialFallbackTimeMs = nowMs
+                if (parsed.limitMph != null) {
+                    recordCachedLimit(
+                        limitMph = parsed.limitMph,
+                        roadName = parsed.roadName,
+                        lat = location.latitude,
+                        lng = location.longitude,
+                        nowMs = nowMs
+                    )
+                }
+                parsed
+            }
+        }.onFailure {
+            lastFailureTimeMs = nowMs
+            if (!recordedHttpStatus) {
+                RadarAppState.recordTomTomApiResult(
+                    latencyMs = SystemClock.elapsedRealtime() - startMs,
+                    networkError = true,
+                    endpoint = "ResidentialGeocode"
+                )
+            }
+        }.getOrNull()
+
+        fetched
     }
 
     /**

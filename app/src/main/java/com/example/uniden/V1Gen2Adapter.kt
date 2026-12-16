@@ -365,21 +365,29 @@ class V1Gen2Adapter(
 
     @SuppressLint("MissingPermission")
     override fun disconnect() {
+        val wasActiveOrConnected = bluetoothGatt != null ||
+            activeDeviceAddress != null ||
+            state != DetectorAdapterState.DISCONNECTED ||
+            handshakeComplete
         manualDisconnect = true
         reconnectJob?.cancel()
         reconnectJob = null
         cancelWatchdogJobs()
-        BlePacketLogger.logDiagnosticEvent(
-            eventType = "V1_DISCONNECT",
-            detail = "Disconnecting V1 Gen2 adapter (${activeDeviceAddress ?: "headless"})",
-            characteristicLabel = "V1GATT",
-            flushImmediately = true
-        )
+        if (wasActiveOrConnected) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_DISCONNECT",
+                detail = "Disconnecting V1 Gen2 adapter (${activeDeviceAddress ?: "headless"})",
+                characteristicLabel = "V1GATT",
+                flushImmediately = true
+            )
+        }
         closeGattInternal(resetBuffers = true)
         clearAlertStateLocked()
         transitionToState(DetectorAdapterState.DISCONNECTED)
         onConnectionStateChanged(UnidenConnectionState.Disconnected)
-        BlePacketLogger.flushToDiskNow()
+        if (wasActiveOrConnected) {
+            BlePacketLogger.flushToDiskNow()
+        }
         onDisconnectRequested?.invoke()
     }
 

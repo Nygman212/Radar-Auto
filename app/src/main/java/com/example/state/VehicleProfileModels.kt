@@ -263,7 +263,10 @@ data class VehicleProfile(
     val evAmberRangeMiles: Int = EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES,
     val evRedRangeMiles: Int = EvVehicleConfig.DEFAULT_RED_RANGE_MILES,
     val evUsableBatteryKwh: Double? = null,
-    val evBaselineMiPerKwh: Double = EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH
+    val evBaselineMiPerKwh: Double = EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH,
+    val evRollingMilesPerPercent: Double? = null,
+    val lastKnownEvBatteryPercent: Float? = null,
+    val lastKnownEvBatteryUpdatedAtMs: Long = 0L
 ) {
     fun toEvConfig(): EvVehicleConfig = EvVehicleConfig(
         isElectricVehicle = isElectricVehicle,
@@ -1531,6 +1534,16 @@ object VehicleProfileJsonCodec {
             obj.put("evRedRangeMiles", evConfig.evRedRangeMiles)
             evConfig.evUsableBatteryKwh?.let { obj.put("evUsableBatteryKwh", it) }
             obj.put("evBaselineMiPerKwh", evConfig.evBaselineMiPerKwh)
+            p.evRollingMilesPerPercent?.takeIf {
+                it.isFinite() &&
+                    it in EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
+            }?.let { obj.put("evRollingMilesPerPercent", it) }
+            p.lastKnownEvBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }?.let {
+                obj.put("lastKnownEvBatteryPercent", it.toDouble())
+            }
+            if (p.lastKnownEvBatteryUpdatedAtMs > 0L) {
+                obj.put("lastKnownEvBatteryUpdatedAtMs", p.lastKnownEvBatteryUpdatedAtMs)
+            }
             arr.put(obj)
         }
         return arr.toString()
@@ -1682,6 +1695,22 @@ object VehicleProfileJsonCodec {
                     evUsableBatteryKwh = parsedEvUsableKwh,
                     evBaselineMiPerKwh = parsedEvBaseline
                 ).normalized()
+                val parsedEvRollingMiPerPct: Double? = if (obj.has("evRollingMilesPerPercent") && !obj.isNull("evRollingMilesPerPercent")) {
+                    obj.optDouble("evRollingMilesPerPercent", Double.NaN).takeIf {
+                        it.isFinite() &&
+                            it in EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
+                    }
+                } else {
+                    null
+                }
+                val parsedLastKnownEvBattPct: Float? = if (obj.has("lastKnownEvBatteryPercent") && !obj.isNull("lastKnownEvBatteryPercent")) {
+                    obj.optDouble("lastKnownEvBatteryPercent", Double.NaN).takeIf {
+                        it.isFinite() && it in 0.0..100.0
+                    }?.toFloat()
+                } else {
+                    null
+                }
+                val parsedLastKnownEvBattAtMs: Long = obj.optLong("lastKnownEvBatteryUpdatedAtMs", 0L).coerceAtLeast(0L)
                 result[id] = VehicleProfile(
                     id = id,
                     displayName = migratedDisplayName,
@@ -1754,7 +1783,10 @@ object VehicleProfileJsonCodec {
                     evAmberRangeMiles = normalizedEvConfig.evAmberRangeMiles,
                     evRedRangeMiles = normalizedEvConfig.evRedRangeMiles,
                     evUsableBatteryKwh = normalizedEvConfig.evUsableBatteryKwh,
-                    evBaselineMiPerKwh = normalizedEvConfig.evBaselineMiPerKwh
+                    evBaselineMiPerKwh = normalizedEvConfig.evBaselineMiPerKwh,
+                    evRollingMilesPerPercent = parsedEvRollingMiPerPct,
+                    lastKnownEvBatteryPercent = parsedLastKnownEvBattPct,
+                    lastKnownEvBatteryUpdatedAtMs = parsedLastKnownEvBattAtMs
                 )
             }
             result
@@ -1782,7 +1814,11 @@ data class EvTelemetryState(
     val freeDriveAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL,
     val arrivalAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL,
     val isElectricSourceActive: Boolean = false,
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    val tripStartBatteryPercent: Float? = null,
+    val tripBatteryUsedPercent: Int? = null,
+    val effectiveMilesPerPercent: Double? = null,
+    val lastKnownBatteryPercent: Float? = null
 )
 
 /**
@@ -1800,20 +1836,201 @@ data class EvTelemetryState(
 object EvRangeEstimator {
 
     const val METERS_PER_MILE: Double = 1609.344
+    const val KM_PER_MILE: Double = 1.609344
     const val MIN_TRIP_MILES_FOR_BLENDING: Double = 4.0
     const val BLEND_RAMP_MILES: Double = 11.0
     const val MAX_ACTUAL_BLEND_WEIGHT: Double = 0.5
     const val MIN_BATTERY_DROP_PCT_FOR_BLENDING: Double = 2.0
     const val CHARGING_RESET_RISE_PCT: Double = 2.0
 
+    const val DEFAULT_EV_RATED_RANGE_MILES: Double = 250.0
+    const val DEFAULT_MILES_PER_PERCENT: Double = DEFAULT_EV_RATED_RANGE_MILES / 100.0
+    const val MIN_PLAUSIBLE_MILES_PER_PERCENT: Double = 0.5
+    const val MAX_PLAUSIBLE_MILES_PER_PERCENT: Double = 8.0
+    const val MIN_COMPLETED_TRIP_MILES_FOR_EFFICIENCY: Double = 2.0
+    const val MIN_COMPLETED_TRIP_USED_PCT_FOR_EFFICIENCY: Int = 1
+
     private const val ARRIVAL_EMA_ALPHA: Double = 0.35
     private const val ARRIVAL_HYSTERESIS_PCT: Double = 0.35
     private const val ARRIVAL_SNAP_DELTA_PCT: Double = 5.0
+    private const val ROLLING_EFFICIENCY_LIVE_ALPHA: Double = 0.25
+    private const val ROLLING_EFFICIENCY_TRIP_ALPHA: Double = 0.35
 
     data class EstimateWithSmoothing(
         val state: EvTelemetryState,
         val smoothedArrivalPercent: Double?
     )
+
+    /**
+     * Single-source-of-truth per-route EV battery usage & arrival prediction shared across
+     * Android Auto route cards (`⚡ -6% • 74%`) and Phone route suggestions
+     * (`⚡ ~6% used • 74% arrival (~180 mi)`).
+     */
+    data class RouteEvUsageEstimate(
+        val estimatedUsedPercent: Int,
+        val estimatedArrivalPercent: Int,
+        val estimatedArrivalRangeMiles: Double,
+        val estimatedArrivalRangeDisplay: String,
+        val isEstimateBaseline: Boolean
+    ) {
+        fun formatAutoCompactLabel(): String =
+            "⚡ -${estimatedUsedPercent}% • ${estimatedArrivalPercent}%"
+
+        fun formatPhoneDetailLabel(): String =
+            "⚡ ~${estimatedUsedPercent}% used • ${estimatedArrivalPercent}% arrival (~$estimatedArrivalRangeDisplay)"
+    }
+
+    /**
+     * Computes trip start-to-end EV battery percentage used (`round(startPct - endPct).coerceAtLeast(0)`).
+     * Returns `null` if either endpoint SoC is unavailable or non-finite.
+     */
+    fun computeTripBatteryUsedPercent(
+        startBatteryPercent: Float?,
+        endBatteryPercent: Float?
+    ): Int? {
+        val start = startBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f } ?: return null
+        val end = endBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f } ?: return null
+        return kotlin.math.round((start - end).toDouble()).toInt().coerceAtLeast(0)
+    }
+
+    /**
+     * Resolves the vehicle's baseline miles-per-percent from usable pack kWh * baseline mi/kWh,
+     * falling back to `250.0 mi / 100` (`2.5 mi/%`) when rated pack metadata is unavailable.
+     */
+    fun resolveBaselineMilesPerPercent(
+        evConfig: EvVehicleConfig,
+        avatarModel: VehicleAvatarModel
+    ): Double {
+        val norm = evConfig.normalized()
+        val usableKwh = norm.resolvedUsableBatteryKwh(avatarModel)
+        val ratedRangeMiles = if (usableKwh != null && usableKwh > 0.0) {
+            usableKwh * norm.evBaselineMiPerKwh
+        } else {
+            DEFAULT_EV_RATED_RANGE_MILES
+        }
+        return (ratedRangeMiles / 100.0)
+            .takeIf { it.isFinite() && it > 0.0 }
+            ?.coerceIn(MIN_PLAUSIBLE_MILES_PER_PERCENT, MAX_PLAUSIBLE_MILES_PER_PERCENT)
+            ?: DEFAULT_MILES_PER_PERCENT
+    }
+
+    /**
+     * Resolves the active `milesPerPercent` and whether it came from a baseline fallback (`Pair(miPerPct, isBaseline)`).
+     * Returns `null` for non-EV (ICE/hybrid) vehicles so EV estimates remain strictly hidden.
+     */
+    fun resolveEffectiveMilesPerPercent(
+        profile: VehicleProfile,
+        liveRangeMiles: Double? = null,
+        liveBatteryPercent: Float? = null,
+        carHardwareIsElectric: Boolean? = null
+    ): Pair<Double, Boolean>? {
+        if (!profile.isResolvedElectricVehicle(carHardwareIsElectric)) return null
+        val liveRange = liveRangeMiles?.takeIf { it.isFinite() && it > 0.0 }
+        val liveBatt = liveBatteryPercent?.takeIf { it.isFinite() && it >= 1f }
+        if (liveRange != null && liveBatt != null) {
+            val liveMiPerPct = (liveRange / liveBatt.toDouble())
+                .takeIf { it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT }
+            if (liveMiPerPct != null) {
+                return liveMiPerPct to false
+            }
+        }
+        val persistedRolling = profile.evRollingMilesPerPercent?.takeIf {
+            it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT
+        }
+        if (persistedRolling != null) {
+            return persistedRolling to false
+        }
+        return resolveBaselineMilesPerPercent(profile.toEvConfig(), profile.avatarModel) to true
+    }
+
+    /**
+     * Smoothly blends a newly observed `milesPerPercent` sample into the profile's rolling estimate.
+     */
+    fun blendRollingMilesPerPercent(
+        previousRolling: Double?,
+        observedMilesPerPercent: Double,
+        alpha: Double = ROLLING_EFFICIENCY_LIVE_ALPHA
+    ): Double? {
+        if (!observedMilesPerPercent.isFinite()) return previousRolling
+        if (observedMilesPerPercent !in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT) {
+            return previousRolling
+        }
+        val clampedAlpha = alpha.coerceIn(0.05, 1.0)
+        val prev = previousRolling?.takeIf {
+            it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT
+        }
+        val blended = if (prev != null) {
+            (1.0 - clampedAlpha) * prev + clampedAlpha * observedMilesPerPercent
+        } else {
+            observedMilesPerPercent
+        }
+        return blended.coerceIn(MIN_PLAUSIBLE_MILES_PER_PERCENT, MAX_PLAUSIBLE_MILES_PER_PERCENT)
+    }
+
+    /**
+     * Updates a vehicle profile's rolling `milesPerPercent` from a completed EV trip when
+     * `distanceMiles >= 2.0 mi` and `evBatteryUsedPercent >= 1%`.
+     */
+    fun updateRollingEfficiencyFromCompletedTrip(
+        previousRolling: Double?,
+        distanceMiles: Double,
+        evBatteryUsedPercent: Int?
+    ): Double? {
+        if (!distanceMiles.isFinite() || distanceMiles < MIN_COMPLETED_TRIP_MILES_FOR_EFFICIENCY) {
+            return previousRolling
+        }
+        if (evBatteryUsedPercent == null || evBatteryUsedPercent < MIN_COMPLETED_TRIP_USED_PCT_FOR_EFFICIENCY) {
+            return previousRolling
+        }
+        val tripMiPerPct = distanceMiles / evBatteryUsedPercent.toDouble()
+        return blendRollingMilesPerPercent(
+            previousRolling = previousRolling,
+            observedMilesPerPercent = tripMiPerPct,
+            alpha = ROLLING_EFFICIENCY_TRIP_ALPHA
+        )
+    }
+
+    /**
+     * Pure per-route EV battery usage & arrival estimator shared by Android Auto and Phone UIs.
+     *
+     * Returns `null` when [currentSocPct] is unavailable (e.g., non-EV vehicle or no known SoC).
+     */
+    fun estimateRouteEvUsage(
+        distanceMeters: Int,
+        currentSocPct: Float?,
+        milesPerPercent: Double?,
+        useMetricUnits: Boolean = false,
+        isBaselineFallback: Boolean = false
+    ): RouteEvUsageEstimate? {
+        val cleanSoc = currentSocPct?.takeIf { it.isFinite() }?.coerceIn(0f, 100f) ?: return null
+        val validMiPerPct = milesPerPercent?.takeIf {
+            it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT
+        }
+        val effectiveMiPerPct = validMiPerPct ?: DEFAULT_MILES_PER_PERCENT
+        val isBaseline = validMiPerPct == null || isBaselineFallback
+
+        val distanceMiles = distanceMeters.coerceAtLeast(0).toDouble() / METERS_PER_MILE
+        val rawUsedPct = if (distanceMiles > 0.0) distanceMiles / effectiveMiPerPct else 0.0
+        val estimatedUsedPercent = kotlin.math.round(rawUsedPct).toInt().coerceIn(0, 100)
+        val roundedCurrentSoc = kotlin.math.round(cleanSoc.toDouble()).toInt().coerceIn(0, 100)
+        val estimatedArrivalPercent = (roundedCurrentSoc - estimatedUsedPercent).coerceIn(0, 100)
+        val estimatedArrivalRangeMiles = (estimatedArrivalPercent.toDouble() * effectiveMiPerPct).coerceAtLeast(0.0)
+        val estimatedArrivalRangeDisplay = if (useMetricUnits) {
+            val km = kotlin.math.round(estimatedArrivalRangeMiles * KM_PER_MILE).toInt().coerceAtLeast(0)
+            "$km km"
+        } else {
+            val mi = kotlin.math.round(estimatedArrivalRangeMiles).toInt().coerceAtLeast(0)
+            "$mi mi"
+        }
+
+        return RouteEvUsageEstimate(
+            estimatedUsedPercent = estimatedUsedPercent,
+            estimatedArrivalPercent = estimatedArrivalPercent,
+            estimatedArrivalRangeMiles = estimatedArrivalRangeMiles,
+            estimatedArrivalRangeDisplay = estimatedArrivalRangeDisplay,
+            isEstimateBaseline = isBaseline
+        )
+    }
 
     fun compute(
         batteryPercent: Float?,
@@ -1827,7 +2044,9 @@ object EvRangeEstimator {
         tripStartBatteryPercent: Float? = null,
         previousEstimatedArrivalPercent: Int? = null,
         previousSmoothedArrivalPercent: Double? = null,
-        updatedAtMs: Long = 0L
+        updatedAtMs: Long = 0L,
+        persistedRollingMilesPerPercent: Double? = null,
+        persistedLastKnownBatteryPercent: Float? = null
     ): EvTelemetryState = computeWithSmoothing(
         batteryPercent = batteryPercent,
         rangeRemainingMeters = rangeRemainingMeters,
@@ -1840,7 +2059,9 @@ object EvRangeEstimator {
         tripStartBatteryPercent = tripStartBatteryPercent,
         previousEstimatedArrivalPercent = previousEstimatedArrivalPercent,
         previousSmoothedArrivalPercent = previousSmoothedArrivalPercent,
-        updatedAtMs = updatedAtMs
+        updatedAtMs = updatedAtMs,
+        persistedRollingMilesPerPercent = persistedRollingMilesPerPercent,
+        persistedLastKnownBatteryPercent = persistedLastKnownBatteryPercent
     ).state
 
     fun computeWithSmoothing(
@@ -1855,7 +2076,9 @@ object EvRangeEstimator {
         tripStartBatteryPercent: Float? = null,
         previousEstimatedArrivalPercent: Int? = null,
         previousSmoothedArrivalPercent: Double? = null,
-        updatedAtMs: Long = 0L
+        updatedAtMs: Long = 0L,
+        persistedRollingMilesPerPercent: Double? = null,
+        persistedLastKnownBatteryPercent: Float? = null
     ): EstimateWithSmoothing {
         val normConfig = evConfig.normalized()
         val resolvedIsElectric = normConfig.isResolvedElectric(
@@ -1874,6 +2097,11 @@ object EvRangeEstimator {
 
         val cleanBatt = batteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
         val cleanRangeMeters = rangeRemainingMeters?.takeIf { it.isFinite() && it >= 0f }
+        val cleanPersistedRolling = persistedRollingMilesPerPercent?.takeIf {
+            it.isFinite() && it in MIN_PLAUSIBLE_MILES_PER_PERCENT..MAX_PLAUSIBLE_MILES_PER_PERCENT
+        }
+        val cleanPersistedSoc = persistedLastKnownBatteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
+        val baselineMiPerPct = resolveBaselineMilesPerPercent(normConfig, avatarModel)
         val hasEnergyData = cleanBatt != null || cleanRangeMeters != null || isLowEnergy != null
         val isElectricSourceActive = (carHardwareIsElectric == true) || hasEnergyData
 
@@ -1881,7 +2109,9 @@ object EvRangeEstimator {
             return EstimateWithSmoothing(
                 state = EvTelemetryState(
                     isElectricSourceActive = false,
-                    updatedAtMs = updatedAtMs
+                    updatedAtMs = updatedAtMs,
+                    effectiveMilesPerPercent = cleanPersistedRolling ?: baselineMiPerPct,
+                    lastKnownBatteryPercent = cleanPersistedSoc
                 ),
                 smoothedArrivalPercent = null
             )
@@ -1906,7 +2136,13 @@ object EvRangeEstimator {
                 impliedFullRangeMiles = null
             }
         } else if (cleanBatt != null) {
-            if (effectiveUsableKwh != null && effectiveUsableKwh > 0.0) {
+            if (cleanPersistedRolling != null) {
+                val fullPackRange = cleanPersistedRolling * 100.0
+                val fallbackRangeMiles = cleanBatt.toDouble() * cleanPersistedRolling
+                currentRangeMiles = fallbackRangeMiles
+                impliedFullRangeMiles = fullPackRange
+                gomPctPerMile = 1.0 / cleanPersistedRolling
+            } else if (effectiveUsableKwh != null && effectiveUsableKwh > 0.0) {
                 val fullPackRange = effectiveUsableKwh * normConfig.evBaselineMiPerKwh
                 val fallbackRangeMiles = (cleanBatt.toDouble() / 100.0) * fullPackRange
                 currentRangeMiles = fallbackRangeMiles
@@ -2025,6 +2261,14 @@ object EvRangeEstimator {
             redMiles = normConfig.evRedRangeMiles
         )
 
+        val liveEffectiveMiPerPct = if (blendedPctPerMile != null && blendedPctPerMile > 0.0) {
+            (1.0 / blendedPctPerMile).coerceIn(MIN_PLAUSIBLE_MILES_PER_PERCENT, MAX_PLAUSIBLE_MILES_PER_PERCENT)
+        } else {
+            cleanPersistedRolling ?: baselineMiPerPct
+        }
+        val cleanStartBatt = tripStartBatteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
+        val tripUsedPct = computeTripBatteryUsedPercent(cleanStartBatt, cleanBatt)
+
         return EstimateWithSmoothing(
             state = EvTelemetryState(
                 batteryPercent = cleanBatt,
@@ -2034,7 +2278,11 @@ object EvRangeEstimator {
                 freeDriveAlertTier = freeDriveAlertTier,
                 arrivalAlertTier = arrivalAlertTier,
                 isElectricSourceActive = true,
-                updatedAtMs = updatedAtMs
+                updatedAtMs = updatedAtMs,
+                tripStartBatteryPercent = cleanStartBatt,
+                tripBatteryUsedPercent = tripUsedPct,
+                effectiveMilesPerPercent = liveEffectiveMiPerPct,
+                lastKnownBatteryPercent = cleanBatt ?: cleanPersistedSoc
             ),
             smoothedArrivalPercent = nextSmoothedArrivalPct
         )

@@ -63,7 +63,8 @@ class AlertEncounterTracker(
         var speedLimitMph: Int?,
         var sabreCorroborated: Boolean,
         val startedAtMs: Long,
-        var lastSeenAtMs: Long
+        var lastSeenAtMs: Long,
+        var countedInTripSession: Boolean = false
     )
 
     private data class RecentClosedSession(
@@ -75,11 +76,13 @@ class AlertEncounterTracker(
     private var active: PendingEncounter? = null
     private var lastStationaryClosed: RecentClosedSession? = null
     private var lastInMotionClosed: RecentClosedSession? = null
+    private val countedEncounterIds = LinkedHashSet<String>()
     private var currentTripSessionId: String = initialTripSessionId
     private var lastActivityMs: Long = 0L
 
     fun startNewTrip(tripSessionId: String = UUID.randomUUID().toString()) = synchronized(trackerLock) {
         currentTripSessionId = tripSessionId
+        countedEncounterIds.clear()
     }
 
     /**
@@ -100,7 +103,62 @@ class AlertEncounterTracker(
         active = null
         lastStationaryClosed = null
         lastInMotionClosed = null
+        countedEncounterIds.clear()
         lastActivityMs = 0L
+    }
+
+    /**
+     * Marks the matching in-progress (or recently bridged) encounter as already credited to
+     * `TripSessionTracker` so finalizing it to GPX/Heatmap never double-counts the same hit.
+     */
+    fun markActiveSessionCountedInTrip(
+        band: RadarBand,
+        frequencyMhz: Int? = null
+    ) = synchronized(trackerLock) {
+        fun matches(p: PendingEncounter): Boolean {
+            if (p.band != band) return false
+            if (frequencyMhz == null || p.frequencyMhz == null) return true
+            return RadarSignalIntelligence.frequenciesMatchMhz(
+                p.frequencyMhz,
+                frequencyMhz,
+                STATIONARY_RELOCK_TOLERANCE_MHZ
+            )
+        }
+        active?.takeIf(::matches)?.let {
+            it.countedInTripSession = true
+            rememberCountedEncounterIdLocked(it.id)
+        }
+        lastStationaryClosed?.pending?.takeIf(::matches)?.let {
+            it.countedInTripSession = true
+            rememberCountedEncounterIdLocked(it.id)
+        }
+        lastInMotionClosed?.pending?.takeIf(::matches)?.let {
+            it.countedInTripSession = true
+            rememberCountedEncounterIdLocked(it.id)
+        }
+    }
+
+    /**
+     * Returns `true` if [encounterId] was already credited to `TripSessionTracker` during live
+     * promotion, and records it as credited if not so callers never double-count the same encounter.
+     */
+    fun markAndCheckAlreadyCountedInTrip(encounterId: String): Boolean = synchronized(trackerLock) {
+        if (countedEncounterIds.contains(encounterId)) {
+            true
+        } else {
+            rememberCountedEncounterIdLocked(encounterId)
+            false
+        }
+    }
+
+    private fun rememberCountedEncounterIdLocked(encounterId: String) {
+        countedEncounterIds.add(encounterId)
+        if (countedEncounterIds.size > 128) {
+            val oldest = countedEncounterIds.firstOrNull()
+            if (oldest != null) {
+                countedEncounterIds.remove(oldest)
+            }
+        }
     }
 
     /**
@@ -617,6 +675,9 @@ class AlertEncounterTracker(
         )
         val excludedWeak = peakStrengthTen <= weakSignalThresholdTen.coerceIn(1, 4)
         val heuristicTags = inferDeterministicTags(p)
+        if (p.countedInTripSession) {
+            rememberCountedEncounterIdLocked(p.id)
+        }
 
         return AlertEncounter(
             id = p.id,
@@ -708,6 +769,19 @@ class AlertEncounterTracker(
             val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLng)
             val deg = Math.toDegrees(atan2(y, x))
             return ((deg % 360.0) + 360.0) % 360.0
+        }
+
+        /**
+         * Returns true when a signal bar reading exceeds [weakSignalThresholdTen] on the
+         * normalized 1..10 scale (matching [AlertEncounter.excludedWeakSignal] cutoff).
+         */
+        fun isAboveWeakSignalThreshold(
+            signalBars: Int,
+            maxBars: Int = 8,
+            weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
+        ): Boolean {
+            val strengthTen = AlertEncounter.computePeakStrengthTen(signalBars, maxBars)
+            return strengthTen > weakSignalThresholdTen.coerceIn(1, 4)
         }
 
         /**

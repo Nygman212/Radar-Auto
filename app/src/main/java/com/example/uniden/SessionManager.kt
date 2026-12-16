@@ -43,7 +43,8 @@ data class SessionUpdate(
     val promotedFromGhostTail: Boolean = false,
     val suppressDuplicateTts: Boolean = false,
     val enteredGhostTail: Boolean = false,
-    val expiredGhostTail: Boolean = false
+    val expiredGhostTail: Boolean = false,
+    val droppedDebounceAlert: UnidenAlert? = null
 )
 
 /**
@@ -719,10 +720,25 @@ class SessionManager {
             )
         }
 
-        // Signal dropped during DEBOUNCING -> reject transient noise cleanly
+        // Signal dropped during DEBOUNCING -> reject transient noise from HUD while surfacing
+        // the peak debounced alert snapshot so valid Quiet-Ride encounters stay aligned with GPX.
+        val droppedCandidate = debounceCandidate?.let { candidate ->
+            candidate.latestAlert.copy(
+                id = candidate.sessionId,
+                signalBars = candidate.peakSignalBars,
+                maxBars = candidate.maxBars,
+                direction = candidate.lastDirection,
+                frequencyGhz = candidate.frequencyGhz,
+                frequencyMhz = candidate.frequencyMhz
+            )
+        }
         debounceCandidate = null
         currentState = RadarSessionState.IDLE
-        return SessionUpdate(state = RadarSessionState.IDLE, displayAlert = null)
+        return SessionUpdate(
+            state = RadarSessionState.IDLE,
+            displayAlert = null,
+            droppedDebounceAlert = droppedCandidate
+        )
     }
 
     private fun rememberClosedSession(

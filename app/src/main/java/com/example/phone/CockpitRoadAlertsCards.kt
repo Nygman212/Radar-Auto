@@ -110,6 +110,9 @@ internal fun RouteAndTripCombinedCard(
     detectorShortName: String = "Radar"
 ) {
     val tc = RadarTheme.colors
+    val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
+    val carHardwareIsElectric by RadarAppState.carHardwareIsElectric.collectAsStateWithLifecycle()
+    val isActiveVehicleEv = activeVehicleProfile.isResolvedElectricVehicle(carHardwareIsElectric)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(tc.cardBorderWidth, MaterialTheme.colorScheme.outline),
@@ -264,13 +267,18 @@ internal fun RouteAndTripCombinedCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (latestSavedTrip != null) {
+                        val evUsedSuffix = latestSavedTrip.evBatteryUsedPercent
+                            ?.takeIf { isActiveVehicleEv && it >= 0 }
+                            ?.let { " • ⚡ $it% used" }
+                            .orEmpty()
                         Text(
                             text = String.format(
                                 Locale.US,
-                                "Last saved: %.1f mi • Avg %d mph • %d alerts",
+                                "Last saved: %.1f mi • Avg %d mph • %d alerts%s",
                                 latestSavedTrip.distanceMiles,
                                 latestSavedTrip.averageSpeedMph.toInt(),
-                                latestSavedTrip.totalAlerts
+                                latestSavedTrip.totalAlerts,
+                                evUsedSuffix
                             ),
                             style = MaterialTheme.typography.labelSmall,
                             color = tc.textMuted,

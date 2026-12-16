@@ -357,6 +357,8 @@ class UnidenR8BleManager(
     private var lastRssiLoggedAtMs: Long = 0L
     @Volatile
     private var lastDisconnectReason: String = "none"
+    @Volatile
+    private var disconnectEventLoggedForSession: Boolean = false
     private val r8wGpsColdLockFilter = UnidenPacketParser.R8wGpsColdLockFilter()
 
     init {
@@ -1206,6 +1208,7 @@ class UnidenR8BleManager(
             packetCounter = 0L
 
             targetDevice = device
+            disconnectEventLoggedForSession = false
             isConnectingGatt = true
             isGattHandshakeActive = true
             connectingDeviceAddress = device.address
@@ -1247,10 +1250,21 @@ class UnidenR8BleManager(
         lastDisconnectReason = reason
         val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
         val effectiveWasConnected = resolveEffectiveWasConnected()
-        if (gatt != null || effectiveWasConnected) {
+        val shouldEmitDisconnectLog: Boolean
+        val targetAddrForLog: String
+        synchronized(gattLifecycleLock) {
+            val hasActiveLinkOrTarget = gatt != null || targetDevice != null || isConnectingGatt || isGattReady
+            shouldEmitDisconnectLog = !disconnectEventLoggedForSession &&
+                (hasActiveLinkOrTarget || (effectiveWasConnected && targetDevice != null))
+            targetAddrForLog = targetDevice?.address ?: connectingDeviceAddress ?: "--"
+            if (shouldEmitDisconnectLog) {
+                disconnectEventLoggedForSession = true
+            }
+        }
+        if (shouldEmitDisconnectLog) {
             BlePacketLogger.logDiagnosticEvent(
                 eventType = "BLE_DISCONNECT",
-                detail = "reason=$reason, wasConnected=$effectiveWasConnected, rssi=$rssiStr, isInteractive=${isScreenInteractive()}, target=${targetDevice?.address ?: "--"}",
+                detail = "reason=$reason, wasConnected=$effectiveWasConnected, rssi=$rssiStr, isInteractive=${isScreenInteractive()}, target=$targetAddrForLog",
                 characteristicLabel = "DISC",
                 flushImmediately = true
             )
@@ -1823,6 +1837,7 @@ class UnidenR8BleManager(
             packetCounter = 0L
 
             targetDevice = device
+            disconnectEventLoggedForSession = false
             isConnectingGatt = true
             isGattHandshakeActive = true
             connectingDeviceAddress = device.address
@@ -1874,6 +1889,7 @@ class UnidenR8BleManager(
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 reconnectAttempt = 0
                 lastDisconnectReason = "none"
+                disconnectEventLoggedForSession = false
                 if (isGattReady) {
                     RadarAppState.appendLog("R8 BLE", "Ignored duplicate CONNECTED callback on already-ready GATT ($name)")
                     return
@@ -2289,6 +2305,9 @@ class UnidenR8BleManager(
                 "${resp.rawText} (${resp.statusLabel})",
                 isWarning = resp.isNak
             )
+            if (resp.isNak) {
+                RadarAdapterCoordinator.recordAutomatedBleMuteNakBackoff(nowMs)
+            }
             if (resp.isMuteReport && !resp.isMuteRefused && resp.reportedMuted != null) {
                 unidenAdapter.onHardwareMuteReport(resp.reportedMuted)
             }

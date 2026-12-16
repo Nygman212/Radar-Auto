@@ -23,6 +23,7 @@ import androidx.car.app.navigation.model.Step
 import androidx.car.app.navigation.model.TravelEstimate
 import androidx.car.app.navigation.model.Trip
 import androidx.core.graphics.drawable.IconCompat
+import com.example.service.AddressDisplayFormatter
 import com.example.service.ClusterPacketMirrorBus
 import com.example.service.CrashRingBuffer
 import com.example.service.DrivingEnvironmentMode
@@ -72,7 +73,13 @@ class ClusterNavigationController(
         private const val MAX_LANE_ICON_CACHE_ENTRIES = 24
 
         internal fun buildManeuverKey(step: NavStepPreview): String {
-            return "${step.maneuverDirection.name}|${step.roadName.trim()}|${step.instruction.trim()}|${step.exitNumber.orEmpty().trim()}"
+            val normRoad = AddressDisplayFormatter.normalizeTriStateRoadName(step.roadName)
+                .ifBlank { step.roadName.trim() }
+                .lowercase()
+            val normInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(step.instruction)
+                .ifBlank { step.instruction.trim() }
+                .lowercase()
+            return "${step.maneuverDirection.name}|$normRoad|$normInstruction|${step.exitNumber.orEmpty().trim().lowercase()}"
         }
 
         /**
@@ -454,7 +461,10 @@ class ClusterNavigationController(
                 .build()
 
             val isLoading = effectiveStep.isRecalculating
-            val stepRoad = effectiveStep.roadName.trim()
+            val stepRoad = AddressDisplayFormatter.normalizeTriStateRoadName(effectiveStep.roadName)
+                .ifBlank { effectiveStep.roadName.trim() }
+            val stepInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(effectiveStep.instruction)
+                .ifBlank { effectiveStep.instruction.trim() }
             val tripBuilder = Trip.Builder()
                 .addDestination(destBuilder.build(), destEstimate)
                 .setLoading(isLoading)
@@ -480,7 +490,7 @@ class ClusterNavigationController(
                 }
 
                 val cueText = buildStepCueText(
-                    instruction = effectiveStep.instruction,
+                    instruction = stepInstruction,
                     roadName = stepRoad,
                     direction = effectiveStep.maneuverDirection,
                     exitNumber = effectiveStep.exitNumber
@@ -513,9 +523,12 @@ class ClusterNavigationController(
                 val preview = effectiveStep.nextStep
                 if (preview != null && (preview.instruction.isNotBlank() || preview.roadName.isNotBlank())) {
                     val previewDistMeters = preview.distanceMeters.coerceAtLeast(0)
-                    val previewRoad = preview.roadName.trim()
+                    val previewRoad = AddressDisplayFormatter.normalizeTriStateRoadName(preview.roadName)
+                        .ifBlank { preview.roadName.trim() }
+                    val previewInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(preview.instruction)
+                        .ifBlank { preview.instruction.trim() }
                     val previewCue = buildStepCueText(
-                        instruction = preview.instruction,
+                        instruction = previewInstruction,
                         roadName = previewRoad,
                         direction = preview.maneuverDirection,
                         exitNumber = preview.exitNumber
@@ -562,6 +575,7 @@ class ClusterNavigationController(
                 }
                 .ifBlank { ActiveNavigationState.normalizeRoadName(activeRoutePlan?.routeSummary) }
                 .ifBlank { ActiveNavigationState.normalizeRoadName(destination.name) }
+                .let { AddressDisplayFormatter.deduplicateHighwayShieldSegments(it) }
                 .takeIf { it.isNotEmpty() }
             if (activeRoad != null) {
                 tripBuilder.setCurrentRoad(activeRoad)
@@ -675,7 +689,11 @@ class ClusterNavigationController(
                 )
             }
 
-            val stepRoad = effectiveStep.roadName.trim().ifBlank { currentRoadName?.trim().orEmpty() }
+            val rawStepRoad = effectiveStep.roadName.trim().ifBlank { currentRoadName?.trim().orEmpty() }
+            val stepRoad = AddressDisplayFormatter.normalizeTriStateRoadName(rawStepRoad)
+                .ifBlank { rawStepRoad }
+            val stepInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(effectiveStep.instruction)
+                .ifBlank { effectiveStep.instruction.trim() }
             val maneuverType = mapManeuverType(effectiveStep.maneuverDirection, effectiveStep.exitNumber)
             val maneuverBuilder = Maneuver.Builder(maneuverType)
                 .setIcon(getOrCreateManeuverCarIcon(effectiveStep.maneuverDirection))
@@ -688,7 +706,7 @@ class ClusterNavigationController(
             }
 
             val cueText = buildStepCueText(
-                instruction = effectiveStep.instruction,
+                instruction = stepInstruction,
                 roadName = stepRoad,
                 direction = effectiveStep.maneuverDirection,
                 exitNumber = effectiveStep.exitNumber
@@ -711,9 +729,12 @@ class ClusterNavigationController(
 
             val preview = effectiveStep.nextStep
             if (preview != null && (preview.instruction.isNotBlank() || preview.roadName.isNotBlank())) {
-                val previewRoad = preview.roadName.trim()
+                val previewRoad = AddressDisplayFormatter.normalizeTriStateRoadName(preview.roadName)
+                    .ifBlank { preview.roadName.trim() }
+                val previewInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(preview.instruction)
+                    .ifBlank { preview.instruction.trim() }
                 val previewCue = buildStepCueText(
-                    instruction = preview.instruction,
+                    instruction = previewInstruction,
                     roadName = previewRoad,
                     direction = preview.maneuverDirection,
                     exitNumber = preview.exitNumber
@@ -1005,6 +1026,7 @@ class ClusterNavigationController(
     internal var isClusterNavigationActive: Boolean = false
         private set
     private var lastTripPushAtMs: Long = 0L
+    private var lastPushedStepIndex: Int? = null
     private var lastPushedManeuverKey: String? = null
     private var lastPushedDistanceMeters: Int? = null
     private var lastPushedRemainingMeters: Int? = null
@@ -1071,6 +1093,7 @@ class ClusterNavigationController(
             stopOneHzTicker()
             isClusterNavigationActive = false
             lastTripPushAtMs = 0L
+            lastPushedStepIndex = null
             lastPushedManeuverKey = null
             lastPushedDistanceMeters = null
             lastPushedRemainingMeters = null
@@ -1104,6 +1127,14 @@ class ClusterNavigationController(
     private fun startOneHzTickerIfNeeded() {
         val handler = mainHandler ?: return
         if (isReleased || !isClusterNavigationActive || tickerRunning) return
+        tickerRunning = true
+        handler.removeCallbacks(clusterOneHzTicker)
+        handler.postDelayed(clusterOneHzTicker, TICKER_INTERVAL_MS)
+    }
+
+    private fun restartOneHzTickerFromNow() {
+        val handler = mainHandler ?: return
+        if (isReleased || !isClusterNavigationActive) return
         tickerRunning = true
         handler.removeCallbacks(clusterOneHzTicker)
         handler.postDelayed(clusterOneHzTicker, TICKER_INTERVAL_MS)
@@ -1289,15 +1320,22 @@ class ClusterNavigationController(
 
             val includeManeuverStep = !emitLoadingTrip
             val currentManeuverKey = stepForCluster?.let(::buildManeuverKey)
+            val resolvedStepIndex: Int? = resolvedCenterNavState.activeStepIndex.takeIf { it >= 0 }
+                ?: RadarAppState.activeRouteStepIndex.value.takeIf { it >= 0 }
 
-            // Stream updates on a steady 1 Hz cadence (or immediately on start,
-            // loading state flip, step visibility toggle, maneuver change, unit change, or distance shift)
+            // Stream updates on a steady 1 Hz cadence — and immediately flush (bypassing the 1 Hz
+            // cooldown) whenever activeStepIndex or maneuver/road identity transitions so instrument
+            // clusters (e.g., Ford SYNC 4A) never hold a completed ramp step.
             val elapsedMs = nowEpochMs - lastTripPushAtMs
             val emissionModeChanged = lastEffectiveEmissionMode != effectiveEmissionMode
             val stepVisibilityChanged = lastPushedStepIncluded != includeManeuverStep
             val unitsChanged = lastPushedUseMetricUnits != useMetricUnits
             val loadingChanged = lastPushedIsLoading != emitLoadingTrip
+            val stepIndexChanged = includeManeuverStep &&
+                resolvedStepIndex != null &&
+                resolvedStepIndex != lastPushedStepIndex
             val maneuverChanged = includeManeuverStep && currentManeuverKey != lastPushedManeuverKey
+            val immediateStepTransitionFlush = stepIndexChanged || maneuverChanged
             val currentStepMeters = stepForCluster?.distanceMeters ?: 0
             val stepDistanceDelta = lastPushedDistanceMeters?.let { abs(it - currentStepMeters) } ?: Int.MAX_VALUE
             val remainingDistanceDelta = lastPushedRemainingMeters?.let { abs(it - safeRemainingMeters) } ?: Int.MAX_VALUE
@@ -1307,7 +1345,7 @@ class ClusterNavigationController(
                 stepVisibilityChanged ||
                 unitsChanged ||
                 loadingChanged ||
-                maneuverChanged ||
+                immediateStepTransitionFlush ||
                 elapsedMs >= MIN_UPDATE_INTERVAL_MS ||
                 remainingDistanceDelta >= SIGNIFICANT_DISTANCE_DELTA_METERS ||
                 (includeManeuverStep && stepDistanceDelta >= SIGNIFICANT_DISTANCE_DELTA_METERS)
@@ -1353,6 +1391,7 @@ class ClusterNavigationController(
                     nowEpochMs = nowEpochMs
                 )
                 lastTripPushAtMs = nowEpochMs
+                lastPushedStepIndex = if (includeManeuverStep) resolvedStepIndex else null
                 lastPushedManeuverKey = if (includeManeuverStep) currentManeuverKey else null
                 lastPushedDistanceMeters = if (emitLoadingTrip) null else currentStepMeters
                 lastPushedRemainingMeters = if (safeRemainingMeters > 0) safeRemainingMeters else lastPushedRemainingMeters
@@ -1360,6 +1399,9 @@ class ClusterNavigationController(
                 lastEffectiveEmissionMode = effectiveEmissionMode
                 lastPushedUseMetricUnits = useMetricUnits
                 lastPushedIsLoading = emitLoadingTrip
+                if (immediateStepTransitionFlush || justStarted || forceUpdate) {
+                    restartOneHzTickerFromNow()
+                }
             } catch (ise: IllegalStateException) {
                 // Host externally ended navigation without notifying this controller — recover once cleanly.
                 isClusterNavigationActive = false
@@ -1378,6 +1420,7 @@ class ClusterNavigationController(
                             nowEpochMs = nowEpochMs
                         )
                         lastTripPushAtMs = nowEpochMs
+                        lastPushedStepIndex = if (includeManeuverStep) resolvedStepIndex else null
                         lastPushedManeuverKey = if (includeManeuverStep) currentManeuverKey else null
                         lastPushedDistanceMeters = if (emitLoadingTrip) null else currentStepMeters
                         lastPushedRemainingMeters = if (safeRemainingMeters > 0) safeRemainingMeters else lastPushedRemainingMeters
@@ -1385,6 +1428,9 @@ class ClusterNavigationController(
                         lastEffectiveEmissionMode = effectiveEmissionMode
                         lastPushedUseMetricUnits = useMetricUnits
                         lastPushedIsLoading = emitLoadingTrip
+                        if (immediateStepTransitionFlush || forceUpdate) {
+                            restartOneHzTickerFromNow()
+                        }
                     }.onFailure { retryErr ->
                         isClusterNavigationActive = false
                         stopOneHzTicker()
@@ -1453,6 +1499,7 @@ class ClusterNavigationController(
         stopOneHzTicker()
         isClusterNavigationActive = false
         lastTripPushAtMs = 0L
+        lastPushedStepIndex = null
         lastPushedManeuverKey = null
         lastPushedDistanceMeters = null
         lastPushedRemainingMeters = null

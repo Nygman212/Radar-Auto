@@ -67,6 +67,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.service.TelemetryExportFormat
 import com.example.service.TelemetryLogExporter
+import com.example.state.RadarAppState
 import com.example.state.TripSummary
 import com.example.trip.TripSummaryStore
 import com.example.ui.theme.MonoFontFamily
@@ -118,6 +119,11 @@ internal fun CockpitSavedTripsSection(
     val colors = RadarTheme.colors
     val context = LocalContext.current
     val rawTrips by viewModel.tripHistory.collectAsStateWithLifecycle()
+    val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
+    val carHardwareIsElectric by RadarAppState.carHardwareIsElectric.collectAsStateWithLifecycle()
+    val isActiveVehicleEv = remember(activeVehicleProfile, carHardwareIsElectric) {
+        activeVehicleProfile.isResolvedElectricVehicle(carHardwareIsElectric)
+    }
     val trips = remember(rawTrips) {
         val (pinned, unpinned) = rawTrips.partition { it.isPinned }
         pinned.sortedByDescending { it.endedAtMs } + unpinned.sortedByDescending { it.endedAtMs }
@@ -278,6 +284,7 @@ internal fun CockpitSavedTripsSection(
                         trip = trip,
                         isExpanded = isExpanded,
                         useMetricUnits = useMetricUnits,
+                        isActiveVehicleEv = isActiveVehicleEv,
                         compactDateText = compactDateFmt.format(Date(trip.endedAtMs)),
                         startDateText = detailDateFmt.format(Date(trip.startedAtMs)),
                         endDateText = detailDateFmt.format(Date(trip.endedAtMs)),
@@ -486,6 +493,7 @@ private fun SavedTripExpandableCard(
     trip: TripSummary,
     isExpanded: Boolean,
     useMetricUnits: Boolean,
+    isActiveVehicleEv: Boolean,
     compactDateText: String,
     startDateText: String,
     endDateText: String,
@@ -647,8 +655,12 @@ private fun SavedTripExpandableCard(
                 }
 
                 // Row 3: Compact numeric metrics summary
+                val evUsedSuffix = trip.evBatteryUsedPercent
+                    ?.takeIf { isActiveVehicleEv && it >= 0 }
+                    ?.let { " • ⚡ $it% used" }
+                    .orEmpty()
                 Text(
-                    text = "$distText • Avg $avgSpeed $speedUnit (Max $maxSpeed) • ${trip.totalAlerts} alerts",
+                    text = "$distText • Avg $avgSpeed $speedUnit (Max $maxSpeed) • ${trip.totalAlerts} alerts$evUsedSuffix",
                     fontFamily = MonoFontFamily,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.accent,
@@ -716,6 +728,14 @@ private fun SavedTripExpandableCard(
                                 label = "Hazards: ${trip.hazardAlertsCount}",
                                 highlighted = trip.hazardAlertsCount > 0
                             )
+                            trip.evBatteryUsedPercent
+                                ?.takeIf { isActiveVehicleEv && it >= 0 }
+                                ?.let { evUsed ->
+                                    TripDetailPill(
+                                        label = "⚡ $evUsed% used",
+                                        highlighted = true
+                                    )
+                                }
                             trip.radarBandCounts.entries
                                 .filter { it.value > 0 }
                                 .sortedBy { it.key.ordinal }

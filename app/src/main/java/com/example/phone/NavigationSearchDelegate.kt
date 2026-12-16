@@ -114,6 +114,7 @@ internal class NavigationSearchDelegate(
                     primaryText = sug.primaryText,
                     secondaryText = sug.secondaryText,
                     distanceText = sug.formattedDistanceMiles(),
+                    distanceMeters = sug.distanceMeters,
                     lat = sug.lat,
                     lng = sug.lng
                 )

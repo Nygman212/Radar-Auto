@@ -359,6 +359,12 @@ internal fun FirstInstallSetupWizard(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
+                        text = stringResource(R.string.first_install_starter_car_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.testTag("wizard_starter_car_note_text")
+                    )
+                    Text(
                         text = stringResource(R.string.first_install_free_note),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,

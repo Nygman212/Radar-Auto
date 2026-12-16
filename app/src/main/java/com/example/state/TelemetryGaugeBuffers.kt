@@ -300,6 +300,29 @@ object TelemetryRenderDataHub {
         notifyListeners()
     }
 
+    /**
+     * Appends live altitude strictly to the Live (`L`) and active current-trip (`1`) elevation
+     * buffers while preserving the prior completed trip (`2`) elevation curve intact.
+     */
+    fun recordAltitudeForActiveTrip(altitudeMeters: Float) {
+        liveElevationSeries.append(altitudeMeters)
+        trip1ElevationSeries.append(altitudeMeters)
+        notifyListeners()
+    }
+
+    /**
+     * Rolls the completed Trip 1 elevation curve into Trip 2 and clears Trip 1 for a new drive.
+     */
+    fun rolloverTrip1ElevationToTrip2() {
+        val snapshot = trip1ElevationSeries.exportSnapshot(maxExportPoints = 96)
+        trip2ElevationSeries.clear()
+        if (snapshot.isNotEmpty()) {
+            trip2ElevationSeries.seedFrom(snapshot)
+        }
+        trip1ElevationSeries.clear()
+        notifyListeners()
+    }
+
     fun seedPersistedElevationProfiles(
         trip1Profile: List<Float>,
         trip2Profile: List<Float>

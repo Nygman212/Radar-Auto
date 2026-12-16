@@ -54,6 +54,23 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             ThreatDistanceFormatter.formatDistanceFeet(distanceFeet)
 
         /**
+         * Formats the compact, non-clipping hotspot telemetry subtitle as `<BAND> <FREQ> • <N>×`
+         * (e.g., `MRCD 24.1 • 7×`, `Ka 34.7 • 3×`, or `Laser • 4×` when frequency is absent).
+         * Drops the redundant street name already displayed on the top-left HUD card so zero
+         * mid-word clipping occurs on SYNC 4A and compact SYNC 3 displays.
+         */
+        fun formatCompactHotspotSubtitle(
+            band: com.example.state.RadarBand,
+            frequencyGhz: Double?,
+            encounterCount: Int
+        ): String {
+            val validFreqGhz = sanitizeFrequencyGhzForBand(band, frequencyGhz)
+            val freqPart = validFreqGhz?.let { String.format(Locale.US, " %.1f", it) }.orEmpty()
+            val safeCount = encounterCount.coerceAtLeast(1)
+            return "${band.displayName}$freqPart • ${safeCount}×"
+        }
+
+        /**
          * Pure placement coordinator resolving whether the Hotspot Countdown should appear full-size
          * directly below `SESSION`, stack as a compact silent strip beneath the active Radar Card
          * (or below `SESSION` on short viewports), or defer cleanly so nothing overlaps the
@@ -190,11 +207,13 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
 
         subtitleView = TextView(context).apply {
             text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
             includeFontPadding = false
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            isSingleLine = true
+            ellipsize = null
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -213,6 +232,8 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             fontFeatureSettings = "tnum"
             includeFontPadding = false
             maxLines = 1
+            isSingleLine = true
+            ellipsize = null
             gravity = Gravity.CENTER
             setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
             background = countdownPillDrawable
@@ -267,7 +288,9 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             subtitleView.visibility = View.GONE
             AutoHudTextFit.applyScaledSingleLineText(headerView, 11f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            headerView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(countdownView, 12.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            countdownView.ellipsize = null
             countdownView.setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
         } else {
             cardDrawable.cornerRadius = dp(14f).toFloat()
@@ -277,8 +300,10 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             setPadding(hPad, vPad, hPad, vPad)
             subtitleView.visibility = View.VISIBLE
             AutoHudTextFit.applyScaledSingleLineText(headerView, 12f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
-            AutoHudTextFit.applyScaledSingleLineText(subtitleView, 11f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(subtitleView, 11.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            subtitleView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(countdownView, 14.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            countdownView.ellipsize = null
             countdownView.setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
         }
         requestLayout()
@@ -307,17 +332,15 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             applyDensityStyling()
         }
         val c = alert.cluster
-        val validFreqGhz = sanitizeFrequencyGhzForBand(c.dominantBand, c.dominantFrequencyGhz)
-        val freqPart = validFreqGhz?.let { String.format(Locale.US, " %.1f GHz", it) }.orEmpty()
-        val roadPart = c.roadName.trim()
-            .takeIf { it.isNotBlank() && !it.equals("Nearby Corridor", ignoreCase = true) }
-            ?.let { " • $it" }
-            .orEmpty()
-        val subtitle = "${c.dominantBand.displayName}$freqPart (${c.encounterCount} prior)$roadPart"
+        val subtitle = formatCompactHotspotSubtitle(
+            band = c.dominantBand,
+            frequencyGhz = c.dominantFrequencyGhz,
+            encounterCount = c.encounterCount
+        )
         val feetText = formatFeetCountdown(alert.distanceFeet)
 
         val desiredHeader = if (isCompactStripMode) {
-            "HOTSPOT • ${c.dominantBand.displayName}$freqPart"
+            subtitle
         } else {
             "HOTSPOT AHEAD"
         }

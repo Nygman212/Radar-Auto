@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.location.Address
+import android.location.Geocoder
 import android.location.Location
 import android.os.Build
 import android.os.IBinder
@@ -71,8 +73,12 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /**
@@ -104,6 +110,13 @@ class RadarForegroundService : Service() {
         internal const val BREADCRUMB_MAX_ACCURACY_METERS = RouteBreadcrumbRepository.MAX_VALID_ACCURACY_METERS
         private const val MAX_PENDING_BREADCRUMB_FIXES = 24
         private const val COALESCE_DUPLICATE_FIX_METERS = 3.0
+        internal const val RESIDENTIAL_REFRESH_SPEED_THRESHOLD_MPH = 25.0
+        internal const val RESIDENTIAL_TOMTOM_FALLBACK_MAX_SPEED_MPH = 35.0
+        internal const val RESIDENTIAL_GEOCODE_MIN_INTERVAL_MS = 6_000L
+        internal const val RESIDENTIAL_GEOCODE_MIN_DISPLACEMENT_METERS = 40.0f
+        internal const val RESIDENTIAL_GEOCODE_STATIONARY_MOVE_METERS = 18.0f
+        internal const val RESIDENTIAL_STREET_CHANGE_MIN_INTERVAL_MS = 1_500L
+        private const val ANDROID_GEOCODER_TIMEOUT_MS = 2_500L
 
         internal fun shouldForwardUrbanGnssToNavigator(location: Location): Boolean {
             if (!location.latitude.isFinite() || !location.longitude.isFinite()) return false
@@ -313,6 +326,16 @@ class RadarForegroundService : Service() {
             if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
                 telemetryLogRepository.enqueueSample(sample)
             }
+        },
+        onTripSlotsRolledOver = { t1, t2, windows ->
+            if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+                telemetryLogRepository.enqueueTripPeakMetadata(t1, t2, windows)
+                if (::settingsStore.isInitialized) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
+                    }
+                }
+            }
         }
     )
     private val ambientWeatherRepository = AmbientWeatherRepository()
@@ -351,6 +374,10 @@ class RadarForegroundService : Service() {
     private var lastKnownStreet: String = ""
     private var lastKnownCity: String = ""
     private var lastKnownState: String = ""
+    private var lastActiveSnappedStreetKey: String = ""
+    private var lastResidentialGeocodeAtMs: Long = 0L
+    private var lastResidentialGeocodeLocation: Location? = null
+    private var wasAboveResidentialSpeedThreshold: Boolean = false
     private var lastAltitudeFeet: Int? = null
     private var hasAltitudeAccuracyLock: Boolean = false
     private var lastGpsLossMuteAnnouncedZoneId: String? = null
@@ -363,6 +390,7 @@ class RadarForegroundService : Service() {
     private var gpsWatchdogJob: Job? = null
     private var deadReckoningJob: Job? = null
     private var drReconcileJob: Job? = null
+    private var residentialGeocodeJob: Job? = null
     private data class PendingBreadcrumbFix(
         val location: Location,
         val speedMph: Double,
@@ -408,7 +436,8 @@ class RadarForegroundService : Service() {
         radarDb = RadarAlertDatabase.getInstance(this)
         breadcrumbRepository = RouteBreadcrumbRepository(radarDb.routeBreadcrumbDao())
         trafficCameraRepository = TrafficCameraRepository(
-            dao = radarDb.trafficCameraDao()
+            dao = radarDb.trafficCameraDao(),
+            appContext = applicationContext
         )
         roadControlLearningEngine = RoadControlLearningEngine(this, alertDbRepository)
         sabreClient = SabreClient(this)
@@ -438,6 +467,9 @@ class RadarForegroundService : Service() {
                 val trail = breadcrumbRepository.loadAggregated7DayTrail()
                 val rawCount = breadcrumbRepository.countActiveSegments()
                 RadarAppState.updateBreadcrumbs7Day(trail, rawCount)
+            }
+            runCatching {
+                OsmCameraSyncLogger.init(applicationContext)
             }
             runCatching {
                 val cams = trafficCameraRepository.loadCachedCameras()
@@ -625,14 +657,15 @@ class RadarForegroundService : Service() {
                 .getOrDefault(
                     com.example.state.TelemetryGaugeBucket() to com.example.state.TelemetryGaugeBucket()
                 )
-            val (metaTrip1, metaTrip2) = runCatching { telemetryLogRepository.loadTripPeakMetadataSync() }
-                .getOrDefault(
-                    TelemetryTripPeakMetadata(com.example.state.TelemetryTripMode.TRIP_1) to
-                        TelemetryTripPeakMetadata(com.example.state.TelemetryTripMode.TRIP_2)
-                )
-            val mergedTrip1 = TelemetryGaugeTracker.mergePersistedBucketWithMetadata(dsTrip1, metaTrip1)
-            val mergedTrip2 = TelemetryGaugeTracker.mergePersistedBucketWithMetadata(dsTrip2, metaTrip2)
-            telemetryGaugeTracker.seedPersistedBuckets(mergedTrip1, mergedTrip2)
+            val peakState = runCatching { telemetryLogRepository.loadTripPeakStateSync() }
+                .getOrDefault(TelemetryTripPeakState())
+            val mergedTrip1 = TelemetryGaugeTracker.mergePersistedBucketWithMetadata(dsTrip1, peakState.trip1)
+            val mergedTrip2 = TelemetryGaugeTracker.mergePersistedBucketWithMetadata(dsTrip2, peakState.trip2)
+            telemetryGaugeTracker.seedPersistedBuckets(
+                trip1 = mergedTrip1,
+                trip2 = mergedTrip2,
+                windows = peakState.windows
+            )
             runCatching { telemetryLogRepository.refreshStatsSync() }
         }
         evaluateTelemetrySensorLifecycle()
@@ -645,7 +678,11 @@ class RadarForegroundService : Service() {
                 if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
                     telemetryGaugeTracker.tickAutoClear(nowMs)
                     telemetryGaugeTracker.consumeBucketsToPersist(force = false, nowMs = nowMs)?.let { (t1, t2) ->
-                        telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+                        telemetryLogRepository.enqueueTripPeakMetadata(
+                            trip1 = t1,
+                            trip2 = t2,
+                            windows = telemetryGaugeTracker.currentTripSlotWindows()
+                        )
                         launch(Dispatchers.IO) {
                             runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
                         }
@@ -659,6 +696,60 @@ class RadarForegroundService : Service() {
         serviceScope.launch {
             RadarAppState.navStepPreview.collect { step ->
                 notificationHelper.updateNavigationNotification(step)
+            }
+        }
+        serviceScope.launch(Dispatchers.IO) {
+            var lastPersistedProfileId: String? = null
+            var lastPersistedSoc: Float? = null
+            var lastPersistedRolling: Double? = null
+            var lastPersistedAtMs = 0L
+            RadarAppState.evTelemetryState.collect { evState ->
+                if (!evState.isElectricSourceActive) return@collect
+                if (RadarAppState.isSimulationLoopActive.value ||
+                    SelfModeDriveReplayEngine.isSyntheticReplayActive()
+                ) {
+                    return@collect
+                }
+                val profile = RadarAppState.activeVehicleProfile.value
+                val hwIsElectric = RadarAppState.carHardwareIsElectric.value
+                if (!profile.isResolvedElectricVehicle(hwIsElectric)) return@collect
+
+                val liveSoc = evState.batteryPercent?.takeIf { it.isFinite() && it in 0f..100f }
+                val liveRangeMiles = evState.currentRangeMiles?.takeIf { it.isFinite() && it > 0.0 }
+                val observedRolling = if (liveSoc != null && liveSoc >= 1f && liveRangeMiles != null) {
+                    com.example.state.EvRangeEstimator.blendRollingMilesPerPercent(
+                        previousRolling = profile.evRollingMilesPerPercent,
+                        observedMilesPerPercent = liveRangeMiles / liveSoc.toDouble()
+                    )
+                } else {
+                    null
+                }
+                if (liveSoc == null && observedRolling == null) return@collect
+
+                val nowMs = System.currentTimeMillis()
+                val profileChanged = profile.id != lastPersistedProfileId
+                val socChangedSignificantly = liveSoc != null &&
+                    (lastPersistedSoc == null || kotlin.math.abs(liveSoc - lastPersistedSoc!!) >= 1.0f)
+                val rollingChangedSignificantly = observedRolling != null &&
+                    (lastPersistedRolling == null || kotlin.math.abs(observedRolling - lastPersistedRolling!!) >= 0.05)
+                val intervalElapsed = (nowMs - lastPersistedAtMs) >= 60_000L
+                if (!profileChanged && !socChangedSignificantly && !rollingChangedSignificantly && !intervalElapsed) {
+                    return@collect
+                }
+
+                runCatching {
+                    settingsStore.updateVehicleEvLearningState(
+                        profileId = profile.id,
+                        rollingMilesPerPercent = observedRolling,
+                        lastKnownBatteryPercent = liveSoc,
+                        updatedAtMs = nowMs,
+                        carHardwareIsElectric = hwIsElectric
+                    )
+                }
+                lastPersistedProfileId = profile.id
+                if (liveSoc != null) lastPersistedSoc = liveSoc
+                if (observedRolling != null) lastPersistedRolling = observedRolling
+                lastPersistedAtMs = nowMs
             }
         }
         serviceScope.launch {
@@ -1299,7 +1390,11 @@ class RadarForegroundService : Service() {
             is RadarCommand.ResetTelemetryTripBucket -> {
                 val updated = telemetryGaugeTracker.resetTripBucket(command.mode)
                 telemetryGaugeTracker.consumeBucketsToPersist(force = true)?.let { (t1, t2) ->
-                    telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+                    telemetryLogRepository.enqueueTripPeakMetadata(
+                        trip1 = t1,
+                        trip2 = t2,
+                        windows = telemetryGaugeTracker.currentTripSlotWindows()
+                    )
                     serviceScope.launch(Dispatchers.IO) {
                         runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
                     }
@@ -1318,7 +1413,11 @@ class RadarForegroundService : Service() {
                     RadarAppState.updateTelemetryGaugeState(endedState)
                 }
                 telemetryGaugeTracker.consumeBucketsToPersist(force = true)?.let { (t1, t2) ->
-                    telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+                    telemetryLogRepository.enqueueTripPeakMetadata(
+                        trip1 = t1,
+                        trip2 = t2,
+                        windows = telemetryGaugeTracker.currentTripSlotWindows()
+                    )
                     serviceScope.launch(Dispatchers.IO) {
                         runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
                     }
@@ -1665,7 +1764,6 @@ class RadarForegroundService : Service() {
                 maybePersistValidGpsFix(enrichedLocation)
             }
         }
-        RadarAppState.updateActiveTrip(tripTracker.onLocationSample(enrichedLocation))
         if (!fromSimulation) {
             val lat = enrichedLocation.latitude
             val lng = enrichedLocation.longitude
@@ -1783,6 +1881,20 @@ class RadarForegroundService : Service() {
             carHardwareSpeedMph = resolveCarHardwareSpeedMph(nowMs)
         )
         handleGpsLossStateTransition(gpsLossState, matchedLossZone, nowMs)
+        val corroboratedCarSpeedMph = if (fromSimulation) null else resolveCarHardwareSpeedMph(nowMs)
+        val isTripSpeedRecovering = !fromSimulation && (
+            RadarAppState.gpsLossMuteState.value.isGpsLost ||
+                drState.isActive ||
+                drState.isReconciling
+            )
+        RadarAppState.updateActiveTrip(
+            tripTracker.onLocationSample(
+                location = enrichedLocation,
+                nowMs = nowMs,
+                corroboratedCarSpeedMph = corroboratedCarSpeedMph,
+                isGpsLostOrRecovering = isTripSpeedRecovering
+            )
+        )
         evaluateAndPublishStandaloneLockoutCue(enrichedLocation)
 
         // Feed real-time Performance Statistics telemetry engine
@@ -1855,6 +1967,13 @@ class RadarForegroundService : Service() {
         )
 
         pollingCoordinator.refreshSpeedLimitIfNeeded(enrichedLocation, nextPolling.speedLimitIntervalSec)
+        if (!fromSimulation) {
+            syncActiveStreetAndRefreshResidentialAddress(
+                location = enrichedLocation,
+                speedMph = speedMph,
+                nowMs = nowMs
+            )
+        }
 
         if (nowMs - lastSpatialEvalAtMs >= 1_200L) {
             lastSpatialEvalAtMs = nowMs
@@ -2205,10 +2324,272 @@ class RadarForegroundService : Service() {
             resolved.formattedAddress?.takeIf { it.isNotBlank() }
                 ?: resolved.roadName?.takeIf { it.isNotBlank() }
         }
-        if (!preferredStreet.isNullOrBlank()) lastKnownStreet = preferredStreet
-        if (!resolved.city.isNullOrBlank()) lastKnownCity = resolved.city
-        if (!resolved.state.isNullOrBlank()) lastKnownState = resolved.state
+        val activeNavRoad = RadarAppState.activeNavigationState.value
+            .takeIf { it.isActive }
+            ?.currentRoad
+            ?.takeIf { it.isNotBlank() }
+        val crossCheckedStreet = AddressDisplayFormatter.crossCheckReverseGeocodedStreet(
+            candidateAddress = preferredStreet,
+            activeSnappedStreet = activeNavRoad
+        )
+        if (!crossCheckedStreet.isNullOrBlank()) {
+            val sameAsCurrent = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, crossCheckedStreet)
+            val keepExistingNumberedStreet = sameAsCurrent &&
+                !isExplicitHighway &&
+                AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
+                !AddressDisplayFormatter.hasLeadingHouseNumber(crossCheckedStreet)
+            if (!keepExistingNumberedStreet) {
+                lastKnownStreet = crossCheckedStreet
+            }
+            val resolvedKey = AddressDisplayFormatter.normalizeStreetNameForComparison(crossCheckedStreet)
+            if (resolvedKey.isNotEmpty()) {
+                lastActiveSnappedStreetKey = resolvedKey
+            }
+        }
+        if (crossCheckedStreet != null || activeNavRoad == null) {
+            if (!resolved.city.isNullOrBlank()) lastKnownCity = resolved.city
+            if (!resolved.state.isNullOrBlank()) lastKnownState = resolved.state
+        }
         publishFreeDriveLocationInfo(nowMs)
+    }
+
+    private data class GeocoderStreetCandidate(
+        val subThoroughfare: String?,
+        val thoroughfare: String?,
+        val city: String?,
+        val state: String?
+    )
+
+    private fun resolveActiveSnappedStreetName(): String? {
+        val navState = RadarAppState.activeNavigationState.value
+        val navRoad = if (navState.isActive) {
+            navState.currentRoad.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        return navRoad
+            ?: RadarAppState.currentRoadName.value?.takeIf { it.isNotBlank() }
+    }
+
+    private fun syncActiveStreetAndRefreshResidentialAddress(
+        location: Location,
+        speedMph: Double,
+        nowMs: Long
+    ) {
+        if (isSimulationIsolationActive()) return
+        val activeSnappedStreet = resolveActiveSnappedStreetName()
+        val activeStreetKey = AddressDisplayFormatter.normalizeStreetNameForComparison(activeSnappedStreet)
+        val streetChanged = activeStreetKey.isNotEmpty() && activeStreetKey != lastActiveSnappedStreetKey
+
+        if (streetChanged) {
+            lastActiveSnappedStreetKey = activeStreetKey
+            if (!activeSnappedStreet.isNullOrBlank() &&
+                (lastKnownStreet.isBlank() ||
+                    !AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, activeSnappedStreet))
+            ) {
+                // Immediately evict stale previous-street house-number pin when turning onto a new street
+                lastKnownStreet = activeSnappedStreet
+                publishFreeDriveLocationInfo(nowMs)
+            }
+        }
+
+        val speedDroppedBelow25 = wasAboveResidentialSpeedThreshold &&
+            speedMph < RESIDENTIAL_REFRESH_SPEED_THRESHOLD_MPH
+        wasAboveResidentialSpeedThreshold = speedMph >= RESIDENTIAL_REFRESH_SPEED_THRESHOLD_MPH
+
+        maybeRefreshResidentialHouseNumber(
+            location = location,
+            speedMph = speedMph,
+            activeSnappedStreet = activeSnappedStreet,
+            streetChanged = streetChanged,
+            speedDroppedBelow25 = speedDroppedBelow25,
+            nowMs = nowMs
+        )
+    }
+
+    private fun maybeRefreshResidentialHouseNumber(
+        location: Location,
+        speedMph: Double,
+        activeSnappedStreet: String?,
+        streetChanged: Boolean,
+        speedDroppedBelow25: Boolean,
+        nowMs: Long
+    ) {
+        val elapsedMs = if (lastResidentialGeocodeAtMs > 0L) {
+            (nowMs - lastResidentialGeocodeAtMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
+        val movedMeters = lastResidentialGeocodeLocation?.distanceTo(location) ?: Float.MAX_VALUE
+        val hasHouseNumOnCurrentStreet = lastKnownStreet.isNotBlank() &&
+            AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
+            (activeSnappedStreet.isNullOrBlank() ||
+                AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, activeSnappedStreet))
+
+        val triggerByStreetChange = streetChanged && elapsedMs >= RESIDENTIAL_STREET_CHANGE_MIN_INTERVAL_MS
+        val triggerBySpeedDrop = speedDroppedBelow25 && elapsedMs >= RESIDENTIAL_GEOCODE_MIN_INTERVAL_MS
+        val triggerByLowSpeedCadence = speedMph < RESIDENTIAL_REFRESH_SPEED_THRESHOLD_MPH && (
+            lastResidentialGeocodeLocation == null ||
+                movedMeters >= RESIDENTIAL_GEOCODE_MIN_DISPLACEMENT_METERS ||
+                (elapsedMs >= RESIDENTIAL_GEOCODE_MIN_INTERVAL_MS &&
+                    (!hasHouseNumOnCurrentStreet || movedMeters >= RESIDENTIAL_GEOCODE_STATIONARY_MOVE_METERS))
+            )
+
+        if (!triggerByStreetChange && !triggerBySpeedDrop && !triggerByLowSpeedCadence) return
+        if (residentialGeocodeJob?.isActive == true) {
+            if (!streetChanged) return
+            residentialGeocodeJob?.cancel()
+        }
+
+        lastResidentialGeocodeAtMs = nowMs
+        lastResidentialGeocodeLocation = Location(location)
+        val snapshotLoc = Location(location)
+        val expectedStreet = activeSnappedStreet
+        val expectedStreetKey = AddressDisplayFormatter.normalizeStreetNameForComparison(expectedStreet)
+
+        residentialGeocodeJob = serviceScope.launch {
+            val geocoderResult = queryAndroidGeocoderCandidate(snapshotLoc, expectedStreet)
+            val geocoderStreet = geocoderResult?.let { cand ->
+                AddressDisplayFormatter.formatStreetAddressHouseNumberFirst(
+                    streetNumber = cand.subThoroughfare,
+                    streetName = cand.thoroughfare
+                )
+            }
+            val crossCheckedGeocoderStreet = AddressDisplayFormatter.crossCheckReverseGeocodedStreet(
+                candidateAddress = geocoderStreet,
+                activeSnappedStreet = expectedStreet
+            )
+
+            var resolvedStreet = crossCheckedGeocoderStreet
+            var resolvedCity = if (crossCheckedGeocoderStreet != null) geocoderResult?.city else null
+            var resolvedState = if (crossCheckedGeocoderStreet != null) geocoderResult?.state else null
+
+            val geocoderProvidedHouseNumber = !geocoderResult?.subThoroughfare.isNullOrBlank() &&
+                !crossCheckedGeocoderStreet.isNullOrBlank()
+            val isHighwayContext = LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                roadName = expectedStreet ?: geocoderResult?.thoroughfare,
+                roadUseTags = RadarAppState.currentRoadUseTags.value
+            )
+
+            if (!geocoderProvidedHouseNumber &&
+                !isHighwayContext &&
+                speedMph < RESIDENTIAL_TOMTOM_FALLBACK_MAX_SPEED_MPH &&
+                MapsConfig.sanitizeApiKey(MapsConfig.tomTomApiKey()) != null
+            ) {
+                val tomTomFallback = speedLimitProvider.fetchResidentialAddressFallback(
+                    location = snapshotLoc,
+                    currentSpeedMph = speedMph,
+                    nowMs = nowMs,
+                    forceOnStreetChange = streetChanged
+                )
+                if (tomTomFallback != null) {
+                    val tomTomStreetRaw = tomTomFallback.formattedAddress?.takeIf { it.isNotBlank() }
+                        ?: tomTomFallback.roadName?.takeIf { it.isNotBlank() }
+                    val crossCheckedTomTom = AddressDisplayFormatter.crossCheckReverseGeocodedStreet(
+                        candidateAddress = tomTomStreetRaw,
+                        activeSnappedStreet = expectedStreet
+                    )
+                    if (!crossCheckedTomTom.isNullOrBlank()) {
+                        val tomTomHasNumber = !tomTomFallback.streetNumber.isNullOrBlank() ||
+                            AddressDisplayFormatter.hasLeadingHouseNumber(crossCheckedTomTom)
+                        if (tomTomHasNumber || resolvedStreet.isNullOrBlank()) {
+                            resolvedStreet = crossCheckedTomTom
+                            if (!tomTomFallback.city.isNullOrBlank()) resolvedCity = tomTomFallback.city
+                            if (!tomTomFallback.state.isNullOrBlank()) resolvedState = tomTomFallback.state
+                        }
+                    }
+                }
+            }
+
+            if (isSimulationIsolationActive()) return@launch
+            val finalStreet = resolvedStreet?.takeIf { it.isNotBlank() } ?: return@launch
+
+            // Re-validate against the live active/snapped street after async I/O so an in-flight
+            // response from a previous street cannot overwrite a freshly completed turn.
+            val latestSnappedStreet = resolveActiveSnappedStreetName()
+            val latestSnappedKey = AddressDisplayFormatter.normalizeStreetNameForComparison(latestSnappedStreet)
+            if (expectedStreetKey.isNotEmpty() &&
+                latestSnappedKey.isNotEmpty() &&
+                latestSnappedKey != expectedStreetKey
+            ) {
+                return@launch
+            }
+            val verifiedAgainstLiveStreet = AddressDisplayFormatter.crossCheckReverseGeocodedStreet(
+                candidateAddress = finalStreet,
+                activeSnappedStreet = latestSnappedStreet
+            ) ?: return@launch
+
+            val sameAsPinned = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, verifiedAgainstLiveStreet)
+            val preserveExistingHouseNum = sameAsPinned &&
+                AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
+                !AddressDisplayFormatter.hasLeadingHouseNumber(verifiedAgainstLiveStreet)
+            if (!preserveExistingHouseNum) {
+                lastKnownStreet = verifiedAgainstLiveStreet
+            }
+            if (!resolvedCity.isNullOrBlank()) lastKnownCity = resolvedCity
+            if (!resolvedState.isNullOrBlank()) lastKnownState = resolvedState
+            publishFreeDriveLocationInfo(System.currentTimeMillis())
+        }
+    }
+
+    private suspend fun queryAndroidGeocoderCandidate(
+        location: Location,
+        expectedStreet: String?
+    ): GeocoderStreetCandidate? = withContext(Dispatchers.IO) {
+        if (!Geocoder.isPresent()) return@withContext null
+        val addresses = runCatching {
+            val geocoder = Geocoder(applicationContext, Locale.getDefault())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                withTimeoutOrNull(ANDROID_GEOCODER_TIMEOUT_MS) {
+                    suspendCancellableCoroutine<List<Address>> { cont ->
+                        geocoder.getFromLocation(
+                            location.latitude,
+                            location.longitude,
+                            3,
+                            object : Geocoder.GeocodeListener {
+                                override fun onGeocode(results: MutableList<Address>) {
+                                    if (cont.isActive) cont.resume(results)
+                                }
+
+                                override fun onError(errorMessage: String?) {
+                                    if (cont.isActive) cont.resume(emptyList())
+                                }
+                            }
+                        )
+                    }
+                }.orEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                geocoder.getFromLocation(location.latitude, location.longitude, 3).orEmpty()
+            }
+        }.getOrDefault(emptyList())
+
+        if (addresses.isEmpty()) return@withContext null
+
+        val parsed = addresses.mapNotNull { addr ->
+            val street = addr.thoroughfare?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            GeocoderStreetCandidate(
+                subThoroughfare = addr.subThoroughfare?.trim()?.takeIf { it.isNotEmpty() },
+                thoroughfare = street,
+                city = addr.locality?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: addr.subLocality?.trim()?.takeIf { it.isNotEmpty() },
+                state = addr.adminArea?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        }
+        if (parsed.isEmpty()) return@withContext null
+
+        if (!expectedStreet.isNullOrBlank()) {
+            val matching = parsed.filter {
+                AddressDisplayFormatter.doStreetNamesMatch(it.thoroughfare, expectedStreet)
+            }
+            if (matching.isNotEmpty()) {
+                return@withContext matching.firstOrNull { !it.subThoroughfare.isNullOrBlank() }
+                    ?: matching.first()
+            }
+            return@withContext null
+        }
+
+        parsed.firstOrNull { !it.subThoroughfare.isNullOrBlank() } ?: parsed.first()
     }
 
     private fun publishFreeDriveLocationInfo(nowMs: Long) {
@@ -2530,6 +2911,7 @@ class RadarForegroundService : Service() {
                     nowMs = nowMs,
                     centerSourceLabel = center.sourceLabel,
                     isWeeklyAutoRefresh = false,
+                    logContext = applicationContext,
                     onMirrorAttempt = { label, isFallback ->
                         RadarAppState.updateTrafficCameraRefreshState(
                             isRefreshing = true,
@@ -3659,6 +4041,7 @@ class RadarForegroundService : Service() {
         val liveBucket = telemetryGaugeTracker.snapshot().liveBucket
         val hasGForce = liveBucket.hasGForceData
         val hasAlt = liveBucket.hasAltimeterData
+        val evBatteryUsedPercent = RadarAppState.consumeCompletedTripEvBatteryUsedPercent()
         return tripTracker.finishSession(
             forceSave = forceSave,
             minDistanceMiles = settings.minTripDistanceMiles.toDouble(),
@@ -3670,7 +4053,8 @@ class RadarForegroundService : Service() {
             peakAccelG = if (hasGForce) liveBucket.peakAccelG else null,
             peakBrakeG = if (hasGForce) liveBucket.peakBrakeG else null,
             elevationGainMeters = if (hasAlt) liveBucket.totalClimbMeters else null,
-            elevationLossMeters = if (hasAlt) liveBucket.totalDescentMeters else null
+            elevationLossMeters = if (hasAlt) liveBucket.totalDescentMeters else null,
+            evBatteryUsedPercent = evBatteryUsedPercent
         )
     }
 
@@ -3714,32 +4098,60 @@ class RadarForegroundService : Service() {
         RadarAppState.updateActiveTrip(tripTracker.snapshot())
         if (summary != null) {
             val activeOverlay = RadarAppState.completedTripSummary.value
+            val resolvedEvUsedPct = summary.evBatteryUsedPercent ?: activeOverlay?.evBatteryUsedPercent
+            val summaryToPersist = if (resolvedEvUsedPct != summary.evBatteryUsedPercent) {
+                summary.copy(evBatteryUsedPercent = resolvedEvUsedPct)
+            } else {
+                summary
+            }
             if (activeOverlay != null) {
-                val mergedRoute = if (summary.completedRoutePoints.size >= 2) {
-                    summary.completedRoutePoints
+                val mergedRoute = if (summaryToPersist.completedRoutePoints.size >= 2) {
+                    summaryToPersist.completedRoutePoints
                 } else {
                     activeOverlay.completedRoutePoints
                 }
-                val mergedPins = if (summary.encounterPins.isNotEmpty()) {
-                    summary.encounterPins
+                val mergedPins = if (summaryToPersist.encounterPins.isNotEmpty()) {
+                    summaryToPersist.encounterPins
                 } else {
                     activeOverlay.encounterPins
                 }
                 RadarAppState.publishCompletedTripSummary(
-                    summary.copy(
-                        destinationName = summary.destinationName ?: activeOverlay.destinationName,
+                    summaryToPersist.copy(
+                        destinationName = summaryToPersist.destinationName ?: activeOverlay.destinationName,
                         completedRoutePoints = mergedRoute,
                         encounterPins = mergedPins,
-                        originPoint = summary.originPoint ?: activeOverlay.originPoint ?: mergedRoute.firstOrNull(),
-                        destinationPoint = activeOverlay.destinationPoint ?: summary.destinationPoint ?: mergedRoute.lastOrNull()
+                        originPoint = summaryToPersist.originPoint ?: activeOverlay.originPoint ?: mergedRoute.firstOrNull(),
+                        destinationPoint = activeOverlay.destinationPoint ?: summaryToPersist.destinationPoint ?: mergedRoute.lastOrNull(),
+                        evBatteryUsedPercent = resolvedEvUsedPct
                     )
                 )
             }
+            val activeProfileForEv = RadarAppState.activeVehicleProfile.value
+            val hwIsElectricForEv = RadarAppState.carHardwareIsElectric.value
+            val endEvSocForEv = RadarAppState.evTelemetryState.value.batteryPercent
             serviceScope.launch(Dispatchers.IO) {
-                tripSummaryStore.saveTrip(summary)
+                tripSummaryStore.saveTrip(summaryToPersist)
+                if (activeProfileForEv.isResolvedElectricVehicle(hwIsElectricForEv)) {
+                    val updatedRolling = com.example.state.EvRangeEstimator.updateRollingEfficiencyFromCompletedTrip(
+                        previousRolling = activeProfileForEv.evRollingMilesPerPercent,
+                        distanceMiles = summaryToPersist.distanceMiles,
+                        evBatteryUsedPercent = summaryToPersist.evBatteryUsedPercent
+                    )
+                    if (updatedRolling != null || endEvSocForEv != null) {
+                        runCatching {
+                            settingsStore.updateVehicleEvLearningState(
+                                profileId = activeProfileForEv.id,
+                                rollingMilesPerPercent = updatedRolling,
+                                lastKnownBatteryPercent = endEvSocForEv,
+                                updatedAtMs = System.currentTimeMillis(),
+                                carHardwareIsElectric = hwIsElectricForEv
+                            )
+                        }
+                    }
+                }
                 RadarAppState.appendLog(
                     "TRIP",
-                    "Saved trip (${summary.displayVehicleName}): ${String.format(Locale.US, "%.1f mi", summary.distanceMiles)}, avg ${summary.averageSpeedMph.toInt()} mph, ${summary.alertedSpeedTrapsEncountered} speed traps"
+                    "Saved trip (${summaryToPersist.displayVehicleName}): ${String.format(Locale.US, "%.1f mi", summaryToPersist.distanceMiles)}, avg ${summaryToPersist.averageSpeedMph.toInt()} mph, ${summaryToPersist.alertedSpeedTrapsEncountered} speed traps"
                 )
             }
         }
@@ -3776,7 +4188,11 @@ class RadarForegroundService : Service() {
         telemetryGaugeWatchdogJob = null
         telemetryGaugeTracker.stopSensors()
         telemetryGaugeTracker.consumeBucketsToPersist(force = true)?.let { (t1, t2) ->
-            telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+            telemetryLogRepository.enqueueTripPeakMetadata(
+                trip1 = t1,
+                trip2 = t2,
+                windows = telemetryGaugeTracker.currentTripSlotWindows()
+            )
             CoroutineScope(NonCancellable + Dispatchers.IO).launch {
                 runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
             }
@@ -3792,6 +4208,8 @@ class RadarForegroundService : Service() {
         breadcrumbRefreshJob?.cancel()
         clearPendingBreadcrumbQueue()
         cameraRefreshJob?.cancel()
+        residentialGeocodeJob?.cancel()
+        residentialGeocodeJob = null
         instantMuteTimerJob?.cancel()
         gpsSignalLossMonitor.reset()
         RadarAppState.updateGpsLossMuteState(com.example.state.GpsLossMuteState())

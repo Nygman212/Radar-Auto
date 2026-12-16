@@ -66,6 +66,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         const val HDOP_ALTITUDE_GATE_MAX_ACCURACY_METERS: Float = 15.0f
         const val END_TRIP_PROGRESS_CLEARANCE_DP: Float = 8f
         const val ARRIVAL_BADGE_THRESHOLD_FEET: Int = 150
+        const val SECONDARY_PILL_SUPPRESS_REMAINING_FEET: Int = 300
+        const val ETA_COLUMN_MIN_WIDTH_DP: Float = 96f
+        const val ETA_COLUMN_COMPACT_MIN_WIDTH_DP: Float = 84f
         val NORMAL_TURN_CYAN_ARGB: Int = Color.rgb(0, 229, 255)      // #00E5FF
         val CLOSE_APPROACH_AMBER_ARGB: Int = Color.rgb(245, 158, 11) // #F59E0B
         private const val METERS_PER_MILE = 1609.344
@@ -91,6 +94,42 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
             val effectiveFeet = (effectiveMeters * FEET_PER_METER).roundToInt()
             return effectiveFeet <= ARRIVAL_BADGE_THRESHOLD_FEET
+        }
+
+        /**
+         * Returns true when remaining distance to arrival is `< 300 ft`, suppressing redundant
+         * inline action pills and cascading `NEXT`/`THEN` sub-pills so no `...` stub can render.
+         */
+        fun shouldSuppressSecondaryPillsForArrival(step: NavStepPreview): Boolean {
+            if (step.isRecalculating) return false
+            if (isArrivalBadgeState(step)) return true
+            val isArriveStep = step.maneuverDirection == ManeuverDirection.ARRIVE
+            val effectiveMeters = when {
+                isArriveStep && step.remainingMeters > 0 && step.distanceMeters > 0 ->
+                    minOf(step.distanceMeters, step.remainingMeters)
+                step.remainingMeters > 0 -> step.remainingMeters
+                isArriveStep -> step.distanceMeters.coerceAtLeast(0)
+                else -> return false
+            }
+            val effectiveFeet = (effectiveMeters * FEET_PER_METER).roundToInt()
+            return effectiveFeet < SECONDARY_PILL_SUPPRESS_REMAINING_FEET
+        }
+
+        /**
+         * Returns true when the active maneuver is `ARRIVE` within `< 300 ft` so the right-hand
+         * ETA readout uses compact single-line arrival copy (`Arrived` / `Arrival` + `< 1 min`).
+         */
+        fun isImminentArrivalWindow(step: NavStepPreview): Boolean {
+            if (step.isRecalculating) return false
+            if (isArrivalBadgeState(step)) return true
+            if (step.maneuverDirection != ManeuverDirection.ARRIVE) return false
+            val effectiveMeters = if (step.remainingMeters > 0) {
+                minOf(step.distanceMeters.coerceAtLeast(0), step.remainingMeters)
+            } else {
+                step.distanceMeters.coerceAtLeast(0)
+            }
+            val effectiveFeet = (effectiveMeters * FEET_PER_METER).roundToInt()
+            return effectiveFeet < SECONDARY_PILL_SUPPRESS_REMAINING_FEET
         }
 
         fun shouldShowForStep(step: NavStepPreview?): Boolean {
@@ -510,6 +549,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             textSize = 22f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
+            isSingleLine = true
+            ellipsize = null
         }
 
         exitBadgeView = TextView(context).apply {
@@ -563,7 +604,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             textSize = 19.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            isSingleLine = true
+            ellipsize = null
             gravity = Gravity.END
             includeFontPadding = false
         }
@@ -573,7 +615,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             textSize = 12.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            isSingleLine = true
+            ellipsize = null
             gravity = Gravity.END
             includeFontPadding = false
             visibility = View.GONE
@@ -590,7 +633,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             textSize = 12f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            isSingleLine = true
+            ellipsize = null
             gravity = Gravity.END
             includeFontPadding = false
             visibility = View.GONE
@@ -605,6 +649,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         etaContainer = LinearLayout(context).apply {
             orientation = VERTICAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            minimumWidth = dp(ETA_COLUMN_MIN_WIDTH_DP)
             setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
             visibility = View.GONE
             layoutParams = LayoutParams(
@@ -719,6 +764,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             maxLines = 1
+            isSingleLine = true
+            ellipsize = null
             minHeight = dp(48f)
             minWidth = dp(88f)
             setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
@@ -1222,15 +1269,25 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 deduplicateRoadDisplay(primaryText)
             )
         }
+        val suppressSecondaryPill = shouldSuppressSecondaryPillsForArrival(step)
         if (distanceView.text != nextDistance) distanceView.text = nextDistance
-        if (actionView.text != nextAction) actionView.text = nextAction
-        actionView.ellipsize = null
+        distanceView.ellipsize = null
+        if (suppressSecondaryPill) {
+            if (actionView.text.isNotEmpty()) actionView.text = ""
+            if (actionView.visibility != View.GONE) actionView.visibility = View.GONE
+        } else {
+            if (actionView.text != nextAction) actionView.text = nextAction
+            actionView.ellipsize = null
+            if (actionView.visibility != View.VISIBLE) actionView.visibility = View.VISIBLE
+        }
         if (roadView.text != nextRoad) roadView.text = nextRoad
 
         val isArrivedBadgeState = isArrivalBadgeState(step)
+        val isImminentArrival = isImminentArrivalWindow(step)
         val hasRemainingTrip = !step.isRecalculating && (step.remainingMeters > 0 || step.remainingSeconds > 0)
         val nextArrivalClock = when {
             isArrivedBadgeState -> "Arrived"
+            isImminentArrival -> "Arrival"
             hasRemainingTrip -> EtaStabilizer.formatArrivalClockTime(
                 remainingSeconds = step.remainingSeconds,
                 remainingMeters = step.remainingMeters,
@@ -1240,26 +1297,29 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         }
         val nextRemainingDuration = when {
             isArrivedBadgeState -> "0 min"
+            isImminentArrival -> "< 1 min"
             hasRemainingTrip -> EtaStabilizer.formatRemainingMinutes(
                 remainingSeconds = step.remainingSeconds,
                 remainingMeters = step.remainingMeters
             )
             else -> ""
         }
-        val nextRemainingDist = if (!isArrivedBadgeState && !step.isRecalculating && step.remainingMeters > 0) {
+        val nextRemainingDist = if (!isArrivedBadgeState && !isImminentArrival && !step.isRecalculating && step.remainingMeters > 0) {
             formatRemainingTripDistance(step.remainingMeters, useMetricUnits)
         } else {
             ""
         }
-        val nextRemainingSummary = if (isArrivedBadgeState) {
-            "0 min"
-        } else {
-            listOf(nextRemainingDuration, nextRemainingDist)
+        val nextRemainingSummary = when {
+            isArrivedBadgeState -> "0 min"
+            isImminentArrival -> "< 1 min"
+            else -> listOf(nextRemainingDuration, nextRemainingDist)
                 .filter { it.isNotBlank() }
                 .joinToString(" • ")
         }
 
         if (nextArrivalClock.isNotBlank()) {
+            etaView.ellipsize = null
+            etaRemainingDistanceView.ellipsize = null
             if (etaView.text != nextArrivalClock) etaView.text = nextArrivalClock
             if (etaContainer.visibility != View.VISIBLE) etaContainer.visibility = View.VISIBLE
             if (etaDividerView.visibility != View.VISIBLE) etaDividerView.visibility = View.VISIBLE

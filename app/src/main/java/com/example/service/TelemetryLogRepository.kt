@@ -102,7 +102,8 @@ data class TelemetryTripPeakMetadata(
     val totalDescentMeters: Double = 0.0,
     val gSampleCount: Int = 0,
     val altSampleCount: Int = 0,
-    val lastUpdatedMs: Long = 0L
+    val lastUpdatedMs: Long = 0L,
+    val tripStartMs: Long = 0L
 ) {
     val hasData: Boolean
         get() = gSampleCount > 0 || altSampleCount > 0 || peakCombinedG > 0.0 ||
@@ -133,6 +134,9 @@ data class TelemetryTripPeakMetadata(
         put("gSampleCount", gSampleCount)
         put("altSampleCount", altSampleCount)
         put("lastUpdatedMs", lastUpdatedMs)
+        if (tripStartMs > 0L) {
+            put("tripStartMs", tripStartMs)
+        }
     }
 
     fun toBucket(existingProfile: List<Float> = emptyList()): TelemetryGaugeBucket = TelemetryGaugeBucket(
@@ -157,7 +161,8 @@ data class TelemetryTripPeakMetadata(
     companion object {
         fun fromBucket(
             slot: TelemetryTripMode,
-            bucket: TelemetryGaugeBucket
+            bucket: TelemetryGaugeBucket,
+            tripStartMs: Long = 0L
         ): TelemetryTripPeakMetadata = TelemetryTripPeakMetadata(
             tripSlot = slot,
             peakAccelG = bucket.peakAccelG,
@@ -174,7 +179,8 @@ data class TelemetryTripPeakMetadata(
             totalDescentMeters = bucket.totalDescentMeters,
             gSampleCount = bucket.gSampleCount,
             altSampleCount = bucket.altSampleCount,
-            lastUpdatedMs = bucket.lastUpdatedMs
+            lastUpdatedMs = bucket.lastUpdatedMs,
+            tripStartMs = tripStartMs.coerceAtLeast(0L)
         )
 
         fun fromJsonObject(slot: TelemetryTripMode, obj: JSONObject?): TelemetryTripPeakMetadata {
@@ -206,11 +212,64 @@ data class TelemetryTripPeakMetadata(
                 totalDescentMeters = obj.optDouble("totalDescentMeters", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
                 gSampleCount = obj.optInt("gSampleCount", 0).coerceAtLeast(0),
                 altSampleCount = obj.optInt("altSampleCount", 0).coerceAtLeast(0),
-                lastUpdatedMs = obj.optLong("lastUpdatedMs", 0L).coerceAtLeast(0L)
+                lastUpdatedMs = obj.optLong("lastUpdatedMs", 0L).coerceAtLeast(0L),
+                tripStartMs = obj.optLong("tripStartMs", 0L).coerceAtLeast(0L)
             )
         }
     }
 }
+
+/**
+ * Chronological boundaries mapping retained telemetry samples to active (`TRIP_1`), previous
+ * completed (`TRIP_2`), and older archived (`LIVE`) trip windows across rollovers and restarts.
+ */
+data class TelemetryTripSlotWindows(
+    val trip1StartMs: Long = 0L,
+    val trip2StartMs: Long = 0L,
+    val trip2EndMs: Long = 0L,
+    val pendingRollover: Boolean = false
+) {
+    val hasActiveWindows: Boolean
+        get() = trip1StartMs > 0L || (trip2StartMs > 0L && trip2EndMs >= trip2StartMs)
+
+    fun resolveTripSlot(sampleTimestampMs: Long, storedSlot: TelemetryTripMode): TelemetryTripMode {
+        if (!hasActiveWindows) return storedSlot
+        if (trip1StartMs > 0L && sampleTimestampMs >= trip1StartMs) {
+            return TelemetryTripMode.TRIP_1
+        }
+        if (trip2StartMs > 0L && trip2EndMs >= trip2StartMs &&
+            sampleTimestampMs in trip2StartMs..trip2EndMs
+        ) {
+            return TelemetryTripMode.TRIP_2
+        }
+        return TelemetryTripMode.LIVE
+    }
+
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("trip1StartMs", trip1StartMs.coerceAtLeast(0L))
+        put("trip2StartMs", trip2StartMs.coerceAtLeast(0L))
+        put("trip2EndMs", trip2EndMs.coerceAtLeast(0L))
+        put("pendingRollover", pendingRollover)
+    }
+
+    companion object {
+        fun fromJsonObject(obj: JSONObject?): TelemetryTripSlotWindows {
+            if (obj == null) return TelemetryTripSlotWindows()
+            return TelemetryTripSlotWindows(
+                trip1StartMs = obj.optLong("trip1StartMs", 0L).coerceAtLeast(0L),
+                trip2StartMs = obj.optLong("trip2StartMs", 0L).coerceAtLeast(0L),
+                trip2EndMs = obj.optLong("trip2EndMs", 0L).coerceAtLeast(0L),
+                pendingRollover = obj.optBoolean("pendingRollover", false)
+            )
+        }
+    }
+}
+
+data class TelemetryTripPeakState(
+    val trip1: TelemetryTripPeakMetadata = TelemetryTripPeakMetadata(TelemetryTripMode.TRIP_1),
+    val trip2: TelemetryTripPeakMetadata = TelemetryTripPeakMetadata(TelemetryTripMode.TRIP_2),
+    val windows: TelemetryTripSlotWindows = TelemetryTripSlotWindows()
+)
 
 enum class TelemetryExportScope(
     val label: String,
@@ -322,22 +381,32 @@ class TelemetryLogRepository(
     }
 
     /**
-     * Non-blocking fire-and-forget persistence of exact Trip 1 and Trip 2 peak-hold metadata.
+     * Non-blocking fire-and-forget persistence of exact Trip 1 and Trip 2 peak-hold metadata
+     * plus chronological trip-slot boundaries.
      */
     fun enqueueTripPeakMetadata(
         trip1: TelemetryGaugeBucket,
-        trip2: TelemetryGaugeBucket
+        trip2: TelemetryGaugeBucket,
+        windows: TelemetryTripSlotWindows? = null
     ) {
         if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
         ) {
             return
         }
-        val meta1 = TelemetryTripPeakMetadata.fromBucket(TelemetryTripMode.TRIP_1, trip1)
-        val meta2 = TelemetryTripPeakMetadata.fromBucket(TelemetryTripMode.TRIP_2, trip2)
+        val meta1 = TelemetryTripPeakMetadata.fromBucket(
+            slot = TelemetryTripMode.TRIP_1,
+            bucket = trip1,
+            tripStartMs = windows?.trip1StartMs ?: 0L
+        )
+        val meta2 = TelemetryTripPeakMetadata.fromBucket(
+            slot = TelemetryTripMode.TRIP_2,
+            bucket = trip2,
+            tripStartMs = windows?.trip2StartMs ?: 0L
+        )
         runCatching {
             writerExecutor.execute {
-                runCatching { saveTripPeakMetadataSync(meta1, meta2) }
+                runCatching { saveTripPeakMetadataSync(meta1, meta2, windows) }
             }
         }
     }
@@ -409,11 +478,13 @@ class TelemetryLogRepository(
     }
 
     /**
-     * Atomically writes exact Trip 1 & Trip 2 peak-hold metadata sidecar (`trip_peaks_meta.json`).
+     * Atomically writes exact Trip 1 & Trip 2 peak-hold metadata sidecar (`trip_peaks_meta.json`)
+     * along with chronological trip-slot boundaries for accurate `TRIP_1` / `TRIP_2` rollover exports.
      */
     fun saveTripPeakMetadataSync(
         trip1: TelemetryTripPeakMetadata,
-        trip2: TelemetryTripPeakMetadata
+        trip2: TelemetryTripPeakMetadata,
+        windows: TelemetryTripSlotWindows? = null
     ) {
         if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
@@ -422,11 +493,13 @@ class TelemetryLogRepository(
         }
         val stats = synchronized(ioLock) {
             ensureDir()
+            val effectiveWindows = windows ?: loadTripPeakStateLocked().windows
             val root = JSONObject().apply {
-                put("schemaVersion", 1)
+                put("schemaVersion", 2)
                 put("updatedAtMs", System.currentTimeMillis())
                 put("trip1", trip1.toJsonObject())
                 put("trip2", trip2.toJsonObject())
+                put("windows", effectiveWindows.toJsonObject())
             }
             val metaFile = File(baseDir, META_FILE_NAME)
             val tmpFile = File(baseDir, "$META_FILE_NAME.tmp")
@@ -442,41 +515,51 @@ class TelemetryLogRepository(
     }
 
     /**
-     * Loads persisted exact Trip 1 and Trip 2 peak-hold metadata from `trip_peaks_meta.json`.
+     * Loads persisted Trip 1 / Trip 2 peak-hold metadata alongside chronological trip-slot windows.
      */
-    fun loadTripPeakMetadataSync(): Pair<TelemetryTripPeakMetadata, TelemetryTripPeakMetadata> {
-        return synchronized(ioLock) {
-            val metaFile = File(baseDir, META_FILE_NAME)
-            if (!metaFile.exists() || metaFile.length() <= 0L) {
-                return@synchronized TelemetryTripPeakMetadata(TelemetryTripMode.TRIP_1) to
-                    TelemetryTripPeakMetadata(TelemetryTripMode.TRIP_2)
-            }
-            runCatching {
-                val root = JSONObject(metaFile.readText(Charsets.UTF_8))
-                val t1 = TelemetryTripPeakMetadata.fromJsonObject(
-                    TelemetryTripMode.TRIP_1,
-                    root.optJSONObject("trip1")
-                )
-                val t2 = TelemetryTripPeakMetadata.fromJsonObject(
-                    TelemetryTripMode.TRIP_2,
-                    root.optJSONObject("trip2")
-                )
-                t1 to t2
-            }.getOrDefault(
-                TelemetryTripPeakMetadata(TelemetryTripMode.TRIP_1) to
-                    TelemetryTripPeakMetadata(TelemetryTripMode.TRIP_2)
-            )
-        }
+    fun loadTripPeakStateSync(): TelemetryTripPeakState = synchronized(ioLock) {
+        loadTripPeakStateLocked()
     }
 
     /**
-     * Reads all retained ~2-second telemetry samples in chronological order matching [scope].
+     * Loads persisted exact Trip 1 and Trip 2 peak-hold metadata from `trip_peaks_meta.json`.
+     */
+    fun loadTripPeakMetadataSync(): Pair<TelemetryTripPeakMetadata, TelemetryTripPeakMetadata> {
+        val state = loadTripPeakStateSync()
+        return state.trip1 to state.trip2
+    }
+
+    private fun loadTripPeakStateLocked(): TelemetryTripPeakState {
+        val metaFile = File(baseDir, META_FILE_NAME)
+        if (!metaFile.exists() || metaFile.length() <= 0L) {
+            return TelemetryTripPeakState()
+        }
+        return runCatching {
+            val root = JSONObject(metaFile.readText(Charsets.UTF_8))
+            val t1 = TelemetryTripPeakMetadata.fromJsonObject(
+                TelemetryTripMode.TRIP_1,
+                root.optJSONObject("trip1")
+            )
+            val t2 = TelemetryTripPeakMetadata.fromJsonObject(
+                TelemetryTripMode.TRIP_2,
+                root.optJSONObject("trip2")
+            )
+            val windows = TelemetryTripSlotWindows.fromJsonObject(root.optJSONObject("windows"))
+            TelemetryTripPeakState(trip1 = t1, trip2 = t2, windows = windows)
+        }.getOrDefault(TelemetryTripPeakState())
+    }
+
+    /**
+     * Reads all retained ~2-second telemetry samples in chronological order matching [scope],
+     * remapping sample `tripSlot` values cleanly against persisted `TRIP_1` / `TRIP_2` rollover
+     * windows when active.
      */
     fun readSamplesSync(scope: TelemetryExportScope = TelemetryExportScope.ALL): List<TelemetryLogSample> {
         flushPendingWrites()
         return synchronized(ioLock) {
             val segments = listSegmentsOldestFirstLocked()
             if (segments.isEmpty()) return@synchronized emptyList()
+            val windows = loadTripPeakStateLocked().windows
             val results = ArrayList<TelemetryLogSample>(256)
             for (segment in segments) {
                 runCatching {
@@ -484,8 +567,33 @@ class TelemetryLogRepository(
                         var line = reader.readLine()
                         while (line != null) {
                             val parsed = TelemetryLogSample.fromJsonLine(line)
-                            if (parsed != null && scope.matches(parsed.tripSlot)) {
-                                results.add(parsed)
+                            if (parsed != null) {
+                                val resolvedSlot = windows.resolveTripSlot(parsed.timestamp, parsed.tripSlot)
+                                val normalizedSample = if (resolvedSlot != parsed.tripSlot) {
+                                    parsed.copy(tripSlot = resolvedSlot)
+                                } else {
+                                    parsed
+                                }
+                                val include = when {
+                                    scope == TelemetryExportScope.LIVE &&
+                                        windows.hasActiveWindows &&
+                                        windows.trip1StartMs > 0L -> {
+                                        resolvedSlot == TelemetryTripMode.TRIP_1
+                                    }
+                                    else -> scope.matches(resolvedSlot)
+                                }
+                                if (include) {
+                                    results.add(
+                                        if (scope == TelemetryExportScope.LIVE &&
+                                            windows.hasActiveWindows &&
+                                            windows.trip1StartMs > 0L
+                                        ) {
+                                            normalizedSample.copy(tripSlot = TelemetryTripMode.LIVE)
+                                        } else {
+                                            normalizedSample
+                                        }
+                                    )
+                                }
                             }
                             line = reader.readLine()
                         }

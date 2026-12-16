@@ -198,6 +198,7 @@ internal object TurnManeuverArrowRenderer {
                 bottomMargin = host.dp(2f)
             }
             AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 17.5f, lowDpi, topHudFontScale = fontScale)
+            host.distanceView.ellipsize = null
             host.exitBadgeView.setPadding(host.dp(5f), host.dp(1.5f), host.dp(5f), host.dp(1.5f))
             AutoHudTextFit.applyNonCrushingShieldOrExitBadge(
                 textView = host.exitBadgeView,
@@ -217,6 +218,7 @@ internal object TurnManeuverArrowRenderer {
                 marginStart = host.dp(divMargin)
                 marginEnd = host.dp(divMargin)
             }
+            host.etaContainer.minimumWidth = host.dp(TurnManeuverHudView.ETA_COLUMN_COMPACT_MIN_WIDTH_DP)
             host.etaContainer.setPadding(
                 host.dp(if (lowDpi || multiLaneTight) 4.5f else 5.5f),
                 host.dp(2.5f),
@@ -224,7 +226,9 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(2.5f)
             )
             AutoHudTextFit.applyScaledSingleLineText(host.etaView, 15f, lowDpi, topHudFontScale = fontScale)
+            host.etaView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(host.etaRemainingDistanceView, 10.5f, lowDpi, topHudFontScale = fontScale)
+            host.etaRemainingDistanceView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(host.roadView, 13.5f, lowDpi, topHudFontScale = fontScale)
             (host.directionProgressBar.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 height = host.dp(3.5f)
@@ -239,8 +243,9 @@ internal object TurnManeuverArrowRenderer {
             host.currentRoadNameView.setPadding(host.dp(7f), host.dp(2f), host.dp(7f), host.dp(2f))
             AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 15.5f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 11.5f, lowDpi, topHudFontScale = fontScale)
+            host.endTripButtonView.ellipsize = null
             host.endTripButtonView.minHeight = host.dp(48f)
-            host.endTripButtonView.minWidth = host.dp(72f)
+            host.endTripButtonView.minWidth = host.dp(76f)
             host.endTripButtonView.setPadding(
                 host.dp(if (lowDpi) 6f else 8f),
                 host.dp(4f),
@@ -280,6 +285,7 @@ internal object TurnManeuverArrowRenderer {
                 bottomMargin = host.dp(4f)
             }
             AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 22f, lowDpi, topHudFontScale = fontScale)
+            host.distanceView.ellipsize = null
             host.exitBadgeView.setPadding(host.dp(7f), host.dp(2.5f), host.dp(7f), host.dp(2.5f))
             AutoHudTextFit.applyNonCrushingShieldOrExitBadge(
                 textView = host.exitBadgeView,
@@ -309,6 +315,7 @@ internal object TurnManeuverArrowRenderer {
                 marginStart = host.dp(divMargin)
                 marginEnd = host.dp(divMargin)
             }
+            host.etaContainer.minimumWidth = host.dp(TurnManeuverHudView.ETA_COLUMN_MIN_WIDTH_DP)
             host.etaContainer.setPadding(
                 host.dp(if (lowDpi || multiLaneTight) 6f else 9f),
                 host.dp(4f),
@@ -316,7 +323,9 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(4f)
             )
             AutoHudTextFit.applyScaledSingleLineText(host.etaView, 19.5f, lowDpi, topHudFontScale = fontScale)
+            host.etaView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(host.etaRemainingDistanceView, 12.5f, lowDpi, topHudFontScale = fontScale)
+            host.etaRemainingDistanceView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(host.roadView, 15f, lowDpi, topHudFontScale = fontScale)
             (host.directionProgressBar.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 height = host.dp(4f)
@@ -333,6 +342,7 @@ internal object TurnManeuverArrowRenderer {
             host.currentRoadNameView.setPadding(host.dp(7f), host.dp(2f), host.dp(7f), host.dp(2f))
             AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 18.5f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 13f, lowDpi, topHudFontScale = fontScale)
+            host.endTripButtonView.ellipsize = null
             host.endTripButtonView.minHeight = host.dp(48f)
             host.endTripButtonView.minWidth = host.dp(88f)
             host.endTripButtonView.setPadding(

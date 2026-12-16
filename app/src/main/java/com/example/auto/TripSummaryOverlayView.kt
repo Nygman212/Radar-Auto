@@ -365,8 +365,15 @@ class TripSummaryOverlayView(context: Context) : LinearLayout(context) {
         return Triple(tile, valueView, labelView)
     }
 
-    fun updateSummary(summary: TripSummary, isNight: Boolean) {
+    private var lastIsElectricVehicle: Boolean = false
+
+    fun updateSummary(
+        summary: TripSummary,
+        isNight: Boolean,
+        isElectricVehicle: Boolean = false
+    ) {
         lastSummary = summary
+        lastIsElectricVehicle = isElectricVehicle
         val destLabel = summary.destinationName?.takeIf { it.isNotBlank() } ?: "Destination Reached"
         val trapsCount = summary.alertedSpeedTrapsEncountered
         val formattedDistance = String.format(Locale.US, "%.1f mi", summary.distanceMiles.coerceAtLeast(0.0))
@@ -377,7 +384,7 @@ class TripSummaryOverlayView(context: Context) : LinearLayout(context) {
         avgSpeedValueView.text = formattedAvgSpeed
         speedTrapsValueView.text = trapsCount.toString()
 
-        breakdownView.text = buildStyledMetadataLine(summary, isNight)
+        breakdownView.text = buildStyledMetadataLine(summary, isNight, isElectricVehicle)
 
         applyTheme(isNight = isNight, trapsCount = trapsCount)
     }
@@ -481,13 +488,17 @@ class TripSummaryOverlayView(context: Context) : LinearLayout(context) {
         val summary = lastSummary
         val traps = summary?.alertedSpeedTrapsEncountered ?: 0
         if (summary != null) {
-            breakdownView.text = buildStyledMetadataLine(summary, isNight)
+            breakdownView.text = buildStyledMetadataLine(summary, isNight, lastIsElectricVehicle)
         }
         applyTheme(isNight = isNight, trapsCount = traps)
     }
 
-    private fun buildStyledMetadataLine(summary: TripSummary, isNight: Boolean): CharSequence {
-        val segments = formatMetadataSegments(summary)
+    private fun buildStyledMetadataLine(
+        summary: TripSummary,
+        isNight: Boolean,
+        isElectricVehicle: Boolean = false
+    ): CharSequence {
+        val segments = formatMetadataSegments(summary, isElectricVehicle = isElectricVehicle)
         val textArgb = if (isNight) COLOR_METADATA_TEXT_DARK else COLOR_METADATA_TEXT_LIGHT
         val bulletArgb = COLOR_BULLET_SEPARATOR
         val builder = SpannableStringBuilder()
@@ -623,10 +634,13 @@ class TripSummaryOverlayView(context: Context) : LinearLayout(context) {
 
         /**
          * Builds the structured metadata segments for the bottom summary row:
-         * e.g. `["24 min", "Max 78 mph", "13 Radar", "1 Reported Trap", "4 Hazards"]`.
+         * e.g. `["24 min", "Max 78 mph", "13 Radar", "1 Reported Trap", "4 Hazards", "⚡ 6% used"]`.
          */
-        fun formatMetadataSegments(summary: TripSummary): List<String> {
-            val parts = ArrayList<String>(5)
+        fun formatMetadataSegments(
+            summary: TripSummary,
+            isElectricVehicle: Boolean = false
+        ): List<String> {
+            val parts = ArrayList<String>(6)
             val durationLabel = if (summary.durationMinutes <= 0) "<1 min" else "${summary.durationMinutes} min"
             parts.add(durationLabel)
             if (summary.maxSpeedMph >= 1.0) {
@@ -646,6 +660,10 @@ class TripSummaryOverlayView(context: Context) : LinearLayout(context) {
             }
             if (summary.radarAlertsCount == 0 && summary.speedTrapsCount == 0 && pureHazards == 0) {
                 parts.add("No Traps or Hazards")
+            }
+            val evUsedPct = summary.evBatteryUsedPercent
+            if (isElectricVehicle && evUsedPct != null) {
+                parts.add("⚡ ${evUsedPct.coerceAtLeast(0)}% used")
             }
             return parts
         }

@@ -62,6 +62,10 @@ class RadarAdapterCoordinator(
     companion object {
         private const val UNMUTE_HARDWARE_GRACE_MS = 3_000L
         private const val MUTE_HARDWARE_SETTLE_MS = 1_500L
+        /** Global automated outbound BTreqMUTE:1 / BTreqMUTE:0 cooldown across all automated callers. */
+        const val AUTO_BLE_MUTE_COOLDOWN_MS = 1_500L
+        /** Automated outbound BTreqMUTE TX backoff applied when R8w returns RDrespNAK on 5987B4EF. */
+        const val AUTO_BLE_MUTE_NAK_BACKOFF_MS = 2_000L
 
         @Volatile
         private var manualMuteLatched: Boolean = false
@@ -78,7 +82,45 @@ class RadarAdapterCoordinator(
         @Volatile
         private var unmuteGraceUntilMs: Long = 0L
 
+        @Volatile
+        private var lastAutomatedBleMuteTxAtMs: Long = 0L
+
+        @Volatile
+        private var automatedBleMuteNakBackoffUntilMs: Long = 0L
+
         fun isManualMuteLatched(): Boolean = manualMuteLatched
+
+        /**
+         * Returns true when `field[7]` hardware mute code indicates the detector already reports
+         * muted (`2..6`: manual/detector mute, saved lockout, learned auto-mute, blocked, Quiet-Ride).
+         */
+        fun isHardwareReportedMutedCode(code: Int?): Boolean = code != null && code in 2..6
+
+        /**
+         * Returns true when automated outbound `BTreqMUTE:1` / `BTreqMUTE:0` TX is blocked by
+         * either the global 1,500 ms automated cooldown or the 2,000 ms `RDrespNAK` backoff.
+         * Manual user-tap mute/unmute bypasses this gate so driver input stays immediate.
+         */
+        fun isAutomatedBleMuteTxBlocked(nowMs: Long = System.currentTimeMillis()): Boolean {
+            if (nowMs < automatedBleMuteNakBackoffUntilMs) return true
+            val lastTx = lastAutomatedBleMuteTxAtMs
+            if (lastTx > 0L) {
+                val elapsedMs = nowMs - lastTx
+                if (elapsedMs in 0L until AUTO_BLE_MUTE_COOLDOWN_MS) return true
+            }
+            return false
+        }
+
+        fun recordAutomatedBleMuteTx(nowMs: Long = System.currentTimeMillis()) {
+            lastAutomatedBleMuteTxAtMs = nowMs
+        }
+
+        fun recordAutomatedBleMuteNakBackoff(nowMs: Long = System.currentTimeMillis()) {
+            val targetUntil = nowMs + AUTO_BLE_MUTE_NAK_BACKOFF_MS
+            if (targetUntil > automatedBleMuteNakBackoffUntilMs) {
+                automatedBleMuteNakBackoffUntilMs = targetUntil
+            }
+        }
 
         /**
          * Returns true when active bogeys exist and either all active bogeys are Quiet-Ride muted
@@ -105,17 +147,33 @@ class RadarAdapterCoordinator(
 
         /**
          * Returns true when the connected detector is already reporting hardware-muted
-         * (via `5987B4EF` `RDrptMUTE:1=...`, `6EB675AB` `field[7] == 2`, or active alert `isMuted`),
+         * (via `5987B4EF` `RDrptMUTE:1=...`, `6EB675AB` `field[7]` in `2..6`, or active alert `isMuted`),
          * used to prevent duplicate outbound `BTreqMUTE:1` BLE writes while never blocking mute
          * when a conflicting unmuted higher/equal-priority threat (e.g. Ka/Laser/POP) is active.
          */
         fun isHardwareDetectorMuted(): Boolean {
-            if (hasConflictingUnmutedPriorityBogey(RadarAppState.activeNormalizedBogeys.value)) {
+            val bogeys = RadarAppState.activeNormalizedBogeys.value
+            if (hasConflictingUnmutedPriorityBogey(bogeys)) {
                 return false
             }
             if (lastHardwareMuteFlag) return true
+            val validBogeys = bogeys.filterNot { it.isJunked }
+            if (validBogeys.isNotEmpty()) {
+                val highestPriority = selectHighestPriorityBogey(validBogeys)
+                if (highestPriority != null && isHardwareReportedMutedCode(highestPriority.hardwareMuteCode)) {
+                    return true
+                }
+                if (validBogeys.all { isHardwareReportedMutedCode(it.hardwareMuteCode) }) {
+                    return true
+                }
+            }
             val activeAlert = RadarAppState.activeRadarAlert.value
-            if (activeAlert != null && !activeAlert.isGhostTail && activeAlert.isMuted) return true
+            if (activeAlert != null &&
+                !activeAlert.isGhostTail &&
+                (activeAlert.isMuted || isHardwareReportedMutedCode(activeAlert.hardwareMuteCode))
+            ) {
+                return true
+            }
             return false
         }
 
@@ -134,6 +192,8 @@ class RadarAdapterCoordinator(
             suppressPostGraceHardwareRelatch = false
             manualMuteTimestampMs = 0L
             unmuteGraceUntilMs = 0L
+            lastAutomatedBleMuteTxAtMs = 0L
+            automatedBleMuteNakBackoffUntilMs = 0L
         }
 
         fun clearManualMuteLatch() {

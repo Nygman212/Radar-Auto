@@ -36,13 +36,100 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.state.EvRangeAlertTier
+import com.example.state.EvRangeEstimator
+import com.example.state.EvTelemetryState
+import com.example.state.RadarAppState
 import com.example.state.RouteDestination
+import com.example.state.VehicleProfile
+import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+
+internal data class PhoneRouteEvBadgeModel(
+    val fullLabel: String,
+    val compactLabel: String,
+    val alertTier: EvRangeAlertTier,
+    val isLiveCarHardwareSoc: Boolean
+)
+
+internal fun resolvePhoneRouteEvBadge(
+    distanceMeters: Int?,
+    activeProfile: VehicleProfile,
+    evTelemetry: EvTelemetryState,
+    carHardwareIsElectric: Boolean?,
+    carSessionActive: Boolean,
+    useMetricUnits: Boolean
+): PhoneRouteEvBadgeModel? {
+    if (distanceMeters == null || distanceMeters <= 0) return null
+    if (!activeProfile.isResolvedElectricVehicle(carHardwareIsElectric)) return null
+    val estimate = RadarAppState.estimateRouteEvUsage(
+        distanceMeters = distanceMeters,
+        useMetricUnits = useMetricUnits
+    ) ?: return null
+
+    val isLiveCarHardwareSoc =
+        carSessionActive && evTelemetry.batteryPercent != null && evTelemetry.isElectricSourceActive
+    val tilde = if (isLiveCarHardwareSoc) "" else "~"
+    val fullLabel = "⚡ $tilde${estimate.estimatedUsedPercent}% used • " +
+        "${estimate.estimatedArrivalPercent}% arrival ($tilde${estimate.estimatedArrivalRangeDisplay})"
+    val compactLabel = "⚡ $tilde${estimate.estimatedUsedPercent}% used • " +
+        "${estimate.estimatedArrivalPercent}%"
+
+    val normEv = activeProfile.toEvConfig().normalized()
+    val alertTier = EvRangeEstimator.classifyRangeTier(
+        rangeMiles = estimate.estimatedArrivalRangeMiles,
+        amberMiles = normEv.evAmberRangeMiles,
+        redMiles = normEv.evRedRangeMiles
+    )
+
+    return PhoneRouteEvBadgeModel(
+        fullLabel = fullLabel,
+        compactLabel = compactLabel,
+        alertTier = alertTier,
+        isLiveCarHardwareSoc = isLiveCarHardwareSoc
+    )
+}
+
+@Composable
+internal fun PhoneEvRouteEstimateBadge(
+    badge: PhoneRouteEvBadgeModel,
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val tint = when (badge.alertTier) {
+        EvRangeAlertTier.RED -> tc.dangerAccent
+        EvRangeAlertTier.AMBER -> tc.warningAccent
+        EvRangeAlertTier.NORMAL -> tc.successAccent
+    }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = tint.copy(alpha = if (badge.alertTier == EvRangeAlertTier.NORMAL) 0.13f else 0.17f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = tint.copy(alpha = if (badge.alertTier == EvRangeAlertTier.NORMAL) 0.45f else 0.65f)
+        ),
+        modifier = modifier
+    ) {
+        Text(
+            text = if (compact) badge.compactLabel else badge.fullLabel,
+            fontFamily = MonoFontFamily,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
+}
 
 @Composable
 internal fun DestinationSearchBar(
@@ -88,7 +175,9 @@ internal fun DestinationSearchBar(
 internal fun PlacePredictionCard(
     item: PlacePredictionItem,
     onSelect: () -> Unit,
-    onStar: () -> Unit
+    onStar: () -> Unit,
+    evBadge: PhoneRouteEvBadgeModel? = null,
+    isCompactEvBadge: Boolean = false
 ) {
     val tc = RadarTheme.colors
     Card(
@@ -115,7 +204,10 @@ internal fun PlacePredictionCard(
                     Icon(Icons.Default.LocationOn, contentDescription = null, tint = tc.onAccentContainer)
                 }
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
                 Text(
                     text = item.primaryText,
                     style = MaterialTheme.typography.titleMedium,
@@ -133,6 +225,13 @@ internal fun PlacePredictionCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (evBadge != null) {
+                    PhoneEvRouteEstimateBadge(
+                        badge = evBadge,
+                        compact = isCompactEvBadge,
+                        modifier = Modifier.testTag("prediction_ev_badge_${item.placeId}")
+                    )
+                }
             }
             IconButton(
                 onClick = onStar,
@@ -159,7 +258,9 @@ internal fun PlacePredictionCard(
 internal fun RecentDestinationCard(
     dest: RouteDestination,
     onSelect: () -> Unit,
-    onStar: () -> Unit
+    onStar: () -> Unit,
+    evBadge: PhoneRouteEvBadgeModel? = null,
+    isCompactEvBadge: Boolean = false
 ) {
     val tc = RadarTheme.colors
     Card(
@@ -186,7 +287,10 @@ internal fun RecentDestinationCard(
                     Icon(Icons.Default.History, contentDescription = null, tint = tc.successAccent)
                 }
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
                 Text(
                     text = dest.name,
                     style = MaterialTheme.typography.titleMedium,
@@ -200,6 +304,13 @@ internal fun RecentDestinationCard(
                         color = tc.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (evBadge != null) {
+                    PhoneEvRouteEstimateBadge(
+                        badge = evBadge,
+                        compact = isCompactEvBadge,
+                        modifier = Modifier.testTag("recent_ev_badge_${dest.name}")
                     )
                 }
             }

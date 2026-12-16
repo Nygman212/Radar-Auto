@@ -115,6 +115,8 @@ internal fun FavoriteSpeedDialsSection(
     onRequestAssignSlot: (FavoriteSlotType) -> Unit,
     favoriteEtas: Map<String, FavoriteEtaSummary> = emptyMap(),
     onEditEntrancePin: ((FavoriteDestination) -> Unit)? = null,
+    evBadgeResolver: ((FavoriteDestination, FavoriteEtaSummary?) -> PhoneRouteEvBadgeModel?)? = null,
+    isCompactEvBadge: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val homeFav = remember(favorites) { favorites.firstOrNull { it.slotType == FavoriteSlotType.HOME } }
@@ -160,12 +162,14 @@ internal fun FavoriteSpeedDialsSection(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            val homeEta = homeFav?.let { favoriteEtas[it.id] }
             SpeedDialSlotCard(
                 slotLabel = stringResource(R.string.favorite_home),
                 icon = Icons.Default.Home,
                 accent = SignalEmerald,
                 favorite = homeFav,
-                etaSummary = homeFav?.let { favoriteEtas[it.id] },
+                etaSummary = homeEta,
+                evBadge = homeFav?.let { evBadgeResolver?.invoke(it, homeEta) },
                 onClick = {
                     if (homeFav != null) {
                         onSelectFavorite(homeFav)
@@ -190,12 +194,14 @@ internal fun FavoriteSpeedDialsSection(
                     .testTag("speed_dial_home")
             )
 
+            val workEta = workFav?.let { favoriteEtas[it.id] }
             SpeedDialSlotCard(
                 slotLabel = stringResource(R.string.favorite_work),
                 icon = Icons.Default.Work,
                 accent = ElectricCyan,
                 favorite = workFav,
-                etaSummary = workFav?.let { favoriteEtas[it.id] },
+                etaSummary = workEta,
+                evBadge = workFav?.let { evBadgeResolver?.invoke(it, workEta) },
                 onClick = {
                     if (workFav != null) {
                         onSelectFavorite(workFav)
@@ -234,6 +240,7 @@ internal fun FavoriteSpeedDialsSection(
                         eta.delayMinutes >= 1 -> RadarAmber
                         else -> SignalEmerald
                     }
+                    val customEvBadge = evBadgeResolver?.invoke(fav, eta)
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -264,6 +271,13 @@ internal fun FavoriteSpeedDialsSection(
                                 if (fav.hasEntrancePin) {
                                     EntrancePinActiveBadge(
                                         modifier = Modifier.testTag("entrance_pin_active_badge_${fav.id}")
+                                    )
+                                }
+                                if (customEvBadge != null) {
+                                    PhoneEvRouteEstimateBadge(
+                                        badge = customEvBadge,
+                                        compact = isCompactEvBadge,
+                                        modifier = Modifier.testTag("speed_dial_ev_badge_${fav.id}")
                                     )
                                 }
                             }
@@ -362,6 +376,7 @@ private fun SpeedDialSlotCard(
     accent: Color,
     favorite: FavoriteDestination?,
     etaSummary: FavoriteEtaSummary? = null,
+    evBadge: PhoneRouteEvBadgeModel? = null,
     onClick: () -> Unit,
     onEditOrClear: () -> Unit,
     onEditEntrancePin: (() -> Unit)? = null,
@@ -382,7 +397,7 @@ private fun SpeedDialSlotCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, top = 10.dp, bottom = if (favorite != null && (onEditEntrancePin != null || favorite.hasEntrancePin)) 2.dp else 10.dp, end = 4.dp),
+                    .padding(start = 12.dp, top = 10.dp, bottom = if (favorite != null && (onEditEntrancePin != null || favorite.hasEntrancePin || evBadge != null)) 2.dp else 10.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -458,6 +473,19 @@ private fun SpeedDialSlotCard(
                             modifier = Modifier.size(16.dp)
                         )
                     }
+                }
+            }
+            if (favorite != null && evBadge != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = if (onEditEntrancePin != null || favorite.hasEntrancePin) 2.dp else 8.dp)
+                ) {
+                    PhoneEvRouteEstimateBadge(
+                        badge = evBadge,
+                        compact = true,
+                        modifier = Modifier.testTag("speed_dial_ev_${slotLabel.lowercase()}")
+                    )
                 }
             }
             if (favorite != null && (onEditEntrancePin != null || favorite.hasEntrancePin)) {

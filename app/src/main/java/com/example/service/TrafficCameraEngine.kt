@@ -456,16 +456,17 @@ object OverpassCameraClient {
         val maxDistanceMeters = safeRadiusMi * MILES_TO_METERS
         val centerPt = LatLngPoint(lat, lng)
         val cleanApiKey = ApiKeyVault.sanitizeApiKey(apiKey)
+        val effectiveLogContext = logContext?.applicationContext ?: OsmCameraSyncLogger.cachedApplicationContext()
         val attempts = mutableListOf<OverpassMirrorAttempt>()
         var lastErrorMessage = "Overpass request failed"
 
         for ((index, mirrorUrl) in mirrors.withIndex()) {
             val label = if (isCustomEndpoint) CUSTOM_LABEL else friendlyLabelForMirror(mirrorUrl, index)
             val isFallback = !isCustomEndpoint && index > 0
-            if (isFallback && logContext != null && attempts.isNotEmpty()) {
+            if (isFallback && effectiveLogContext != null && attempts.isNotEmpty()) {
                 val previous = attempts.last()
                 OsmCameraSyncLogger.logFailover(
-                    context = logContext,
+                    context = effectiveLogContext,
                     fromLabel = previous.label,
                     toLabel = label,
                     reason = previous.failureReason ?: previous.httpStatusCode?.let { "HTTP $it" } ?: "Failed"
@@ -519,9 +520,9 @@ object OverpassCameraClient {
                         latencyMs = latencyMs
                     )
                 )
-                if (logContext != null) {
+                if (effectiveLogContext != null) {
                     OsmCameraSyncLogger.logServerAttempt(
-                        context = logContext,
+                        context = effectiveLogContext,
                         label = label,
                         url = mirrorUrl,
                         latencyMs = latencyMs,
@@ -567,9 +568,9 @@ object OverpassCameraClient {
                     overpassRemark = remark
                 )
             )
-            if (logContext != null) {
+            if (effectiveLogContext != null) {
                 OsmCameraSyncLogger.logServerAttempt(
-                    context = logContext,
+                    context = effectiveLogContext,
                     label = label,
                     url = mirrorUrl,
                     latencyMs = latencyMs,
@@ -612,7 +613,8 @@ object OverpassCameraClient {
             lng = lng,
             radiusMiles = radiusMiles,
             nowMs = nowMs,
-            mirrors = mirrors
+            mirrors = mirrors,
+            logContext = OsmCameraSyncLogger.cachedApplicationContext()
         )
         return if (outcome.success && outcome.mirrorUsed != null) {
             Result.success(outcome.cameras to outcome.mirrorUsed)
@@ -1305,7 +1307,9 @@ class TrafficCameraRepository(
             customEndpointUrl = customUrl,
             defaultMirrors = mirrors
         )
-        val activeLogContext = logContext ?: appContext
+        val activeLogContext = logContext?.applicationContext
+            ?: appContext?.applicationContext
+            ?: OsmCameraSyncLogger.cachedApplicationContext()
         if (activeLogContext != null) {
             OsmCameraSyncLogger.logSyncStart(
                 context = activeLogContext,
@@ -1444,13 +1448,17 @@ class TrafficCameraRepository(
             return@withContext null
         }
         lastAutoRefreshAttemptAtMs = nowMs
+        val effectiveLogCtx = (appContext ?: context).applicationContext
+        if (OsmCameraSyncLogger.cachedApplicationContext() == null) {
+            runCatching { OsmCameraSyncLogger.init(effectiveLogCtx) }
+        }
         refreshRegionalCamerasNow(
             location = location,
             radiusMiles = radiusMiles,
             nowMs = nowMs,
             centerSourceLabel = centerSourceLabel,
             isWeeklyAutoRefresh = true,
-            logContext = appContext ?: context.applicationContext,
+            logContext = effectiveLogCtx,
             onMirrorAttempt = onMirrorAttempt
         )
     }

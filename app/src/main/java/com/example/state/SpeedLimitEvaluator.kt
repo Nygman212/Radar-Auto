@@ -225,4 +225,107 @@ object SpeedLimitEvaluator {
             rounded
         }
     }
+
+    const val SPEED_LIMIT_JUMP_DEBOUNCE_THRESHOLD_MPH: Int = 10
+    const val SPEED_LIMIT_JUMP_CONFIRM_LOOKUPS: Int = 2
+    const val SPEED_LIMIT_JUMP_CONFIRM_MS: Long = 2_500L
+
+    fun isSignificantLimitJump(previousLimitMph: Int?, candidateLimitMph: Int?): Boolean {
+        if (previousLimitMph == null || candidateLimitMph == null) return false
+        return kotlin.math.abs(candidateLimitMph - previousLimitMph) >= SPEED_LIMIT_JUMP_DEBOUNCE_THRESHOLD_MPH
+    }
+}
+
+data class DebouncedSpeedLimitResult(
+    val effectiveLimitMph: Int?,
+    val wasDebounced: Boolean,
+    val pendingLimitMph: Int? = null
+)
+
+/**
+ * Debounces >= 10 mph speed-limit jumps on the same continuous road by requiring
+ * 2 consecutive agreeing lookups OR >= 2.5 s confirmation before updating the displayed limit
+ * (eliminating brief 55 -> 65 -> 55 highway blips), while applying updates immediately whenever
+ * the normalized road name changes.
+ */
+class SpeedLimitJumpDebouncer(
+    private val jumpThresholdMph: Int = SpeedLimitEvaluator.SPEED_LIMIT_JUMP_DEBOUNCE_THRESHOLD_MPH,
+    private val requiredConsecutiveLookups: Int = SpeedLimitEvaluator.SPEED_LIMIT_JUMP_CONFIRM_LOOKUPS,
+    private val confirmationWindowMs: Long = SpeedLimitEvaluator.SPEED_LIMIT_JUMP_CONFIRM_MS
+) {
+    private var confirmedLimitMph: Int? = null
+    private var confirmedRoadKey: String = ""
+    private var pendingLimitMph: Int? = null
+    private var pendingFirstSeenMs: Long = 0L
+    private var pendingAgreeCount: Int = 0
+
+    fun reset() {
+        confirmedLimitMph = null
+        confirmedRoadKey = ""
+        clearPending()
+    }
+
+    private fun clearPending() {
+        pendingLimitMph = null
+        pendingFirstSeenMs = 0L
+        pendingAgreeCount = 0
+    }
+
+    fun evaluate(
+        candidateLimitMph: Int?,
+        normalizedRoadKey: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): DebouncedSpeedLimitResult {
+        val cleanRoadKey = normalizedRoadKey.trim().lowercase()
+        if (candidateLimitMph == null) {
+            return DebouncedSpeedLimitResult(
+                effectiveLimitMph = null,
+                wasDebounced = false,
+                pendingLimitMph = pendingLimitMph
+            )
+        }
+
+        val prevLimit = confirmedLimitMph
+        val roadChanged = confirmedRoadKey.isNotEmpty() &&
+            cleanRoadKey.isNotEmpty() &&
+            confirmedRoadKey != cleanRoadKey
+
+        if (prevLimit == null || roadChanged || kotlin.math.abs(candidateLimitMph - prevLimit) < jumpThresholdMph) {
+            confirmedLimitMph = candidateLimitMph
+            if (cleanRoadKey.isNotEmpty()) {
+                confirmedRoadKey = cleanRoadKey
+            }
+            clearPending()
+            return DebouncedSpeedLimitResult(
+                effectiveLimitMph = candidateLimitMph,
+                wasDebounced = false
+            )
+        }
+
+        if (pendingLimitMph == candidateLimitMph) {
+            pendingAgreeCount++
+            val heldMs = (nowMs - pendingFirstSeenMs).coerceAtLeast(0L)
+            if (pendingAgreeCount >= requiredConsecutiveLookups || heldMs >= confirmationWindowMs) {
+                confirmedLimitMph = candidateLimitMph
+                if (cleanRoadKey.isNotEmpty()) {
+                    confirmedRoadKey = cleanRoadKey
+                }
+                clearPending()
+                return DebouncedSpeedLimitResult(
+                    effectiveLimitMph = candidateLimitMph,
+                    wasDebounced = false
+                )
+            }
+        } else {
+            pendingLimitMph = candidateLimitMph
+            pendingFirstSeenMs = nowMs
+            pendingAgreeCount = 1
+        }
+
+        return DebouncedSpeedLimitResult(
+            effectiveLimitMph = prevLimit,
+            wasDebounced = true,
+            pendingLimitMph = pendingLimitMph
+        )
+    }
 }

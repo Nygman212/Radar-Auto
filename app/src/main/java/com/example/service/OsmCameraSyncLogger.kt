@@ -62,8 +62,19 @@ object OsmCameraSyncLogger {
 
     private val ioLock = Any()
 
+    @Volatile
+    private var cachedAppContext: Context? = null
+
     private val _stats = MutableStateFlow(OsmCameraSyncLogStats())
     val stats: StateFlow<OsmCameraSyncLogStats> = _stats.asStateFlow()
+
+    fun cachedApplicationContext(): Context? = cachedAppContext
+
+    private fun rememberAppContext(context: Context): Context {
+        val appCtx = context.applicationContext ?: context
+        cachedAppContext = appCtx
+        return appCtx
+    }
 
     private fun logStorageFailure(operation: String, err: Throwable) {
         val detail = sanitizeSingleLine(err.message.orEmpty()).ifBlank { "I/O error" }
@@ -80,15 +91,17 @@ object OsmCameraSyncLogger {
     }
 
     fun getLogFile(context: Context): File {
-        val dir = File(context.applicationContext.filesDir, LOG_SUBDIR)
+        val appCtx = rememberAppContext(context)
+        val dir = File(appCtx.filesDir, LOG_SUBDIR)
         return File(dir, LOG_FILE_NAME)
     }
 
-    fun init(context: Context): OsmCameraSyncLogStats = refreshStats(context)
+    fun init(context: Context): OsmCameraSyncLogStats = refreshStats(rememberAppContext(context))
 
     fun refreshStats(context: Context): OsmCameraSyncLogStats {
+        val appCtx = rememberAppContext(context)
         synchronized(ioLock) {
-            val file = getLogFile(context)
+            val file = getLogFile(appCtx)
             val computed = computeStatsLocked(file)
             _stats.value = computed
             return computed
@@ -235,14 +248,17 @@ object OsmCameraSyncLogger {
         val timestamp = formatTimestamp(nowMs)
         val line = "[$timestamp] $cleanMsg\n"
 
+        val appCtx = rememberAppContext(context)
         synchronized(ioLock) {
             runCatching {
-                val file = getLogFile(context)
+                val file = getLogFile(appCtx)
                 file.parentFile?.let { parent ->
                     if (!parent.exists()) parent.mkdirs()
                 }
                 FileOutputStream(file, true).use { fos ->
                     fos.write(line.toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
                 }
                 enforceFifoCapLocked(file)
                 _stats.value = computeStatsLocked(file)

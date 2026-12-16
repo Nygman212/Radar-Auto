@@ -89,6 +89,7 @@ class TripSummaryStore(private val context: Context) {
                     trip.peakBrakeG?.takeIf { it.isFinite() }?.let { put("peakBrakeG", it) }
                     trip.elevationGainMeters?.takeIf { it.isFinite() }?.let { put("elevationGainMeters", it) }
                     trip.elevationLossMeters?.takeIf { it.isFinite() }?.let { put("elevationLossMeters", it) }
+                    trip.evBatteryUsedPercent?.takeIf { it >= 0 }?.let { put("evBatteryUsedPercent", it) }
                 }
                 array.put(obj)
             }
@@ -136,7 +137,8 @@ class TripSummaryStore(private val context: Context) {
                                 peakBrakeG = obj.optNullableDouble("peakBrakeG"),
                                 elevationGainMeters = obj.optNullableDouble("elevationGainMeters"),
                                 elevationLossMeters = obj.optNullableDouble("elevationLossMeters"),
-                                isPinned = obj.optBoolean("isPinned", false)
+                                isPinned = obj.optBoolean("isPinned", false),
+                                evBatteryUsedPercent = obj.optNullableNonNegativeInt("evBatteryUsedPercent")
                             )
                         )
                     }
@@ -149,6 +151,12 @@ class TripSummaryStore(private val context: Context) {
             if (!has(key) || isNull(key)) return null
             val v = optDouble(key, Double.NaN)
             return v.takeIf { it.isFinite() }
+        }
+
+        private fun JSONObject.optNullableNonNegativeInt(key: String): Int? {
+            if (!has(key) || isNull(key)) return null
+            val v = optInt(key, -1)
+            return v.takeIf { it >= 0 }
         }
     }
 

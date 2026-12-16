@@ -173,19 +173,23 @@ object AddressDisplayFormatter {
     }
 
     private val NEW_YORK_ROUTE_REGEX = Regex(
-        """\bNew\s+York\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        """\bNew\s+York\s+(\d{1,3})([A-Za-z])?\b""",
         RegexOption.IGNORE_CASE
     )
     private val NEW_JERSEY_ROUTE_REGEX = Regex(
-        """\bNew\s+Jersey\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        """\bNew\s+Jersey\s+(\d{1,3})([A-Za-z])?\b""",
         RegexOption.IGNORE_CASE
     )
     private val CONNECTICUT_ROUTE_REGEX = Regex(
-        """\bConnecticut\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        """\bConnecticut\s+(\d{1,3})([A-Za-z])?\b""",
         RegexOption.IGNORE_CASE
     )
     private val INTERSTATE_ROUTE_REGEX = Regex(
-        """\bInterstate\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        """\bInterstate(?:\s+(?:Highway|Hwy|Route|Rte))?\s+(\d{1,3})([A-Za-z])?\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val US_HIGHWAY_ROUTE_REGEX = Regex(
+        """\b(?:U\.?S\.?|United\s+States)\s+(?:Highway|Hwy|Route|Rte)\s+(\d{1,3})([A-Za-z])?\b""",
         RegexOption.IGNORE_CASE
     )
     private val SPACED_ROUTE_LETTER_REGEX = Regex(
@@ -261,6 +265,11 @@ object AddressDisplayFormatter {
             val suffix = m.groupValues[2].uppercase()
             "I-$num$suffix"
         }
+        result = US_HIGHWAY_ROUTE_REGEX.replace(result) { m ->
+            val num = m.groupValues[1]
+            val suffix = m.groupValues[2].uppercase()
+            "US-$num$suffix"
+        }
 
         // Collapse spaced route letters like "NY-9 A North" -> "NY-9A N" while keeping "NY-100 N" -> "NY-100 N"
         result = SPACED_ROUTE_LETTER_REGEX.replace(result) { m ->
@@ -298,7 +307,167 @@ object AddressDisplayFormatter {
             " ${abbreviateCardinal(m.groupValues[1])}"
         }
 
-        return normalizeWhitespace(result)
+        return deduplicateHighwayShieldSegments(normalizeWhitespace(result))
+    }
+
+    private data class RouteShieldSignature(
+        val routeClass: String, // "I", "US", "STATE", "COUNTY"
+        val stateCode: String?, // e.g., "NY", "NJ", "CT", or null for generic "State Route"
+        val number: String,     // e.g., "95", "287", "1", "119", "9A"
+        val direction: String?, // "N", "S", "E", "W", or null
+        val isCompactShield: Boolean
+    )
+
+    private val PURE_INTERSTATE_SHIELD_REGEX = Regex(
+        """^(?:I[\s-]+|Interstate(?:\s+(?:Highway|Hwy|Route|Rte))?\s+)(\d{1,3}[A-Za-z]?)(?:\s+(North|South|East|West|N|S|E|W))?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PURE_US_SHIELD_REGEX = Regex(
+        """^(?:(?:U\.?S\.?|United\s+States)(?:[\s-]+|\s+(?:Highway|Hwy|Route|Rte)\s+))(\d{1,3}[A-Za-z]?)(?:\s+(North|South|East|West|N|S|E|W))?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PURE_STATE_SHIELD_REGEX = Regex(
+        """^(?:(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)(?:[\s-]+|\s+(?:State\s+)?(?:Route|Rte|Highway|Hwy)\s+)|(SR|State\s+Route|State\s+Highway|State\s+Hwy|Route|Rte)(?:[\s-]+|\s+))(\d{1,4}[A-Za-z]?)(?:\s+(North|South|East|West|N|S|E|W))?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PURE_COUNTY_SHIELD_REGEX = Regex(
+        """^(?:CR[\s-]+|County\s+(?:Route|Rte|Road|Rd|Highway|Hwy)\s+)(\d{1,4}[A-Za-z]?)(?:\s+(North|South|East|West|N|S|E|W))?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EMBEDDED_SHIELD_TOKEN_REGEX = Regex(
+        """\b(I|US|CR|SR|NY|NJ|CT|PA|MA|VT|NH|ME|MD|DE|VA|CA|TX|FL|OH|IL|MI|GA|NC|SC|WA|OR|CO|AZ)-(\d{1,4}[A-Za-z]?)(?:\s+(N|S|E|W|North|South|East|West)\b)?""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun parsePureRouteShieldSignature(segmentRaw: String): RouteShieldSignature? {
+        val cleaned = normalizeWhitespace(segmentRaw)
+        if (cleaned.isEmpty()) return null
+
+        PURE_INTERSTATE_SHIELD_REGEX.matchEntire(cleaned)?.let { m ->
+            val num = m.groupValues[1].uppercase()
+            val dir = m.groupValues[2].takeIf { it.isNotBlank() }?.let(::abbreviateCardinal)
+            val compact = cleaned.startsWith("I-", ignoreCase = true)
+            return RouteShieldSignature("I", null, num, dir, compact)
+        }
+        PURE_US_SHIELD_REGEX.matchEntire(cleaned)?.let { m ->
+            val num = m.groupValues[1].uppercase()
+            val dir = m.groupValues[2].takeIf { it.isNotBlank() }?.let(::abbreviateCardinal)
+            val compact = cleaned.startsWith("US-", ignoreCase = true)
+            return RouteShieldSignature("US", null, num, dir, compact)
+        }
+        PURE_STATE_SHIELD_REGEX.matchEntire(cleaned)?.let { m ->
+            val explicitState = m.groupValues[1].takeIf { it.isNotBlank() }?.uppercase()
+            val num = m.groupValues[3].uppercase()
+            val dir = m.groupValues[4].takeIf { it.isNotBlank() }?.let(::abbreviateCardinal)
+            val compact = explicitState != null && cleaned.startsWith("$explicitState-", ignoreCase = true)
+            return RouteShieldSignature("STATE", explicitState, num, dir, compact)
+        }
+        PURE_COUNTY_SHIELD_REGEX.matchEntire(cleaned)?.let { m ->
+            val num = m.groupValues[1].uppercase()
+            val dir = m.groupValues[2].takeIf { it.isNotBlank() }?.let(::abbreviateCardinal)
+            val compact = cleaned.startsWith("CR-", ignoreCase = true)
+            return RouteShieldSignature("COUNTY", null, num, dir, compact)
+        }
+        return null
+    }
+
+    private fun areEquivalentRouteShields(a: RouteShieldSignature, b: RouteShieldSignature): Boolean {
+        if (a.routeClass != b.routeClass || !a.number.equals(b.number, ignoreCase = true)) return false
+        if (a.routeClass == "STATE" &&
+            a.stateCode != null &&
+            b.stateCode != null &&
+            !a.stateCode.equals(b.stateCode, ignoreCase = true)
+        ) {
+            return false
+        }
+        if (a.direction != null && b.direction != null && !a.direction.equals(b.direction, ignoreCase = true)) {
+            return false
+        }
+        return true
+    }
+
+    private fun segmentContainsMatchingShield(segment: String, target: RouteShieldSignature): Boolean {
+        return EMBEDDED_SHIELD_TOKEN_REGEX.findAll(segment).any { m ->
+            val prefix = m.groupValues[1].uppercase()
+            val num = m.groupValues[2].uppercase()
+            val dir = m.groupValues[3].takeIf { it.isNotBlank() }?.let(::abbreviateCardinal)
+            val embeddedSig = when (prefix) {
+                "I" -> RouteShieldSignature("I", null, num, dir, true)
+                "US" -> RouteShieldSignature("US", null, num, dir, true)
+                "CR" -> RouteShieldSignature("COUNTY", null, num, dir, true)
+                "SR" -> RouteShieldSignature("STATE", null, num, dir, true)
+                else -> RouteShieldSignature("STATE", prefix, num, dir, true)
+            }
+            areEquivalentRouteShields(embeddedSig, target)
+        }
+    }
+
+    private fun scoreRouteShieldSegment(sig: RouteShieldSignature): Int {
+        var score = 0
+        if (sig.isCompactShield) score += 4
+        if (sig.stateCode != null) score += 2
+        if (sig.direction != null) score += 1
+        return score
+    }
+
+    /**
+     * Collapses redundant `•`-separated route-shield expansions such as:
+     * - `"I-95 S • Interstate Highway 95 S"` -> `"I-95 S"`
+     * - `"I-287 W • Interstate Highway 287 W"` -> `"I-287 W"`
+     * - `"US-1 • US Highway 1"` -> `"US-1"`
+     * - `"NY-119 • State Route 119"` -> `"NY-119"`
+     * while preserving distinct named highways (e.g., `"I-287 W • Cross Westchester Expy"`).
+     */
+    fun deduplicateHighwayShieldSegments(raw: String?): String {
+        val cleaned = normalizeWhitespace(raw)
+        if (cleaned.isEmpty() || !cleaned.contains('•')) return cleaned
+
+        val rawSegments = cleaned.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+        if (rawSegments.size <= 1) return rawSegments.firstOrNull().orEmpty()
+
+        val keptSegments = ArrayList<String>(rawSegments.size)
+        val keptSignatures = ArrayList<RouteShieldSignature?>(rawSegments.size)
+
+        for (seg in rawSegments) {
+            val sig = parsePureRouteShieldSignature(seg)
+            var handled = false
+
+            if (sig != null) {
+                val matchIdx = keptSignatures.indexOfFirst { existingSig ->
+                    existingSig != null && areEquivalentRouteShields(existingSig, sig)
+                }
+                if (matchIdx >= 0) {
+                    val existingSig = keptSignatures[matchIdx]!!
+                    val existingText = keptSegments[matchIdx]
+                    val mergedDirection = existingSig.direction ?: sig.direction
+                    if (scoreRouteShieldSegment(sig) > scoreRouteShieldSegment(existingSig)) {
+                        val preferredText = if (sig.direction == null && mergedDirection != null) {
+                            "$seg $mergedDirection"
+                        } else {
+                            seg
+                        }
+                        keptSegments[matchIdx] = preferredText
+                        keptSignatures[matchIdx] = sig.copy(direction = mergedDirection)
+                    } else if (existingSig.direction == null && mergedDirection != null) {
+                        keptSegments[matchIdx] = "$existingText $mergedDirection"
+                        keptSignatures[matchIdx] = existingSig.copy(direction = mergedDirection)
+                    }
+                    handled = true
+                } else if (keptSegments.any { existingText -> segmentContainsMatchingShield(existingText, sig) }) {
+                    handled = true
+                }
+            }
+
+            if (!handled) {
+                val exactDup = keptSegments.any { it.equals(seg, ignoreCase = true) }
+                if (!exactDup) {
+                    keptSegments.add(seg)
+                    keptSignatures.add(sig)
+                }
+            }
+        }
+
+        return keptSegments.joinToString(" • ")
     }
 
     /**
@@ -396,7 +565,7 @@ object AddressDisplayFormatter {
                 result.add(stripped)
             }
         }
-        return result.joinToString(" • ")
+        return deduplicateHighwayShieldSegments(result.joinToString(" • "))
     }
 
     /**
@@ -524,7 +693,7 @@ object AddressDisplayFormatter {
                 formattedSegments.add(formatted)
             }
         }
-        return formattedSegments.joinToString(" • ")
+        return deduplicateHighwayShieldSegments(formattedSegments.joinToString(" • "))
     }
 
     private val FREE_DRIVE_CONTROLLED_HIGHWAY_REGEX = Regex(
@@ -593,10 +762,12 @@ object AddressDisplayFormatter {
                 formattedSegments.add(aligned)
             }
         }
-        if (formattedSegments.isEmpty()) return ""
-        if (formattedSegments.size == 1) return formattedSegments[0]
+        val dedupedJoined = deduplicateHighwayShieldSegments(formattedSegments.joinToString(" • "))
+        val dedupedSegments = dedupedJoined.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+        if (dedupedSegments.isEmpty()) return ""
+        if (dedupedSegments.size == 1) return dedupedSegments[0]
 
-        val highwaySegment = formattedSegments.firstOrNull { seg ->
+        val highwaySegment = dedupedSegments.firstOrNull { seg ->
             !LEADING_HOUSE_NUMBER_REGEX.matches(seg) &&
                 FREE_DRIVE_CONTROLLED_HIGHWAY_REGEX.containsMatchIn(seg)
         }
@@ -604,14 +775,102 @@ object AddressDisplayFormatter {
             return highwaySegment
         }
 
-        val numberedStreetSegment = formattedSegments.firstOrNull { seg ->
+        val numberedStreetSegment = dedupedSegments.firstOrNull { seg ->
             LEADING_HOUSE_NUMBER_REGEX.matches(seg)
         }
         if (numberedStreetSegment != null) {
             return numberedStreetSegment
         }
 
-        return formattedSegments.joinToString(" • ")
+        return dedupedSegments.joinToString(" • ")
+    }
+
+    /**
+     * Normalizes a single street or road label for cross-checking by stripping house numbers
+     * and collapsing Tri-State abbreviations, cardinals, and street suffixes.
+     */
+    fun normalizeStreetNameForComparison(raw: String?): String {
+        val stripped = stripHouseNumber(raw)
+        if (stripped.isEmpty()) return ""
+        return com.example.state.ActiveNavigationState.roadNameComparisonKey(stripped)
+    }
+
+    /**
+     * Extracts a stable normalized road key for speed-limit spatial caching and same-road
+     * jump debouncing (preferring any controlled-highway segment in compound `•` labels so
+     * `"I-95 S • Mamaroneck Ave"` and `"I-95 S"` map to the same continuous road).
+     */
+    fun primaryRoadKeyForSpeedLimit(raw: String?): String {
+        val cleaned = normalizeWhitespace(raw)
+        if (cleaned.isEmpty()) return ""
+        val segments = cleaned.split('•')
+            .map { stripHouseNumberSingleSegment(it) }
+            .filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return ""
+        val preferred = segments.firstOrNull { seg ->
+            FREE_DRIVE_CONTROLLED_HIGHWAY_REGEX.containsMatchIn(seg)
+        } ?: segments.first()
+        return com.example.state.ActiveNavigationState.roadNameComparisonKey(preferred)
+    }
+
+    /**
+     * Returns true when any `•`-separated segment of [first] matches any segment of [second]
+     * after stripping house numbers and normalizing Tri-State street abbreviations.
+     */
+    fun doStreetNamesMatch(first: String?, second: String?): Boolean {
+        val keysA = extractNormalizedStreetKeys(first)
+        if (keysA.isEmpty()) return false
+        val keysB = extractNormalizedStreetKeys(second)
+        if (keysB.isEmpty()) return false
+        return keysA.any { it in keysB }
+    }
+
+    /**
+     * Returns true when [raw] contains a leading house number on any `•`-separated segment.
+     */
+    fun hasLeadingHouseNumber(raw: String?): Boolean {
+        val cleaned = normalizeWhitespace(raw)
+        if (cleaned.isEmpty()) return false
+        return cleaned.split('•').any { seg ->
+            val trimmed = normalizeWhitespace(seg).substringBefore(",").trim()
+            LEADING_HOUSE_NUMBER_REGEX.matches(trimmed)
+        }
+    }
+
+    /**
+     * Cross-checks a reverse-geocoded street candidate against the active/snapped street name.
+     * Returns null when [activeSnappedStreet] is present and [candidateAddress] belongs to a
+     * different street so a stale previous-street pin (e.g., `110 Prospect St` after turning
+     * onto `Vermont Ave`) cannot overwrite or remain pinned.
+     */
+    fun crossCheckReverseGeocodedStreet(
+        candidateAddress: String?,
+        activeSnappedStreet: String?
+    ): String? {
+        val cleanedCandidate = normalizeWhitespace(candidateAddress)
+        if (cleanedCandidate.isEmpty()) return null
+        val cleanedActive = normalizeWhitespace(activeSnappedStreet)
+        if (cleanedActive.isEmpty()) return cleanedCandidate
+        return if (doStreetNamesMatch(cleanedCandidate, cleanedActive)) {
+            cleanedCandidate
+        } else {
+            null
+        }
+    }
+
+    private fun extractNormalizedStreetKeys(raw: String?): Set<String> {
+        val cleaned = normalizeWhitespace(raw)
+        if (cleaned.isEmpty()) return emptySet()
+        val keys = LinkedHashSet<String>()
+        for (seg in cleaned.split('•')) {
+            val stripped = stripHouseNumberSingleSegment(seg)
+            if (stripped.isEmpty()) continue
+            val key = com.example.state.ActiveNavigationState.roadNameComparisonKey(stripped)
+            if (key.isNotEmpty()) {
+                keys.add(key)
+            }
+        }
+        return keys
     }
 
     private fun buildLocalityTail(addr: JSONObject): String {

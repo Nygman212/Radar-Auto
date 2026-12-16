@@ -760,7 +760,7 @@ fun buildDiagnosticsSystemSnapshot(
         UnidenConnectionState.Disconnected -> "Disconnected"
     }
     val rssiText = telemetryStats.rssiDbm?.let { " • RSSI $it dBm" } ?: ""
-    val bleSummaryLine = "$bleConnLabel • Captured $totalBlePacketsCaptured • Parsed ${telemetryStats.alertsParsed} • " +
+    val bleSummaryLine = "$bleConnLabel • Log $totalBlePacketsCaptured lines • Session Parsed ${telemetryStats.alertsParsed} • " +
         "Unmapped $unmappedBlePacketsCount$rssiText • Mode ${unidenAutomation.activeMode.shortCode} • " +
         "BSM Filtered ${unidenAutomation.bsmFilteredCount}"
 

@@ -49,6 +49,9 @@ class RouteBreadcrumbRepository(
         const val STRAIGHT_SPEED_THRESHOLD_MPH: Double = 5.0
         const val ARRIVAL_STATIONARY_SPEED_MPH: Double = 2.0
         const val ARRIVAL_STATIONARY_DURATION_MS: Long = 15_000L
+        const val STATIONARY_SESSION_BRIDGE_MAX_DIST_METERS: Double = 25.0
+        const val ARRIVAL_TAIL_MAX_DURATION_MS: Long = 15_000L
+        const val ARRIVAL_TAIL_MAX_DISTANCE_METERS: Double = 30.0
         const val DEFAULT_SIMPLIFY_TOLERANCE_METERS: Double = 5.5
         const val ARCHIVED_SESSION_CUTOFF_AGE_MS: Long = 20L * 60L * 1_000L
         const val ACTIVE_ROUTE_MASK_RADIUS_METERS: Double = 20.0
@@ -82,6 +85,87 @@ class RouteBreadcrumbRepository(
         }
 
         /**
+         * Projects [snappedPath] vertices onto the forward travel axis ([anchor] -> [rawEnd]) and
+         * trims any leading backtrack behind [anchor], trailing overshoot past [rawEnd], or
+         * interior spatial reversals so snapped TomTom vertices and raw GNSS fixes never interleave
+         * out of spatial order or produce 0.5s sawtooth speed spikes.
+         */
+        internal fun alignSnappedPathForward(
+            anchor: LatLngPoint,
+            rawEnd: LatLngPoint,
+            snappedPath: List<LatLngPoint>
+        ): List<LatLngPoint> {
+            if (snappedPath.size < 2) return snappedPath
+            val spanMeters = AheadFilter.haversineMeters(anchor, rawEnd)
+            if (!spanMeters.isFinite() || spanMeters < 2.0) return snappedPath
+
+            val midLatRad = Math.toRadians((anchor.lat + rawEnd.lat) * 0.5)
+            val mPerDegLat = 111_320.0
+            val mPerDegLng = (111_320.0 * kotlin.math.cos(midLatRad)).coerceAtLeast(1.0)
+            val axisX = (rawEnd.lng - anchor.lng) * mPerDegLng
+            val axisY = (rawEnd.lat - anchor.lat) * mPerDegLat
+            val axisLen = kotlin.math.hypot(axisX, axisY)
+            if (!axisLen.isFinite() || axisLen < 2.0) return snappedPath
+            val ux = axisX / axisLen
+            val uy = axisY / axisLen
+
+            fun alongMeters(pt: LatLngPoint): Double {
+                val px = (pt.lng - anchor.lng) * mPerDegLng
+                val py = (pt.lat - anchor.lat) * mPerDegLat
+                return px * ux + py * uy
+            }
+
+            val aligned = ArrayList<LatLngPoint>(snappedPath.size)
+            var maxAlong = -2.0
+            for (i in snappedPath.indices) {
+                val pt = snappedPath[i]
+                if (!pt.lat.isFinite() || !pt.lng.isFinite()) continue
+                val along = alongMeters(pt)
+                if (!along.isFinite()) continue
+                // Trim leading vertices lying behind the previous anchor
+                if (aligned.isEmpty() && along < -2.0) continue
+                // Trim trailing overshoot significantly beyond rawEnd
+                if (along > axisLen + 6.0 && aligned.isNotEmpty()) break
+                // Drop interior spatial reversals relative to forward travel axis
+                if (aligned.isNotEmpty() && along < maxAlong - 1.5) continue
+                aligned.add(pt)
+                if (along > maxAlong) maxAlong = along
+            }
+            return if (aligned.size >= 2) aligned else snappedPath
+        }
+
+        /**
+         * Collapses short spatial backtracks/zigzags (`A -> B -> C` where `B` reverses or bows out
+         * unnecessarily on a short hop) so cumulative arc-length timestamping stays smooth.
+         */
+        internal fun collapseMicroZigzags(points: List<LatLngPoint>): List<LatLngPoint> {
+            if (points.size < 3) return points
+            val out = ArrayList<LatLngPoint>(points.size)
+            out.add(points.first())
+            for (i in 1 until points.lastIndex) {
+                val a = out.last()
+                val b = points[i]
+                val c = points[i + 1]
+                val dAB = AheadFilter.haversineMeters(a, b)
+                val dBC = AheadFilter.haversineMeters(b, c)
+                val dAC = AheadFilter.haversineMeters(a, c)
+                val isShortHop = dAC.isFinite() && dAC < 50.0 && dAB.isFinite() && dBC.isFinite()
+                if (isShortHop && dAB >= 0.5 && dBC >= 0.5) {
+                    val b1 = AheadFilter.bearingDegrees(a, b)
+                    val b2 = AheadFilter.bearingDegrees(b, c)
+                    val turnDeg = AheadFilter.shortestCircularAngleDiffDeg(b1, b2)
+                    val detourRatio = if (dAC > 1.0) (dAB + dBC) / dAC else 2.0
+                    if (turnDeg >= 100.0 || (turnDeg >= 55.0 && detourRatio > 1.25)) {
+                        continue
+                    }
+                }
+                out.add(b)
+            }
+            out.add(points.last())
+            return if (out.size >= 2) out else points
+        }
+
+        /**
          * Converts a polyline path spanning `[prevTs, nowMs]` into strictly monotonic directed
          * segments whose intermediate vertex timestamps are strictly proportional to cumulative
          * haversine arc length, dropping overcrowded sub-vertices instead of emitting synthetic
@@ -95,23 +179,24 @@ class RouteBreadcrumbRepository(
             val spanMs = nowMs - prevTs
             if (spanMs <= 0L || path.size < 2) return emptyList()
 
-            val cleaned = ArrayList<LatLngPoint>(path.size)
+            val despaced = ArrayList<LatLngPoint>(path.size)
             for (idx in path.indices) {
                 val pt = path[idx]
-                val prev = cleaned.lastOrNull()
+                val prev = despaced.lastOrNull()
                 if (prev == null) {
-                    cleaned.add(pt)
+                    despaced.add(pt)
                 } else {
                     val stepMeters = AheadFilter.haversineMeters(prev, pt)
                     if (!stepMeters.isFinite()) continue
                     if (stepMeters >= 1.5) {
-                        cleaned.add(pt)
-                    } else if (idx == path.lastIndex && cleaned.size >= 2) {
+                        despaced.add(pt)
+                    } else if (idx == path.lastIndex && despaced.size >= 2) {
                         // Preserve exact final endpoint when the penultimate intermediate vertex was < 1.5m away
-                        cleaned[cleaned.lastIndex] = pt
+                        despaced[despaced.lastIndex] = pt
                     }
                 }
             }
+            val cleaned = collapseMicroZigzags(despaced)
             if (cleaned.size < 2) return emptyList()
 
             val cumDist = DoubleArray(cleaned.size)
@@ -197,6 +282,14 @@ class RouteBreadcrumbRepository(
                         return snappedPath
                     }
                 }
+                val last = snappedPath.last()
+                if (AheadFilter.haversineMeters(anchor, last) >= 2.0) {
+                    val overallBearing = AheadFilter.bearingDegrees(anchor, last)
+                    val overallDelta = AheadFilter.shortestCircularAngleDiffDeg(leadBearing, overallBearing)
+                    if (overallDelta >= 90.0) {
+                        return snappedPath
+                    }
+                }
             }
             return buildList(snappedPath.size + 1) {
                 add(anchor)
@@ -206,10 +299,11 @@ class RouteBreadcrumbRepository(
 
         /**
          * Segment continuity predicate used across recording and GPX 1.1 `<trkseg>` export:
-         * keeps active driving breadcrumbs continuous across traffic-light stops, turns, and brief
-         * GPS gaps under 120 seconds, splitting only on a genuine trip session restart, time gap
-         * `>= 120` seconds ([MAX_GAP_DURATION_MS]), or spatial teleport jump `> 250.0` meters
-         * ([MAX_GAP_DISTANCE_METERS]).
+         * keeps active driving breadcrumbs continuous across traffic-light stops, turns, stationary
+         * Route Overview reselections (`< 120 s` and `<= 25 m` even if `tripSessionId` changed), and
+         * brief GPS gaps under 120 seconds, splitting only on a genuine non-stationary session
+         * restart, time gap `>= 120` seconds ([MAX_GAP_DURATION_MS]), or spatial teleport jump
+         * `> 250.0` meters ([MAX_GAP_DISTANCE_METERS]).
          */
         fun canChainSegments(
             previousTripSessionId: String?,
@@ -219,15 +313,17 @@ class RouteBreadcrumbRepository(
             previousHeadingDeg: Double? = null,
             currentHeadingDeg: Double? = null
         ): Boolean {
-            if (previousTripSessionId != null &&
+            if (elapsedMs < 0L || elapsedMs >= MAX_GAP_DURATION_MS) return false
+            if (!distanceMeters.isFinite() || distanceMeters > MAX_GAP_DISTANCE_METERS) return false
+            val sessionChanged = previousTripSessionId != null &&
                 previousTripSessionId.isNotBlank() &&
                 currentTripSessionId.isNotBlank() &&
                 previousTripSessionId != currentTripSessionId
-            ) {
-                return false
+            if (sessionChanged) {
+                // Do NOT force a <trkseg> split on tripSessionId change during an in-progress drive
+                // when time gap < 120s and displacement <= 25m (e.g., red-light Route Overview).
+                return distanceMeters <= STATIONARY_SESSION_BRIDGE_MAX_DIST_METERS
             }
-            if (elapsedMs < 0L || elapsedMs >= MAX_GAP_DURATION_MS) return false
-            if (!distanceMeters.isFinite() || distanceMeters > MAX_GAP_DISTANCE_METERS) return false
             return true
         }
 
@@ -235,7 +331,7 @@ class RouteBreadcrumbRepository(
          * Determines whether two consecutive points within a trip should be connected
          * continuously ("connect the dots") or broken into a new track segment.
          * Splits only when:
-         * - Trip session ID changes (genuine session restart)
+         * - Trip session ID changes with `elapsedMs >= 120s` or `distanceMeters > 25m`
          * - Consecutive points reach a `>= 120`-second time gap ([MAX_GAP_DURATION_MS])
          * - Consecutive points exceed a `> 250.0`-meter spatial teleport jump ([MAX_GAP_DISTANCE_METERS])
          * - GNSS horizontal accuracy is worse than `35.0` meters ([MAX_VALID_ACCURACY_METERS])
@@ -249,13 +345,6 @@ class RouteBreadcrumbRepository(
             previousHeadingDeg: Double? = null,
             currentHeadingDeg: Double? = null
         ): Boolean {
-            if (previousTripSessionId != null &&
-                previousTripSessionId.isNotBlank() &&
-                currentTripSessionId.isNotBlank() &&
-                previousTripSessionId != currentTripSessionId
-            ) {
-                return false
-            }
             if (horizontalAccuracyMeters != null &&
                 (!horizontalAccuracyMeters.isFinite() || horizontalAccuracyMeters > MAX_VALID_ACCURACY_METERS)
             ) {
@@ -263,6 +352,13 @@ class RouteBreadcrumbRepository(
             }
             if (elapsedMs < 0L || elapsedMs >= MAX_GAP_DURATION_MS) return false
             if (!distanceMeters.isFinite() || distanceMeters > MAX_GAP_DISTANCE_METERS) return false
+            val sessionChanged = previousTripSessionId != null &&
+                previousTripSessionId.isNotBlank() &&
+                currentTripSessionId.isNotBlank() &&
+                previousTripSessionId != currentTripSessionId
+            if (sessionChanged) {
+                return distanceMeters <= STATIONARY_SESSION_BRIDGE_MAX_DIST_METERS
+            }
             return true
         }
 
@@ -778,7 +874,12 @@ class RouteBreadcrumbRepository(
 
         val persistedAny: Boolean
         if (snappedPath != null && snappedPath.size >= 2) {
-            val continuousPath = stitchPathFromAnchor(prev, snappedPath, prevHeading)
+            val forwardAligned = alignSnappedPathForward(
+                anchor = prev,
+                rawEnd = rawCurrent,
+                snappedPath = snappedPath
+            )
+            val continuousPath = stitchPathFromAnchor(prev, forwardAligned, prevHeading)
             persistedAny = insertPolylineSegments(continuousPath, prevTs, nowMs, tripSessionId)
             lastAnchor = continuousPath.last()
         } else {

@@ -3330,5 +3330,151 @@ class CarMapOverlayRenderer {
                 nowMs = nowMs
             )
         }
+
+        private const val AUTO_ROUTE_PILL_MAX_CACHE = 48
+        private val autoRoutePillBitmapCache = LinkedHashMap<String, Bitmap>(AUTO_ROUTE_PILL_MAX_CACHE, 0.75f, true)
+
+        const val AUTO_DELTA_PILL_TEXT_SIZE_SP: Float = 21.0f
+        const val AUTO_DELTA_PILL_H_PAD_DP: Float = 20f
+        const val AUTO_DELTA_PILL_V_PAD_DP: Float = 10.5f
+
+        /**
+         * Enlarged, ultra-high-contrast Android Auto on-map route-overview delta pill bitmap
+         * (`+0` / `Same`, `+1 min`, `-2 min`, or selected route duration) engineered to stand out
+         * cleanly over bright daytime satellite imagery at arm's length.
+         */
+        fun createAutoRouteDeltaPillBitmap(
+            pill: com.example.phone.RouteDeltaPillModel,
+            isDarkMap: Boolean,
+            density: Float,
+            textScaleMultiplier: Float = 1.0f
+        ): Bitmap {
+            val d = density.coerceAtLeast(1f)
+            val scale = textScaleMultiplier.coerceIn(1.0f, 1.35f)
+            val cacheKey = "aa_v1|${pill.text}|${pill.isSelected}|${pill.isFaster}|${pill.isSameEta}|${isDarkMap}|${(d * 10f).roundToInt()}|${(scale * 100f).roundToInt()}"
+            synchronized(autoRoutePillBitmapCache) {
+                autoRoutePillBitmapCache[cacheKey]?.takeIf { !it.isRecycled }?.let { return it }
+            }
+
+            val textSizePx = AUTO_DELTA_PILL_TEXT_SIZE_SP * scale * d
+            val textTypeface = android.graphics.Typeface.create(
+                android.graphics.Typeface.MONOSPACE,
+                android.graphics.Typeface.BOLD
+            )
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = textSizePx
+                typeface = textTypeface
+                color = Color.WHITE
+                isSubpixelText = true
+            }
+            val textHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = textSizePx
+                typeface = textTypeface
+                color = Color.argb(235, 2, 6, 23)
+                style = Paint.Style.STROKE
+                strokeWidth = (2.4f * d).coerceAtLeast(2.0f)
+                strokeJoin = Paint.Join.ROUND
+                isSubpixelText = true
+            }
+
+            val textWidth = textPaint.measureText(pill.text)
+            val fm = textPaint.fontMetrics
+            val textHeight = fm.descent - fm.ascent
+
+            val hPad = AUTO_DELTA_PILL_H_PAD_DP * d
+            val vPad = AUTO_DELTA_PILL_V_PAD_DP * d
+            val pillW = (textWidth + hPad * 2f).coerceAtLeast(106f * d)
+            val pillH = (textHeight + vPad * 2f).coerceAtLeast(48f * d)
+
+            val marginX = 9f * d
+            val marginY = kotlin.math.max(9f * d, (56f * d - pillH) * 0.5f)
+            val totalW = (pillW + marginX * 2f).roundToInt().coerceAtLeast((108f * d).roundToInt())
+            val totalH = (pillH + marginY * 2f).roundToInt().coerceAtLeast((56f * d).roundToInt())
+
+            val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+
+            val pillLeft = (totalW - pillW) * 0.5f
+            val pillTop = (totalH - pillH) * 0.5f
+            val pillRect = RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+            val cornerRadius = pillH * 0.5f
+
+            // Deep drop shadow for instant figure-ground separation over satellite tiles
+            val shadowRect = RectF(pillRect).apply { offset(0f, 3.6f * d) }
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(235, 0, 0, 0)
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
+
+            // Outer dark halo ring so bright borders remain crisp against sunlit concrete/roofs
+            val outerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(235, 2, 6, 23)
+                style = Paint.Style.STROKE
+                strokeWidth = (5.4f * d).coerceAtLeast(4.5f)
+            }
+            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, outerHaloPaint)
+
+            // Near-opaque high-contrast capsule fill
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (pill.isSelected) {
+                    Color.argb(254, 2, 132, 199) // Vivid Ocean Cyan #0284C7
+                } else {
+                    Color.argb(252, 8, 13, 24)   // Deep Obsidian #080D18
+                }
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, bgPaint)
+
+            // Vibrant 3.2dp semantic border
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = when {
+                    pill.isSelected -> Color.rgb(56, 229, 255)   // #38E5FF
+                    pill.isFaster -> Color.rgb(34, 197, 94)      // #22C55E
+                    pill.isSameEta -> Color.rgb(248, 250, 252)   // #F8FAFC
+                    else -> Color.rgb(251, 191, 36)              // #FBBF24
+                }
+                style = Paint.Style.STROKE
+                strokeWidth = (3.2f * d).coerceAtLeast(3.0f)
+            }
+            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, borderPaint)
+
+            val textX = pillRect.centerX() - textWidth * 0.5f
+            val textBaselineY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(pill.text, textX, textBaselineY, textHaloPaint)
+            canvas.drawText(pill.text, textX, textBaselineY, textPaint)
+
+            synchronized(autoRoutePillBitmapCache) {
+                autoRoutePillBitmapCache[cacheKey] = bmp
+                while (autoRoutePillBitmapCache.size > AUTO_ROUTE_PILL_MAX_CACHE) {
+                    val eldestKey = autoRoutePillBitmapCache.keys.firstOrNull() ?: break
+                    autoRoutePillBitmapCache.remove(eldestKey)
+                }
+            }
+            return bmp
+        }
+
+        fun createAutoRouteDeltaPillDrawable(
+            context: android.content.Context,
+            pill: com.example.phone.RouteDeltaPillModel,
+            isDarkMap: Boolean,
+            densityOverride: Float? = null,
+            textScaleMultiplier: Float = 1.0f
+        ): Drawable {
+            val d = (densityOverride ?: context.resources.displayMetrics.density).coerceAtLeast(1f)
+            return BitmapDrawable(
+                context.resources,
+                createAutoRouteDeltaPillBitmap(
+                    pill = pill,
+                    isDarkMap = isDarkMap,
+                    density = d,
+                    textScaleMultiplier = textScaleMultiplier
+                )
+            ).apply {
+                isFilterBitmap = true
+                paint.isFilterBitmap = true
+                paint.isAntiAlias = true
+            }
+        }
     }
 }

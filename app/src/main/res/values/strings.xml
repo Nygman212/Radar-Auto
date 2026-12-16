@@ -159,6 +159,8 @@
     <string name="overview_clear_route_cd">Clear search or route</string>
     <string name="overview_search_sheet_title">Choose Destination</string>
     <string name="overview_routes_count_format">%1$d routes</string>
+    <string name="overview_route_option_label">Route %1$d</string>
+    <string name="overview_route_fastest">Fastest</string>
     <string name="diagnostics_session_export_title">SESSION EXPORT (LAST 24H)</string>
     <string name="diagnostics_session_export_subtitle">Export 24-hour route breadcrumbs, radar detector encounters, and active WzSabre alerts via Android Share.</string>
     <string name="diagnostics_export_gpx">Export GPX (.txt)</string>
@@ -289,7 +291,7 @@
     <string name="garage_add_preset_row_cd">Add %1$s preset to Garage</string>
     <string name="garage_add_preset_in_garage_badge">In Garage</string>
     <string name="garage_section_title">Garage</string>
-    <string name="garage_section_subtitle">Pinned permanently • First-come order with step arrows</string>
+    <string name="garage_section_subtitle">Pinned permanently • #1 is standalone default (↑/↓ to reorder; Keep in Garage on)</string>
     <string name="garage_guest_section_title">Guest</string>
     <string name="garage_guest_section_subtitle">Temporary vehicles • Auto-pruned after 45 days without connection</string>
     <string name="garage_section_empty">No vehicles in Garage yet. Pin a Guest vehicle or tap Add Car.</string>
@@ -623,6 +625,7 @@
     <string name="diagnostics_osm_wzsabre_merge_note">Live WzSabre cameras merge automatically when installed.</string>
     <string name="first_install_free_note">RadarHUD is completely free to use as-is—no locked features, and no rating or donation nag pop-ups. Feedback or a review is always appreciated if you enjoy it or spot something we can improve.</string>
     <string name="first_install_support_note">Optional coffee or API support via Zelle or PayPal is accepted at %1$s (direct links in About).</string>
+    <string name="first_install_starter_car_note">Starter Garage Example: A Vapor Blue Mustang Mach-E is pre-loaded so you can drive, test, or customize right away (EV readouts never apply to ICE vehicles). After pairing or adding your own car in Garage, toggle Keep in Garage on, move it to #1 with ↑ / ↓ for standalone launches, and optionally remove the example anytime via 1.5-second hold-to-forget.</string>
     <string name="about_support_title">Keep RadarHUD Independent</string>
     <string name="about_support_body">Built solo, 100% free, with zero ads or locked features. If it has saved you a ticket or improved your drive, even a $3–$5 coffee helps offset paid AI Studio &amp; Carbon dev credits. Completely optional.</string>
     <string name="about_support_email_cd">Copy support email %1$s</string>

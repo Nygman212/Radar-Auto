@@ -1613,13 +1613,31 @@ class TopLeftCascadingTurnStackView(
                 drivingEnvironmentMode = drivingEnvironmentMode
             )
             val remainingToPrimaryMeters = navState.remainingManeuverDistanceMeters.coerceAtLeast(0)
+            val isPrimaryArriveStep = primaryStep?.maneuverDirection == ManeuverDirection.ARRIVE
+            val remainingTripMeters = when {
+                isPrimaryArriveStep && navState.destinationRemainingMeters > 0 && remainingToPrimaryMeters > 0 ->
+                    minOf(navState.destinationRemainingMeters, remainingToPrimaryMeters)
+                navState.destinationRemainingMeters > 0 -> navState.destinationRemainingMeters
+                isPrimaryArriveStep -> remainingToPrimaryMeters
+                else -> Int.MAX_VALUE
+            }
+            val remainingTripFeet = if (remainingTripMeters == Int.MAX_VALUE) {
+                Int.MAX_VALUE
+            } else {
+                (remainingTripMeters * 3.2808399).roundToInt()
+            }
+            val suppressSecondaryPillsForArrival =
+                remainingTripFeet < TurnManeuverHudView.SECONDARY_PILL_SUPPRESS_REMAINING_FEET
+
             val distanceToNextStepMeters = remainingToPrimaryMeters + (nextState?.distanceMeters?.coerceAtLeast(0) ?: 0)
-            val allowNextByTiming = nextState != null && CascadingTurnPreviewEvaluator.shouldShowNextTurnPreview(
-                distanceToNextStepMeters = distanceToNextStepMeters,
-                isHighwayContext = isHighwayContext,
-                driverMode = driverMode,
-                settings = settings
-            )
+            val allowNextByTiming = !suppressSecondaryPillsForArrival &&
+                nextState != null &&
+                CascadingTurnPreviewEvaluator.shouldShowNextTurnPreview(
+                    distanceToNextStepMeters = distanceToNextStepMeters,
+                    isHighwayContext = isHighwayContext,
+                    driverMode = driverMode,
+                    settings = settings
+                )
 
             if (nextState != null && allowNextByTiming) {
                 nextPillView.updatePill(nextState, isNight = isNight)
@@ -1808,7 +1826,13 @@ class TopLeftCascadingTurnStackView(
         } else {
             ""
         }
-        val rawFirstPill = decision.nextPill ?: decision.secondaryPill
+        val suppressSecondaryPillsForArrival =
+            step != null && TurnManeuverHudView.shouldSuppressSecondaryPillsForArrival(step)
+        val rawFirstPill = if (suppressSecondaryPillsForArrival) {
+            null
+        } else {
+            decision.nextPill ?: decision.secondaryPill
+        }
         val firstPillState = if (
             rawFirstPill != null &&
             primaryRoadText.isNotBlank() &&

@@ -655,10 +655,9 @@ object ActiveThreatResolver {
                 val cluster = upcomingHotspot.cluster
                 val validFreqGhz = sanitizeFrequencyGhzForBand(cluster.dominantBand, cluster.dominantFrequencyGhz)
                 val freqHint = validFreqGhz?.let {
-                    String.format(Locale.US, " %.1f GHz", it)
+                    String.format(Locale.US, " %.1f", it)
                 }.orEmpty()
-                val roadHint = cluster.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-                val contextSubtitle = "${cluster.dominantBand.displayName}$freqHint (${cluster.encounterCount} prior)$roadHint"
+                val contextSubtitle = "${cluster.dominantBand.displayName}$freqHint • ${cluster.encounterCount.coerceAtLeast(1)}×"
 
                 candidates.add(
                     ActiveThreatItem(

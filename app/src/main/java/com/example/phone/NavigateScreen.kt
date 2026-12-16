@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -49,12 +51,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.sabre.AheadFilter
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteSlotType
+import com.example.state.LatLngPoint
 import com.example.state.MapStyleMode
+import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RoutingFallbackNotice
+import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Clean, high-level phone route overview and alternative-route switcher screen.
@@ -94,11 +102,32 @@ fun NavigateScreen(
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val routingFallbackNotice by viewModel.routingFallbackNotice.collectAsStateWithLifecycle()
+    val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
+    val evTelemetryState by viewModel.evTelemetryState.collectAsStateWithLifecycle()
+    val carHardwareIsElectric by viewModel.carHardwareIsElectric.collectAsStateWithLifecycle()
     val isRouteInProgress = !tripCompleted && (
         activeDest != null || routeAlternatives.isNotEmpty() || routePoints.size >= 2
     )
     val mapSabreAlerts = remember(isRouteInProgress, filteredSabreAlerts) {
         if (isRouteInProgress) filteredSabreAlerts else emptyList()
+    }
+    val evBadgeForDistance = remember(
+        activeVehicleProfile,
+        evTelemetryState,
+        carHardwareIsElectric,
+        carSessionActive,
+        settings.useMetricUnits
+    ) {
+        { distanceMeters: Int? ->
+            resolvePhoneRouteEvBadge(
+                distanceMeters = distanceMeters,
+                activeProfile = activeVehicleProfile,
+                evTelemetry = evTelemetryState,
+                carHardwareIsElectric = carHardwareIsElectric,
+                carSessionActive = carSessionActive,
+                useMetricUnits = settings.useMetricUnits
+            )
+        }
     }
 
     var showSearchSheet by remember { mutableStateOf(false) }
@@ -201,6 +230,27 @@ fun NavigateScreen(
                     .fillMaxWidth()
             )
         }
+
+        // 2c) Selectable Phone route option cards with ETA, distance, via-road, and per-route EV badge
+        if (isRouteInProgress && routeAlternatives.isNotEmpty() && !isSimulationLoopActive) {
+            PhoneRouteAlternativesStrip(
+                routes = routeAlternatives,
+                selectedIndex = selectedRouteIndex,
+                useMetricUnits = settings.useMetricUnits,
+                isExpandedWidth = isExpandedWidth,
+                evBadgeForDistance = evBadgeForDistance,
+                onSelectRoute = { idx -> viewModel.selectRouteAlternative(idx) },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(
+                        horizontal = if (isExpandedWidth) 24.dp else 12.dp,
+                        vertical = 12.dp
+                    )
+                    .widthIn(max = 680.dp)
+                    .fillMaxWidth()
+            )
+        }
     }
 
     // 3) Expandable Material 3 Bottom Sheet for Destination Search, Favorites & Recents
@@ -260,8 +310,23 @@ fun NavigateScreen(
                 ) {
                     if (predictions.isNotEmpty()) {
                         items(predictions, key = { it.placeId }) { item ->
+                            val predDistMeters = item.distanceMeters?.takeIf { it > 0 } ?: run {
+                                val loc = currentLocation
+                                val lat = item.lat
+                                val lng = item.lng
+                                if (loc != null && lat != null && lng != null) {
+                                    AheadFilter.haversineMeters(
+                                        LatLngPoint(loc.latitude, loc.longitude),
+                                        LatLngPoint(lat, lng)
+                                    ).roundToInt().takeIf { it > 0 }
+                                } else {
+                                    null
+                                }
+                            }
                             PlacePredictionCard(
                                 item = item,
+                                evBadge = evBadgeForDistance(predDistMeters),
+                                isCompactEvBadge = !isExpandedWidth,
                                 onSelect = {
                                     keyboardController?.hide()
                                     viewModel.selectPlaceAndNavigate(item)
@@ -281,6 +346,23 @@ fun NavigateScreen(
                                 favorites = favorites,
                                 favoriteEtas = favoriteEtas,
                                 hasCurrentLocation = currentLocation != null,
+                                evBadgeResolver = { fav, eta ->
+                                    val distMeters = eta?.distanceMeters?.takeIf { it > 0 } ?: run {
+                                        val loc = currentLocation
+                                        if (loc != null) {
+                                            val targetLat = if (fav.hasEntrancePin) fav.entranceLat!! else fav.destination.lat
+                                            val targetLng = if (fav.hasEntrancePin) fav.entranceLon!! else fav.destination.lng
+                                            AheadFilter.haversineMeters(
+                                                LatLngPoint(loc.latitude, loc.longitude),
+                                                LatLngPoint(targetLat, targetLng)
+                                            ).roundToInt().takeIf { it > 0 }
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                    evBadgeForDistance(distMeters)
+                                },
+                                isCompactEvBadge = !isExpandedWidth,
                                 onSelectFavorite = { fav ->
                                     keyboardController?.hide()
                                     viewModel.selectFavoriteDestination(fav)
@@ -315,8 +397,16 @@ fun NavigateScreen(
                             )
                         }
                         items(recents, key = { "${it.name}_${it.lat}_${it.lng}" }) { dest ->
+                            val recentDistMeters = currentLocation?.let { loc ->
+                                AheadFilter.haversineMeters(
+                                    LatLngPoint(loc.latitude, loc.longitude),
+                                    LatLngPoint(dest.lat, dest.lng)
+                                ).roundToInt().takeIf { it > 0 }
+                            }
                             RecentDestinationCard(
                                 dest = dest,
+                                evBadge = evBadgeForDistance(recentDistMeters),
+                                isCompactEvBadge = !isExpandedWidth,
                                 onSelect = {
                                     keyboardController?.hide()
                                     viewModel.selectRecentDestination(dest)
@@ -484,6 +574,184 @@ private fun FloatingOverviewSearchBar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PhoneRouteAlternativesStrip(
+    routes: List<OpenRoutePlan>,
+    selectedIndex: Int,
+    useMetricUnits: Boolean,
+    isExpandedWidth: Boolean,
+    evBadgeForDistance: (Int?) -> PhoneRouteEvBadgeModel?,
+    onSelectRoute: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val fastestDurationSec = remember(routes) {
+        routes.minOfOrNull { it.totalDurationSeconds } ?: 0
+    }
+    if (routes.size == 1) {
+        PhoneRouteOptionCard(
+            plan = routes[0],
+            index = 0,
+            isSelected = true,
+            fastestDurationSec = fastestDurationSec,
+            showDeltaChip = false,
+            useMetricUnits = useMetricUnits,
+            isExpandedWidth = isExpandedWidth,
+            evBadge = evBadgeForDistance(routes[0].totalDistanceMeters),
+            onClick = { onSelectRoute(0) },
+            modifier = modifier
+                .widthIn(max = 560.dp)
+                .fillMaxWidth()
+        )
+    } else {
+        LazyRow(
+            modifier = modifier.testTag("phone_route_alternatives_strip"),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = 2.dp)
+        ) {
+            itemsIndexed(routes, key = { idx, plan -> "${idx}_${plan.totalDistanceMeters}_${plan.totalDurationSeconds}" }) { idx, plan ->
+                PhoneRouteOptionCard(
+                    plan = plan,
+                    index = idx,
+                    isSelected = idx == selectedIndex,
+                    fastestDurationSec = fastestDurationSec,
+                    showDeltaChip = true,
+                    useMetricUnits = useMetricUnits,
+                    isExpandedWidth = isExpandedWidth,
+                    evBadge = evBadgeForDistance(plan.totalDistanceMeters),
+                    onClick = { onSelectRoute(idx) },
+                    modifier = Modifier.widthIn(
+                        min = if (isExpandedWidth) 260.dp else 210.dp,
+                        max = if (isExpandedWidth) 360.dp else 280.dp
+                    )
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneRouteOptionCard(
+    plan: OpenRoutePlan,
+    index: Int,
+    isSelected: Boolean,
+    fastestDurationSec: Int,
+    showDeltaChip: Boolean,
+    useMetricUnits: Boolean,
+    isExpandedWidth: Boolean,
+    evBadge: PhoneRouteEvBadgeModel?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val etaLabel = formatRouteDurationCompact(plan.totalDurationSeconds)
+    val distLabel = formatRouteDistanceCompact(plan.totalDistanceMeters, useMetricUnits)
+    val deltaMinutes = ((plan.totalDurationSeconds - fastestDurationSec) + 30) / 60
+    val deltaText = when {
+        !showDeltaChip -> null
+        deltaMinutes <= 0 -> stringResource(R.string.overview_route_fastest)
+        else -> "+$deltaMinutes min"
+    }
+    val viaText = plan.routeSummary.trim().takeIf { it.isNotEmpty() }?.let { "via $it" }
+        ?: stringResource(R.string.overview_route_option_label, index + 1)
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.93f)
+        },
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else 1.dp,
+            color = if (isSelected) tc.accent else tc.outline
+        ),
+        shadowElevation = if (isSelected) 6.dp else 3.dp,
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clickable(onClick = onClick)
+            .testTag("phone_route_option_card_$index")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "$etaLabel • $distLabel",
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isSelected) MaterialTheme.colorScheme.onSurface else tc.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (deltaText != null) {
+                    val isFastest = deltaMinutes <= 0
+                    val chipColor = if (isFastest) tc.successAccent else tc.textSecondary
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = chipColor.copy(alpha = if (isFastest) 0.16f else 0.12f),
+                        border = BorderStroke(1.dp, chipColor.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = deltaText,
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = chipColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = viaText,
+                style = MaterialTheme.typography.bodySmall,
+                color = tc.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (evBadge != null) {
+                PhoneEvRouteEstimateBadge(
+                    badge = evBadge,
+                    compact = !isExpandedWidth,
+                    modifier = Modifier.testTag("phone_route_option_ev_badge_$index")
+                )
+            }
+        }
+    }
+}
+
+private fun formatRouteDurationCompact(durationSeconds: Int): String {
+    val totalMins = ((durationSeconds.coerceAtLeast(0) + 30) / 60).coerceAtLeast(1)
+    return if (totalMins >= 60) {
+        val h = totalMins / 60
+        val m = totalMins % 60
+        if (m == 0) "${h}h" else "${h}h ${m}m"
+    } else {
+        "$totalMins min"
+    }
+}
+
+private fun formatRouteDistanceCompact(distanceMeters: Int, useMetricUnits: Boolean): String {
+    val safeMeters = distanceMeters.coerceAtLeast(0)
+    return if (useMetricUnits) {
+        val km = safeMeters / 1000.0
+        if (km < 10.0) String.format(Locale.US, "%.1f km", km)
+        else String.format(Locale.US, "%.0f km", km)
+    } else {
+        val miles = safeMeters / 1609.344
+        if (miles < 10.0) String.format(Locale.US, "%.1f mi", miles)
+        else String.format(Locale.US, "%.0f mi", miles)
     }
 }
 

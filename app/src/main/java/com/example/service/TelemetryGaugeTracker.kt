@@ -184,7 +184,8 @@ object MslAltitudeConverter {
 
 class TelemetryGaugeTracker(
     private val onStateChanged: ((TelemetryGaugeState) -> Unit)? = null,
-    private val onDownsampledSample: ((TelemetryLogSample) -> Unit)? = null
+    private val onDownsampledSample: ((TelemetryLogSample) -> Unit)? = null,
+    private val onTripSlotsRolledOver: ((trip1: TelemetryGaugeBucket, trip2: TelemetryGaugeBucket, windows: TelemetryTripSlotWindows) -> Unit)? = null
 ) : SensorEventListener {
 
     private var appContext: Context? = null
@@ -215,7 +216,7 @@ class TelemetryGaugeTracker(
     private var filteredLongG: Double = 0.0
     private var lastStatePublishMs: Long = 0L
 
-    // Complementary filter altimeter + cold-start (<15m) & spike gate state
+    // Complementary filter altimeter + cold-start (<15m) & garage-exit spike gate state
     private var isAltitudeLocked: Boolean = false
     private var fusedAltitudeMeters: Double? = null
     private var lastBaroIsaAltitudeMeters: Double? = null
@@ -224,12 +225,17 @@ class TelemetryGaugeTracker(
     private var lastValidatedGpsTimestampMs: Long = 0L
     private var pendingSpikeCandidateMeters: Double? = null
     private var pendingSpikeCandidateTimeMs: Long = 0L
+    private var pendingColdStartNegAltMeters: Double? = null
+    private var pendingColdStartNegAltTimeMs: Long = 0L
+    private var altJumpWindowAnchorMeters: Double? = null
+    private var altJumpWindowAnchorMs: Long = 0L
+    private var lastAltCommitMs: Long = 0L
     private var lastProfileAppendAltMeters: Double? = null
     private var lastProfileAppendMs: Long = 0L
 
     // 2-second downsampling accumulator (primitive fields for zero allocation at 50 Hz)
     private var downsampleWindowStartMs: Long = 0L
-    private var downsampleWindowSlot: TelemetryTripMode = TelemetryTripMode.LIVE
+    private var downsampleWindowSlot: TelemetryTripMode = TelemetryTripMode.TRIP_1
     private var downsampleSampleCount: Int = 0
     private var downsampleSumLongG: Double = 0.0
     private var downsampleSumLatG: Double = 0.0
@@ -238,7 +244,11 @@ class TelemetryGaugeTracker(
     private var downsampleHasAltitude: Boolean = false
     private var downsampleLatestAltitudeM: Double = 0.0
 
-    // Persistence tracking for Trip 1 & Trip 2
+    // Persistence & rollover window tracking for Trip 1 (active/latest) & Trip 2 (prior completed)
+    private var trip1StartMs: Long = 0L
+    private var trip2StartMs: Long = 0L
+    private var trip2EndMs: Long = 0L
+    private var pendingTripRollover: Boolean = false
     private var bucketsDirty: Boolean = false
     private var lastPersistedMs: Long = 0L
 
@@ -422,9 +432,6 @@ class TelemetryGaugeTracker(
         )
         val cleanLatOff = calibrationLatOffsetG.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
         val cleanLongOff = calibrationLongOffsetG.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
-        if (tripMode != state.tripMode) {
-            flushDownsampleWindowLocked(System.currentTimeMillis())
-        }
         val next = state.copy(
             slotMode = slotMode,
             activeGauge = activeGauge,
@@ -443,10 +450,38 @@ class TelemetryGaugeTracker(
     }
 
     @Synchronized
+    fun currentTripSlotWindows(): TelemetryTripSlotWindows = TelemetryTripSlotWindows(
+        trip1StartMs = trip1StartMs,
+        trip2StartMs = trip2StartMs,
+        trip2EndMs = trip2EndMs,
+        pendingRollover = pendingTripRollover
+    )
+
+    @Synchronized
     fun seedPersistedBuckets(
         trip1: TelemetryGaugeBucket,
-        trip2: TelemetryGaugeBucket
+        trip2: TelemetryGaugeBucket,
+        windows: TelemetryTripSlotWindows? = null,
+        nowMs: Long = System.currentTimeMillis()
     ): TelemetryGaugeState {
+        if (windows != null && windows.hasActiveWindows) {
+            trip1StartMs = windows.trip1StartMs
+            trip2StartMs = windows.trip2StartMs
+            trip2EndMs = windows.trip2EndMs
+            pendingTripRollover = windows.pendingRollover
+        } else {
+            trip1StartMs = if (!trip1.isEmpty() && trip1.lastUpdatedMs > 0L) trip1.lastUpdatedMs else 0L
+            trip2StartMs = 0L
+            trip2EndMs = 0L
+            pendingTripRollover = false
+        }
+        if (!trip1.isEmpty() &&
+            trip1.lastUpdatedMs > 0L &&
+            nowMs > trip1.lastUpdatedMs &&
+            (nowMs - trip1.lastUpdatedMs) >= TRIP_IDLE_ROLLOVER_GAP_MS
+        ) {
+            pendingTripRollover = true
+        }
         val next = state.copy(
             trip1Bucket = trip1,
             trip2Bucket = trip2
@@ -459,6 +494,66 @@ class TelemetryGaugeTracker(
         )
         notifyListener(next)
         return state
+    }
+
+    /**
+     * Ensures the previous completed trip (`TRIP_1`) cleanly rolls over into `TRIP_2` before
+     * recording samples of a newly started drive (either after an explicit [onTripEnded] or an
+     * idle gap >= [TRIP_IDLE_ROLLOVER_GAP_MS]).
+     */
+    private fun maybeRolloverBeforeActiveDriveSampleLocked(nowMs: Long) {
+        val currentT1 = state.trip1Bucket
+        val idleGapExceeded = !currentT1.isEmpty() &&
+            currentT1.lastUpdatedMs > 0L &&
+            nowMs > currentT1.lastUpdatedMs &&
+            (nowMs - currentT1.lastUpdatedMs) >= TRIP_IDLE_ROLLOVER_GAP_MS
+
+        if (pendingTripRollover || idleGapExceeded) {
+            if (!currentT1.isEmpty()) {
+                rolloverTrip1ToTrip2Locked(nowMs)
+            } else {
+                pendingTripRollover = false
+                if (trip1StartMs == 0L) {
+                    trip1StartMs = nowMs
+                }
+            }
+        } else if (trip1StartMs == 0L) {
+            trip1StartMs = nowMs
+        }
+    }
+
+    private fun rolloverTrip1ToTrip2Locked(nowMs: Long) {
+        flushDownsampleWindowLocked(
+            state.trip1Bucket.lastUpdatedMs.takeIf { it > 0L && it < nowMs } ?: (nowMs - 1L).coerceAtLeast(0L)
+        )
+        val oldTrip1 = state.trip1Bucket
+        val oldTrip1End = oldTrip1.lastUpdatedMs.takeIf { it > 0L && it < nowMs } ?: (nowMs - 1L).coerceAtLeast(1L)
+        val oldTrip1Start = when {
+            trip1StartMs in 1L..oldTrip1End -> trip1StartMs
+            else -> oldTrip1End
+        }
+        val rolledTrip2 = oldTrip1.copy(
+            elevationProfileMeters = TelemetryRenderDataHub
+                .elevationBufferFor(TelemetryTripMode.TRIP_1)
+                .exportSnapshot(maxExportPoints = 64)
+        )
+        TelemetryRenderDataHub.rolloverTrip1ElevationToTrip2()
+
+        trip2StartMs = oldTrip1Start
+        trip2EndMs = oldTrip1End
+        trip1StartMs = nowMs
+        pendingTripRollover = false
+
+        val freshTrip1 = TelemetryGaugeBucket()
+        val next = state.copy(
+            trip1Bucket = freshTrip1,
+            trip2Bucket = rolledTrip2
+        )
+        state = next
+        bucketsDirty = true
+        lastPersistedMs = nowMs
+        val windowsSnapshot = currentTripSlotWindows()
+        onTripSlotsRolledOver?.invoke(freshTrip1, rolledTrip2, windowsSnapshot)
     }
 
     /**
@@ -684,6 +779,7 @@ class TelemetryGaugeTracker(
 
         // Fold into ~2-second downsampled persistence window only for real non-simulated driving
         if (!isEphemeralSim) {
+            maybeRolloverBeforeActiveDriveSampleLocked(nowMs)
             accumulateDownsampleGForceLocked(
                 latG = effLatG,
                 longG = effLongG,
@@ -692,10 +788,11 @@ class TelemetryGaugeTracker(
         }
 
         val nextLive = updateBucketWithGForce(state.liveBucket, effLatG, effLongG, combinedG, nowMs)
+        // Update ONLY Trip 1 for active driving; keep Trip 2 frozen as the previous completed trip
         val nextTrip1 = if (isEphemeralSim) state.trip1Bucket else updateBucketWithGForce(state.trip1Bucket, effLatG, effLongG, combinedG, nowMs)
-        val nextTrip2 = if (isEphemeralSim) state.trip2Bucket else updateBucketWithGForce(state.trip2Bucket, effLatG, effLongG, combinedG, nowMs)
+        val nextTrip2 = state.trip2Bucket
 
-        if (!isEphemeralSim && (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket)) {
+        if (!isEphemeralSim && nextTrip1 != state.trip1Bucket) {
             bucketsDirty = true
         }
 
@@ -752,7 +849,12 @@ class TelemetryGaugeTracker(
         }
         // Smooth barometric micro-jitter while preserving real grade changes
         val smoothedDelta = rawDelta * BARO_DELTA_SMOOTH_ALPHA
-        val nextFused = (fusedAltitudeMeters!! + smoothedDelta).coerceIn(-500.0, 9_500.0)
+        val currentFused = fusedAltitudeMeters!!
+        val nextFused = (currentFused + smoothedDelta).coerceIn(-500.0, 9_500.0)
+        // Clamp impossible cumulative garage-exit / pressure-pulse jumps (> 12 m within <= 2 s)
+        if (exceedsShortWindowJumpClampLocked(nextFused, currentFused, nowMs)) {
+            return state
+        }
         fusedAltitudeMeters = nextFused
 
         return commitFusedAltitudeMeters(
@@ -812,12 +914,36 @@ class TelemetryGaugeTracker(
         if (!isAltitudeLocked) {
             // Cold-start gate: strictly wait until horizontal accuracy < 15m (displaying "ALT --")
             if (!accuracyValid) return state
-            // Also guard against wild negative cold-start geoid spikes
+            // Guard against wild negative cold-start geoid spikes and garage-exit negative-meter drift
             if (altitudeMeters < -150.0) return state
+            if (altitudeMeters < NEGATIVE_DRIFT_FLOOR_METERS) {
+                val isStoppedOrCrawling = speedMph != null &&
+                    speedMph.isFinite() &&
+                    speedMph < URBAN_CANYON_LOW_SPEED_MPH
+                val requiredAcc = if (isStoppedOrCrawling) 6.0f else GARAGE_NEGATIVE_LOCK_MAX_ACCURACY_METERS
+                if (accuracyMeters > requiredAcc) {
+                    return state
+                }
+                val prevNeg = pendingColdStartNegAltMeters
+                val prevNegAgeMs = nowMs - pendingColdStartNegAltTimeMs
+                if (prevNeg == null ||
+                    prevNegAgeMs !in 200L..12_000L ||
+                    abs(altitudeMeters - prevNeg) > NEGATIVE_COLD_START_CONFIRM_TOLERANCE_METERS
+                ) {
+                    pendingColdStartNegAltMeters = altitudeMeters
+                    pendingColdStartNegAltTimeMs = nowMs
+                    return state
+                }
+            }
+            pendingColdStartNegAltMeters = null
+            pendingColdStartNegAltTimeMs = 0L
             isAltitudeLocked = true
             fusedAltitudeMeters = altitudeMeters
             lastValidatedGpsAltMeters = altitudeMeters
             lastValidatedGpsTimestampMs = nowMs
+            altJumpWindowAnchorMeters = altitudeMeters
+            altJumpWindowAnchorMs = nowMs
+            lastAltCommitMs = nowMs
             pendingSpikeCandidateMeters = null
             pendingSpikeCandidateTimeMs = 0L
             return commitFusedAltitudeMeters(
@@ -889,12 +1015,36 @@ class TelemetryGaugeTracker(
         return ingestValidatedReferenceAltitude(referenceAltMeters = altitudeMeters, nowMs = nowMs)
     }
 
+    private fun exceedsShortWindowJumpClampLocked(
+        candidateAltitudeMeters: Double,
+        previousAltitudeMeters: Double?,
+        nowMs: Long
+    ): Boolean {
+        if (previousAltitudeMeters != null &&
+            lastAltCommitMs > 0L &&
+            (nowMs - lastAltCommitMs) in 0L..GARAGE_EXIT_WINDOW_MS &&
+            abs(candidateAltitudeMeters - previousAltitudeMeters) > GARAGE_EXIT_MAX_JUMP_METERS
+        ) {
+            return true
+        }
+        val anchor = altJumpWindowAnchorMeters
+        if (anchor != null &&
+            altJumpWindowAnchorMs > 0L &&
+            (nowMs - altJumpWindowAnchorMs) in 0L..GARAGE_EXIT_WINDOW_MS &&
+            abs(candidateAltitudeMeters - anchor) > GARAGE_EXIT_MAX_JUMP_METERS
+        ) {
+            return true
+        }
+        return false
+    }
+
     /**
      * Rejects single-sample altitude outliers before applying complementary-filter GPS re-anchoring
      * (when barometer is active) or smooth GPS-only filtering (when barometer is absent).
      * Heavily damps GPS vertical re-anchoring when horizontal GPS accuracy is degraded (`> 8.0m`)
-     * or vehicle speed is `< 5 mph` so urban-canyon vertical GPS jitter cannot induce `15–20 ft`
-     * altitude spikes while stopped or crawling.
+     * or vehicle speed is `< 5 mph`, rejects uncalibrated negative-meter drift under degraded
+     * accuracy, and clamps impossible garage-exit jumps (`> 12 m` within `<= 2 s`) so settled
+     * barometric altitude and `totalClimbM`/`totalDescentM` stay accurate.
      */
     private fun ingestValidatedReferenceAltitude(
         referenceAltMeters: Double,
@@ -910,28 +1060,52 @@ class TelemetryGaugeTracker(
             speedMph < URBAN_CANYON_LOW_SPEED_MPH
         val applyUrbanCanyonDamping = degradedHorizontalAccuracy || isStoppedOrCrawling
 
+        val curFused = fusedAltitudeMeters
+        // Reject uncalibrated negative-meter GNSS drift under degraded accuracy / garage re-acquisition
+        if (curFused != null &&
+            curFused > 0.0 &&
+            referenceAltMeters < NEGATIVE_DRIFT_FLOOR_METERS &&
+            (degradedHorizontalAccuracy || horizontalAccuracyMeters == null || isStoppedOrCrawling)
+        ) {
+            return state
+        }
+
         val prevRef = lastValidatedGpsAltMeters
         val prevTime = lastValidatedGpsTimestampMs
+        val refDeltaMs = if (prevTime > 0L) (nowMs - prevTime).coerceAtLeast(0L) else Long.MAX_VALUE
+        val commitDeltaMs = if (lastAltCommitMs > 0L) (nowMs - lastAltCommitMs).coerceAtLeast(0L) else Long.MAX_VALUE
+
+        // Hard garage-exit re-acquisition clamp: reject > 12 m GNSS jumps arriving within <= 2 s
+        if (curFused != null &&
+            commitDeltaMs <= GARAGE_EXIT_WINDOW_MS &&
+            abs(referenceAltMeters - curFused) > GARAGE_EXIT_MAX_JUMP_METERS
+        ) {
+            pendingSpikeCandidateMeters = referenceAltMeters
+            pendingSpikeCandidateTimeMs = nowMs
+            return state
+        }
+
         if (prevRef != null && prevTime > 0L) {
             val dtSec = ((nowMs - prevTime).coerceAtLeast(100L)) / 1000.0
             val jump = abs(referenceAltMeters - prevRef)
-            val maxAllowedJump = if (isStoppedOrCrawling && dtSec <= 30.0) {
-                DAMPED_MAX_GPS_SINGLE_STEP_METERS
-            } else {
-                max(
+            val maxAllowedJump = when {
+                refDeltaMs <= GARAGE_EXIT_WINDOW_MS -> GARAGE_EXIT_MAX_JUMP_METERS
+                isStoppedOrCrawling && dtSec <= 30.0 -> DAMPED_MAX_GPS_SINGLE_STEP_METERS
+                else -> max(
                     MAX_GPS_SINGLE_STEP_METERS,
                     dtSec * MAX_VERTICAL_SPEED_MPS
                 )
             }
             if (jump > maxAllowedJump) {
-                // Single-sample spike gate: require a confirming second sample within 15m of the candidate
+                // Single-sample spike gate: require a confirming second sample within 15m AFTER > 2s
                 val pending = pendingSpikeCandidateMeters
                 val pendingAgeMs = nowMs - pendingSpikeCandidateTimeMs
-                if (pending != null &&
-                    pendingAgeMs in 200L..12_000L &&
+                if (refDeltaMs > GARAGE_EXIT_WINDOW_MS &&
+                    pending != null &&
+                    pendingAgeMs in (GARAGE_EXIT_WINDOW_MS + 1L)..12_000L &&
                     abs(referenceAltMeters - pending) <= SPIKE_CONFIRM_TOLERANCE_METERS
                 ) {
-                    // Two consistent readings confirm a genuine elevation shift (e.g., tunnel/garage exit)
+                    // Two consistent readings confirm a genuine elevation shift (e.g., tunnel exit)
                     pendingSpikeCandidateMeters = null
                     pendingSpikeCandidateTimeMs = 0L
                 } else {
@@ -963,8 +1137,7 @@ class TelemetryGaugeTracker(
             GPS_ONLY_SMOOTH_ALPHA
         }
 
-        val curFused = fusedAltitudeMeters
-        val nextFused = if (curFused == null) {
+        val rawNextFused = if (curFused == null) {
             referenceAltMeters
         } else if (baroActive) {
             // Complementary filter: barometer drives smooth short-term deltas; GPS slowly re-anchors
@@ -974,10 +1147,15 @@ class TelemetryGaugeTracker(
             // Clean GPS-only fallback when TYPE_PRESSURE hardware is absent
             curFused + (referenceAltMeters - curFused) * gpsOnlyAlpha
         }
-        fusedAltitudeMeters = nextFused
+
+        // Preserve settled barometer/fused altitude if fusion would jump > 12 m within <= 2 s
+        if (curFused != null && exceedsShortWindowJumpClampLocked(rawNextFused, curFused, nowMs)) {
+            return state
+        }
+        fusedAltitudeMeters = rawNextFused
 
         return commitFusedAltitudeMeters(
-            altitudeMeters = nextFused,
+            altitudeMeters = rawNextFused,
             isBarometric = baroActive,
             nowMs = nowMs
         )
@@ -990,6 +1168,13 @@ class TelemetryGaugeTracker(
         forcePlot: Boolean = false
     ): TelemetryGaugeState {
         val prevAlt = state.currentAltitudeMeters
+        if (prevAlt != null && state.isAltitudeLocked &&
+            exceedsShortWindowJumpClampLocked(altitudeMeters, prevAlt, nowMs)
+        ) {
+            fusedAltitudeMeters = prevAlt
+            return state
+        }
+
         val delta = if (prevAlt != null && state.isAltitudeLocked) altitudeMeters - prevAlt else 0.0
         val effectiveDelta = if (abs(delta) >= ALTITUDE_DELTA_DEADBAND_METERS && abs(delta) <= MAX_STEP_ALT_DELTA_METERS) {
             delta
@@ -997,8 +1182,21 @@ class TelemetryGaugeTracker(
             0.0
         }
 
+        if (altJumpWindowAnchorMeters == null ||
+            altJumpWindowAnchorMs == 0L ||
+            (nowMs - altJumpWindowAnchorMs) > GARAGE_EXIT_WINDOW_MS
+        ) {
+            altJumpWindowAnchorMeters = altitudeMeters
+            altJumpWindowAnchorMs = nowMs
+        }
+        lastAltCommitMs = nowMs
+
         val isEphemeralSim = com.example.state.RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
+
+        if (!isEphemeralSim) {
+            maybeRolloverBeforeActiveDriveSampleLocked(nowMs)
+        }
 
         // Append to zero-allocation auto-compressing elevation profile buffers
         val shouldAppendPlot = forcePlot ||
@@ -1012,7 +1210,7 @@ class TelemetryGaugeTracker(
                 TelemetryRenderDataHub.elevationBufferFor(TelemetryTripMode.LIVE).append(altitudeMeters.toFloat())
                 TelemetryRenderDataHub.notifyListeners()
             } else {
-                TelemetryRenderDataHub.recordAltitudeAcrossBuckets(altitudeMeters.toFloat())
+                TelemetryRenderDataHub.recordAltitudeForActiveTrip(altitudeMeters.toFloat())
             }
         }
 
@@ -1022,10 +1220,11 @@ class TelemetryGaugeTracker(
         }
 
         val nextLive = updateBucketWithAltitude(state.liveBucket, altitudeMeters, effectiveDelta, nowMs)
+        // Update ONLY Trip 1 for active driving; keep Trip 2 frozen as the previous completed trip
         val nextTrip1 = if (isEphemeralSim) state.trip1Bucket else updateBucketWithAltitude(state.trip1Bucket, altitudeMeters, effectiveDelta, nowMs)
-        val nextTrip2 = if (isEphemeralSim) state.trip2Bucket else updateBucketWithAltitude(state.trip2Bucket, altitudeMeters, effectiveDelta, nowMs)
+        val nextTrip2 = state.trip2Bucket
 
-        if (!isEphemeralSim && (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket)) {
+        if (!isEphemeralSim && nextTrip1 != state.trip1Bucket) {
             bucketsDirty = true
         }
 
@@ -1048,7 +1247,8 @@ class TelemetryGaugeTracker(
 
     /**
      * Schedules the strict 10-second `L` (Live) auto-clear countdown after a real trip end,
-     * and immediately clears live G-force motion buffers so arrival hold starts at `0.00G`.
+     * arms `TRIP_1 -> TRIP_2` rollover for when the next drive begins, and immediately clears
+     * live G-force motion buffers so arrival hold starts at `0.00G`.
      * NEVER call this for temporary traffic stops (`speed == 0`).
      */
     @Synchronized
@@ -1057,6 +1257,12 @@ class TelemetryGaugeTracker(
         nowMs: Long = System.currentTimeMillis()
     ): TelemetryGaugeState {
         flushDownsampleWindowLocked(nowMs)
+        val isEphemeralSim = com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        if (!isEphemeralSim && !state.trip1Bucket.isEmpty()) {
+            pendingTripRollover = true
+            bucketsDirty = true
+        }
         filteredLatG = 0.0
         filteredLongG = 0.0
         filteredUncalLatG = 0.0
@@ -1076,7 +1282,12 @@ class TelemetryGaugeTracker(
     }
 
     @Synchronized
-    fun onTripResumed(): TelemetryGaugeState {
+    fun onTripResumed(nowMs: Long = System.currentTimeMillis()): TelemetryGaugeState {
+        val isEphemeralSim = com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        if (!isEphemeralSim && pendingTripRollover && !state.trip1Bucket.isEmpty()) {
+            rolloverTrip1ToTrip2Locked(nowMs)
+        }
         if (state.liveAutoClearDeadlineMs == null && state.liveAutoClearReason == null) {
             return state
         }
@@ -1122,6 +1333,9 @@ class TelemetryGaugeTracker(
                 lastResetFeedbackMs = nowMs
             )
             TelemetryTripMode.TRIP_1 -> {
+                flushDownsampleWindowLocked(nowMs)
+                trip1StartMs = nowMs
+                pendingTripRollover = false
                 bucketsDirty = true
                 state.copy(
                     trip1Bucket = cleared,
@@ -1130,6 +1344,8 @@ class TelemetryGaugeTracker(
                 )
             }
             TelemetryTripMode.TRIP_2 -> {
+                trip2StartMs = 0L
+                trip2EndMs = 0L
                 bucketsDirty = true
                 state.copy(
                     trip2Bucket = cleared,
@@ -1306,13 +1522,15 @@ class TelemetryGaugeTracker(
         nowMs: Long
     ) {
         if (onDownsampledSample == null) return
+        // Active real-drive samples always record into TRIP_1 regardless of which HUD gauge tab
+        // (L / 1 / 2) is currently displayed, and roll cleanly to TRIP_2 on next drive.
         if (downsampleWindowStartMs == 0L) {
             downsampleWindowStartMs = nowMs
-            downsampleWindowSlot = state.tripMode
-        } else if (downsampleWindowSlot != state.tripMode) {
+            downsampleWindowSlot = TelemetryTripMode.TRIP_1
+        } else if (downsampleWindowSlot != TelemetryTripMode.TRIP_1) {
             flushDownsampleWindowLocked(nowMs)
             downsampleWindowStartMs = nowMs
-            downsampleWindowSlot = state.tripMode
+            downsampleWindowSlot = TelemetryTripMode.TRIP_1
         }
 
         downsampleSumLongG += longG
@@ -1344,7 +1562,7 @@ class TelemetryGaugeTracker(
         if (!isAltitudeLocked || !altitudeMeters.isFinite()) return
         if (downsampleWindowStartMs == 0L) {
             downsampleWindowStartMs = nowMs
-            downsampleWindowSlot = state.tripMode
+            downsampleWindowSlot = TelemetryTripMode.TRIP_1
         }
         downsampleHasAltitude = true
         downsampleLatestAltitudeM = altitudeMeters
@@ -1390,7 +1608,7 @@ class TelemetryGaugeTracker(
 
     private fun resetDownsampleAccumulatorLocked() {
         downsampleWindowStartMs = 0L
-        downsampleWindowSlot = state.tripMode
+        downsampleWindowSlot = TelemetryTripMode.TRIP_1
         downsampleSampleCount = 0
         downsampleSumLongG = 0.0
         downsampleSumLatG = 0.0
@@ -1434,6 +1652,12 @@ class TelemetryGaugeTracker(
         const val DAMPED_GPS_ONLY_SMOOTH_ALPHA: Double = 0.04
         const val ALTITUDE_DELTA_DEADBAND_METERS: Double = 1.2
         const val MAX_STEP_ALT_DELTA_METERS: Double = 60.0
+        const val GARAGE_EXIT_MAX_JUMP_METERS: Double = 12.0
+        const val GARAGE_EXIT_WINDOW_MS: Long = 2_000L
+        const val NEGATIVE_DRIFT_FLOOR_METERS: Double = -5.0
+        const val GARAGE_NEGATIVE_LOCK_MAX_ACCURACY_METERS: Float = 8.0f
+        const val NEGATIVE_COLD_START_CONFIRM_TOLERANCE_METERS: Double = 5.0
+        const val TRIP_IDLE_ROLLOVER_GAP_MS: Long = 20L * 60_000L
         const val PLOT_SAMPLE_MIN_DELTA_METERS: Double = 0.6
         const val PLOT_SAMPLE_INTERVAL_MS: Long = 2_000L
         const val STATE_PUBLISH_INTERVAL_MS: Long = 100L
@@ -1441,17 +1665,44 @@ class TelemetryGaugeTracker(
 
         /**
          * Merges DataStore-persisted bucket with sidecar `trip_peaks_meta.json` so restarts never
-         * flatten exact 4-way peak holds (`peakAccelG`, `peakBrakeG`, `peakLeftG`, `peakRightG`).
+         * flatten exact 4-way peak holds (`peakAccelG`, `peakBrakeG`, `peakLeftG`, `peakRightG`)
+         * while strictly honoring trip rollovers and explicit resets (`tripStartMs` / newer reset).
          */
         fun mergePersistedBucketWithMetadata(
             dataStoreBucket: TelemetryGaugeBucket,
             sidecarMeta: TelemetryTripPeakMetadata
         ): TelemetryGaugeBucket {
+            if (sidecarMeta.tripStartMs > 0L &&
+                dataStoreBucket.lastUpdatedMs in 1L until sidecarMeta.tripStartMs
+            ) {
+                return if (sidecarMeta.hasData) sidecarMeta.toBucket() else TelemetryGaugeBucket()
+            }
             if (dataStoreBucket.isEmpty() && !sidecarMeta.hasData) return dataStoreBucket
             if (dataStoreBucket.isEmpty() && sidecarMeta.hasData) {
                 return sidecarMeta.toBucket()
             }
-            if (!sidecarMeta.hasData) return dataStoreBucket
+            if (!sidecarMeta.hasData) {
+                return if (sidecarMeta.tripStartMs > 0L &&
+                    dataStoreBucket.lastUpdatedMs in 1L..sidecarMeta.tripStartMs
+                ) {
+                    TelemetryGaugeBucket()
+                } else {
+                    dataStoreBucket
+                }
+            }
+            // If one source reflects a freshly rolled-over / reset trip (strictly newer timestamp
+            // with fewer samples than the stale prior trip), prefer the newer trip instead of
+            // ratcheting peaks back up to the old drive.
+            if (dataStoreBucket.lastUpdatedMs > sidecarMeta.lastUpdatedMs + 5_000L &&
+                dataStoreBucket.gSampleCount < sidecarMeta.gSampleCount
+            ) {
+                return dataStoreBucket
+            }
+            if (sidecarMeta.lastUpdatedMs > dataStoreBucket.lastUpdatedMs + 5_000L &&
+                sidecarMeta.gSampleCount < dataStoreBucket.gSampleCount
+            ) {
+                return sidecarMeta.toBucket()
+            }
             return dataStoreBucket.copy(
                 peakCombinedG = max(dataStoreBucket.peakCombinedG, sidecarMeta.peakCombinedG),
                 peakLateralG = max(dataStoreBucket.peakLateralG, sidecarMeta.peakLateralG),

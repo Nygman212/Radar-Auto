@@ -38,6 +38,9 @@ class RadarHudApplication : Application() {
         val settingsVersionBeforeLoad = RadarAppState.currentSettingsVersion()
         appScope.launch {
             runCatching {
+                com.example.service.OsmCameraSyncLogger.init(this@RadarHudApplication)
+            }
+            runCatching {
                 val saved = settingsStore.settingsFlow.first()
                 RadarAppState.hydrateSettingsIfUnchanged(settingsVersionBeforeLoad, saved)
             }

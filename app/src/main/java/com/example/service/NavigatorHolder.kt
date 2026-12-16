@@ -2315,7 +2315,6 @@ object NavigatorHolder {
             isHighwayRoad = initialIsHighway,
             nextStep = initialNextStep
         )
-        RadarAppState.updateNavStepPreview(initialPreview)
         RadarAppState.updateActiveNavigationState(
             ActiveNavigationState.fromRoute(
                 destination = cleanedPlan.destination,
@@ -2333,6 +2332,7 @@ object NavigatorHolder {
                 activeStepPreview = initialPreview
             )
         )
+        RadarAppState.updateNavStepPreview(initialPreview)
         if (updateFallbackNotice) {
             publishRoutingFallbackNoticeForPlan(
                 plan = cleanedPlan,
@@ -2361,7 +2361,6 @@ object NavigatorHolder {
             isHighwayRoad = prev?.isHighwayRoad ?: false,
             nextStep = prev?.nextStep
         )
-        RadarAppState.updateNavStepPreview(recalcPreview)
         val plan = activePlan
         RadarAppState.updateActiveNavigationState(
             ActiveNavigationState.fromRoute(
@@ -2380,6 +2379,7 @@ object NavigatorHolder {
                 activeStepPreview = recalcPreview
             )
         )
+        RadarAppState.updateNavStepPreview(recalcPreview)
     }
 
     internal fun restorePreviewAfterRecalcFailure(
@@ -2391,7 +2391,6 @@ object NavigatorHolder {
         val restored = previousStep?.copy(isRecalculating = false)
             ?: RadarAppState.navStepPreview.value?.copy(isRecalculating = false)
         if (restored != null) {
-            RadarAppState.updateNavStepPreview(restored)
             val plan = activePlan
             RadarAppState.updateActiveNavigationState(
                 ActiveNavigationState.fromRoute(
@@ -2410,19 +2409,20 @@ object NavigatorHolder {
                     activeStepPreview = restored
                 )
             )
+            RadarAppState.updateNavStepPreview(restored)
         }
     }
 
     private fun clearRecalculatingUiFlags(expectedDestinationPlaceId: String) {
         val dest = RadarAppState.activeDestination.value
         if (dest?.placeId != expectedDestinationPlaceId) return
-        val currentPreview = RadarAppState.navStepPreview.value
-        if (currentPreview != null && currentPreview.isRecalculating) {
-            RadarAppState.updateNavStepPreview(currentPreview.copy(isRecalculating = false))
-        }
         val latestNav = RadarAppState.activeNavigationState.value
         if (latestNav.isActive && latestNav.isRerouting) {
             RadarAppState.updateActiveNavigationState(latestNav.copy(isRerouting = false))
+        }
+        val currentPreview = RadarAppState.navStepPreview.value
+        if (currentPreview != null && currentPreview.isRecalculating) {
+            RadarAppState.updateNavStepPreview(currentPreview.copy(isRecalculating = false))
         }
     }
 
@@ -3048,7 +3048,6 @@ object NavigatorHolder {
                 exitNumber = null,
                 isHighwayRoad = RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY
             )
-            RadarAppState.updateNavStepPreview(emptyStepsPreview)
             RadarAppState.updateActiveNavigationState(
                 ActiveNavigationState.fromRoute(
                     destination = plan.destination,
@@ -3067,6 +3066,7 @@ object NavigatorHolder {
                     nowEpochMs = nowMs
                 )
             )
+            RadarAppState.updateNavStepPreview(emptyStepsPreview)
             return
         }
 
@@ -3370,7 +3370,6 @@ object NavigatorHolder {
                 isHighwayRoad = isHighway,
                 nextStep = previewNextStep
             )
-            RadarAppState.updateNavStepPreview(stepPreview)
             RadarAppState.updateActiveNavigationState(
                 ActiveNavigationState.fromRoute(
                     destination = plan.destination,
@@ -3389,6 +3388,7 @@ object NavigatorHolder {
                     nowEpochMs = nowMs
                 )
             )
+            RadarAppState.updateNavStepPreview(stepPreview)
 
             maybeEvaluateFasterTrafficRoute(
                 carPt = carPt,

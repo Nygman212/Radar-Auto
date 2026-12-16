@@ -1548,7 +1548,7 @@ internal class RadarNavSurfaceController(
                 val primaryPillMarker = Marker(map).apply {
                     position = geo
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    icon = RouteOverviewMarkerDrawables.createDeltaCalloutPillDrawable(
+                    icon = CarMapOverlayRenderer.createAutoRouteDeltaPillDrawable(
                         context = screen.carContext,
                         pill = selectedEntry.mapPill,
                         isDarkMap = isDark,
@@ -1576,7 +1576,7 @@ internal class RadarNavSurfaceController(
                 val tagMarker = Marker(map).apply {
                     position = geo
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    icon = RouteOverviewMarkerDrawables.createDeltaCalloutPillDrawable(
+                    icon = CarMapOverlayRenderer.createAutoRouteDeltaPillDrawable(
                         context = screen.carContext,
                         pill = entry.mapPill,
                         isDarkMap = isDark,

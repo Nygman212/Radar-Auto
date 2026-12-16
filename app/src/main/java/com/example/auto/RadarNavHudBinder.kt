@@ -34,6 +34,8 @@ import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
+import com.example.state.EvRangeAlertTier
+import com.example.state.EvRangeEstimator
 import com.example.state.HeatMapCluster
 import com.example.state.LaserJammerState
 import com.example.state.LatLngPoint
@@ -689,6 +691,9 @@ internal class RadarNavHudBinder(
         evTelemetryStateObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
             RadarAppState.evTelemetryState.drop(1).collect {
                 updateTurnManeuverOverlay()
+                if (screen.isRouteOverviewMode) {
+                    updateRouteOverviewOverlay()
+                }
             }
         }
         val playCompliantWazeCard = TopLeftWazeHazardHudView(carContext).apply {
@@ -923,7 +928,7 @@ internal class RadarNavHudBinder(
             }
         }
         (overviewOverlay.getChildAt(0) as? LinearLayout)?.let { leftCol ->
-            leftCol.addView(fallbackNoticeView, minOf(2, leftCol.childCount))
+            leftCol.addView(fallbackNoticeView, minOf(3, leftCol.childCount))
         }
         screen.routeOverviewOverlay = overviewOverlay
         screen.routeOverviewFallbackNoticeView = fallbackNoticeView
@@ -3652,8 +3657,14 @@ internal class RadarNavHudBinder(
         val overlay = screen.tripSummaryOverlay
         if (summary != null) {
             val isNight = resolveOverlayIsNight()
+            val isElectricVehicle = RadarAppState.activeVehicleProfile.value
+                .isResolvedElectricVehicle(RadarAppState.carHardwareIsElectric.value)
             overlay?.layoutParams = buildTripSummaryLayoutParams()
-            overlay?.updateSummary(summary, isNight = isNight)
+            overlay?.updateSummary(
+                summary = summary,
+                isNight = isNight,
+                isElectricVehicle = isElectricVehicle
+            )
             overlay?.visibility = View.VISIBLE
             if (overlay != null && screen.lastStartedCountdownSummaryId != summary.id) {
                 screen.lastStartedCountdownSummaryId = summary.id
@@ -3781,17 +3792,38 @@ internal class RadarNavHudBinder(
             return
         }
         val isNight = resolveOverlayIsNight()
+        val useMetricUnits = RadarAppState.settings.value.useMetricUnits
         val canonicalSnapshot = RouteOverviewGeometry.computeRouteOverviewSnapshot(
             alternatives = screen.routeAlternatives,
             selectedIndex = screen.selectedRouteIndex
         )
+        val selectedPlan = screen.routeAlternatives.getOrNull(canonicalSnapshot.selectedIndex)
+        val evUsageEstimate = selectedPlan?.let { plan ->
+            RadarAppState.estimateRouteEvUsage(
+                distanceMeters = plan.totalDistanceMeters,
+                useMetricUnits = useMetricUnits
+            )
+        }
+        val evAlertTier = if (evUsageEstimate != null) {
+            val normEvConfig = RadarAppState.activeVehicleProfile.value.toEvConfig().normalized()
+            EvRangeEstimator.classifyRangeTier(
+                rangeMiles = evUsageEstimate.estimatedArrivalRangeMiles,
+                amberMiles = normEvConfig.evAmberRangeMiles,
+                redMiles = normEvConfig.evRedRangeMiles
+            )
+        } else {
+            EvRangeAlertTier.NORMAL
+        }
         overlay.updateState(
             destination = dest,
             alternatives = screen.routeAlternatives,
             selectedIndex = screen.selectedRouteIndex,
             autoStartSnapshot = screen.routeOverviewAutoStartController.currentSnapshot(),
             isNight = isNight,
-            precomputedSnapshot = canonicalSnapshot
+            precomputedSnapshot = canonicalSnapshot,
+            evUsageEstimate = evUsageEstimate,
+            evAlertTier = evAlertTier,
+            useMetricUnits = useMetricUnits
         )
         updateRouteOverviewFallbackNoticeView(isNight = isNight)
         overlay.visibility = View.VISIBLE

@@ -662,6 +662,7 @@ object RadarAppState {
     private var evLastBatteryPercent: Float? = null
     private var evLastTripStartedAtMs: Long = 0L
     private var evSmoothedArrivalPercent: Double? = null
+    private var pendingCompletedTripEvBatteryUsedPercent: Int? = null
 
     private val _clusterHandedOffToExternalNav = MutableStateFlow(false)
     val clusterHandedOffToExternalNav: StateFlow<Boolean> = _clusterHandedOffToExternalNav.asStateFlow()
@@ -1511,6 +1512,70 @@ object RadarAppState {
         }
     }
 
+    /**
+     * Returns the current active trip's EV start-to-current battery `% used` (`round(startPct - endPct).coerceAtLeast(0)`),
+     * or `null` if the active vehicle is not an EV or start/current SoC is unavailable.
+     */
+    fun computeCurrentTripEvBatteryUsedPercent(): Int? {
+        synchronized(evTelemetryLock) {
+            return computeCurrentTripEvBatteryUsedPercentLocked()
+        }
+    }
+
+    private fun computeCurrentTripEvBatteryUsedPercentLocked(): Int? {
+        val profile = _activeVehicleProfile.value
+        if (!profile.isResolvedElectricVehicle(_carHardwareIsElectric.value)) return null
+        val startPct = evTripStartBatteryPercent ?: return null
+        val endPct = rawCarBatteryPercent ?: evLastBatteryPercent ?: return null
+        return EvRangeEstimator.computeTripBatteryUsedPercent(startPct, endPct)
+    }
+
+    /**
+     * Consumes the stashed EV `% used` value captured when `completeActiveTrip()` ran
+     * (before `resetEvTripBaseline()` cleared the active baseline), falling back to live
+     * trip EV `% used` when a trip is ended directly by `RadarForegroundService`.
+     */
+    fun consumeCompletedTripEvBatteryUsedPercent(): Int? {
+        synchronized(evTelemetryLock) {
+            val stashed = pendingCompletedTripEvBatteryUsedPercent
+            pendingCompletedTripEvBatteryUsedPercent = null
+            return stashed ?: computeCurrentTripEvBatteryUsedPercentLocked()
+        }
+    }
+
+    /**
+     * Single-source-of-truth per-route EV battery usage & arrival prediction for the active vehicle.
+     * Uses live CarHardware SoC & efficiency when connected, falling back to the EV profile's
+     * persisted `lastKnownEvBatteryPercent` and rolling `evRollingMilesPerPercent` (or rated/250 mi baseline).
+     * Strictly returns `null` for non-EV (ICE/hybrid) vehicles or when no SoC has ever been recorded.
+     */
+    fun estimateRouteEvUsage(
+        distanceMeters: Int,
+        useMetricUnits: Boolean = _settings.value.useMetricUnits
+    ): EvRangeEstimator.RouteEvUsageEstimate? {
+        val profile = _activeVehicleProfile.value
+        val hwIsElectric = _carHardwareIsElectric.value
+        if (!profile.isResolvedElectricVehicle(hwIsElectric)) return null
+        val telemetry = _evTelemetryState.value
+        val currentSoc = telemetry.batteryPercent
+            ?: telemetry.lastKnownBatteryPercent
+            ?: profile.lastKnownEvBatteryPercent
+            ?: return null
+        val resolvedEfficiency = EvRangeEstimator.resolveEffectiveMilesPerPercent(
+            profile = profile,
+            liveRangeMiles = telemetry.currentRangeMiles,
+            liveBatteryPercent = telemetry.batteryPercent,
+            carHardwareIsElectric = hwIsElectric
+        ) ?: return null
+        return EvRangeEstimator.estimateRouteEvUsage(
+            distanceMeters = distanceMeters,
+            currentSocPct = currentSoc,
+            milesPerPercent = resolvedEfficiency.first,
+            useMetricUnits = useMetricUnits,
+            isBaselineFallback = resolvedEfficiency.second
+        )
+    }
+
     private fun recomputeEvTelemetry() {
         synchronized(evTelemetryLock) {
             recomputeEvTelemetryLocked()
@@ -1563,7 +1628,9 @@ object RadarAppState {
                 null
             },
             previousSmoothedArrivalPercent = evSmoothedArrivalPercent,
-            updatedAtMs = timestampMs
+            updatedAtMs = timestampMs,
+            persistedRollingMilesPerPercent = profile.evRollingMilesPerPercent,
+            persistedLastKnownBatteryPercent = profile.lastKnownEvBatteryPercent
         )
         evSmoothedArrivalPercent = computed.smoothedArrivalPercent
         if (_evTelemetryState.value != computed.state) {
@@ -3796,8 +3863,15 @@ object RadarAppState {
                 evLastBatteryPercent = rawCarBatteryPercent
                 evLastTripStartedAtMs = trip.startedAtMs
                 evSmoothedArrivalPercent = null
-            } else if (evLastTripStartedAtMs == 0L && trip.startedAtMs > 0L) {
-                evLastTripStartedAtMs = trip.startedAtMs
+            } else {
+                if (evTripStartBatteryPercent == null && rawCarBatteryPercent != null && trip.isActive) {
+                    evTripStartBatteryPercent = rawCarBatteryPercent
+                    evTripStartDistanceMiles = tripMiles
+                    evLastBatteryPercent = rawCarBatteryPercent
+                }
+                if (evLastTripStartedAtMs == 0L && trip.startedAtMs > 0L) {
+                    evLastTripStartedAtMs = trip.startedAtMs
+                }
             }
             recomputeEvTelemetryLocked()
         }
@@ -4167,6 +4241,11 @@ object RadarAppState {
             ?: _activeDestination.value?.name
             ?: tripSnapshot.destinationName
 
+        val tripEvBatteryUsedPercent = synchronized(evTelemetryLock) {
+            computeCurrentTripEvBatteryUsedPercentLocked().also { used ->
+                pendingCompletedTripEvBatteryUsedPercent = used
+            }
+        }
         if (arrivedAtDestination && _settings.value.arrivalDebriefDurationSec > 0) {
             val rawCompletedRoute = if (tripSnapshot.completedRoutePoints.size >= 2) {
                 tripSnapshot.completedRoutePoints
@@ -4196,7 +4275,8 @@ object RadarAppState {
                 completedRoutePoints = cleanedCompletedRoute,
                 encounterPins = tripSnapshot.encounterPins,
                 originPoint = originPt,
-                destinationPoint = destPt
+                destinationPoint = destPt,
+                evBatteryUsedPercent = tripEvBatteryUsedPercent
             )
             publishCompletedTripSummary(arrivalSummary)
         }

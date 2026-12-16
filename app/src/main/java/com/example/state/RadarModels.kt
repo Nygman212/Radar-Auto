@@ -1849,7 +1849,8 @@ data class TripSummary(
     val peakBrakeG: Double? = null,
     val elevationGainMeters: Double? = null,
     val elevationLossMeters: Double? = null,
-    val isPinned: Boolean = false
+    val isPinned: Boolean = false,
+    val evBatteryUsedPercent: Int? = null
 ) {
     val totalAlerts: Int get() = radarAlertsCount + hazardAlertsCount
     val alertedSpeedTrapsEncountered: Int get() = speedTrapsCount + radarAlertsCount

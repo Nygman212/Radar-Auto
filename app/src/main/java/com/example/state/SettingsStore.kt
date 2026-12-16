@@ -1184,6 +1184,86 @@ class SettingsStore(private val context: Context) {
         return updatedMap
     }
 
+    /**
+     * Persists per-EV-profile rolling efficiency (`evRollingMilesPerPercent`) and
+     * `lastKnownEvBatteryPercent` inside stored vehicle profiles so phone trip suggestions
+     * remain accurate even when disconnected from Android Auto. Strictly a no-op for non-EVs.
+     */
+    suspend fun updateVehicleEvLearningState(
+        profileId: String,
+        rollingMilesPerPercent: Double?,
+        lastKnownBatteryPercent: Float?,
+        updatedAtMs: Long = System.currentTimeMillis(),
+        carHardwareIsElectric: Boolean? = RadarAppState.carHardwareIsElectric.value
+    ): VehicleProfile? {
+        if (profileId.isBlank()) return null
+        val cleanRolling = rollingMilesPerPercent?.takeIf {
+            it.isFinite() &&
+                it in EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
+        }
+        val cleanSoc = lastKnownBatteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
+        if (cleanRolling == null && cleanSoc == null) return null
+
+        var persistedProfile: VehicleProfile? = null
+        var updatedMap: Map<String, VehicleProfile>? = null
+        var forgottenIds: Set<String> = emptySet()
+
+        context.radarSettingsDataStore.edit { prefs ->
+            val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
+            val legacyColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
+            val legacyStripe = VehicleStripeStyle.normalizeForModel(
+                model = legacyModel,
+                stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+            )
+            val alreadyInitialized = isGarageAlreadyInitialized(prefs)
+            forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+            val existing = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
+                legacyModel = legacyModel,
+                legacyColor = legacyColor,
+                legacyStripe = legacyStripe,
+                forgottenPresetIds = forgottenIds,
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+                isGarageInitialized = alreadyInitialized
+            )
+            val target = existing[profileId] ?: return@edit
+            if (!target.isResolvedElectricVehicle(carHardwareIsElectric)) return@edit
+
+            val updated = target.copy(
+                evRollingMilesPerPercent = cleanRolling ?: target.evRollingMilesPerPercent,
+                lastKnownEvBatteryPercent = cleanSoc ?: target.lastKnownEvBatteryPercent,
+                lastKnownEvBatteryUpdatedAtMs = if (cleanSoc != null) {
+                    updatedAtMs.coerceAtLeast(target.lastKnownEvBatteryUpdatedAtMs)
+                } else {
+                    target.lastKnownEvBatteryUpdatedAtMs
+                }
+            )
+            if (updated == target) {
+                persistedProfile = target
+                return@edit
+            }
+            val mutable = LinkedHashMap(existing)
+            mutable[profileId] = updated
+            updatedMap = mutable
+            persistedProfile = updated
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(mutable)
+        }
+
+        val finalMap = updatedMap
+        val finalProfile = persistedProfile
+        if (finalMap != null && finalProfile != null) {
+            RadarAppState.updateVehicleProfiles(
+                profiles = finalMap,
+                forgottenPresets = forgottenIds,
+                isGarageInitialized = true
+            )
+            if (RadarAppState.activeVehicleProfile.value.id == finalProfile.id) {
+                RadarAppState.applyActiveVehicleProfile(finalProfile)
+            }
+        }
+        return finalProfile
+    }
+
     suspend fun replaceVehicleProfiles(profiles: Map<String, VehicleProfile>): Map<String, VehicleProfile> {
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
         var forgottenIds: Set<String> = emptySet()

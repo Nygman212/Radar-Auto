@@ -101,6 +101,7 @@ data class PlacePredictionItem(
     val primaryText: String,
     val secondaryText: String,
     val distanceText: String? = null,
+    val distanceMeters: Int? = null,
     val lat: Double? = null,
     val lng: Double? = null
 )
@@ -164,7 +165,18 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val wasDetectorConnectedThisSession = RadarAppState.wasDetectorConnectedThisSession
     val vehicleProfiles = RadarAppState.vehicleProfiles
     val activeVehicleProfile = RadarAppState.activeVehicleProfile
+    val evTelemetryState = RadarAppState.evTelemetryState
+    val carHardwareIsElectric = RadarAppState.carHardwareIsElectric
     val connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity
+
+    fun estimateRouteEvUsage(
+        distanceMeters: Int,
+        useMetricUnits: Boolean = settings.value.useMetricUnits
+    ): com.example.state.EvRangeEstimator.RouteEvUsageEstimate? =
+        RadarAppState.estimateRouteEvUsage(
+            distanceMeters = distanceMeters,
+            useMetricUnits = useMetricUnits
+        )
     val passengerOverrideConfirmed = RadarAppState.passengerOverrideConfirmed
     val ambientWeather = RadarAppState.ambientWeather
     val activeRadarAlert = RadarAppState.activeRadarAlert

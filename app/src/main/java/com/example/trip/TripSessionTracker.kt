@@ -29,6 +29,14 @@ class TripSessionTracker {
         private const val MIN_STATIC_DRIFT_METERS = 2.5f
         private const val MIN_MOVING_SPEED_MPS = 0.5f // ~1.1 mph
         private const val MAX_VALID_ACCURACY_METERS = 50.0f
+        private const val MAX_SPEED_VALID_ACCURACY_METERS = 25.0f
+        private const val RECOVERY_CONFIRM_WINDOW_MS = 2_500L
+        private const val RECOVERY_REQUIRED_CONSECUTIVE_TICKS = 2
+        private const val MAX_SINGLE_TICK_ACCEL_DELTA_MPH = 25.0
+        private const val ACCEL_JUMP_WINDOW_MS = 1_500L
+        private const val HIGH_SPEED_CONFIRM_THRESHOLD_MPH = 115.0
+        private const val HIGH_SPEED_CONFIRM_MAX_ACCURACY_METERS = 15.0f
+        private const val HIGH_SPEED_CONFIRM_WINDOW_MS = 2_500L
         private const val MAX_PLAUSIBLE_SPEED_MPS = 100.0 // ~223 mph teleport guard
         private const val MAX_GPS_GAP_MS = 30_000L // >30s without valid fix = GPS outage
         private const val METERS_PER_MILE = 1609.344
@@ -66,6 +74,14 @@ class TripSessionTracker {
 
     private var radarAlertCount = 0
     private var lastKnownSpeedMph: Double? = null
+    private var inColdStartOrGpsRecovery = true
+    private var consecutivePlausibleSpeedTicks = 0
+    private var lastPlausibleSpeedMph: Double? = null
+    private var lastPlausibleSpeedAtMs: Long = 0L
+    private var pendingJumpCandidateMph: Double? = null
+    private var pendingJumpCandidateAtMs: Long = 0L
+    private var highSpeedConfirmCount = 0
+    private var lastHighSpeedCandidateAtMs: Long = 0L
     private val bandAlertCounts = mutableMapOf<RadarBand, Int>()
     private val lastRadarTimes = mutableMapOf<String, Long>()
     private val stationaryRadarRecords = mutableListOf<StationaryRadarRecord>()
@@ -89,6 +105,7 @@ class TripSessionTracker {
         maxSpeedMph = 0.0
         radarAlertCount = 0
         lastKnownSpeedMph = null
+        resetSpeedPlausibilityRecovery()
         bandAlertCounts.clear()
         lastRadarTimes.clear()
         stationaryRadarRecords.clear()
@@ -97,6 +114,17 @@ class TripSessionTracker {
         drivenRoutePoints.clear()
         encounterPinsById.clear()
         destinationName = destination
+    }
+
+    private fun resetSpeedPlausibilityRecovery() {
+        inColdStartOrGpsRecovery = true
+        consecutivePlausibleSpeedTicks = 0
+        lastPlausibleSpeedMph = null
+        lastPlausibleSpeedAtMs = 0L
+        pendingJumpCandidateMph = null
+        pendingJumpCandidateAtMs = 0L
+        highSpeedConfirmCount = 0
+        lastHighSpeedCandidateAtMs = 0L
     }
 
     /**
@@ -111,6 +139,7 @@ class TripSessionTracker {
             encounteredSabreIds.isNotEmpty() ||
             activeGpsDurationMs > 0L
         lastLocation = null
+        resetSpeedPlausibilityRecovery()
     }
 
     fun updateDestination(destination: String?) {
@@ -119,10 +148,22 @@ class TripSessionTracker {
         }
     }
 
-    fun onLocationSample(location: Location, nowMs: Long = System.currentTimeMillis()): ActiveTripTelemetry {
+    fun onLocationSample(
+        location: Location,
+        nowMs: Long = System.currentTimeMillis(),
+        corroboratedCarSpeedMph: Double? = null,
+        isGpsLostOrRecovering: Boolean = false
+    ): ActiveTripTelemetry {
+        val liveCarSpeedMph = corroboratedCarSpeedMph?.takeIf { it.isFinite() && it in 0.0..220.0 }
         if (!active) {
             if (holdingLastTripMetrics) {
-                val movingIntoNewTrip = location.hasSpeed() && (location.speed * MPS_TO_MPH) >= 5.0
+                val gnssMph = if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) {
+                    location.speed * MPS_TO_MPH
+                } else {
+                    0.0
+                }
+                val startCheckMph = liveCarSpeedMph ?: gnssMph
+                val movingIntoNewTrip = startCheckMph >= 5.0
                 if (!movingIntoNewTrip) {
                     return snapshot(nowMs)
                 }
@@ -131,9 +172,13 @@ class TripSessionTracker {
         }
 
         if (!isValidGpsFix(location)) {
+            if (isGpsLostOrRecovering) {
+                resetSpeedPlausibilityRecovery()
+            }
             return snapshot(nowMs)
         }
 
+        var hadGpsOutageGap = false
         val prev = lastLocation
         if (prev == null || firstValidFixMs <= 0L) {
             firstValidFixMs = nowMs
@@ -162,6 +207,8 @@ class TripSessionTracker {
                 if (deltaMeters >= minAcceptableStep && impliedSpeedMps <= MAX_PLAUSIBLE_SPEED_MPS) {
                     distanceMeters += deltaMeters.toDouble()
                 }
+            } else if (dtMs > MAX_GPS_GAP_MS) {
+                hadGpsOutageGap = true
             }
             // If dtMs > MAX_GPS_GAP_MS, GPS signal was lost (e.g. tunnel/garage): exclude the
             // unverified outage interval and jump distance, then re-anchor cleanly at the new fix.
@@ -171,17 +218,160 @@ class TripSessionTracker {
             }
         }
 
-        if (location.hasSpeed()) {
-            val mph = (location.speed * MPS_TO_MPH).coerceIn(0.0, 220.0)
-            lastKnownSpeedMph = mph
-            if (mph > maxSpeedMph) {
-                maxSpeedMph = mph
-            }
-        }
+        updateMaxSpeedWithPlausibilityClamp(
+            location = location,
+            nowMs = nowMs,
+            liveCarSpeedMph = liveCarSpeedMph,
+            isGpsLostOrRecovering = isGpsLostOrRecovering,
+            hadGpsOutageGap = hadGpsOutageGap
+        )
 
         appendDrivenRoutePoint(LatLngPoint(location.latitude, location.longitude))
 
         return snapshot(nowMs)
+    }
+
+    /**
+     * Guards trip [maxSpeedMph] against garage-exit cold-start GNSS spikes and single-tick jumps
+     * (including `CarHardwareLocation.speed` fallback ticks forwarded into `carHardwareSpeedMps`):
+     * - Rejects updates when GNSS accuracy > 25 m (unless backed by car hardware speed) or while
+     *   in GPS-loss / cold-start recovery until 2 consecutive plausible readings arrive within <= 2.5 s.
+     * - Requires 2 consecutive agreeing readings within <= 2.5 s for any > 25 mph spike within
+     *   <= 1.5 s regardless of speed source (no single-tick `CAR_LOC` / `CAR_SPEED` bypass).
+     * - Requires 2 consecutive readings within <= 2.5 s for any speed > 115 mph regardless of
+     *   speed source (and enforces accuracy <= 15 m on both ticks when GNSS-only).
+     * - Converts [Location.speed] (always m/s) to mph exactly once; [liveCarSpeedMph] is already
+     *   converted once from m/s by CarHardwareSpeedSample.
+     */
+    private fun updateMaxSpeedWithPlausibilityClamp(
+        location: Location,
+        nowMs: Long,
+        liveCarSpeedMph: Double?,
+        isGpsLostOrRecovering: Boolean,
+        hadGpsOutageGap: Boolean
+    ) {
+        if (hadGpsOutageGap || isGpsLostOrRecovering) {
+            resetSpeedPlausibilityRecovery()
+            if (isGpsLostOrRecovering) {
+                return
+            }
+        }
+
+        val isCarHardwareSpeed = liveCarSpeedMph != null
+        val gnssMph = if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) {
+            (location.speed.toDouble() * MPS_TO_MPH).coerceIn(0.0, 220.0)
+        } else {
+            null
+        }
+        val candidateMph = liveCarSpeedMph ?: gnssMph ?: return
+
+        if (!isCarHardwareSpeed && location.hasAccuracy()) {
+            val acc = location.accuracy
+            if (!acc.isFinite() || acc <= 0f || acc > MAX_SPEED_VALID_ACCURACY_METERS) {
+                consecutivePlausibleSpeedTicks = 0
+                pendingJumpCandidateMph = null
+                pendingJumpCandidateAtMs = 0L
+                highSpeedConfirmCount = 0
+                lastHighSpeedCandidateAtMs = 0L
+                return
+            }
+        }
+
+        val highSpeedAccOk = isCarHardwareSpeed ||
+            !location.hasAccuracy() ||
+            (location.accuracy.isFinite() && location.accuracy <= HIGH_SPEED_CONFIRM_MAX_ACCURACY_METERS)
+
+        val prevPlausibleMph = lastPlausibleSpeedMph
+        val dtSincePrevMs = if (lastPlausibleSpeedAtMs > 0L) (nowMs - lastPlausibleSpeedAtMs) else Long.MAX_VALUE
+        val isSingleTickAccelJump = prevPlausibleMph != null &&
+            dtSincePrevMs in 0L..ACCEL_JUMP_WINDOW_MS &&
+            (candidateMph - prevPlausibleMph) > MAX_SINGLE_TICK_ACCEL_DELTA_MPH
+
+        if (isSingleTickAccelJump) {
+            val prevPendingMph = pendingJumpCandidateMph
+            val withinJumpConfirmWindow = prevPendingMph != null &&
+                pendingJumpCandidateAtMs > 0L &&
+                (nowMs - pendingJumpCandidateAtMs) in 0L..RECOVERY_CONFIRM_WINDOW_MS
+            val jumpConfirmedBySecondTick = withinJumpConfirmWindow &&
+                prevPendingMph != null &&
+                abs(candidateMph - prevPendingMph) <= MAX_SINGLE_TICK_ACCEL_DELTA_MPH
+
+            if (!jumpConfirmedBySecondTick) {
+                pendingJumpCandidateMph = candidateMph
+                pendingJumpCandidateAtMs = nowMs
+                if (candidateMph > HIGH_SPEED_CONFIRM_THRESHOLD_MPH && highSpeedAccOk) {
+                    highSpeedConfirmCount = 1
+                    lastHighSpeedCandidateAtMs = nowMs
+                } else {
+                    highSpeedConfirmCount = 0
+                    lastHighSpeedCandidateAtMs = 0L
+                }
+                if (inColdStartOrGpsRecovery) {
+                    consecutivePlausibleSpeedTicks = 0
+                }
+                return
+            }
+            // Confirmed by 2 consecutive agreeing ticks within <= 2.5 s
+            pendingJumpCandidateMph = null
+            pendingJumpCandidateAtMs = 0L
+        } else {
+            pendingJumpCandidateMph = null
+            pendingJumpCandidateAtMs = 0L
+        }
+
+        if (inColdStartOrGpsRecovery) {
+            val withinRecoveryWindow = lastPlausibleSpeedAtMs > 0L &&
+                dtSincePrevMs in 0L..RECOVERY_CONFIRM_WINDOW_MS
+            val consistentWithPrev = prevPlausibleMph != null &&
+                abs(candidateMph - prevPlausibleMph) <= MAX_SINGLE_TICK_ACCEL_DELTA_MPH
+
+            consecutivePlausibleSpeedTicks = if (withinRecoveryWindow && consistentWithPrev) {
+                consecutivePlausibleSpeedTicks + 1
+            } else {
+                1
+            }
+            lastPlausibleSpeedMph = candidateMph
+            lastPlausibleSpeedAtMs = nowMs
+            lastKnownSpeedMph = candidateMph
+
+            if (consecutivePlausibleSpeedTicks < RECOVERY_REQUIRED_CONSECUTIVE_TICKS) {
+                if (candidateMph > HIGH_SPEED_CONFIRM_THRESHOLD_MPH && highSpeedAccOk) {
+                    highSpeedConfirmCount = 1
+                    lastHighSpeedCandidateAtMs = nowMs
+                } else {
+                    highSpeedConfirmCount = 0
+                    lastHighSpeedCandidateAtMs = 0L
+                }
+                return
+            }
+            inColdStartOrGpsRecovery = false
+        } else {
+            lastPlausibleSpeedMph = candidateMph
+            lastPlausibleSpeedAtMs = nowMs
+            lastKnownSpeedMph = candidateMph
+        }
+
+        if (candidateMph > HIGH_SPEED_CONFIRM_THRESHOLD_MPH) {
+            if (!highSpeedAccOk) {
+                highSpeedConfirmCount = 0
+                lastHighSpeedCandidateAtMs = 0L
+                return
+            }
+            val withinHighWindow = lastHighSpeedCandidateAtMs > 0L &&
+                (nowMs - lastHighSpeedCandidateAtMs) in 0L..HIGH_SPEED_CONFIRM_WINDOW_MS
+            highSpeedConfirmCount = if (withinHighWindow) highSpeedConfirmCount + 1 else 1
+            lastHighSpeedCandidateAtMs = nowMs
+            if (highSpeedConfirmCount < RECOVERY_REQUIRED_CONSECUTIVE_TICKS) {
+                return
+            }
+        } else {
+            highSpeedConfirmCount = 0
+            lastHighSpeedCandidateAtMs = 0L
+        }
+
+        if (candidateMph > maxSpeedMph) {
+            maxSpeedMph = candidateMph
+        }
     }
 
     private fun appendDrivenRoutePoint(pt: LatLngPoint) {
@@ -403,7 +593,8 @@ class TripSessionTracker {
         peakAccelG: Double? = null,
         peakBrakeG: Double? = null,
         elevationGainMeters: Double? = null,
-        elevationLossMeters: Double? = null
+        elevationLossMeters: Double? = null,
+        evBatteryUsedPercent: Int? = null
     ): TripSummary? {
         if (!active) return null
         val snap = snapshot(nowMs)
@@ -447,7 +638,8 @@ class TripSessionTracker {
             peakAccelG = peakAccelG?.takeIf { it.isFinite() },
             peakBrakeG = peakBrakeG?.takeIf { it.isFinite() },
             elevationGainMeters = elevationGainMeters?.takeIf { it.isFinite() },
-            elevationLossMeters = elevationLossMeters?.takeIf { it.isFinite() }
+            elevationLossMeters = elevationLossMeters?.takeIf { it.isFinite() },
+            evBatteryUsedPercent = evBatteryUsedPercent?.coerceAtLeast(0)
         )
     }
 
