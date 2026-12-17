@@ -701,10 +701,24 @@ internal class RadarNavHudBinder(
         }
         evTelemetryStateObserverJob?.cancel()
         evTelemetryStateObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
-            RadarAppState.evTelemetryState.drop(1).collect {
-                updateTurnManeuverOverlay()
-                if (screen.isRouteOverviewMode) {
-                    updateRouteOverviewOverlay()
+            launch {
+                RadarAppState.evTelemetryState.drop(1).collect {
+                    updateTurnManeuverOverlay()
+                    if (screen.isRouteOverviewMode) {
+                        updateRouteOverviewOverlay()
+                    }
+                }
+            }
+            launch {
+                var lastResolvedEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit()
+                RadarAppState.activeVehicleProfile.drop(1).collect { profile ->
+                    val nextUnit = profile.resolvedEvEfficiencyUnit(
+                        RadarAppState.settings.value.useMetricUnits
+                    )
+                    if (nextUnit != lastResolvedEfficiencyUnit) {
+                        lastResolvedEfficiencyUnit = nextUnit
+                        updateTurnManeuverOverlay()
+                    }
                 }
             }
         }

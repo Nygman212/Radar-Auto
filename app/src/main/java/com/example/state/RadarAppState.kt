@@ -662,11 +662,25 @@ object RadarAppState {
     private var evLastBatteryPercent: Float? = null
     private var evLastTripStartedAtMs: Long = 0L
     private var evSmoothedArrivalPercent: Double? = null
+    private var evSmoothedRecentWindowMiPerKwh: Double? = null
     private var pendingCompletedTripEvBatteryUsedPercent: Int? = null
     private var evRecentEfficiencySamples: List<EvRangeEstimator.EvEfficiencySample> = emptyList()
     private val evCachedLastKnownSocByProfileId = LinkedHashMap<String, Float>()
     private val evCachedLastKnownSocUpdatedAtByProfileId = LinkedHashMap<String, Long>()
     private val evCachedRollingMiPerPctByProfileId = LinkedHashMap<String, Double>()
+
+    private val parkedVehiclePinsLock = Any()
+    @Volatile
+    private var parkedVehiclePinsHydrated: Boolean = false
+    private val parkedVehiclePinsByVehicleId = LinkedHashMap<String, ParkedVehiclePin>()
+    private val _parkedVehiclePin = MutableStateFlow<ParkedVehiclePin?>(null)
+    val parkedVehiclePin: StateFlow<ParkedVehiclePin?> = _parkedVehiclePin.asStateFlow()
+    private val _parkedVehiclePinLiveData = MutableLiveData<ParkedVehiclePin?>(null)
+    val parkedVehiclePinLiveData: LiveData<ParkedVehiclePin?> = _parkedVehiclePinLiveData
+
+    private val _homeGarageOrientationPromptVehicleId = MutableStateFlow<String?>(null)
+    val homeGarageOrientationPromptVehicleId: StateFlow<String?> =
+        _homeGarageOrientationPromptVehicleId.asStateFlow()
 
     private val _clusterHandedOffToExternalNav = MutableStateFlow(false)
     val clusterHandedOffToExternalNav: StateFlow<Boolean> = _clusterHandedOffToExternalNav.asStateFlow()
@@ -1494,6 +1508,7 @@ object RadarAppState {
                     evTripStartDistanceMiles = tripMiles
                     if (chargingResetDetected || tripRestarted) {
                         evSmoothedArrivalPercent = null
+                        evSmoothedRecentWindowMiPerKwh = null
                         evRecentEfficiencySamples = emptyList()
                     }
                 }
@@ -1501,7 +1516,8 @@ object RadarAppState {
                     samples = evRecentEfficiencySamples,
                     tripDistanceMiles = tripMiles,
                     batteryPercent = cleanBatt,
-                    timestampMs = updatedAtMs
+                    timestampMs = updatedAtMs,
+                    rangeRemainingMeters = cleanRangeMeters
                 )
                 evLastBatteryPercent = cleanBatt
                 if (trip.startedAtMs > 0L) {
@@ -1524,6 +1540,7 @@ object RadarAppState {
                 rawCarEnergyUpdatedAtMs = 0L
             }
             evSmoothedArrivalPercent = null
+            evSmoothedRecentWindowMiPerKwh = null
             if (!clearEnergyReadings && reanchorFromCurrentBattery && rawCarBatteryPercent != null) {
                 val trip = _activeTrip.value
                 val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
@@ -1535,7 +1552,8 @@ object RadarAppState {
                     samples = emptyList(),
                     tripDistanceMiles = tripMiles,
                     batteryPercent = rawCarBatteryPercent,
-                    timestampMs = rawCarEnergyUpdatedAtMs
+                    timestampMs = rawCarEnergyUpdatedAtMs,
+                    rangeRemainingMeters = rawCarRangeRemainingMeters
                 )
             } else {
                 evTripStartBatteryPercent = null
@@ -1545,6 +1563,87 @@ object RadarAppState {
                 evRecentEfficiencySamples = emptyList()
             }
             recomputeEvTelemetryLocked()
+        }
+    }
+
+    /**
+     * Resolves the active vehicle's EV efficiency display unit for the active Imperial/Metric mode.
+     */
+    fun resolveActiveEvEfficiencyUnit(
+        useMetricUnits: Boolean = _settings.value.useMetricUnits
+    ): EvEfficiencyUnit = _activeVehicleProfile.value.resolvedEvEfficiencyUnit(useMetricUnits)
+
+    fun isParkedVehiclePinsHydrated(): Boolean = parkedVehiclePinsHydrated
+
+    /**
+     * Read-only hydration of persisted [ParkedVehiclePin] entries from [SettingsStore].
+     * Never writes or mutates pins and never triggers the Home garage prompt on standalone phone opens.
+     */
+    fun hydrateParkedVehiclePins(pins: Map<String, ParkedVehiclePin>) {
+        synchronized(parkedVehiclePinsLock) {
+            parkedVehiclePinsByVehicleId.clear()
+            pins.values.forEach { raw ->
+                val norm = raw.normalized()
+                if (norm.isValid()) {
+                    parkedVehiclePinsByVehicleId[norm.vehicleId] = norm
+                }
+            }
+            parkedVehiclePinsHydrated = true
+            publishActiveParkedVehiclePinLocked(_activeVehicleProfile.value.id)
+        }
+    }
+
+    fun getParkedVehiclePin(vehicleId: String = _activeVehicleProfile.value.id): ParkedVehiclePin? {
+        val cleanId = vehicleId.trim()
+        if (cleanId.isEmpty()) return null
+        return synchronized(parkedVehiclePinsLock) {
+            parkedVehiclePinsByVehicleId[cleanId]
+        }
+    }
+
+    /**
+     * Records a vehicle's parked pin as the single source of truth for Phone UI and tracking controllers.
+     * Triggers the one-time Home garage orientation prompt when parking at Home for a vehicle whose
+     * [VehicleProfile.homeGarageOrientationPrompted] is still `false`.
+     */
+    fun saveParkedVehiclePin(pin: ParkedVehiclePin) {
+        val normalized = pin.normalized()
+        if (!normalized.isValid()) return
+        synchronized(parkedVehiclePinsLock) {
+            parkedVehiclePinsByVehicleId[normalized.vehicleId] = normalized
+            parkedVehiclePinsHydrated = true
+            publishActiveParkedVehiclePinLocked(_activeVehicleProfile.value.id)
+        }
+        if (normalized.isAtHomeGarage) {
+            val profile = _vehicleProfiles.value[normalized.vehicleId]
+                ?: _activeVehicleProfile.value.takeIf { it.id == normalized.vehicleId }
+            if (profile?.homeGarageOrientationPrompted != true) {
+                _homeGarageOrientationPromptVehicleId.value = normalized.vehicleId
+            }
+        }
+    }
+
+    fun clearParkedVehiclePin(vehicleId: String) {
+        val cleanId = vehicleId.trim()
+        if (cleanId.isEmpty()) return
+        synchronized(parkedVehiclePinsLock) {
+            parkedVehiclePinsByVehicleId.remove(cleanId)
+            publishActiveParkedVehiclePinLocked(_activeVehicleProfile.value.id)
+        }
+        if (_homeGarageOrientationPromptVehicleId.value == cleanId) {
+            _homeGarageOrientationPromptVehicleId.value = null
+        }
+    }
+
+    fun dismissHomeGarageOrientationPrompt() {
+        _homeGarageOrientationPromptVehicleId.value = null
+    }
+
+    private fun publishActiveParkedVehiclePinLocked(activeVehicleId: String) {
+        val nextPin = parkedVehiclePinsByVehicleId[activeVehicleId]
+        if (_parkedVehiclePin.value != nextPin) {
+            _parkedVehiclePin.value = nextPin
+            _parkedVehiclePinLiveData.setOrPost(nextPin)
         }
     }
 
@@ -1755,9 +1854,11 @@ object RadarAppState {
             updatedAtMs = timestampMs,
             persistedRollingMilesPerPercent = resolvedCachedRollingMiPerPctLocked(profile),
             persistedLastKnownBatteryPercent = resolvedCachedSocLocked(profile),
-            recentEfficiencySamples = evRecentEfficiencySamples
+            recentEfficiencySamples = evRecentEfficiencySamples,
+            previousRecentWindowMiPerKwh = evSmoothedRecentWindowMiPerKwh
         )
         evSmoothedArrivalPercent = computed.smoothedArrivalPercent
+        evSmoothedRecentWindowMiPerKwh = computed.state.recentWindowMiPerKwh
         if (_evTelemetryState.value != computed.state) {
             _evTelemetryState.value = computed.state
         }
@@ -1778,9 +1879,18 @@ object RadarAppState {
             _activeVehicleProfile.value = normalized
             if (profileChanged) {
                 evRecentEfficiencySamples = emptyList()
+                evSmoothedRecentWindowMiPerKwh = null
             }
             recordProfileEvCachesLocked(listOf(normalized))
             recomputeEvTelemetryLocked()
+        }
+        synchronized(parkedVehiclePinsLock) {
+            publishActiveParkedVehiclePinLocked(normalized.id)
+        }
+        if (normalized.homeGarageOrientationPrompted &&
+            _homeGarageOrientationPromptVehicleId.value == normalized.id
+        ) {
+            _homeGarageOrientationPromptVehicleId.value = null
         }
         val cur = _settings.value
         val projected = cur.copy(
@@ -4029,12 +4139,14 @@ object RadarAppState {
                 evLastBatteryPercent = rawCarBatteryPercent
                 evLastTripStartedAtMs = trip.startedAtMs
                 evSmoothedArrivalPercent = null
+                evSmoothedRecentWindowMiPerKwh = null
                 evRecentEfficiencySamples = if (rawCarBatteryPercent != null) {
                     EvRangeEstimator.appendEfficiencySample(
                         samples = emptyList(),
                         tripDistanceMiles = tripMiles,
                         batteryPercent = rawCarBatteryPercent,
-                        timestampMs = rawCarEnergyUpdatedAtMs
+                        timestampMs = rawCarEnergyUpdatedAtMs,
+                        rangeRemainingMeters = rawCarRangeRemainingMeters
                     )
                 } else {
                     emptyList()
@@ -4049,7 +4161,8 @@ object RadarAppState {
                             samples = emptyList(),
                             tripDistanceMiles = tripMiles,
                             batteryPercent = rawCarBatteryPercent,
-                            timestampMs = rawCarEnergyUpdatedAtMs
+                            timestampMs = rawCarEnergyUpdatedAtMs,
+                            rangeRemainingMeters = rawCarRangeRemainingMeters
                         )
                     }
                 }
@@ -4477,6 +4590,8 @@ object RadarAppState {
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
         resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
+        _trafficSavingsNotice.value = null
+        _trafficSavingsNoticeLiveData.setOrPost(null)
         clearRoutingFallbackNotice()
         clearDismissedSabreTracking()
         appendLog("TRIP", reason)
@@ -4503,6 +4618,8 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
+        _trafficSavingsNotice.value = null
+        _trafficSavingsNoticeLiveData.setOrPost(null)
         clearRoutingFallbackNotice()
         clearDismissedSabreTracking()
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
@@ -4659,12 +4776,20 @@ object RadarAppState {
             evLastBatteryPercent = null
             evLastTripStartedAtMs = 0L
             evSmoothedArrivalPercent = null
+            evSmoothedRecentWindowMiPerKwh = null
             evRecentEfficiencySamples = emptyList()
             evCachedLastKnownSocByProfileId.clear()
             evCachedLastKnownSocUpdatedAtByProfileId.clear()
             evCachedRollingMiPerPctByProfileId.clear()
             _evTelemetryState.value = EvTelemetryState()
         }
+        synchronized(parkedVehiclePinsLock) {
+            parkedVehiclePinsByVehicleId.clear()
+            parkedVehiclePinsHydrated = false
+            _parkedVehiclePin.value = null
+            _parkedVehiclePinLiveData.setOrPost(null)
+        }
+        _homeGarageOrientationPromptVehicleId.value = null
         _clusterHandedOffToExternalNav.value = false
         _clusterHandedOffToExternalNavLiveData.setOrPost(false)
         _routeTunnelPointRanges.value = emptyList()

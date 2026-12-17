@@ -9,7 +9,9 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.example.sabre.AheadFilter
@@ -34,10 +36,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -120,6 +126,14 @@ object NavigatorHolder {
 
     internal const val HIGHWAY_LANE_GUIDANCE_MAX_METERS = 2_414 // 1.5 miles (7,920 ft)
     internal const val SURFACE_LANE_GUIDANCE_MAX_METERS = 229   // 750 feet
+
+    internal const val CACHED_OFFLINE_LABEL = OfflineReturnRouteCache.CACHED_OFFLINE_PROVIDER_LABEL
+    internal const val PREFETCH_NETWORK_DEBOUNCE_MS = 2_000L
+    internal val PREFETCH_BACKOFF_SCHEDULE_MS = longArrayOf(30_000L, 60_000L, 120_000L)
+    internal const val CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS = 10_000L
+    internal const val CACHED_OFFLINE_MIN_UPGRADE_GAP_MS = 5_000L
+    private const val MAX_PENDING_PREFETCH_BATCHES = 3
+    private const val FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS = 350.0
 
     private val HIGHWAY_ROAD_TAGS = setOf(
         "limitedaccess",
@@ -282,6 +296,53 @@ object NavigatorHolder {
     @Volatile
     private var quickCycleNoticeDismissJob: Job? = null
 
+    private val _isUsingCachedOfflineRoute = MutableStateFlow(false)
+    val isUsingCachedOfflineRoute: StateFlow<Boolean> = _isUsingCachedOfflineRoute.asStateFlow()
+
+    @Volatile
+    private var cachedOfflineNoticeActive: Boolean = false
+
+    @Volatile
+    private var offlineReturnRouteCache: OfflineReturnRouteCache? = null
+
+    internal data class PendingReturnPrefetchBatch(
+        val origin: LatLngPoint,
+        val pendingTargets: MutableList<OfflineReturnRouteCache.ReturnRouteTarget>,
+        val avoidTolls: Boolean,
+        val avoidHighways: Boolean,
+        val enqueuedAtMs: Long,
+        val sourceTag: String
+    )
+
+    private val prefetchLock = Any()
+    private val pendingPrefetchBatches = ArrayDeque<PendingReturnPrefetchBatch>()
+    private val prefetchDrainInFlight = AtomicBoolean(false)
+    private val cachedOfflineUpgradeInFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var prefetchBackoffAttempt: Int = 0
+
+    @Volatile
+    private var prefetchBackoffJob: Job? = null
+
+    @Volatile
+    private var networkDebounceJob: Job? = null
+
+    @Volatile
+    private var cachedOfflineUpgradeJob: Job? = null
+
+    @Volatile
+    private var lastCachedOfflineUpgradeAttemptMs: Long = 0L
+
+    private val networkCallbackLock = Any()
+    private val validatedNetworks = mutableMapOf<Network, Boolean>()
+
+    @Volatile
+    private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var registeredConnectivityManager: ConnectivityManager? = null
+
     @Volatile
     var onSimulatedLocationListener: ((Location) -> Unit)? = null
 
@@ -292,6 +353,80 @@ object NavigatorHolder {
     internal fun isRerouteInFlight(): Boolean = rerouteInFlight
 
     internal fun isDestinationEntranceGuardActive(): Boolean = destinationEntranceGuardLatched
+
+    internal fun getOfflineReturnRouteCache(): OfflineReturnRouteCache? {
+        offlineReturnRouteCache?.let { return it }
+        val ctx = appContext ?: return null
+        return synchronized(prefetchLock) {
+            offlineReturnRouteCache ?: OfflineReturnRouteCache.forContext(ctx).also {
+                offlineReturnRouteCache = it
+            }
+        }
+    }
+
+    internal fun setOfflineReturnRouteCacheForTest(cache: OfflineReturnRouteCache?) {
+        synchronized(prefetchLock) {
+            offlineReturnRouteCache = cache
+        }
+    }
+
+    internal fun hasPendingReturnRoutePrefetch(): Boolean = synchronized(prefetchLock) {
+        pendingPrefetchBatches.any { it.pendingTargets.isNotEmpty() }
+    }
+
+    internal fun pendingReturnRoutePrefetchTargetCount(): Int = synchronized(prefetchLock) {
+        pendingPrefetchBatches.sumOf { it.pendingTargets.size }
+    }
+
+    internal fun isNetworkCallbackRegistered(): Boolean = synchronized(networkCallbackLock) {
+        registeredNetworkCallback != null
+    }
+
+    internal fun applyPlanForTest(
+        plan: OpenRoutePlan,
+        isCachedOfflinePlan: Boolean = false
+    ) {
+        applyPlan(
+            plan = plan,
+            alternatives = listOf(plan),
+            selectedIndex = 0,
+            updateFallbackNotice = !isCachedOfflinePlan,
+            isCachedOfflinePlan = isCachedOfflinePlan
+        )
+        if (isCachedOfflinePlan) {
+            cachedOfflineNoticeActive = true
+            RadarAppState.updateTrafficSavingsNotice(CACHED_OFFLINE_LABEL)
+            RadarAppState.updateNavSdkStatus(
+                NavSdkStatus.NAVIGATING,
+                "$CACHED_OFFLINE_LABEL • Guiding to ${plan.destination.name}"
+            )
+        }
+    }
+
+    internal fun enqueuePendingPrefetchForTest(
+        origin: LatLngPoint,
+        target: OfflineReturnRouteCache.ReturnRouteTarget
+    ) {
+        synchronized(prefetchLock) {
+            pendingPrefetchBatches.addLast(
+                PendingReturnPrefetchBatch(
+                    origin = origin,
+                    pendingTargets = mutableListOf(target),
+                    avoidTolls = false,
+                    avoidHighways = false,
+                    enqueuedAtMs = System.currentTimeMillis(),
+                    sourceTag = "test"
+                )
+            )
+        }
+    }
+
+    internal fun clearPendingPrefetchForTest() {
+        synchronized(prefetchLock) {
+            pendingPrefetchBatches.clear()
+        }
+        unregisterNetworkCallbackIfIdle()
+    }
 
     internal fun resetDestinationEntranceGuard() {
         destinationEntranceGuardLatched = false
@@ -989,6 +1124,609 @@ object NavigatorHolder {
         }.getOrDefault(true)
     }
 
+    /**
+     * Checks whether an active or callback-tracked network currently holds both
+     * [NetworkCapabilities.NET_CAPABILITY_INTERNET] and
+     * [NetworkCapabilities.NET_CAPABILITY_VALIDATED], preventing dead retries on unvalidated
+     * underground garage LTE or wireless Android Auto local Wi-Fi.
+     */
+    internal fun isValidatedInternetConnected(): Boolean {
+        val trackedValidated = synchronized(networkCallbackLock) {
+            validatedNetworks.values.any { it }
+        }
+        if (trackedValidated) return true
+        val ctx = appContext ?: return false
+        return runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching false
+            val active = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }.getOrDefault(false)
+    }
+
+    private fun createValidatedNetworkCallback(): ConnectivityManager.NetworkCallback =
+        object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities
+            ) {
+                val isValidated =
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val transitionedToValidated = synchronized(networkCallbackLock) {
+                    val previous = validatedNetworks[network]
+                    validatedNetworks[network] = isValidated
+                    previous != true && isValidated
+                }
+                if (transitionedToValidated) {
+                    onValidatedNetworkBecameAvailable()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                synchronized(networkCallbackLock) {
+                    validatedNetworks.remove(network)
+                }
+            }
+        }
+
+    private fun ensureNetworkCallbackRegisteredIfNeeded() {
+        val needsCallback = hasPendingReturnRoutePrefetch() || _isUsingCachedOfflineRoute.value
+        if (!needsCallback) {
+            unregisterNetworkCallbackIfIdle()
+            return
+        }
+        val ctx = appContext ?: return
+        synchronized(networkCallbackLock) {
+            if (registeredNetworkCallback != null) return
+            val cm = runCatching {
+                ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            }.getOrNull() ?: return
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val callback = createValidatedNetworkCallback()
+            runCatching {
+                cm.registerNetworkCallback(request, callback)
+                registeredConnectivityManager = cm
+                registeredNetworkCallback = callback
+            }.onFailure {
+                validatedNetworks.clear()
+                registeredConnectivityManager = null
+                registeredNetworkCallback = null
+            }
+        }
+    }
+
+    private fun unregisterNetworkCallbackIfIdle() {
+        if (hasPendingReturnRoutePrefetch() || _isUsingCachedOfflineRoute.value) {
+            return
+        }
+        prefetchBackoffJob?.cancel()
+        prefetchBackoffJob = null
+        networkDebounceJob?.cancel()
+        networkDebounceJob = null
+        cachedOfflineUpgradeJob?.cancel()
+        cachedOfflineUpgradeJob = null
+        unregisterNetworkCallbackInternal()
+    }
+
+    private fun unregisterNetworkCallbackInternal() {
+        val (cm, callback) = synchronized(networkCallbackLock) {
+            val existingCm = registeredConnectivityManager
+            val existingCb = registeredNetworkCallback
+            registeredConnectivityManager = null
+            registeredNetworkCallback = null
+            validatedNetworks.clear()
+            existingCm to existingCb
+        }
+        if (cm != null && callback != null) {
+            runCatching { cm.unregisterNetworkCallback(callback) }
+        }
+    }
+
+    /**
+     * Cancels all pending return-route pre-fetch retry jobs, live-upgrade loops, debounce timers,
+     * and unregisters [ConnectivityManager.NetworkCallback] cleanly (called on service `onDestroy()`
+     * and [cleanup]).
+     */
+    fun shutdownOfflineReturnRoutePrefetch() {
+        synchronized(prefetchLock) {
+            pendingPrefetchBatches.clear()
+        }
+        prefetchBackoffAttempt = 0
+        prefetchBackoffJob?.cancel()
+        prefetchBackoffJob = null
+        networkDebounceJob?.cancel()
+        networkDebounceJob = null
+        cachedOfflineUpgradeJob?.cancel()
+        cachedOfflineUpgradeJob = null
+        prefetchDrainInFlight.set(false)
+        cachedOfflineUpgradeInFlight.set(false)
+        lastCachedOfflineUpgradeAttemptMs = 0L
+        clearCachedOfflineRouteState(unregisterIfIdle = false)
+        unregisterNetworkCallbackInternal()
+    }
+
+    private fun onValidatedNetworkBecameAvailable() {
+        if (!hasPendingReturnRoutePrefetch() && !_isUsingCachedOfflineRoute.value) {
+            unregisterNetworkCallbackIfIdle()
+            return
+        }
+        networkDebounceJob?.cancel()
+        networkDebounceJob = scope.launch {
+            delay(PREFETCH_NETWORK_DEBOUNCE_MS)
+            if (!isActive) return@launch
+            if (!isValidatedInternetConnected()) return@launch
+            if (_isUsingCachedOfflineRoute.value) {
+                attemptSilentLiveUpgradeForCachedRoute(reason = "validated_network")
+            }
+            if (hasPendingReturnRoutePrefetch()) {
+                prefetchBackoffAttempt = 0
+                prefetchBackoffJob?.cancel()
+                prefetchBackoffJob = null
+                drainPendingPrefetchQueueAsync(trigger = "validated_network")
+            }
+        }
+    }
+
+    /**
+     * Enqueues deduplicated road-snapped return-route pre-fetches from [origin] to up to 5 targets
+     * (`lastTripOrigin`, `Home`, `Work`, top Favorites), skipping targets `< 400 m` from [origin],
+     * within `250 m` of a higher-priority target, or already backed by a `< 6 h` fresh cache entry
+     * within `150 m`. Failed targets remain queued with validated-network + capped backoff retry
+     * until they succeed or the service shuts down.
+     */
+    fun enqueueReturnRoutePrefetch(
+        origin: LatLngPoint,
+        lastTripOrigin: LatLngPoint? = null,
+        favorites: List<com.example.state.FavoriteDestination> = RadarAppState.favoriteDestinations.value,
+        sourceTag: String = "prefetch"
+    ) {
+        if (isSimulationActive()) return
+        if (!isValidCoordinate(origin.lat, origin.lng)) return
+        val cache = getOfflineReturnRouteCache() ?: return
+
+        val nowMs = System.currentTimeMillis()
+        val candidateTargets = OfflineReturnRouteCache.buildReturnTargets(
+            origin = origin,
+            lastTripOrigin = lastTripOrigin,
+            favorites = favorites
+        )
+        if (candidateTargets.isEmpty()) {
+            unregisterNetworkCallbackIfIdle()
+            return
+        }
+
+        val uncachedTargets = candidateTargets.filterNot { target ->
+            cache.hasFreshCachedRoute(
+                origin = origin,
+                target = target.toLatLngPoint(),
+                nowMs = nowMs
+            )
+        }
+        if (uncachedTargets.isEmpty()) {
+            RadarAppState.appendLog(
+                "RETURN-CACHE",
+                "Skipped pre-fetch ($sourceTag) — all ${candidateTargets.size} return target(s) fresh (<6h)"
+            )
+            unregisterNetworkCallbackIfIdle()
+            return
+        }
+
+        val settings = RadarAppState.settings.value
+        synchronized(prefetchLock) {
+            pendingPrefetchBatches.removeAll { existing ->
+                AheadFilter.haversineMeters(existing.origin, origin) <=
+                    OfflineReturnRouteCache.FRESH_PREFETCH_ORIGIN_RADIUS_METERS
+            }
+            pendingPrefetchBatches.addLast(
+                PendingReturnPrefetchBatch(
+                    origin = origin,
+                    pendingTargets = uncachedTargets.toMutableList(),
+                    avoidTolls = settings.avoidTolls,
+                    avoidHighways = settings.avoidHighways,
+                    enqueuedAtMs = nowMs,
+                    sourceTag = sourceTag
+                )
+            )
+            while (pendingPrefetchBatches.size > MAX_PENDING_PREFETCH_BATCHES) {
+                pendingPrefetchBatches.removeFirst()
+            }
+        }
+
+        prefetchBackoffAttempt = 0
+        prefetchBackoffJob?.cancel()
+        prefetchBackoffJob = null
+        ensureNetworkCallbackRegisteredIfNeeded()
+        RadarAppState.appendLog(
+            "RETURN-CACHE",
+            "Queued ${uncachedTargets.size} return route(s) ($sourceTag)"
+        )
+        drainPendingPrefetchQueueAsync(trigger = sourceTag)
+    }
+
+    private fun drainPendingPrefetchQueueAsync(trigger: String) {
+        if (!hasPendingReturnRoutePrefetch()) {
+            unregisterNetworkCallbackIfIdle()
+            return
+        }
+        if (!prefetchDrainInFlight.compareAndSet(false, true)) {
+            return
+        }
+        scope.launch {
+            var anySucceeded = false
+            var anyFailed = false
+            var deferredForForeground = false
+            try {
+                if (isSimulationActive()) return@launch
+                val cache = getOfflineReturnRouteCache() ?: return@launch
+
+                if (rerouteInFlight) {
+                    deferredForForeground = true
+                    return@launch
+                }
+                if (!isValidatedInternetConnected()) {
+                    anyFailed = true
+                    return@launch
+                }
+
+                while (isActive && !isSimulationActive()) {
+                    if (rerouteInFlight) {
+                        deferredForForeground = true
+                        break
+                    }
+                    if (!isValidatedInternetConnected()) {
+                        anyFailed = true
+                        break
+                    }
+
+                    val nextItem: Pair<PendingReturnPrefetchBatch, OfflineReturnRouteCache.ReturnRouteTarget>? =
+                        synchronized(prefetchLock) {
+                            while (pendingPrefetchBatches.isNotEmpty() &&
+                                pendingPrefetchBatches.first().pendingTargets.isEmpty()
+                            ) {
+                                pendingPrefetchBatches.removeFirst()
+                            }
+                            val batch = pendingPrefetchBatches.firstOrNull()
+                            val target = batch?.pendingTargets?.firstOrNull()
+                            if (batch != null && target != null) batch to target else null
+                        }
+                    if (nextItem == null) break
+
+                    val (batch, target) = nextItem
+                    val checkNowMs = System.currentTimeMillis()
+                    if (cache.hasFreshCachedRoute(
+                            origin = batch.origin,
+                            target = target.toLatLngPoint(),
+                            nowMs = checkNowMs
+                        )
+                    ) {
+                        synchronized(prefetchLock) {
+                            batch.pendingTargets.remove(target)
+                            if (batch.pendingTargets.isEmpty()) {
+                                pendingPrefetchBatches.remove(batch)
+                            }
+                        }
+                        continue
+                    }
+
+                    val outcome = withTimeoutOrNull(ROUTE_REQUEST_TIMEOUT_MS) {
+                        MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                            origin = batch.origin,
+                            destination = target.toRouteDestination(),
+                            waypoint = null,
+                            avoidTolls = batch.avoidTolls,
+                            avoidHighways = batch.avoidHighways,
+                            vehicleHeadingDeg = null,
+                            maxAlternatives = 0,
+                            timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
+                        )
+                    }
+
+                    val validPlan = outcome?.routes
+                        ?.let { routes ->
+                            val attached = filterAttachedRoutes(routes, batch.origin)
+                            TomTomRoutingClient.rankRoutesAntiDetour(attached)
+                        }
+                        ?.firstOrNull { it.points.size >= 2 }
+
+                    if (validPlan != null) {
+                        cache.putFromPlan(
+                            origin = batch.origin,
+                            target = target,
+                            plan = validPlan,
+                            cachedAtMs = System.currentTimeMillis()
+                        )
+                        synchronized(prefetchLock) {
+                            batch.pendingTargets.remove(target)
+                            if (batch.pendingTargets.isEmpty()) {
+                                pendingPrefetchBatches.remove(batch)
+                            }
+                        }
+                        anySucceeded = true
+                    } else {
+                        anyFailed = true
+                        // Move failed target to back of its batch so other targets aren't starved on next pass
+                        synchronized(prefetchLock) {
+                            if (batch.pendingTargets.remove(target)) {
+                                batch.pendingTargets.add(target)
+                            }
+                        }
+                        // Stop current pass on offline/timeout so we respect gentle capped backoff
+                        if (outcome == null || outcome.networkError || outcome.timedOut || !isValidatedInternetConnected()) {
+                            break
+                        }
+                    }
+                }
+            } finally {
+                prefetchDrainInFlight.set(false)
+                val remainingCount = pendingReturnRoutePrefetchTargetCount()
+                if (remainingCount > 0) {
+                    ensureNetworkCallbackRegisteredIfNeeded()
+                    if (deferredForForeground) {
+                        schedulePrefetchBackoffRetry(delayOverrideMs = CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS)
+                    } else if (anyFailed || !anySucceeded) {
+                        schedulePrefetchBackoffRetry()
+                    } else {
+                        prefetchBackoffAttempt = 0
+                        schedulePrefetchBackoffRetry()
+                    }
+                } else {
+                    prefetchBackoffAttempt = 0
+                    prefetchBackoffJob?.cancel()
+                    prefetchBackoffJob = null
+                    if (anySucceeded) {
+                        RadarAppState.appendLog(
+                            "RETURN-CACHE",
+                            "Return-route pre-fetch queue complete ($trigger)"
+                        )
+                    }
+                    unregisterNetworkCallbackIfIdle()
+                }
+            }
+        }
+    }
+
+    private fun schedulePrefetchBackoffRetry(delayOverrideMs: Long? = null) {
+        if (!hasPendingReturnRoutePrefetch()) {
+            unregisterNetworkCallbackIfIdle()
+            return
+        }
+        val backoffDelayMs = delayOverrideMs ?: run {
+            val idx = prefetchBackoffAttempt.coerceIn(0, PREFETCH_BACKOFF_SCHEDULE_MS.lastIndex)
+            prefetchBackoffAttempt = (prefetchBackoffAttempt + 1).coerceAtMost(PREFETCH_BACKOFF_SCHEDULE_MS.lastIndex)
+            PREFETCH_BACKOFF_SCHEDULE_MS[idx]
+        }
+        prefetchBackoffJob?.cancel()
+        prefetchBackoffJob = scope.launch {
+            delay(backoffDelayMs)
+            if (!isActive || !hasPendingReturnRoutePrefetch()) return@launch
+            drainPendingPrefetchQueueAsync(trigger = "backoff_${backoffDelayMs / 1000L}s")
+        }
+    }
+
+    internal fun resolveReturnOriginForDestination(
+        destination: RouteDestination,
+        favorites: List<com.example.state.FavoriteDestination> = RadarAppState.favoriteDestinations.value
+    ): LatLngPoint {
+        val resolved = resolveDestinationWithFavoriteEntrancePin(destination, favorites)
+        return LatLngPoint(resolved.lat, resolved.lng)
+    }
+
+    private fun resolveCandidateOriginsForCachedLookup(primaryOrigin: LatLngPoint): List<LatLngPoint> {
+        val anchors = mutableListOf<LatLngPoint>()
+        fun addUnique(pt: LatLngPoint?) {
+            if (pt == null || !isValidCoordinate(pt.lat, pt.lng)) return
+            if (anchors.none { AheadFilter.haversineMeters(it, pt) < 1.0 }) {
+                anchors.add(pt)
+            }
+        }
+        addUnique(primaryOrigin)
+        val activeProfile = RadarAppState.activeVehicleProfile.value
+        val parkedPin = RadarAppState.getParkedVehiclePin(activeProfile.id)
+        if (parkedPin != null && parkedPin.isValid()) {
+            addUnique(LatLngPoint(parkedPin.lat, parkedPin.lon))
+        }
+        addUnique(lastValidRoadSnappedPoint)
+        val refAnchors = anchors.toList()
+        val favorites = RadarAppState.favoriteDestinations.value
+        for (fav in favorites) {
+            if (!fav.hasEntrancePin) continue
+            val entrancePt = LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)
+            val favDestPt = LatLngPoint(fav.destination.lat, fav.destination.lng)
+            val isNearAnchor = refAnchors.any { anchor ->
+                AheadFilter.haversineMeters(anchor, entrancePt) <= FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS ||
+                    AheadFilter.haversineMeters(anchor, favDestPt) <= FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS
+            }
+            if (isNearAnchor) {
+                addUnique(entrancePt)
+            }
+        }
+        return anchors
+    }
+
+    private fun isDirectCorridorPreviewPlan(plan: OpenRoutePlan?): Boolean {
+        if (plan == null) return false
+        return plan.steps.size <= 1 &&
+            plan.steps.firstOrNull()?.instruction?.startsWith("Proceed toward ") == true &&
+            !plan.routingProvider.equals(CACHED_OFFLINE_LABEL, ignoreCase = true)
+    }
+
+    private fun tryActivateCachedOfflineRoute(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        requestToken: Long
+    ): Boolean {
+        if (routeRequestSeq.get() != requestToken ||
+            RadarAppState.activeDestination.value?.placeId != destination.placeId
+        ) {
+            return false
+        }
+        val cache = getOfflineReturnRouteCache() ?: return false
+        val candidateOrigins = resolveCandidateOriginsForCachedLookup(origin)
+        val destPt = LatLngPoint(destination.lat, destination.lng)
+        val matched = cache.findMatchingCachedRoute(
+            candidateOrigins = candidateOrigins,
+            destination = destPt,
+            nowMs = System.currentTimeMillis()
+        ) ?: return false
+
+        val cachedPlan = matched.toOfflineOpenRoutePlan(requestedDestination = destination)
+        applyPlan(
+            plan = cachedPlan,
+            alternatives = listOf(cachedPlan),
+            selectedIndex = 0,
+            usedOsrmFallback = false,
+            fallbackReason = null,
+            updateFallbackNotice = true,
+            preserveCycleState = false,
+            isCachedOfflinePlan = true
+        )
+        pendingTimeoutRetryReroute = true
+        cachedOfflineNoticeActive = true
+        RadarAppState.updateTrafficSavingsNotice(CACHED_OFFLINE_LABEL)
+        RadarAppState.updateNavSdkStatus(
+            NavSdkStatus.NAVIGATING,
+            "$CACHED_OFFLINE_LABEL • Guiding to ${destination.name}"
+        )
+        RadarAppState.appendLog(
+            "RETURN-CACHE",
+            "Loaded $CACHED_OFFLINE_LABEL return route -> ${destination.name} (${cachedPlan.points.size} pts, ${cachedPlan.steps.size} steps); armed silent live upgrade"
+        )
+        ensureNetworkCallbackRegisteredIfNeeded()
+        startCachedOfflineLiveUpgradeLoop(destination = destination)
+        return true
+    }
+
+    private fun clearCachedOfflineRouteState(
+        restoreNavStatusMessage: String? = null,
+        unregisterIfIdle: Boolean = true
+    ) {
+        val wasCached = _isUsingCachedOfflineRoute.value
+        _isUsingCachedOfflineRoute.value = false
+        cachedOfflineUpgradeJob?.cancel()
+        cachedOfflineUpgradeJob = null
+        if (wasCached ||
+            cachedOfflineNoticeActive ||
+            RadarAppState.trafficSavingsNotice.value == CACHED_OFFLINE_LABEL
+        ) {
+            cachedOfflineNoticeActive = false
+            if (RadarAppState.trafficSavingsNotice.value == CACHED_OFFLINE_LABEL) {
+                RadarAppState.updateTrafficSavingsNotice(null)
+            }
+        }
+        if (restoreNavStatusMessage != null) {
+            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, restoreNavStatusMessage)
+        } else if (RadarAppState.navSdkMessage.value.contains(CACHED_OFFLINE_LABEL)) {
+            val dest = RadarAppState.activeDestination.value
+            if (dest != null) {
+                RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Guiding to ${dest.name}")
+            } else {
+                RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, "Cruise Mode (No active route)")
+            }
+        }
+        if (unregisterIfIdle) {
+            unregisterNetworkCallbackIfIdle()
+        }
+    }
+
+    private fun startCachedOfflineLiveUpgradeLoop(
+        destination: RouteDestination
+    ) {
+        cachedOfflineUpgradeJob?.cancel()
+        cachedOfflineUpgradeJob = scope.launch {
+            while (isActive &&
+                _isUsingCachedOfflineRoute.value &&
+                RadarAppState.activeDestination.value?.placeId == destination.placeId
+            ) {
+                delay(CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS)
+                if (!isActive || !_isUsingCachedOfflineRoute.value) break
+                if (isValidatedInternetConnected()) {
+                    attemptSilentLiveUpgradeForCachedRoute(reason = "periodic_10s")
+                }
+            }
+        }
+    }
+
+    private fun attemptSilentLiveUpgradeForCachedRoute(reason: String) {
+        if (!_isUsingCachedOfflineRoute.value || isSimulationActive() || rerouteInFlight) return
+        val activeDest = RadarAppState.activeDestination.value ?: return
+        if (!isValidatedInternetConnected()) return
+        val nowMs = System.currentTimeMillis()
+        if ((nowMs - lastCachedOfflineUpgradeAttemptMs) in 0L until CACHED_OFFLINE_MIN_UPGRADE_GAP_MS) {
+            return
+        }
+        val origin = resolveStrictLiveOrigin(nowMs = nowMs)
+            ?: resolveOriginForRouting(nowMs = nowMs)?.point
+            ?: return
+        if (!cachedOfflineUpgradeInFlight.compareAndSet(false, true)) return
+
+        lastCachedOfflineUpgradeAttemptMs = nowMs
+        val expectedToken = routeRequestSeq.get()
+        val activeStop = RadarAppState.activePitStop.value
+        val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
+        val settings = RadarAppState.settings.value
+
+        scope.launch {
+            try {
+                val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
+                val result = fetchValidatedRoutesWithDetachedRetry(
+                    origin = origin,
+                    destination = activeDest,
+                    waypoint = waypoint,
+                    avoidTolls = settings.avoidTolls,
+                    avoidHighways = settings.avoidHighways,
+                    vehicleHeadingDeg = sanitizedHeading,
+                    maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
+                    timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
+                )
+                if (routeRequestSeq.get() != expectedToken ||
+                    RadarAppState.activeDestination.value?.placeId != activeDest.placeId ||
+                    !_isUsingCachedOfflineRoute.value
+                ) {
+                    return@launch
+                }
+                val rankedPlans = result.routes
+                val primary = rankedPlans.firstOrNull()
+                if (primary != null) {
+                    pendingTimeoutRetryReroute = false
+                    pendingFirstFixReroute = false
+                    lastTrafficReevalAtMs = System.currentTimeMillis()
+                    val altSuffix = if (rankedPlans.size > 1) " (${rankedPlans.size} routes)" else ""
+                    val trafficSuffix = if (primary.trafficDelaySeconds >= 60) {
+                        " • +${(primary.trafficDelaySeconds / 60.0).roundToInt()}m traffic"
+                    } else {
+                        ""
+                    }
+                    val liveStatusMessage = "Guiding to ${activeDest.name}$trafficSuffix$altSuffix"
+                    applyPlan(
+                        plan = primary,
+                        alternatives = rankedPlans,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason,
+                        isCachedOfflinePlan = false
+                    )
+                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, liveStatusMessage)
+                    RadarAppState.appendLog(
+                        "RETURN-CACHE",
+                        "Silently upgraded $CACHED_OFFLINE_LABEL route -> live ${primary.routingProvider} (${activeDest.name}, trigger=$reason)"
+                    )
+                    enqueueReturnRoutePrefetch(
+                        origin = resolveReturnOriginForDestination(activeDest),
+                        lastTripOrigin = origin,
+                        sourceTag = "live_upgrade_success"
+                    )
+                }
+            } finally {
+                cachedOfflineUpgradeInFlight.set(false)
+            }
+        }
+    }
+
     private fun isValidLiveLocationForRetry(
         location: Location?,
         nowMs: Long = System.currentTimeMillis()
@@ -1376,6 +2114,7 @@ object NavigatorHolder {
         activeAlternativeIndex = 0
         activeRouteFallbackReason = null
         detourSideSign = 1
+        clearCachedOfflineRouteState()
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
         RadarAppState.updateFasterRouteOffer(null)
@@ -1473,18 +2212,30 @@ object NavigatorHolder {
                         NavSdkStatus.NAVIGATING,
                         "Guiding to ${effectiveDestination.name}$trafficSuffix$altSuffix"
                     )
+                    enqueueReturnRoutePrefetch(
+                        origin = resolveReturnOriginForDestination(effectiveDestination),
+                        lastTripOrigin = resolvedOrigin,
+                        sourceTag = "outbound_route_success"
+                    )
                     if (autoSimulate) {
                         enableAutoDriveSimulation()
                     }
                 } else {
-                    pendingTimeoutRetryReroute = true
-                    val statusMsg = when {
-                        result.timedOut -> "Route timed out (10s) — retrying on next fix"
-                        result.rejectedDetached -> "Route detached from GPS — retrying on next fix"
-                        else -> "Routing offline — retrying on next fix"
+                    val activatedCached = tryActivateCachedOfflineRoute(
+                        origin = resolvedOrigin,
+                        destination = effectiveDestination,
+                        requestToken = requestToken
+                    )
+                    if (!activatedCached) {
+                        pendingTimeoutRetryReroute = true
+                        val statusMsg = when {
+                            result.timedOut -> "Route timed out (10s) — retrying on next fix"
+                            result.rejectedDetached -> "Route detached from GPS — retrying on next fix"
+                            else -> "Routing offline — retrying on next fix"
+                        }
+                        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
+                        RadarAppState.appendLog("NAV", "$statusMsg -> ${effectiveDestination.name}", isWarning = true)
                     }
-                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
-                    RadarAppState.appendLog("NAV", "$statusMsg -> ${effectiveDestination.name}", isWarning = true)
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
@@ -2183,8 +2934,14 @@ object NavigatorHolder {
         fallbackReason: String? = null,
         updateFallbackNotice: Boolean = true,
         emitNewFallbackEventId: Boolean = true,
-        preserveCycleState: Boolean = false
+        preserveCycleState: Boolean = false,
+        isCachedOfflinePlan: Boolean = false
     ) {
+        if (isCachedOfflinePlan) {
+            _isUsingCachedOfflineRoute.value = true
+        } else {
+            clearCachedOfflineRouteState()
+        }
         val normalizedSteps = ActiveNavigationState.normalizeStepLegDistances(plan.steps)
         val cleanedPlan = if (plan.points.size >= 4) {
             plan.copy(
@@ -2511,7 +3268,12 @@ object NavigatorHolder {
                         result.rejectedDetached -> "detached from live origin"
                         else -> "offline"
                     }
-                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Reroute $reason — retrying on next fix")
+                    val statusMsg = if (_isUsingCachedOfflineRoute.value) {
+                        "$CACHED_OFFLINE_LABEL • Guiding to ${destination.name}"
+                    } else {
+                        "Reroute $reason — retrying on next fix"
+                    }
+                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
                     RadarAppState.appendLog(
                         "REROUTE",
                         "Silent reroute $reason; keeping live guidance & retrying on next valid fix",
@@ -2584,18 +3346,31 @@ object NavigatorHolder {
                     )
                     RadarAppState.appendLog("NAV", "First-fix route active -> ${destination.name}")
                 } else {
-                    pendingTimeoutRetryReroute = true
-                    val reason = when {
-                        result.timedOut -> "timed out (10s)"
-                        result.rejectedDetached -> "detached from live origin"
-                        else -> "offline"
+                    val activatedCached = if (!_isUsingCachedOfflineRoute.value && isDirectCorridorPreviewPlan(activePlan)) {
+                        tryActivateCachedOfflineRoute(
+                            origin = effectiveOrigin,
+                            destination = destination,
+                            requestToken = requestToken
+                        )
+                    } else {
+                        false
                     }
-                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route $reason — retrying on next fix")
-                    RadarAppState.appendLog(
-                        "NAV",
-                        "First-fix route $reason; keeping guidance & retrying on next valid fix",
-                        isWarning = true
-                    )
+                    if (!activatedCached) {
+                        pendingTimeoutRetryReroute = true
+                        val reason = when {
+                            result.timedOut -> "timed out (10s)"
+                            result.rejectedDetached -> "detached from live origin"
+                            else -> "offline"
+                        }
+                        if (!_isUsingCachedOfflineRoute.value) {
+                            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route $reason — retrying on next fix")
+                        }
+                        RadarAppState.appendLog(
+                            "NAV",
+                            "First-fix route $reason; keeping guidance & retrying on next valid fix",
+                            isWarning = true
+                        )
+                    }
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
@@ -2822,13 +3597,31 @@ object NavigatorHolder {
         // If the route started before a live GNSS fix existed, immediately recalculate from the
         // first valid live fix (even while Route Overview Preview is open).
         if (pendingFirstFixReroute && liveFixFreshAndAccurate && !rawMultipathJump) {
-            triggerFirstFixRecalculation(carPt, activeDest)
-            return
+            if (_isUsingCachedOfflineRoute.value) {
+                if (isValidatedInternetConnected()) {
+                    attemptSilentLiveUpgradeForCachedRoute(reason = "first_fix_validated")
+                }
+            } else {
+                triggerFirstFixRecalculation(carPt, activeDest)
+                return
+            }
+        }
+
+        // If guiding on a cached offline return route, silently upgrade to live TomTom traffic
+        // as soon as validated connectivity is available (without disrupting live guidance).
+        if (_isUsingCachedOfflineRoute.value &&
+            !rerouteInFlight &&
+            !rawMultipathJump &&
+            isValidatedInternetConnected() &&
+            (nowMs - lastCachedOfflineUpgradeAttemptMs) >= CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS
+        ) {
+            attemptSilentLiveUpgradeForCachedRoute(reason = "gps_tick_validated")
         }
 
         // If a previous routing/reroute call timed out or failed offline, auto-retry cleanly
         // on the next valid location update once connectivity returns.
         if (pendingTimeoutRetryReroute &&
+            !_isUsingCachedOfflineRoute.value &&
             !rerouteInFlight &&
             isValidLiveLocationForRetry(location, nowMs) &&
             !rawMultipathJump &&
@@ -3483,6 +4276,7 @@ object NavigatorHolder {
         lastObservedLateralMeters = null
         lastMultipathJumpAtMs = 0L
         clearHeadingSamples()
+        shutdownOfflineReturnRoutePrefetch()
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateActiveRouteStepState(null, 0)
         RadarAppState.clearActiveNavigationState()
@@ -3525,6 +4319,7 @@ object NavigatorHolder {
         lastDeadReckonedTimeMs = 0L
         lastObservedLateralMeters = null
         lastMultipathJumpAtMs = 0L
+        clearCachedOfflineRouteState()
         RadarAppState.updatePassedPolylineIndex(0)
         RadarAppState.updateRoutePoints(emptyList())
         RadarAppState.updateRouteTunnelPointRanges(emptyList())

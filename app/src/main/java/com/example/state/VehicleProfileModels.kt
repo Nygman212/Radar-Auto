@@ -206,6 +206,148 @@ data class EvVehicleConfig(
 }
 
 /**
+ * Per-vehicle EV efficiency display unit.
+ * Internal calculations and baselines remain in canonical `mi/kWh`, converting at UI boundaries.
+ */
+enum class EvEfficiencyUnit(
+    val label: String,
+    val lowerIsBetter: Boolean,
+    val isMetric: Boolean
+) {
+    MI_PER_KWH(label = "mi/kWh", lowerIsBetter = false, isMetric = false),
+    WH_PER_MI(label = "Wh/mi", lowerIsBetter = true, isMetric = false),
+    KWH_PER_100KM(label = "kWh/100km", lowerIsBetter = true, isMetric = true),
+    WH_PER_KM(label = "Wh/km", lowerIsBetter = true, isMetric = true),
+    KM_PER_KWH(label = "km/kWh", lowerIsBetter = false, isMetric = true);
+
+    companion object {
+        fun defaultForMetric(useMetricUnits: Boolean): EvEfficiencyUnit =
+            if (useMetricUnits) KWH_PER_100KM else MI_PER_KWH
+
+        fun optionsForMetric(useMetricUnits: Boolean): List<EvEfficiencyUnit> =
+            entries.filter { it.isMetric == useMetricUnits }
+
+        fun fromStorageName(raw: String?): EvEfficiencyUnit? {
+            val token = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return entries.firstOrNull { it.name.equals(token, ignoreCase = true) }
+        }
+
+        fun resolve(
+            preferred: EvEfficiencyUnit?,
+            useMetricUnits: Boolean
+        ): EvEfficiencyUnit {
+            return if (preferred != null && preferred.isMetric == useMetricUnits) {
+                preferred
+            } else {
+                defaultForMetric(useMetricUnits)
+            }
+        }
+    }
+}
+
+/**
+ * Per-vehicle preferred parking orientation inside the user's Home garage.
+ */
+enum class HomeGarageParkingOrientation {
+    NOSE_IN_FORWARD,
+    BACKED_IN_NOSE_OUT;
+
+    companion object {
+        fun fromStorageName(raw: String?): HomeGarageParkingOrientation {
+            val token = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return NOSE_IN_FORWARD
+            return entries.firstOrNull { it.name.equals(token, ignoreCase = true) } ?: NOSE_IN_FORWARD
+        }
+    }
+}
+
+/**
+ * Last recorded parked GPS location for a specific vehicle profile.
+ * Persisted per [vehicleId] in [SettingsStore] and never mutated by standalone phone-only app opens.
+ */
+data class ParkedVehiclePin(
+    val vehicleId: String,
+    val lat: Double,
+    val lon: Double,
+    val entryBearingDeg: Float?,
+    val savedAtMs: Long,
+    val isAtHomeGarage: Boolean
+) {
+    fun isValid(): Boolean =
+        vehicleId.isNotBlank() &&
+            lat.isFinite() && lat in -90.0..90.0 &&
+            lon.isFinite() && lon in -180.0..180.0 &&
+            !(kotlin.math.abs(lat) < 1e-5 && kotlin.math.abs(lon) < 1e-5)
+
+    fun normalized(): ParkedVehiclePin {
+        val cleanBearing = entryBearingDeg?.takeIf { it.isFinite() }?.let { raw ->
+            val mod = raw % 360f
+            if (mod < 0f) mod + 360f else mod
+        }
+        return copy(
+            vehicleId = vehicleId.trim(),
+            entryBearingDeg = cleanBearing,
+            savedAtMs = savedAtMs.coerceAtLeast(0L)
+        )
+    }
+}
+
+/**
+ * Backward-compatible JSON codec for per-vehicle [ParkedVehiclePin] persistence in [SettingsStore].
+ */
+object ParkedVehiclePinJsonCodec {
+    fun encode(pins: Map<String, ParkedVehiclePin>): String {
+        val arr = JSONArray()
+        pins.values.forEach { rawPin ->
+            val pin = rawPin.normalized()
+            if (!pin.isValid()) return@forEach
+            val obj = JSONObject()
+            obj.put("vehicleId", pin.vehicleId)
+            obj.put("lat", pin.lat)
+            obj.put("lon", pin.lon)
+            pin.entryBearingDeg?.let { obj.put("entryBearingDeg", it.toDouble()) }
+            obj.put("savedAtMs", pin.savedAtMs)
+            obj.put("isAtHomeGarage", pin.isAtHomeGarage)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    fun decode(rawJson: String?): Map<String, ParkedVehiclePin> {
+        if (rawJson.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val arr = JSONArray(rawJson)
+            val result = LinkedHashMap<String, ParkedVehiclePin>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val vehicleId = obj.optString("vehicleId").trim()
+                if (vehicleId.isEmpty()) continue
+                val lat = obj.optDouble("lat", Double.NaN)
+                val lon = obj.optDouble("lon", Double.NaN)
+                val bearing = if (obj.has("entryBearingDeg") && !obj.isNull("entryBearingDeg")) {
+                    obj.optDouble("entryBearingDeg", Double.NaN).takeIf { it.isFinite() }?.toFloat()
+                } else {
+                    null
+                }
+                val savedAtMs = obj.optLong("savedAtMs", 0L).coerceAtLeast(0L)
+                val isAtHomeGarage = obj.optBoolean("isAtHomeGarage", false)
+                val pin = ParkedVehiclePin(
+                    vehicleId = vehicleId,
+                    lat = lat,
+                    lon = lon,
+                    entryBearingDeg = bearing,
+                    savedAtMs = savedAtMs,
+                    isAtHomeGarage = isAtHomeGarage
+                ).normalized()
+                if (pin.isValid()) {
+                    result[pin.vehicleId] = pin
+                }
+            }
+            result
+        }.getOrElse { emptyMap() }
+    }
+}
+
+/**
  * Per-vehicle configuration profile storing ONLY vehicle-specific preferences
  * (avatar appearance, EV telemetry thresholds, and instrument cluster telemetry preference).
  *
@@ -266,8 +408,14 @@ data class VehicleProfile(
     val evBaselineMiPerKwh: Double = EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH,
     val evRollingMilesPerPercent: Double? = null,
     val lastKnownEvBatteryPercent: Float? = null,
-    val lastKnownEvBatteryUpdatedAtMs: Long = 0L
+    val lastKnownEvBatteryUpdatedAtMs: Long = 0L,
+    val evEfficiencyUnit: EvEfficiencyUnit? = null,
+    val homeGarageParkingOrientation: HomeGarageParkingOrientation = HomeGarageParkingOrientation.NOSE_IN_FORWARD,
+    val homeGarageOrientationPrompted: Boolean = false
 ) {
+    fun resolvedEvEfficiencyUnit(useMetricUnits: Boolean): EvEfficiencyUnit =
+        EvEfficiencyUnit.resolve(evEfficiencyUnit, useMetricUnits)
+
     fun toEvConfig(): EvVehicleConfig = EvVehicleConfig(
         isElectricVehicle = isElectricVehicle,
         evAmberRangeMiles = evAmberRangeMiles,
@@ -1544,6 +1692,9 @@ object VehicleProfileJsonCodec {
             if (p.lastKnownEvBatteryUpdatedAtMs > 0L) {
                 obj.put("lastKnownEvBatteryUpdatedAtMs", p.lastKnownEvBatteryUpdatedAtMs)
             }
+            p.evEfficiencyUnit?.let { obj.put("evEfficiencyUnit", it.name) }
+            obj.put("homeGarageParkingOrientation", p.homeGarageParkingOrientation.name)
+            obj.put("homeGarageOrientationPrompted", p.homeGarageOrientationPrompted)
             arr.put(obj)
         }
         return arr.toString()
@@ -1711,6 +1862,15 @@ object VehicleProfileJsonCodec {
                     null
                 }
                 val parsedLastKnownEvBattAtMs: Long = obj.optLong("lastKnownEvBatteryUpdatedAtMs", 0L).coerceAtLeast(0L)
+                val parsedEvEfficiencyUnit: EvEfficiencyUnit? = if (obj.has("evEfficiencyUnit") && !obj.isNull("evEfficiencyUnit")) {
+                    EvEfficiencyUnit.fromStorageName(obj.optString("evEfficiencyUnit"))
+                } else {
+                    null
+                }
+                val parsedHomeGarageOrientation: HomeGarageParkingOrientation =
+                    HomeGarageParkingOrientation.fromStorageName(obj.optString("homeGarageParkingOrientation"))
+                val parsedHomeGarageOrientationPrompted: Boolean =
+                    obj.optBoolean("homeGarageOrientationPrompted", false)
                 result[id] = VehicleProfile(
                     id = id,
                     displayName = migratedDisplayName,
@@ -1786,7 +1946,10 @@ object VehicleProfileJsonCodec {
                     evBaselineMiPerKwh = normalizedEvConfig.evBaselineMiPerKwh,
                     evRollingMilesPerPercent = parsedEvRollingMiPerPct,
                     lastKnownEvBatteryPercent = parsedLastKnownEvBattPct,
-                    lastKnownEvBatteryUpdatedAtMs = parsedLastKnownEvBattAtMs
+                    lastKnownEvBatteryUpdatedAtMs = parsedLastKnownEvBattAtMs,
+                    evEfficiencyUnit = parsedEvEfficiencyUnit,
+                    homeGarageParkingOrientation = parsedHomeGarageOrientation,
+                    homeGarageOrientationPrompted = parsedHomeGarageOrientationPrompted
                 )
             }
             result
@@ -1854,20 +2017,31 @@ object EvRangeEstimator {
 
     const val MIN_PLAUSIBLE_MI_PER_KWH: Double = 0.5
     const val MAX_PLAUSIBLE_MI_PER_KWH: Double = 12.0
+    const val RECENT_EFFICIENCY_MIN_MI_PER_KWH: Double = 0.5
+    const val RECENT_EFFICIENCY_MAX_MI_PER_KWH: Double = 8.0
     const val MIN_TRIP_AVG_MILES_FOR_EFFICIENCY: Double = 1.0
     const val MIN_TRIP_AVG_BATTERY_DROP_PCT: Double = 1.0
-    const val RECENT_EFFICIENCY_MIN_MILES: Double = 2.0
-    const val RECENT_EFFICIENCY_MIN_TIMED_MILES: Double = 1.0
-    const val RECENT_EFFICIENCY_MIN_WINDOW_MS: Long = 60_000L
+    const val RECENT_EFFICIENCY_MIN_MILES: Double = 1.0
+    const val RECENT_EFFICIENCY_TARGET_MAX_MILES: Double = 1.5
+    const val RECENT_EFFICIENCY_MIN_TIMED_MILES: Double = 0.75
+    const val RECENT_EFFICIENCY_MIN_WINDOW_MS: Long = 45_000L
     const val RECENT_EFFICIENCY_MIN_BATTERY_DROP_PCT: Double = 0.5
+    const val RECENT_EFFICIENCY_SOC_ANCHOR_MIN_DROP_PCT: Double = 1.0
     const val RECENT_EFFICIENCY_SAMPLE_SOC_EPSILON: Float = 0.05f
-    const val RECENT_EFFICIENCY_MAX_SAMPLES: Int = 32
+    const val RECENT_EFFICIENCY_SAMPLE_RANGE_EPSILON_METERS: Float = 160.9344f
+    const val RECENT_EFFICIENCY_SAMPLE_DIST_CADENCE_MILES: Double = 0.25
+    const val RECENT_EFFICIENCY_EMA_ALPHA: Double = 0.35
+    const val RECENT_EFFICIENCY_MAX_SAMPLES: Int = 48
 
     private const val ARRIVAL_EMA_ALPHA: Double = 0.35
     private const val ARRIVAL_HYSTERESIS_PCT: Double = 0.35
     private const val ARRIVAL_SNAP_DELTA_PCT: Double = 5.0
     private const val ROLLING_EFFICIENCY_LIVE_ALPHA: Double = 0.25
     private const val ROLLING_EFFICIENCY_TRIP_ALPHA: Double = 0.35
+    private const val RECENT_EFFICIENCY_SOC_ANCHOR_WEIGHT: Double = 0.55
+    private const val RECENT_EFFICIENCY_MIN_RANGE_DROP_MILES: Double = 0.05
+    private const val RECENT_EFFICIENCY_RAW_OUTLIER_MIN_MI_PER_KWH: Double = 0.25
+    private const val RECENT_EFFICIENCY_RAW_OUTLIER_MAX_MI_PER_KWH: Double = 16.0
 
     data class EstimateWithSmoothing(
         val state: EvTelemetryState,
@@ -1876,14 +2050,68 @@ object EvRangeEstimator {
 
     /**
      * Lightweight real `EnergyLevel` + trip-distance transition sample used to compute
-     * rolling recent EV efficiency over the most recent ~2–3 mi or 60–90 s window without
-     * synthetic 15 s noise between 1% battery steps.
+     * rolling recent EV efficiency (`Ins:`) over a tightened ~1.0–1.5 mi window, blending
+     * `rangeRemainingMeters` drops with `batteryPercent` + `usableBatteryKwh`.
      */
     data class EvEfficiencySample(
         val tripDistanceMiles: Double,
         val batteryPercent: Float,
-        val timestampMs: Long
+        val timestampMs: Long,
+        val rangeRemainingMeters: Float? = null
     )
+
+    /**
+     * Converts canonical `mi/kWh` into the requested [EvEfficiencyUnit].
+     * Returns [Double.NaN] for non-finite or non-positive inputs.
+     */
+    fun fromMiPerKwh(miPerKwh: Double, unit: EvEfficiencyUnit): Double {
+        if (!miPerKwh.isFinite() || miPerKwh <= 0.0) return Double.NaN
+        return when (unit) {
+            EvEfficiencyUnit.MI_PER_KWH -> miPerKwh
+            EvEfficiencyUnit.WH_PER_MI -> 1000.0 / miPerKwh
+            EvEfficiencyUnit.KWH_PER_100KM -> 100.0 / (miPerKwh * KM_PER_MILE)
+            EvEfficiencyUnit.WH_PER_KM -> 1000.0 / (miPerKwh * KM_PER_MILE)
+            EvEfficiencyUnit.KM_PER_KWH -> miPerKwh * KM_PER_MILE
+        }
+    }
+
+    /**
+     * Converts a display value in [unit] back into canonical `mi/kWh`.
+     * Exact inverse of [fromMiPerKwh] for all positive finite inputs.
+     */
+    fun toMiPerKwh(displayValue: Double, unit: EvEfficiencyUnit): Double {
+        if (!displayValue.isFinite() || displayValue <= 0.0) return Double.NaN
+        return when (unit) {
+            EvEfficiencyUnit.MI_PER_KWH -> displayValue
+            EvEfficiencyUnit.WH_PER_MI -> 1000.0 / displayValue
+            EvEfficiencyUnit.KWH_PER_100KM -> 100.0 / (displayValue * KM_PER_MILE)
+            EvEfficiencyUnit.WH_PER_KM -> 1000.0 / (displayValue * KM_PER_MILE)
+            EvEfficiencyUnit.KM_PER_KWH -> displayValue / KM_PER_MILE
+        }
+    }
+
+    /**
+     * Formats canonical `mi/kWh` into [unit] with one decimal place (`"%.1f"`, [Locale.US], no unit text).
+     */
+    fun formatEfficiencyOneDecimal(miPerKwh: Double, unit: EvEfficiencyUnit): String {
+        val converted = fromMiPerKwh(miPerKwh, unit)
+        if (!converted.isFinite() || converted <= 0.0) return "--"
+        return String.format(Locale.US, "%.1f", converted)
+    }
+
+    /**
+     * Converts canonical `0.5..8.0 mi/kWh` bounds into an ordered `(min, max)` pair (`min <= max`)
+     * for [unit], inverting min/max for lower-is-better units (`WH_PER_MI`, `WH_PER_KM`, `KWH_PER_100KM`).
+     */
+    fun displayEfficiencyBounds(unit: EvEfficiencyUnit): Pair<Double, Double> {
+        val atMin = fromMiPerKwh(RECENT_EFFICIENCY_MIN_MI_PER_KWH, unit)
+        val atMax = fromMiPerKwh(RECENT_EFFICIENCY_MAX_MI_PER_KWH, unit)
+        return if (unit.lowerIsBetter) {
+            atMax to atMin
+        } else {
+            atMin to atMax
+        }
+    }
 
     /**
      * Signed EV battery-percent comparison between an alternative route and the primary route
@@ -2017,8 +2245,10 @@ object EvRangeEstimator {
     /**
      * Appends a real `EnergyLevel` + distance transition sample to the bounded rolling buffer.
      *
-     * Duplicate readings with no battery `%` change (`< 0.05%`) are ignored so flat periods
-     * between 1% battery steps never pollute the window or introduce synthetic 15 s noise.
+     * When [rangeRemainingMeters] is omitted, duplicate readings with no battery `%` change
+     * (`< 0.05%`) are ignored. When fresh [rangeRemainingMeters] is available, samples also
+     * advance on meaningful range drops (`>= 0.1 mi`) or every `0.25 mi` of travel so the
+     * tightened ~1.0–1.5 mi `Ins:` window updates smoothly between 1% battery steps.
      * Charging rises (`>= CHARGING_RESET_RISE_PCT`) or trip distance resets re-anchor the buffer.
      */
     fun appendEfficiencySample(
@@ -2026,15 +2256,18 @@ object EvRangeEstimator {
         tripDistanceMiles: Double,
         batteryPercent: Float?,
         timestampMs: Long,
-        maxSamples: Int = RECENT_EFFICIENCY_MAX_SAMPLES
+        maxSamples: Int = RECENT_EFFICIENCY_MAX_SAMPLES,
+        rangeRemainingMeters: Float? = null
     ): List<EvEfficiencySample> {
         val cleanDist = tripDistanceMiles.takeIf { it.isFinite() && it >= 0.0 } ?: return samples
         val cleanSoc = batteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f) ?: return samples
+        val cleanRangeMeters = rangeRemainingMeters?.takeIf { it.isFinite() && it >= 0f }
         val limit = maxSamples.coerceAtLeast(2)
         val candidate = EvEfficiencySample(
             tripDistanceMiles = cleanDist,
             batteryPercent = cleanSoc,
-            timestampMs = timestampMs.coerceAtLeast(0L)
+            timestampMs = timestampMs.coerceAtLeast(0L),
+            rangeRemainingMeters = cleanRangeMeters
         )
         if (samples.isEmpty()) {
             return listOf(candidate)
@@ -2043,8 +2276,25 @@ object EvRangeEstimator {
         if (cleanDist < last.tripDistanceMiles || (cleanSoc - last.batteryPercent) >= CHARGING_RESET_RISE_PCT) {
             return listOf(candidate)
         }
-        if (kotlin.math.abs(cleanSoc - last.batteryPercent) < RECENT_EFFICIENCY_SAMPLE_SOC_EPSILON) {
+        val socChanged = kotlin.math.abs(cleanSoc - last.batteryPercent) >= RECENT_EFFICIENCY_SAMPLE_SOC_EPSILON
+        val rangeChanged = cleanRangeMeters != null &&
+            last.rangeRemainingMeters != null &&
+            kotlin.math.abs(cleanRangeMeters - last.rangeRemainingMeters) >= RECENT_EFFICIENCY_SAMPLE_RANGE_EPSILON_METERS
+        val rangeNewlyAvailable = cleanRangeMeters != null && last.rangeRemainingMeters == null
+        val distDelta = cleanDist - last.tripDistanceMiles
+        val distanceCadenceReachedWithRange = cleanRangeMeters != null &&
+            distDelta >= RECENT_EFFICIENCY_SAMPLE_DIST_CADENCE_MILES
+        if (!socChanged && !rangeChanged && !rangeNewlyAvailable && !distanceCadenceReachedWithRange) {
             return samples
+        }
+        // Stationary range jitter updates the tail sample in place without crowding out driving history.
+        if (distDelta < 0.01 && !socChanged && (rangeChanged || rangeNewlyAvailable)) {
+            val replaced = ArrayList<EvEfficiencySample>(samples.size)
+            for (i in 0 until samples.lastIndex) {
+                replaced.add(samples[i])
+            }
+            replaced.add(candidate)
+            return replaced
         }
         val combined = ArrayList<EvEfficiencySample>(minOf(samples.size + 1, limit))
         val dropCount = (samples.size + 1 - limit).coerceAtLeast(0)
@@ -2056,23 +2306,35 @@ object EvRangeEstimator {
     }
 
     /**
-     * Computes rolling recent EV efficiency (`mi/kWh`) over the most recent valid transition span
-     * covering either `>= 2.0 mi` or `>= 60 s` (with `>= 1.0 mi` and `>= 0.5%` battery drop).
-     * Returns `null` cleanly when insufficient real distance/energy delta exists (e.g., regen or early trip).
+     * Computes rolling recent EV efficiency (`Ins:`, canonical `mi/kWh`) over a tightened ~1.0–1.5 mi
+     * rolling window:
+     * - Primary fast signal: `rangeRemainingMeters` drop scaled by [effectiveBaselineMiPerKwh].
+     * - Energy anchor: `batteryPercent` + [usableBatteryKwh] when `deltaBattPct >= 1.0%` (blended with
+     *   the range signal when both are valid, or used directly when range is missing/flat/rising).
+     * - Applies fast EMA smoothing (`alpha = 0.35`) against [previousRecentWindowMiPerKwh] and clamps
+     *   the canonical output to `0.5..8.0 mi/kWh`.
      */
     fun computeRecentWindowMiPerKwh(
         samples: List<EvEfficiencySample>,
-        usableBatteryKwh: Double?
+        usableBatteryKwh: Double?,
+        effectiveBaselineMiPerKwh: Double? = null,
+        previousRecentWindowMiPerKwh: Double? = null
     ): Double? {
         if (samples.size < 2) return null
-        val packKwh = usableBatteryKwh?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+        val packKwh = usableBatteryKwh?.takeIf { it.isFinite() && it > 0.0 }
+        val cleanBaseline = effectiveBaselineMiPerKwh?.takeIf {
+            it.isFinite() && it in RECENT_EFFICIENCY_MIN_MI_PER_KWH..RECENT_EFFICIENCY_MAX_MI_PER_KWH
+        }
         val latest = samples.last()
+
+        var preferredWindowCandidate: Double? = null
+        var fallbackExtendedCandidate: Double? = null
+
         for (i in samples.lastIndex - 1 downTo 0) {
             val anchor = samples[i]
             val deltaMiles = latest.tripDistanceMiles - anchor.tripDistanceMiles
             if (!deltaMiles.isFinite() || deltaMiles <= 0.0) continue
-            val deltaBattPct = anchor.batteryPercent.toDouble() - latest.batteryPercent.toDouble()
-            if (!deltaBattPct.isFinite() || deltaBattPct < RECENT_EFFICIENCY_MIN_BATTERY_DROP_PCT) continue
+
             val deltaTimeMs = if (latest.timestampMs > 0L && anchor.timestampMs > 0L) {
                 (latest.timestampMs - anchor.timestampMs).coerceAtLeast(0L)
             } else {
@@ -2082,14 +2344,117 @@ object EvRangeEstimator {
             val meetsTimedWindow = deltaTimeMs >= RECENT_EFFICIENCY_MIN_WINDOW_MS &&
                 deltaMiles >= RECENT_EFFICIENCY_MIN_TIMED_MILES
             if (!meetsDistanceWindow && !meetsTimedWindow) continue
-            val usedKwh = (deltaBattPct / 100.0) * packKwh
-            if (!usedKwh.isFinite() || usedKwh <= 0.0) continue
-            val miPerKwh = deltaMiles / usedKwh
-            if (miPerKwh.isFinite() && miPerKwh in MIN_PLAUSIBLE_MI_PER_KWH..MAX_PLAUSIBLE_MI_PER_KWH) {
-                return miPerKwh
+
+            val evaluated = evaluateRecentWindowPair(
+                anchor = anchor,
+                latest = latest,
+                deltaMiles = deltaMiles,
+                packKwh = packKwh,
+                effectiveBaselineMiPerKwh = cleanBaseline
+            )
+
+            if (deltaMiles <= RECENT_EFFICIENCY_TARGET_MAX_MILES) {
+                if (evaluated != null) {
+                    preferredWindowCandidate = evaluated
+                }
+            } else {
+                if (preferredWindowCandidate != null) {
+                    break
+                }
+                if (evaluated != null) {
+                    fallbackExtendedCandidate = evaluated
+                    break
+                }
             }
         }
-        return null
+
+        val rawCandidate = preferredWindowCandidate ?: fallbackExtendedCandidate
+        val prevClamped = previousRecentWindowMiPerKwh
+            ?.takeIf { it.isFinite() }
+            ?.coerceIn(RECENT_EFFICIENCY_MIN_MI_PER_KWH, RECENT_EFFICIENCY_MAX_MI_PER_KWH)
+
+        if (rawCandidate == null) {
+            return prevClamped
+        }
+
+        val clampedCandidate = rawCandidate.coerceIn(
+            RECENT_EFFICIENCY_MIN_MI_PER_KWH,
+            RECENT_EFFICIENCY_MAX_MI_PER_KWH
+        )
+        val smoothed = if (prevClamped != null) {
+            prevClamped + RECENT_EFFICIENCY_EMA_ALPHA * (clampedCandidate - prevClamped)
+        } else {
+            clampedCandidate
+        }
+        return smoothed.coerceIn(
+            RECENT_EFFICIENCY_MIN_MI_PER_KWH,
+            RECENT_EFFICIENCY_MAX_MI_PER_KWH
+        )
+    }
+
+    private fun evaluateRecentWindowPair(
+        anchor: EvEfficiencySample,
+        latest: EvEfficiencySample,
+        deltaMiles: Double,
+        packKwh: Double?,
+        effectiveBaselineMiPerKwh: Double?
+    ): Double? {
+        val rangeDerived: Double? = if (
+            anchor.rangeRemainingMeters != null &&
+            latest.rangeRemainingMeters != null &&
+            effectiveBaselineMiPerKwh != null
+        ) {
+            val deltaRangeMiles = (anchor.rangeRemainingMeters.toDouble() - latest.rangeRemainingMeters.toDouble()) /
+                METERS_PER_MILE
+            if (deltaRangeMiles.isFinite() && deltaRangeMiles >= RECENT_EFFICIENCY_MIN_RANGE_DROP_MILES) {
+                val raw = (deltaMiles / deltaRangeMiles) * effectiveBaselineMiPerKwh
+                if (raw.isFinite() && raw in RECENT_EFFICIENCY_RAW_OUTLIER_MIN_MI_PER_KWH..RECENT_EFFICIENCY_RAW_OUTLIER_MAX_MI_PER_KWH) {
+                    raw.coerceIn(RECENT_EFFICIENCY_MIN_MI_PER_KWH, RECENT_EFFICIENCY_MAX_MI_PER_KWH)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        val deltaBattPct = anchor.batteryPercent.toDouble() - latest.batteryPercent.toDouble()
+        val socMinDrop = if (rangeDerived != null) {
+            RECENT_EFFICIENCY_SOC_ANCHOR_MIN_DROP_PCT
+        } else {
+            RECENT_EFFICIENCY_MIN_BATTERY_DROP_PCT
+        }
+        val socDerived: Double? = if (
+            packKwh != null &&
+            deltaBattPct.isFinite() &&
+            deltaBattPct >= socMinDrop
+        ) {
+            val usedKwh = (deltaBattPct / 100.0) * packKwh
+            if (usedKwh.isFinite() && usedKwh > 0.0) {
+                val raw = deltaMiles / usedKwh
+                if (raw.isFinite() && raw in MIN_PLAUSIBLE_MI_PER_KWH..MAX_PLAUSIBLE_MI_PER_KWH) {
+                    raw.coerceIn(RECENT_EFFICIENCY_MIN_MI_PER_KWH, RECENT_EFFICIENCY_MAX_MI_PER_KWH)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        return when {
+            rangeDerived != null && socDerived != null -> {
+                RECENT_EFFICIENCY_SOC_ANCHOR_WEIGHT * socDerived +
+                    (1.0 - RECENT_EFFICIENCY_SOC_ANCHOR_WEIGHT) * rangeDerived
+            }
+            rangeDerived != null -> rangeDerived
+            socDerived != null -> socDerived
+            else -> null
+        }
     }
 
     /**
@@ -2246,7 +2611,8 @@ object EvRangeEstimator {
         updatedAtMs: Long = 0L,
         persistedRollingMilesPerPercent: Double? = null,
         persistedLastKnownBatteryPercent: Float? = null,
-        recentEfficiencySamples: List<EvEfficiencySample> = emptyList()
+        recentEfficiencySamples: List<EvEfficiencySample> = emptyList(),
+        previousRecentWindowMiPerKwh: Double? = null
     ): EvTelemetryState = computeWithSmoothing(
         batteryPercent = batteryPercent,
         rangeRemainingMeters = rangeRemainingMeters,
@@ -2262,7 +2628,8 @@ object EvRangeEstimator {
         updatedAtMs = updatedAtMs,
         persistedRollingMilesPerPercent = persistedRollingMilesPerPercent,
         persistedLastKnownBatteryPercent = persistedLastKnownBatteryPercent,
-        recentEfficiencySamples = recentEfficiencySamples
+        recentEfficiencySamples = recentEfficiencySamples,
+        previousRecentWindowMiPerKwh = previousRecentWindowMiPerKwh
     ).state
 
     fun computeWithSmoothing(
@@ -2280,7 +2647,8 @@ object EvRangeEstimator {
         updatedAtMs: Long = 0L,
         persistedRollingMilesPerPercent: Double? = null,
         persistedLastKnownBatteryPercent: Float? = null,
-        recentEfficiencySamples: List<EvEfficiencySample> = emptyList()
+        recentEfficiencySamples: List<EvEfficiencySample> = emptyList(),
+        previousRecentWindowMiPerKwh: Double? = null
     ): EstimateWithSmoothing {
         val normConfig = evConfig.normalized()
         val resolvedIsElectric = normConfig.isResolvedElectric(
@@ -2476,9 +2844,18 @@ object EvRangeEstimator {
             currentBatteryPercent = cleanBatt,
             usableBatteryKwh = effectiveUsableKwh
         )
+        val effectiveBaselineMiPerKwh = if (effectiveUsableKwh != null && effectiveUsableKwh > 0.0) {
+            ((100.0 * liveEffectiveMiPerPct) / effectiveUsableKwh)
+                .takeIf { it.isFinite() && it in RECENT_EFFICIENCY_MIN_MI_PER_KWH..RECENT_EFFICIENCY_MAX_MI_PER_KWH }
+                ?: normConfig.evBaselineMiPerKwh
+        } else {
+            normConfig.evBaselineMiPerKwh
+        }
         val recentWindowMiPerKwh = computeRecentWindowMiPerKwh(
             samples = recentEfficiencySamples,
-            usableBatteryKwh = effectiveUsableKwh
+            usableBatteryKwh = effectiveUsableKwh,
+            effectiveBaselineMiPerKwh = effectiveBaselineMiPerKwh,
+            previousRecentWindowMiPerKwh = previousRecentWindowMiPerKwh
         )
 
         return EstimateWithSmoothing(

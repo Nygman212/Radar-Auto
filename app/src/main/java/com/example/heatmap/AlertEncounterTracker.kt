@@ -56,7 +56,7 @@ class AlertEncounterTracker(
         var wasBsmFlagged: Boolean,
         var wasJunked: Boolean,
         var isInstantOn: Boolean,
-        val startDirection: RadarDirection,
+        var startDirection: RadarDirection,
         var endDirection: RadarDirection,
         var hadDirectionPassBy: Boolean,
         var speedMph: Double,
@@ -219,6 +219,30 @@ class AlertEncounterTracker(
         sabreAlerts: List<RoadAlert>,
         nowMs: Long = System.currentTimeMillis(),
         weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
+    ): AlertEncounter? = onAlertPacketAtCoordinates(
+        alert = alert,
+        lat = location?.latitude,
+        lng = location?.longitude,
+        bearingDeg = location?.takeIf { it.hasBearing() && it.bearing.isFinite() }?.bearing?.toDouble(),
+        speedMph = speedMph,
+        speedLimitMph = speedLimitMph,
+        roadName = roadName,
+        sabreAlerts = sabreAlerts,
+        nowMs = nowMs,
+        weakSignalThresholdTen = weakSignalThresholdTen
+    )
+
+    internal fun onAlertPacketAtCoordinates(
+        alert: UnidenAlert?,
+        lat: Double?,
+        lng: Double?,
+        bearingDeg: Double? = null,
+        speedMph: Double,
+        speedLimitMph: Int?,
+        roadName: String,
+        sabreAlerts: List<RoadAlert>,
+        nowMs: Long = System.currentTimeMillis(),
+        weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
     ): AlertEncounter? = synchronized(trackerLock) {
         if (lastActivityMs > 0L && (nowMs - lastActivityMs) >= TRIP_IDLE_SPLIT_MS && active == null) {
             currentTripSessionId = UUID.randomUUID().toString()
@@ -259,12 +283,17 @@ class AlertEncounterTracker(
             return null
         }
 
-        val validLocation = location?.takeIf {
-            it.latitude.isFinite() &&
-                it.longitude.isFinite() &&
-                it.latitude in -90.0..90.0 &&
-                it.longitude in -180.0..180.0
+        val validCoord = if (lat != null && lng != null &&
+            lat.isFinite() &&
+            lng.isFinite() &&
+            lat in -90.0..90.0 &&
+            lng in -180.0..180.0
+        ) {
+            LatLngPoint(lat, lng)
+        } else {
+            null
         }
+        val validBearing = bearingDeg?.takeIf { it.isFinite() }
 
         lastActivityMs = nowMs
         val current = active
@@ -274,7 +303,7 @@ class AlertEncounterTracker(
             maxBars = alert.maxBars,
             isLikelyBsm = false,
             isJunked = alert.isJunked
-        ) && hasNearbyPoliceSabre(validLocation, sabreAlerts)
+        ) && hasNearbyPoliceSabre(validCoord, sabreAlerts)
         val alertFreqMhz = sanitizeFrequencyMhzForBand(
             alert.band,
             alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
@@ -294,10 +323,10 @@ class AlertEncounterTracker(
             false
         }
 
-        val sameSpotStationary = if (current != null && isStationary && validLocation != null) {
+        val sameSpotStationary = if (current != null && isStationary && validCoord != null) {
             AheadFilter.haversineMeters(
                 LatLngPoint(current.peakLat, current.peakLng),
-                LatLngPoint(validLocation.latitude, validLocation.longitude)
+                validCoord
             ) < STATIONARY_RELOCK_MAX_DISPLACEMENT_METERS
         } else {
             true
@@ -312,7 +341,8 @@ class AlertEncounterTracker(
             previous = current,
             incomingBand = alert.band,
             incomingFreqMhz = alertFreqMhz,
-            validLocation = validLocation,
+            validCoord = validCoord,
+            validBearing = validBearing,
             nowMs = nowMs
         )
 
@@ -328,7 +358,8 @@ class AlertEncounterTracker(
                 alert = alert,
                 alertFreqMhz = alertFreqMhz,
                 alertFreqGhz = alertFreqGhz,
-                validLocation = validLocation,
+                validCoord = validCoord,
+                validBearing = validBearing,
                 speedMph = speedMph,
                 speedLimitMph = speedLimitMph,
                 roadName = roadName,
@@ -356,8 +387,8 @@ class AlertEncounterTracker(
             SessionManager.isWithinStationaryDisplacement(
                 recentClosed.pending.peakLat,
                 recentClosed.pending.peakLng,
-                validLocation?.latitude,
-                validLocation?.longitude
+                validCoord?.lat,
+                validCoord?.lng
             )
         ) {
             val resumed = recentClosed.pending
@@ -370,7 +401,8 @@ class AlertEncounterTracker(
                 alert = alert,
                 alertFreqMhz = alertFreqMhz,
                 alertFreqGhz = alertFreqGhz,
-                validLocation = validLocation,
+                validCoord = validCoord,
+                validBearing = validBearing,
                 speedMph = speedMph,
                 speedLimitMph = speedLimitMph,
                 roadName = roadName,
@@ -391,7 +423,8 @@ class AlertEncounterTracker(
                 previous = recentInMotion.pending,
                 incomingBand = alert.band,
                 incomingFreqMhz = alertFreqMhz,
-                validLocation = validLocation,
+                validCoord = validCoord,
+                validBearing = validBearing,
                 nowMs = nowMs
             )
         ) {
@@ -405,7 +438,8 @@ class AlertEncounterTracker(
                 alert = alert,
                 alertFreqMhz = alertFreqMhz,
                 alertFreqGhz = alertFreqGhz,
-                validLocation = validLocation,
+                validCoord = validCoord,
+                validBearing = validBearing,
                 speedMph = speedMph,
                 speedLimitMph = speedLimitMph,
                 roadName = roadName,
@@ -418,25 +452,23 @@ class AlertEncounterTracker(
 
         // Different band/freq or expired gap -> finalize previous at its peak-signal GPS, start new
         val completed = current?.let { finalizeAndRememberStationary(it, nowMs, weakSignalThresholdTen) }
-        val lat = validLocation?.latitude ?: return completed
-        val lng = validLocation.longitude
+        val startCoord = validCoord ?: return completed
         val sanitizedRoad = com.example.service.AddressDisplayFormatter.stripHouseNumber(roadName)
-        val initialBearing = validLocation.takeIf { it.hasBearing() && it.bearing.isFinite() }?.bearing?.toDouble()
         active = PendingEncounter(
             id = UUID.randomUUID().toString(),
             tripSessionId = currentTripSessionId,
             band = alert.band,
             frequencyGhz = alertFreqGhz,
             frequencyMhz = alertFreqMhz,
-            startLat = lat,
-            startLng = lng,
-            peakLat = lat,
-            peakLng = lng,
-            endLat = lat,
-            endLng = lng,
+            startLat = startCoord.lat,
+            startLng = startCoord.lng,
+            peakLat = startCoord.lat,
+            peakLng = startCoord.lng,
+            endLat = startCoord.lat,
+            endLng = startCoord.lng,
             travelDistanceMeters = 0.0,
-            bearingDeg = initialBearing,
-            lastBearingDeg = initialBearing,
+            bearingDeg = validBearing,
+            lastBearingDeg = validBearing,
             roadName = sanitizedRoad,
             initialBars = alert.signalBars,
             minBars = alert.signalBars,
@@ -462,7 +494,8 @@ class AlertEncounterTracker(
         previous: PendingEncounter,
         incomingBand: RadarBand,
         incomingFreqMhz: Int?,
-        validLocation: Location?,
+        validCoord: LatLngPoint?,
+        validBearing: Double?,
         nowMs: Long
     ): Boolean {
         if (previous.wasBsmFlagged || previous.wasJunked) return false
@@ -479,24 +512,24 @@ class AlertEncounterTracker(
             true
         }
         if (!freqMatches) return false
-        if (validLocation == null) return false
+        if (validCoord == null) return false
 
         val displacementMeters = AheadFilter.haversineMeters(
             LatLngPoint(previous.endLat, previous.endLng),
-            LatLngPoint(validLocation.latitude, validLocation.longitude)
+            validCoord
         )
         if (!displacementMeters.isFinite() || displacementMeters > IN_MOTION_RELOCK_MAX_DISPLACEMENT_METERS) {
             return false
         }
 
         val prevHeading = previous.lastBearingDeg ?: previous.bearingDeg
-        val currHeading = validLocation.takeIf { it.hasBearing() && it.bearing.isFinite() }?.bearing?.toDouble()
+        val currHeading = validBearing
             ?: if (displacementMeters >= 5.0) {
                 computeBearingDeg(
                     previous.endLat,
                     previous.endLng,
-                    validLocation.latitude,
-                    validLocation.longitude
+                    validCoord.lat,
+                    validCoord.lng
                 )
             } else {
                 null
@@ -516,7 +549,8 @@ class AlertEncounterTracker(
         alert: UnidenAlert,
         alertFreqMhz: Int?,
         alertFreqGhz: Double?,
-        validLocation: Location?,
+        validCoord: LatLngPoint?,
+        validBearing: Double?,
         speedMph: Double,
         speedLimitMph: Int?,
         roadName: String,
@@ -544,41 +578,46 @@ class AlertEncounterTracker(
         }
         if (alert.signalBars >= current.peakBars) {
             current.peakBars = alert.signalBars
-            if (validLocation != null) {
-                current.peakLat = validLocation.latitude
-                current.peakLng = validLocation.longitude
-                if (validLocation.hasBearing() && validLocation.bearing.isFinite()) {
-                    current.bearingDeg = validLocation.bearing.toDouble()
+            if (validCoord != null) {
+                current.peakLat = validCoord.lat
+                current.peakLng = validCoord.lng
+                if (validBearing != null) {
+                    current.bearingDeg = validBearing
                 }
             }
         }
-        if (validLocation != null) {
+        if (validCoord != null) {
             val stepMeters = AheadFilter.haversineMeters(
                 LatLngPoint(current.endLat, current.endLng),
-                LatLngPoint(validLocation.latitude, validLocation.longitude)
+                validCoord
             )
-            if (validLocation.hasBearing() && validLocation.bearing.isFinite()) {
-                current.lastBearingDeg = validLocation.bearing.toDouble()
+            if (validBearing != null) {
+                current.lastBearingDeg = validBearing
             } else if (stepMeters >= 5.0) {
                 current.lastBearingDeg = computeBearingDeg(
                     current.endLat,
                     current.endLng,
-                    validLocation.latitude,
-                    validLocation.longitude
+                    validCoord.lat,
+                    validCoord.lng
                 )
             }
             if (stepMeters in 0.5..5_000.0) {
                 current.travelDistanceMeters += stepMeters
             }
-            current.endLat = validLocation.latitude
-            current.endLng = validLocation.longitude
+            current.endLat = validCoord.lat
+            current.endLng = validCoord.lng
         }
-        if (isPassByTransition(current.startDirection, alert.direction) ||
-            isPassByTransition(current.endDirection, alert.direction)
-        ) {
-            current.hadDirectionPassBy = true
+        if (alert.direction != RadarDirection.UNKNOWN) {
+            if (current.startDirection == RadarDirection.UNKNOWN) {
+                current.startDirection = alert.direction
+            }
+            if (isPassByTransition(current.startDirection, alert.direction) ||
+                isPassByTransition(current.endDirection, alert.direction)
+            ) {
+                current.hadDirectionPassBy = true
+            }
+            current.endDirection = alert.direction
         }
-        current.endDirection = alert.direction
         current.speedMph = maxOf(current.speedMph, speedMph)
         if (speedLimitMph != null) current.speedLimitMph = speedLimitMph
         if (corroborated) current.sabreCorroborated = true
@@ -610,7 +649,7 @@ class AlertEncounterTracker(
         weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
     ): AlertEncounter? = synchronized(trackerLock) {
         val current = active ?: return null
-        if (nowMs - current.lastSeenAtMs >= 4_000L) {
+        if (nowMs - current.lastSeenAtMs >= IDLE_FLUSH_MS) {
             active = null
             return finalizeAndRememberStationary(current, nowMs, weakSignalThresholdTen)
         }
@@ -651,7 +690,8 @@ class AlertEncounterTracker(
             speedMph = p.speedMph,
             startDirection = p.startDirection,
             endDirection = p.endDirection,
-            hadDirectionPassBy = p.hadDirectionPassBy
+            hadDirectionPassBy = p.hadDirectionPassBy,
+            band = p.band
         )
         val eligibleSabreCorroborated = p.sabreCorroborated &&
             RadarSignalIntelligence.isEligibleForSabrePoliceCorroboration(
@@ -717,14 +757,13 @@ class AlertEncounterTracker(
         )
     }
 
-    private fun hasNearbyPoliceSabre(location: Location?, alerts: List<RoadAlert>): Boolean {
+    private fun hasNearbyPoliceSabre(location: LatLngPoint?, alerts: List<RoadAlert>): Boolean {
         if (location == null || alerts.isEmpty()) return false
-        val carPt = LatLngPoint(location.latitude, location.longitude)
         return alerts.any { alert ->
             (alert.type == SabreAlertType.POLICE ||
                 alert.type == SabreAlertType.SPEED_TRAP ||
                 alert.type == SabreAlertType.CAMERA) &&
-                AheadFilter.haversineMeters(carPt, LatLngPoint(alert.lat, alert.lng)) <= 965.0
+                AheadFilter.haversineMeters(location, LatLngPoint(alert.lat, alert.lng)) <= 965.0
         }
     }
 
@@ -735,6 +774,7 @@ class AlertEncounterTracker(
         const val STATIONARY_RELOCK_WINDOW_MS: Long = 30_000L
         const val STATIONARY_RELOCK_TOLERANCE_MHZ: Int = 15
         const val STATIONARY_RELOCK_MAX_DISPLACEMENT_METERS: Double = 25.0
+        const val IDLE_FLUSH_MS: Long = 4_000L
         const val IN_MOTION_RELOCK_WINDOW_MS: Long = 10_000L
         const val IN_MOTION_RELOCK_TOLERANCE_MHZ: Int = 15
         const val IN_MOTION_RELOCK_MAX_DISPLACEMENT_METERS: Double = 150.0
@@ -850,13 +890,16 @@ class AlertEncounterTracker(
             speedMph: Double,
             startDirection: RadarDirection,
             endDirection: RadarDirection,
-            hadDirectionPassBy: Boolean
+            hadDirectionPassBy: Boolean,
+            band: RadarBand = RadarBand.UNKNOWN
         ): Boolean {
+            // Never drop protected law-enforcement bands (Ka/Laser/POP) or confirmed Front<->Rear pass-bys.
+            if (AutoMuteIntelligenceEngine.isRadarBandProtected(band)) return false
+            if (hadDirectionPassBy) return false
             if (speedMph < 12.0) return false
             if (travelDistanceMeters >= 800.0) return true
             if (travelDistanceMeters >= 450.0 && durationMs >= 20_000L) return true
-            val lockedSameDirection = !hadDirectionPassBy &&
-                (startDirection == endDirection || startDirection == RadarDirection.UNKNOWN) &&
+            val lockedSameDirection = (startDirection == endDirection || startDirection == RadarDirection.UNKNOWN) &&
                 (endDirection == RadarDirection.REAR || endDirection == RadarDirection.FRONT)
             if (lockedSameDirection &&
                 travelDistanceMeters >= 320.0 &&

@@ -33,15 +33,19 @@ import com.example.overlays.MachEHeadlightController
 import com.example.sabre.AheadFilter
 import com.example.sabre.SabreClient
 import com.example.state.AlertEncounter
+import com.example.state.CarHardwareSpeedSample
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
 import com.example.state.EnforcementRiskState
+import com.example.state.FavoriteDestination
+import com.example.state.FavoriteSlotType
 import com.example.state.FreeDriveLocationInfo
 import com.example.state.GeoLockoutRule
 import com.example.state.GpsLossZone
 import com.example.state.HeatMapCluster
 import com.example.state.LatLngPoint
 import com.example.state.LowLevelAlertPolicy
+import com.example.state.ParkedVehiclePin
 import com.example.state.PollingModeState
 import com.example.state.RadarAppState
 import com.example.state.RadarAppState.R8CommandFeedback
@@ -55,6 +59,7 @@ import com.example.state.ThreatBanner
 import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
 import com.example.state.UnidenConnectionState
+import com.example.state.VehicleProfile
 import com.example.trip.AverageSpeedZoneTracker
 import com.example.trip.TripSessionTracker
 import com.example.trip.TripSummaryStore
@@ -108,6 +113,11 @@ class RadarForegroundService : Service() {
         internal const val ALTITUDE_LOCK_ACCURACY_METERS = 15.0f
         internal const val URBAN_NAV_MAX_ACCURACY_METERS = 85.0f
         internal const val BREADCRUMB_MAX_ACCURACY_METERS = RouteBreadcrumbRepository.MAX_VALID_ACCURACY_METERS
+        internal const val PARKED_PIN_STEADY_SPEED_MIN_MPH: Double = 5.0
+        internal const val PARKED_PIN_SOLID_GPS_MAX_ACCURACY_METERS: Float = 25.0f
+        internal const val HOME_GARAGE_PROXIMITY_METERS: Double = 120.0
+        internal const val FAVORITE_ENTRANCE_MATCH_RADIUS_METERS: Double = 200.0
+        private const val PARKED_PIN_SAVE_DEBOUNCE_MS: Long = 3_000L
         private const val MAX_PENDING_BREADCRUMB_FIXES = 24
         private const val COALESCE_DUPLICATE_FIX_METERS = 3.0
         internal const val RESIDENTIAL_REFRESH_SPEED_THRESHOLD_MPH = 25.0
@@ -133,10 +143,151 @@ class RadarForegroundService : Service() {
             return acc.isFinite() && acc > 0f && acc <= BREADCRUMB_MAX_ACCURACY_METERS
         }
 
+        internal fun isSolidGpsFixForParkedPin(location: Location?): Boolean {
+            if (location == null) return false
+            if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return false
+            if (!location.latitude.isFinite() || !location.longitude.isFinite()) return false
+            if (location.latitude == 0.0 && location.longitude == 0.0) return false
+            if (location.latitude !in -90.0..90.0 || location.longitude !in -180.0..180.0) return false
+            if (!location.hasAccuracy()) return false
+            val acc = location.accuracy
+            return acc.isFinite() && acc > 0f && acc <= PARKED_PIN_SOLID_GPS_MAX_ACCURACY_METERS
+        }
+
+        internal fun isPinAtHomeGarage(
+            pinLat: Double,
+            pinLon: Double,
+            favorites: List<FavoriteDestination>,
+            savedGpsLossZones: List<GpsLossZone>,
+            matchedGarageZone: GpsLossZone? = null
+        ): Boolean {
+            val homeFav = favorites.firstOrNull { it.slotType == FavoriteSlotType.HOME } ?: return false
+            val pinPt = LatLngPoint(pinLat, pinLon)
+            val homeDestPt = LatLngPoint(homeFav.destination.lat, homeFav.destination.lng)
+            if (AheadFilter.haversineMeters(pinPt, homeDestPt) <= HOME_GARAGE_PROXIMITY_METERS) {
+                return true
+            }
+            val homeEntrancePt = if (homeFav.hasEntrancePin) {
+                LatLngPoint(homeFav.entranceLat!!, homeFav.entranceLon!!)
+            } else {
+                null
+            }
+            if (homeEntrancePt != null &&
+                AheadFilter.haversineMeters(pinPt, homeEntrancePt) <= HOME_GARAGE_PROXIMITY_METERS
+            ) {
+                return true
+            }
+            val candidateZones = buildList {
+                matchedGarageZone?.let { add(it) }
+                savedGpsLossZones.forEach { if (it.enabled) add(it) }
+            }
+            return candidateZones.any { zone ->
+                val zonePt = LatLngPoint(zone.entryLat, zone.entryLng)
+                val zoneNearHome = AheadFilter.haversineMeters(zonePt, homeDestPt) <= HOME_GARAGE_PROXIMITY_METERS ||
+                    (homeEntrancePt != null &&
+                        AheadFilter.haversineMeters(zonePt, homeEntrancePt) <= HOME_GARAGE_PROXIMITY_METERS)
+                if (!zoneNearHome) return@any false
+                val matchRadius = maxOf(zone.radiusMeters, HOME_GARAGE_PROXIMITY_METERS)
+                AheadFilter.haversineMeters(pinPt, zonePt) <= matchRadius
+            }
+        }
+
         /**
-         * Suppresses raw cold-start geoid altitude spikes (e.g., -38 ft) until GPS horizontal
-         * accuracy settles strictly below [ALTITUDE_LOCK_ACCURACY_METERS] (15m), returning null
-         * so the HUD displays "ALT --" until locked.
+         * Resolves the best per-vehicle [ParkedVehiclePin] when an active vehicle session ends:
+         * - When parked inside a GPS dead zone or saved garage zone near a saved Favorite with an
+         *   Entrance Pin, prioritizes the matching Favorite Entrance Pin first, then falls back to
+         *   the last solid GPS fix (`<= 25m`), then the matched garage zone coordinate.
+         * - Otherwise uses the last solid GPS fix (`<= 25m`), falling back to a matching Favorite
+         *   Entrance Pin if no solid fix was captured.
+         */
+        internal fun resolveParkedVehiclePinCandidate(
+            vehicleId: String,
+            lastSolidGpsLocation: Location?,
+            currentLocation: Location?,
+            entryBearingDeg: Float?,
+            isInGpsDeadZoneOrGarage: Boolean,
+            matchedGarageZone: GpsLossZone?,
+            favorites: List<FavoriteDestination>,
+            savedGpsLossZones: List<GpsLossZone>,
+            nowMs: Long = System.currentTimeMillis()
+        ): ParkedVehiclePin? {
+            val cleanVehicleId = vehicleId.trim()
+            if (cleanVehicleId.isEmpty()) return null
+
+            val solidLoc = lastSolidGpsLocation?.takeIf { isSolidGpsFixForParkedPin(it) }
+            val fallbackCurrentPt = currentLocation
+                ?.takeIf {
+                    it.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+                        it.latitude.isFinite() && it.longitude.isFinite() &&
+                        !(it.latitude == 0.0 && it.longitude == 0.0)
+                }
+                ?.let { LatLngPoint(it.latitude, it.longitude) }
+            val refPt = solidLoc?.let { LatLngPoint(it.latitude, it.longitude) }
+                ?: matchedGarageZone?.let { LatLngPoint(it.entryLat, it.entryLng) }
+                ?: fallbackCurrentPt
+
+            val matchingEntranceFavorite = if (refPt != null) {
+                favorites
+                    .filter { it.hasEntrancePin }
+                    .minByOrNull { fav ->
+                        minOf(
+                            AheadFilter.haversineMeters(refPt, LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)),
+                            AheadFilter.haversineMeters(refPt, LatLngPoint(fav.destination.lat, fav.destination.lng))
+                        )
+                    }
+                    ?.takeIf { fav ->
+                        minOf(
+                            AheadFilter.haversineMeters(refPt, LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)),
+                            AheadFilter.haversineMeters(refPt, LatLngPoint(fav.destination.lat, fav.destination.lng))
+                        ) <= FAVORITE_ENTRANCE_MATCH_RADIUS_METERS
+                    }
+            } else {
+                null
+            }
+
+            val inDeadZone = isInGpsDeadZoneOrGarage || matchedGarageZone != null
+            val resolvedCoords: Pair<Double, Double>? = if (inDeadZone) {
+                when {
+                    matchingEntranceFavorite != null ->
+                        matchingEntranceFavorite.entranceLat!! to matchingEntranceFavorite.entranceLon!!
+                    solidLoc != null ->
+                        solidLoc.latitude to solidLoc.longitude
+                    matchedGarageZone != null ->
+                        matchedGarageZone.entryLat to matchedGarageZone.entryLng
+                    else -> null
+                }
+            } else {
+                when {
+                    solidLoc != null ->
+                        solidLoc.latitude to solidLoc.longitude
+                    matchingEntranceFavorite != null ->
+                        matchingEntranceFavorite.entranceLat!! to matchingEntranceFavorite.entranceLon!!
+                    else -> null
+                }
+            }
+
+            val (pinLat, pinLon) = resolvedCoords ?: return null
+            val atHomeGarage = isPinAtHomeGarage(
+                pinLat = pinLat,
+                pinLon = pinLon,
+                favorites = favorites,
+                savedGpsLossZones = savedGpsLossZones,
+                matchedGarageZone = matchedGarageZone
+            )
+            return ParkedVehiclePin(
+                vehicleId = cleanVehicleId,
+                lat = pinLat,
+                lon = pinLon,
+                entryBearingDeg = entryBearingDeg?.takeIf { it.isFinite() },
+                savedAtMs = nowMs,
+                isAtHomeGarage = atHomeGarage
+            ).normalized().takeIf { it.isValid() }
+        }
+
+        /**
+         * Suppresses raw cold-start geoid altitude spikes (e.g., -38 ft) while in Cold-Start
+         * Parked-Pin Mode or until GPS horizontal accuracy settles strictly below
+         * [ALTITUDE_LOCK_ACCURACY_METERS] (15m), returning null so the HUD displays "ALT --" until locked.
          */
         internal fun resolveLockedAltitudeFeet(
             hasAltitude: Boolean,
@@ -144,8 +295,12 @@ class RadarForegroundService : Service() {
             hasAccuracy: Boolean,
             accuracyMeters: Float,
             hasEverLocked: Boolean,
-            previousAltitudeFeet: Int?
+            previousAltitudeFeet: Int?,
+            suppressForColdStart: Boolean = false
         ): Pair<Int?, Boolean> {
+            if (suppressForColdStart) {
+                return null to false
+            }
             val isAccurateLock = hasAccuracy &&
                 accuracyMeters.isFinite() &&
                 accuracyMeters > 0f &&
@@ -312,7 +467,13 @@ class RadarForegroundService : Service() {
         onStateChanged = { snapshot ->
             if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
                 RadarAppState.updateTelemetryGaugeState(snapshot)
-                if (snapshot.isAltitudeLocked && snapshot.currentAltitudeMeters != null) {
+                if (deadReckoningEngine.isColdStartParkedPinActive() || !hasAltitudeAccuracyLock) {
+                    if (lastAltitudeFeet != null) {
+                        lastAltitudeFeet = null
+                        RadarAppState.updateCanonicalAltitudeMsl(null)
+                        publishFreeDriveLocationInfo(System.currentTimeMillis())
+                    }
+                } else if (snapshot.isAltitudeLocked && snapshot.currentAltitudeMeters != null) {
                     val fusedFeet = (snapshot.currentAltitudeMeters * 3.2808399).roundToInt()
                     RadarAppState.updateCanonicalAltitudeMsl(snapshot.currentAltitudeMeters)
                     if (fusedFeet != lastAltitudeFeet) {
@@ -384,6 +545,14 @@ class RadarForegroundService : Service() {
     private var lastGpsLossMuteAnnouncedZoneId: String? = null
     private var lastPersistedGpsLat: Double? = null
     private var lastPersistedGpsLng: Double? = null
+    @Volatile private var lastSteadyApproachBearingDeg: Float? = null
+    @Volatile private var lastSolidGpsLocation: Location? = null
+    @Volatile private var activeVehicleSessionOpen: Boolean = false
+    @Volatile private var activeVehicleSessionProfileId: String? = null
+    @Volatile private var coldStartEvaluatedForSessionVehicleId: String? = null
+    @Volatile private var sessionHadSolidGpsLock: Boolean = false
+    @Volatile private var lastSavedPinVehicleId: String? = null
+    @Volatile private var lastSavedPinAtMs: Long = 0L
 
     private var commandCollectorJob: Job? = null
     private var aiTaggingJob: Job? = null
@@ -912,59 +1081,7 @@ class RadarForegroundService : Service() {
         }
         serviceScope.launch {
             RadarAppState.carHardwareSpeedSample.collect { sample ->
-                if (isSimulationIsolationActive()) return@collect
-                if (sample == null) {
-                    speedSourceArbitrator.clearCarHardwareSpeed()
-                    return@collect
-                }
-                val speedMps = sample.speedMps
-                if (speedMps.isFinite() && speedMps >= 0.0) {
-                    val sampleTs = sample.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
-                    val nowMs = System.currentTimeMillis()
-                    deadReckoningEngine.onCarHardwareSpeed(speedMps, sampleTs)
-                    speedSourceArbitrator.onCarHardwareSpeedMps(speedMps, sampleTs)
-                    val currentLoc = RadarAppState.currentLocation.value
-                    val currentAccuracy = currentLoc?.takeIf { it.hasAccuracy() }?.accuracy
-                    val isGpsLost = RadarAppState.gpsLossMuteState.value.isGpsLost
-                    val r8ConnectedNow = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-                    val resolved = speedSourceArbitrator.resolve(
-                        r8Connected = r8ConnectedNow,
-                        nowMs = nowMs,
-                        supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps,
-                        gpsAccuracyMeters = currentAccuracy,
-                        isGpsLost = isGpsLost
-                    )
-                    RadarAppState.updateResolvedSpeedAndLimit(
-                        speedMph = resolved.speedMph,
-                        speedLimitMph = resolved.speedLimitMph,
-                        snapshot = resolved.snapshot
-                    )
-                    unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
-                        speedMph = resolved.speedMph,
-                        speedLimitMph = resolved.speedLimitMph,
-                        cachedAutoMuteZones = cachedAutoMuteZones,
-                        cachedLockoutRules = cachedLockoutRules,
-                        nowMs = nowMs
-                    )
-                    val hwSpeedMph = sample.speedMph
-                    if (hwSpeedMph >= GpsSignalLossMonitor.MOVING_FALSE_GARAGE_GUARD_MPH) {
-                        val clearedLossState = gpsSignalLossMonitor.clearFalseGarageIfMoving(
-                            liveGnssSpeedMph = resolveLiveGnssLockSpeedMph(nowMs),
-                            carHardwareSpeedMph = hwSpeedMph,
-                            inExplicitTunnel = isInExplicitSavedTunnel(nowMs)
-                        )
-                        if (clearedLossState != RadarAppState.gpsLossMuteState.value) {
-                            handleGpsLossStateTransition(clearedLossState, null, nowMs)
-                        }
-                    }
-                    if (hwSpeedMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
-                        locationController.wakeFromExternalSpeed(
-                            speedMph = hwSpeedMph,
-                            isNavigating = RadarAppState.activeDestination.value != null,
-                            nowMs = nowMs
-                        )
-                    }
-                }
+                applyCarHardwareSpeedSample(sample)
             }
         }
         serviceScope.launch {
@@ -988,7 +1105,9 @@ class RadarForegroundService : Service() {
                     return@collect
                 }
                 val sampleTs = sample.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
-                lastHealthyCarHardwareLocAtMs = sampleTs
+                if (!deadReckoningEngine.isColdStartParkedPinActive()) {
+                    lastHealthyCarHardwareLocAtMs = sampleTs
+                }
                 val promotedLoc = Location(loc).apply {
                     provider = CAR_HARDWARE_LOCATION_PROVIDER
                 }
@@ -1013,8 +1132,14 @@ class RadarForegroundService : Service() {
         adapterCoordinator.startStateCollectors()
         serviceScope.launch {
             var previouslyActive = RadarAppState.carSessionActive.value
+            if (previouslyActive) {
+                onActiveVehicleSessionStarted(source = "ANDROID_AUTO_INITIAL")
+                applyCarHardwareSpeedSample(RadarAppState.carHardwareSpeedSample.value)
+            }
             RadarAppState.carSessionActive.collect { active ->
                 if (active && !previouslyActive) {
+                    onActiveVehicleSessionStarted(source = "ANDROID_AUTO")
+                    applyCarHardwareSpeedSample(RadarAppState.carHardwareSpeedSample.value)
                     vehicleProfileMonitor.refreshNow()
                     val connState = RadarAppState.unidenConnectionState.value
                     if (connState !is UnidenConnectionState.Connected &&
@@ -1027,6 +1152,10 @@ class RadarForegroundService : Service() {
                         )
                     }
                 } else if (!active && previouslyActive) {
+                    onActiveVehicleSessionEnded(
+                        reason = "ANDROID_AUTO_DISCONNECT",
+                        closeSessionIfNoOtherTransport = RadarAppState.connectedVehicleIdentity.value == null
+                    )
                     lastHealthyCarHardwareLocAtMs = 0L
                     RadarAppState.updateCarHardwareLocation(null)
                     vehicleProfileMonitor.refreshNow()
@@ -1034,6 +1163,393 @@ class RadarForegroundService : Service() {
                 previouslyActive = active
                 evaluateTelemetrySensorLifecycle()
             }
+        }
+        serviceScope.launch {
+            var prevIdentity = RadarAppState.connectedVehicleIdentity.value
+            if (prevIdentity != null) {
+                onActiveVehicleSessionStarted(source = "TRUSTED_VEHICLE_BT_INITIAL")
+            }
+            RadarAppState.connectedVehicleIdentity.collect { identity ->
+                if (identity != null && prevIdentity == null) {
+                    onActiveVehicleSessionStarted(source = "TRUSTED_VEHICLE_BT")
+                } else if (identity == null && prevIdentity != null) {
+                    onActiveVehicleSessionEnded(
+                        reason = "TRUSTED_VEHICLE_BT_DISCONNECT",
+                        closeSessionIfNoOtherTransport = !RadarAppState.carSessionActive.value
+                    )
+                }
+                prevIdentity = identity
+                evaluateTelemetrySensorLifecycle()
+            }
+        }
+        serviceScope.launch {
+            RadarAppState.activeVehicleProfile.collect { profile ->
+                if (activeVehicleSessionOpen && !profile.isStandaloneDefault) {
+                    activeVehicleSessionProfileId = profile.id
+                    if (!sessionHadSolidGpsLock && coldStartEvaluatedForSessionVehicleId != profile.id) {
+                        maybeEnterColdStartParkedPinMode(profile)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyCarHardwareSpeedSample(
+        sample: CarHardwareSpeedSample?,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (isSimulationIsolationActive()) return
+        if (sample == null) {
+            speedSourceArbitrator.clearCarHardwareSpeed()
+            return
+        }
+        val speedMps = sample.speedMps
+        if (!speedMps.isFinite() || speedMps < 0.0) return
+
+        val sampleTs = sample.updatedAtMs.takeIf { it > 0L } ?: nowMs
+        deadReckoningEngine.onCarHardwareSpeed(speedMps, sampleTs)
+        speedSourceArbitrator.onCarHardwareSpeedMps(speedMps, sampleTs)
+
+        val inColdStartPinMode = deadReckoningEngine.isColdStartParkedPinActive()
+        val currentLoc = RadarAppState.currentLocation.value
+        val currentAccuracy = if (inColdStartPinMode) {
+            null
+        } else {
+            currentLoc?.takeIf { it.hasAccuracy() }?.accuracy
+        }
+        val isGpsLost = inColdStartPinMode || RadarAppState.gpsLossMuteState.value.isGpsLost
+        val r8ConnectedNow = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+        val resolved = speedSourceArbitrator.resolve(
+            r8Connected = r8ConnectedNow,
+            nowMs = nowMs,
+            supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps,
+            gpsAccuracyMeters = currentAccuracy,
+            isGpsLost = isGpsLost
+        )
+        RadarAppState.updateResolvedSpeedAndLimit(
+            speedMph = resolved.speedMph,
+            speedLimitMph = resolved.speedLimitMph,
+            snapshot = resolved.snapshot
+        )
+        unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+            speedMph = resolved.speedMph,
+            speedLimitMph = resolved.speedLimitMph,
+            cachedAutoMuteZones = cachedAutoMuteZones,
+            cachedLockoutRules = cachedLockoutRules,
+            nowMs = nowMs
+        )
+        val hwSpeedMph = sample.speedMph
+        if (inColdStartPinMode && hwSpeedMph > TunnelDeadReckoningEngine.HOME_BACKED_IN_MIN_CAR_SPEED_MPH) {
+            if (deadReckoningEngine.isHomeBackedInColdStartDrActive()) {
+                updateImuSensorRegistration(needImu = true, nowMs = nowMs)
+            }
+            locationController.wakeFromExternalSpeed(
+                speedMph = hwSpeedMph,
+                isNavigating = RadarAppState.activeDestination.value != null,
+                nowMs = nowMs
+            )
+        }
+        if (hwSpeedMph >= GpsSignalLossMonitor.MOVING_FALSE_GARAGE_GUARD_MPH) {
+            val clearedLossState = gpsSignalLossMonitor.clearFalseGarageIfMoving(
+                liveGnssSpeedMph = resolveLiveGnssLockSpeedMph(nowMs),
+                carHardwareSpeedMph = hwSpeedMph,
+                inExplicitTunnel = isInExplicitSavedTunnel(nowMs)
+            )
+            if (clearedLossState != RadarAppState.gpsLossMuteState.value) {
+                handleGpsLossStateTransition(clearedLossState, null, nowMs)
+            }
+        }
+        if (hwSpeedMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
+            locationController.wakeFromExternalSpeed(
+                speedMph = hwSpeedMph,
+                isNavigating = RadarAppState.activeDestination.value != null,
+                nowMs = nowMs
+            )
+        }
+    }
+
+    private fun onActiveVehicleSessionStarted(
+        source: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (isSimulationIsolationActive()) return
+        val wasOpen = activeVehicleSessionOpen
+        activeVehicleSessionOpen = true
+        if (!wasOpen) {
+            sessionHadSolidGpsLock = false
+            coldStartEvaluatedForSessionVehicleId = null
+        }
+        val activeProfile = RadarAppState.activeVehicleProfile.value
+        if (!activeProfile.isStandaloneDefault) {
+            activeVehicleSessionProfileId = activeProfile.id
+            if (!sessionHadSolidGpsLock && coldStartEvaluatedForSessionVehicleId != activeProfile.id) {
+                maybeEnterColdStartParkedPinMode(activeProfile, nowMs)
+            }
+        } else if (activeVehicleSessionProfileId == null) {
+            activeVehicleSessionProfileId = activeProfile.id
+        }
+        RadarAppState.appendLog("VEHICLE", "Active vehicle session started ($source)")
+    }
+
+    private fun onActiveVehicleSessionEnded(
+        reason: String,
+        closeSessionIfNoOtherTransport: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val savedPin = if (activeVehicleSessionOpen) {
+            saveParkedVehiclePinForActiveSession(reason = reason, nowMs = nowMs)
+        } else {
+            null
+        }
+        enqueueFreeDriveReturnRoutePrefetchIfApplicable(
+            reason = reason,
+            savedParkedPin = savedPin
+        )
+        if (closeSessionIfNoOtherTransport) {
+            activeVehicleSessionOpen = false
+            activeVehicleSessionProfileId = null
+            coldStartEvaluatedForSessionVehicleId = null
+            sessionHadSolidGpsLock = false
+            if (deadReckoningEngine.isColdStartParkedPinActive()) {
+                deadReckoningEngine.exitColdStartParkedPinMode()
+                locationController.setColdStartParkedPinActive(false)
+                RadarAppState.updateDeadReckoningState(deadReckoningEngine.currentStateSnapshot(nowMs))
+            }
+        }
+    }
+
+    private fun enqueueFreeDriveReturnRoutePrefetchIfApplicable(
+        reason: String,
+        savedParkedPin: ParkedVehiclePin? = null,
+        tripOriginOverride: LatLngPoint? = null
+    ) {
+        if (isSimulationIsolationActive()) return
+        if (RadarAppState.activeDestination.value != null) return
+
+        val favorites = RadarAppState.favoriteDestinations.value
+        val candidateOrigin = resolveFreeDriveReturnOrigin(
+            savedParkedPin = savedParkedPin,
+            favorites = favorites
+        ) ?: return
+        val lastTripOrigin = tripOriginOverride
+            ?: tripTracker.snapshot().completedRoutePoints.firstOrNull()
+
+        NavigatorHolder.enqueueReturnRoutePrefetch(
+            origin = candidateOrigin,
+            lastTripOrigin = lastTripOrigin,
+            favorites = favorites,
+            sourceTag = "free_drive_end:$reason"
+        )
+    }
+
+    private fun resolveFreeDriveReturnOrigin(
+        savedParkedPin: ParkedVehiclePin?,
+        favorites: List<FavoriteDestination>
+    ): LatLngPoint? {
+        if (savedParkedPin != null && savedParkedPin.isValid()) {
+            return LatLngPoint(savedParkedPin.lat, savedParkedPin.lon)
+        }
+        val solidLoc = lastSolidGpsLocation?.takeIf { isSolidGpsFixForParkedPin(it) }
+        val fallbackCurrent = RadarAppState.currentLocation.value?.takeIf {
+            it.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+                it.latitude.isFinite() && it.longitude.isFinite() &&
+                !(it.latitude == 0.0 && it.longitude == 0.0)
+        }
+        val refPt = solidLoc?.let { LatLngPoint(it.latitude, it.longitude) }
+            ?: fallbackCurrent?.let { LatLngPoint(it.latitude, it.longitude) }
+            ?: return null
+
+        val matchingEntranceFav = favorites
+            .filter { it.hasEntrancePin }
+            .minByOrNull { fav ->
+                minOf(
+                    AheadFilter.haversineMeters(refPt, LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)),
+                    AheadFilter.haversineMeters(refPt, LatLngPoint(fav.destination.lat, fav.destination.lng))
+                )
+            }
+            ?.takeIf { fav ->
+                minOf(
+                    AheadFilter.haversineMeters(refPt, LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)),
+                    AheadFilter.haversineMeters(refPt, LatLngPoint(fav.destination.lat, fav.destination.lng))
+                ) <= FAVORITE_ENTRANCE_MATCH_RADIUS_METERS
+            }
+
+        return if (matchingEntranceFav != null) {
+            LatLngPoint(matchingEntranceFav.entranceLat!!, matchingEntranceFav.entranceLon!!)
+        } else {
+            refPt
+        }
+    }
+
+    internal fun maybeEnterColdStartParkedPinMode(
+        profile: VehicleProfile = RadarAppState.activeVehicleProfile.value,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (isSimulationIsolationActive() || !activeVehicleSessionOpen) return
+        val vehicleId = profile.id.trim()
+        if (vehicleId.isEmpty() || profile.isStandaloneDefault) return
+        if (sessionHadSolidGpsLock) return
+
+        val existingPin = RadarAppState.getParkedVehiclePin(vehicleId)
+        if (existingPin == null && !RadarAppState.isParkedVehiclePinsHydrated()) {
+            serviceScope.launch(Dispatchers.IO) {
+                val hydratedPin = runCatching { settingsStore.getParkedVehiclePin(vehicleId) }.getOrNull()
+                if (hydratedPin != null) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (activeVehicleSessionOpen && !sessionHadSolidGpsLock) {
+                            applyColdStartParkedPinEntry(profile, hydratedPin, System.currentTimeMillis())
+                        }
+                    }
+                }
+            }
+            return
+        }
+        coldStartEvaluatedForSessionVehicleId = vehicleId
+        if (existingPin != null) {
+            applyColdStartParkedPinEntry(profile, existingPin, nowMs)
+        }
+    }
+
+    private fun applyColdStartParkedPinEntry(
+        profile: VehicleProfile,
+        pin: ParkedVehiclePin,
+        nowMs: Long
+    ) {
+        if (!TunnelDeadReckoningEngine.isParkedPinFresh(pin, nowMs)) return
+        coldStartEvaluatedForSessionVehicleId = profile.id
+        val tickResult = deadReckoningEngine.enterColdStartParkedPinMode(
+            pin = pin,
+            orientation = profile.homeGarageParkingOrientation,
+            nowMs = nowMs
+        ) ?: return
+
+        locationController.setColdStartParkedPinActive(true)
+        suppressColdStartHudAltitude(nowMs)
+        RadarAppState.updateDeadReckoningState(tickResult.state)
+        RadarAppState.updateLocation(tickResult.location)
+        NavigatorHolder.onLocationUpdated(tickResult.location)
+
+        if (deadReckoningEngine.isHomeBackedInColdStartDrActive()) {
+            updateImuSensorRegistration(needImu = true, nowMs = nowMs)
+        }
+        applyCarHardwareSpeedSample(RadarAppState.carHardwareSpeedSample.value, nowMs)
+
+        val branchDesc = if (deadReckoningEngine.isHomeBackedInColdStartDrActive()) {
+            val exitDeg = TunnelDeadReckoningEngine.computeBackedInExitBearingDeg(pin.entryBearingDeg).roundToInt()
+            "Home Backed-In DR (exit heading $exitDeg°, cap 150m/30s)"
+        } else {
+            "Pin-Hold (zero drift until 3-fix Solid-Lock)"
+        }
+        RadarAppState.appendLog(
+            "PARKED PIN",
+            "Cold-start anchored ${profile.displayName} — $branchDesc"
+        )
+    }
+
+    internal fun saveParkedVehiclePinForActiveSession(
+        reason: String,
+        useNonCancellableScope: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): ParkedVehiclePin? {
+        // Strictly ignore standalone phone-only app opens/closes and synthetic simulation sessions
+        if (!activeVehicleSessionOpen || isSimulationIsolationActive()) return null
+
+        val activeProfile = RadarAppState.activeVehicleProfile.value
+        val targetVehicleId = when {
+            !activeProfile.isStandaloneDefault -> activeProfile.id
+            !activeVehicleSessionProfileId.isNullOrBlank() -> activeVehicleSessionProfileId!!
+            else -> activeProfile.id
+        }.trim()
+        if (targetVehicleId.isEmpty() || targetVehicleId == VehicleProfile.DEFAULT_STANDALONE_ID) {
+            return null
+        }
+
+        if (lastSavedPinVehicleId == targetVehicleId &&
+            (nowMs - lastSavedPinAtMs) in 0L..PARKED_PIN_SAVE_DEBOUNCE_MS
+        ) {
+            return RadarAppState.getParkedVehiclePin(targetVehicleId)
+        }
+
+        val gpsMuteState = RadarAppState.gpsLossMuteState.value
+        val matchedZone = gpsMuteState.matchedZoneId?.let { zoneId ->
+            cachedGpsLossZones.firstOrNull { it.id == zoneId }
+        }
+        val isInDeadZoneOrGarage = gpsMuteState.isGpsLost ||
+            gpsMuteState.isMutedForGpsLoss ||
+            matchedZone != null ||
+            deadReckoningEngine.isColdStartParkedPinActive()
+
+        val pin = resolveParkedVehiclePinCandidate(
+            vehicleId = targetVehicleId,
+            lastSolidGpsLocation = lastSolidGpsLocation,
+            currentLocation = RadarAppState.currentLocation.value,
+            entryBearingDeg = lastSteadyApproachBearingDeg,
+            isInGpsDeadZoneOrGarage = isInDeadZoneOrGarage,
+            matchedGarageZone = matchedZone,
+            favorites = RadarAppState.favoriteDestinations.value,
+            savedGpsLossZones = cachedGpsLossZones,
+            nowMs = nowMs
+        ) ?: return null
+
+        lastSavedPinVehicleId = pin.vehicleId
+        lastSavedPinAtMs = nowMs
+        RadarAppState.saveParkedVehiclePin(pin)
+
+        val ioScope = if (useNonCancellableScope) {
+            CoroutineScope(NonCancellable + Dispatchers.IO)
+        } else {
+            serviceScope
+        }
+        ioScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveParkedVehiclePin(pin) }
+        }
+
+        val homeTag = if (pin.isAtHomeGarage) " [Home Garage]" else ""
+        val bearingTag = pin.entryBearingDeg?.let { " bearing=${it.roundToInt()}°" }.orEmpty()
+        RadarAppState.appendLog(
+            "PARKED PIN",
+            "Saved parked pin for ${pin.vehicleId}$homeTag$bearingTag ($reason)"
+        )
+        return pin
+    }
+
+    private fun suppressColdStartHudAltitude(nowMs: Long) {
+        hasAltitudeAccuracyLock = false
+        RadarAppState.updateCanonicalAltitudeMsl(null)
+        if (lastAltitudeFeet != null) {
+            lastAltitudeFeet = null
+            publishFreeDriveLocationInfo(nowMs)
+        }
+    }
+
+    private fun updateSteadyApproachTracking(location: Location, speedMph: Double) {
+        if (!isSolidGpsFixForParkedPin(location)) return
+        val prevSolid = lastSolidGpsLocation
+        val candidateBearingDeg: Float? = when {
+            location.hasBearing() && location.bearing.isFinite() -> {
+                val mod = location.bearing % 360f
+                if (mod < 0f) mod + 360f else mod
+            }
+            prevSolid != null -> {
+                val movedMeters = AheadFilter.haversineMeters(
+                    LatLngPoint(prevSolid.latitude, prevSolid.longitude),
+                    LatLngPoint(location.latitude, location.longitude)
+                )
+                if (movedMeters >= 3.0) {
+                    AheadFilter.bearingDegrees(
+                        LatLngPoint(prevSolid.latitude, prevSolid.longitude),
+                        LatLngPoint(location.latitude, location.longitude)
+                    ).toFloat()
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+        lastSolidGpsLocation = Location(location)
+        if (speedMph > PARKED_PIN_STEADY_SPEED_MIN_MPH && candidateBearingDeg != null && candidateBearingDeg.isFinite()) {
+            val normalized = ((candidateBearingDeg % 360f) + 360f) % 360f
+            lastSteadyApproachBearingDeg = normalized
         }
     }
 
@@ -1159,6 +1675,9 @@ class RadarForegroundService : Service() {
                 }
             }
             RadarCommand.StopGuidance -> {
+                if (activeVehicleSessionOpen) {
+                    saveParkedVehiclePinForActiveSession(reason = "STOP_GUIDANCE")
+                }
                 explicitTripEndPending = true
                 arrivalBreadcrumbCutoffJob?.cancel()
                 arrivalBreadcrumbCutoffJob = null
@@ -1318,7 +1837,20 @@ class RadarForegroundService : Service() {
                     runCatching { radarDb.gpsLossMuteZoneDao().deleteZone(command.zoneId) }
                 }
             }
-            RadarCommand.SaveAndResetTrip -> saveCurrentTripAndRestart(forceSave = true)
+            RadarCommand.SaveAndResetTrip -> {
+                val tripOrigin = tripTracker.snapshot().completedRoutePoints.firstOrNull()
+                val savedPin = if (activeVehicleSessionOpen) {
+                    saveParkedVehiclePinForActiveSession(reason = "TRIP_SAVED")
+                } else {
+                    null
+                }
+                enqueueFreeDriveReturnRoutePrefetchIfApplicable(
+                    reason = "TRIP_SAVED",
+                    savedParkedPin = savedPin,
+                    tripOriginOverride = tripOrigin
+                )
+                saveCurrentTripAndRestart(forceSave = true)
+            }
             RadarCommand.ResetPerformanceTrip -> {
                 currentTripSessionId = UUID.randomUUID().toString()
                 performanceEngine.startNewTrip(currentTripSessionId)
@@ -1406,6 +1938,17 @@ class RadarForegroundService : Service() {
                 )
             }
             is RadarCommand.NotifyTelemetryTripEnded -> {
+                val tripOrigin = tripTracker.snapshot().completedRoutePoints.firstOrNull()
+                val savedPin = if (activeVehicleSessionOpen) {
+                    saveParkedVehiclePinForActiveSession(reason = "TELEMETRY_TRIP_ENDED:${command.reason.name}")
+                } else {
+                    null
+                }
+                enqueueFreeDriveReturnRoutePrefetchIfApplicable(
+                    reason = "TELEMETRY_TRIP_ENDED:${command.reason.name}",
+                    savedParkedPin = savedPin,
+                    tripOriginOverride = tripOrigin
+                )
                 performanceEngine.markTripStopped()
                 RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
                 com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
@@ -1613,6 +2156,18 @@ class RadarForegroundService : Service() {
     private fun disconnectAndExitService() {
         if (isShuttingDown) return
         isShuttingDown = true
+        if (activeVehicleSessionOpen) {
+            saveParkedVehiclePinForActiveSession(
+                reason = "DISCONNECT_AND_EXIT",
+                useNonCancellableScope = true
+            )
+            activeVehicleSessionOpen = false
+            activeVehicleSessionProfileId = null
+        }
+        if (deadReckoningEngine.isColdStartParkedPinActive()) {
+            deadReckoningEngine.exitColdStartParkedPinMode()
+            locationController.setColdStartParkedPinActive(false)
+        }
         explicitTripEndPending = true
         arrivalBreadcrumbCutoffJob?.cancel()
         arrivalBreadcrumbCutoffJob = null
@@ -1651,7 +2206,11 @@ class RadarForegroundService : Service() {
     private fun handleLocationUpdate(location: Location, fromSimulation: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         val isCarHardwareLoc = !fromSimulation && location.provider == CAR_HARDWARE_LOCATION_PROVIDER
-        if (!fromSimulation && !isCarHardwareLoc && isHealthyCarHardwareLocationActive(nowMs)) {
+        if (!fromSimulation &&
+            !isCarHardwareLoc &&
+            !deadReckoningEngine.isColdStartParkedPinActive() &&
+            isHealthyCarHardwareLocationActive(nowMs)
+        ) {
             return
         }
         val enrichedLocation = enrichLocationSpeed(location)
@@ -1661,14 +2220,81 @@ class RadarForegroundService : Service() {
                 return
             }
         }
+        var passedColdStartSolidLock = false
+        if (!fromSimulation && deadReckoningEngine.isColdStartParkedPinActive()) {
+            val accuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else null
+            speedSourceArbitrator.onGpsCondition(
+                accuracyMeters = accuracyMeters,
+                isGpsLost = true
+            )
+            val r8ConnectedNow = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+            val arbitratedColdStart = speedSourceArbitrator.resolve(
+                r8Connected = r8ConnectedNow,
+                nowMs = nowMs,
+                supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps,
+                gpsAccuracyMeters = accuracyMeters,
+                isGpsLost = true
+            )
+            RadarAppState.updateResolvedSpeedAndLimit(
+                speedMph = arbitratedColdStart.speedMph,
+                speedLimitMph = arbitratedColdStart.speedLimitMph,
+                snapshot = arbitratedColdStart.snapshot
+            )
+            unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+                speedMph = arbitratedColdStart.speedMph,
+                speedLimitMph = arbitratedColdStart.speedLimitMph,
+                cachedAutoMuteZones = cachedAutoMuteZones,
+                cachedLockoutRules = cachedLockoutRules,
+                nowMs = nowMs
+            )
+            val gateResult = deadReckoningEngine.evaluateColdStartSolidLockFix(
+                location = enrichedLocation,
+                arbitratedSpeedMph = arbitratedColdStart.speedMph,
+                nowMs = nowMs
+            )
+            RadarAppState.updateDeadReckoningState(gateResult.state)
+            if (gateResult.suppressedFix) {
+                suppressColdStartHudAltitude(nowMs)
+                val wakeMph = maxOf(
+                    resolveCarHardwareSpeedMph(nowMs) ?: 0.0,
+                    arbitratedColdStart.speedMph
+                )
+                if (wakeMph >= LocationTrackingController.COLD_START_WAKE_SPEED_MPH) {
+                    locationController.wakeFromExternalSpeed(
+                        speedMph = wakeMph,
+                        isNavigating = RadarAppState.activeDestination.value != null,
+                        nowMs = nowMs
+                    )
+                }
+                return
+            }
+            passedColdStartSolidLock = gateResult.solidLockPassed
+            if (passedColdStartSolidLock) {
+                sessionHadSolidGpsLock = true
+                locationController.setColdStartParkedPinActive(false)
+                if (isCarHardwareLoc) {
+                    lastHealthyCarHardwareLocAtMs = nowMs
+                }
+                RadarAppState.appendLog(
+                    "PARKED PIN",
+                    "Solid-Lock Exit Gate passed (acc=${accuracyMeters?.roundToInt() ?: -1}m) — handing over to live GPS"
+                )
+            }
+        }
         if (!fromSimulation) {
             RadarAppState.recordLivePhoneGnssFix(enrichedLocation, nowMs)
         }
-        val isDegradedFix = !fromSimulation && deadReckoningEngine.isDegradedAccuracyFix(enrichedLocation, nowMs)
+        val isDegradedFix = !fromSimulation &&
+            !passedColdStartSolidLock &&
+            deadReckoningEngine.isDegradedAccuracyFix(enrichedLocation, nowMs)
         if (isDegradedFix) {
             updateImuSensorRegistration(needImu = true, nowMs = nowMs)
         }
-        val drState = deadReckoningEngine.onLiveGnssFix(enrichedLocation, nowMs)
+        val drState = if (passedColdStartSolidLock) {
+            deadReckoningEngine.currentStateSnapshot(nowMs)
+        } else {
+            deadReckoningEngine.onLiveGnssFix(enrichedLocation, nowMs)
+        }
         RadarAppState.updateDeadReckoningState(drState)
         if (isDegradedFix) {
             // Even while holding marker steady during a > 35m fix, keep HUD speed live from
@@ -1821,6 +2447,9 @@ class RadarForegroundService : Service() {
             snapshot = resolvedSpeedTelemetry.snapshot
         )
         val speedMph = resolvedSpeedTelemetry.speedMph
+        if (!fromSimulation) {
+            updateSteadyApproachTracking(enrichedLocation, speedMph)
+        }
         if (speedMph >= LockoutEngine.LOW_SPEED_HEADING_GUARD_MPH &&
             enrichedLocation.hasBearing() &&
             enrichedLocation.bearing.isFinite()
@@ -1837,35 +2466,52 @@ class RadarForegroundService : Service() {
 
         // Convert raw WGS84 ellipsoidal Location.altitude to Mean Sea Level (MSL) orthometric
         // altitude before feeding TelemetryGaugeTracker's barometer + GPS complementary filter,
-        // publishing a single canonical fused MSL altitude for both HUD and altimeter gauge.
-        val mslAltitudeMeters = MslAltitudeConverter.toMslAltitudeMeters(enrichedLocation)
-        val gaugeSnapshot = telemetryGaugeTracker.onGpsAltitudeFix(
-            hasAltitude = mslAltitudeMeters != null,
-            altitudeMeters = mslAltitudeMeters ?: Double.NaN,
-            hasAccuracy = enrichedLocation.hasAccuracy(),
-            accuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else Float.MAX_VALUE,
-            nowMs = nowMs,
-            speedMph = speedMph
-        )
-        val fusedMslMeters = gaugeSnapshot.takeIf { it.isAltitudeLocked }?.currentAltitudeMeters
-        val (resolvedAltFeet, nextAltLock) = if (fusedMslMeters != null && fusedMslMeters.isFinite()) {
-            (fusedMslMeters * 3.2808399).roundToInt() to true
+        // keeping HUD altitude suppressed ("ALT --") while in Cold-Start Parked-Pin Mode or
+        // until horizontal GPS accuracy settles strictly below 15m.
+        val meetsAltitudeAccuracyLock = enrichedLocation.hasAccuracy() &&
+            enrichedLocation.accuracy.isFinite() &&
+            enrichedLocation.accuracy > 0f &&
+            enrichedLocation.accuracy < ALTITUDE_LOCK_ACCURACY_METERS
+        val suppressAltitudeNow = deadReckoningEngine.isColdStartParkedPinActive() ||
+            (!hasAltitudeAccuracyLock && !meetsAltitudeAccuracyLock)
+        if (suppressAltitudeNow) {
+            suppressColdStartHudAltitude(nowMs)
         } else {
-            resolveLockedAltitudeFeet(
+            val mslAltitudeMeters = MslAltitudeConverter.toMslAltitudeMeters(enrichedLocation)
+            val gaugeSnapshot = telemetryGaugeTracker.onGpsAltitudeFix(
                 hasAltitude = mslAltitudeMeters != null,
                 altitudeMeters = mslAltitudeMeters ?: Double.NaN,
                 hasAccuracy = enrichedLocation.hasAccuracy(),
-                accuracyMeters = enrichedLocation.accuracy,
-                hasEverLocked = hasAltitudeAccuracyLock,
-                previousAltitudeFeet = lastAltitudeFeet
+                accuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else Float.MAX_VALUE,
+                nowMs = nowMs,
+                speedMph = speedMph
             )
-        }
-        hasAltitudeAccuracyLock = nextAltLock
-        val canonicalMeters = fusedMslMeters ?: resolvedAltFeet?.let { it / 3.2808399 }
-        RadarAppState.updateCanonicalAltitudeMsl(canonicalMeters)
-        if (resolvedAltFeet != lastAltitudeFeet) {
-            lastAltitudeFeet = resolvedAltFeet
-            publishFreeDriveLocationInfo(nowMs)
+            val fusedMslMeters = gaugeSnapshot.takeIf { it.isAltitudeLocked }?.currentAltitudeMeters
+            val (resolvedAltFeet, nextAltLock) = if (fusedMslMeters != null && fusedMslMeters.isFinite()) {
+                (fusedMslMeters * 3.2808399).roundToInt() to true
+            } else {
+                resolveLockedAltitudeFeet(
+                    hasAltitude = mslAltitudeMeters != null,
+                    altitudeMeters = mslAltitudeMeters ?: Double.NaN,
+                    hasAccuracy = enrichedLocation.hasAccuracy(),
+                    accuracyMeters = enrichedLocation.accuracy,
+                    hasEverLocked = hasAltitudeAccuracyLock,
+                    previousAltitudeFeet = lastAltitudeFeet,
+                    suppressForColdStart = deadReckoningEngine.isColdStartParkedPinActive()
+                )
+            }
+            hasAltitudeAccuracyLock = nextAltLock
+            val canonicalMeters = if (nextAltLock) {
+                fusedMslMeters ?: resolvedAltFeet?.let { it / 3.2808399 }
+            } else {
+                null
+            }
+            RadarAppState.updateCanonicalAltitudeMsl(canonicalMeters)
+            val nextAltFeet = if (nextAltLock) resolvedAltFeet else null
+            if (nextAltFeet != lastAltitudeFeet) {
+                lastAltitudeFeet = nextAltFeet
+                publishFreeDriveLocationInfo(nowMs)
+            }
         }
         evaluateTelemetrySensorLifecycle(nowMs)
 
@@ -2104,7 +2750,11 @@ class RadarForegroundService : Service() {
                 RadarAppState.updateLocation(tick.location)
                 NavigatorHolder.onLocationUpdated(tick.location)
 
-                if (tick.state.isActive && !tick.state.isHoldingGracePeriod && !tick.state.isImuStopped) {
+                if (!deadReckoningEngine.isColdStartParkedPinActive() &&
+                    tick.state.isActive &&
+                    !tick.state.isHoldingGracePeriod &&
+                    !tick.state.isImuStopped
+                ) {
                     val drSpeedMph = tick.state.speedMps * 2.23693629
                     recordBreadcrumbIfMoved(
                         location = tick.location,
@@ -2709,12 +3359,17 @@ class RadarForegroundService : Service() {
             RadarAppState.currentRoadName.value
                 ?: RadarAppState.navStepPreview.value?.roadName.orEmpty()
         }
+        val visibleAltitudeFeet = if (deadReckoningEngine.isColdStartParkedPinActive() || !hasAltitudeAccuracyLock) {
+            null
+        } else {
+            lastAltitudeFeet
+        }
         RadarAppState.updateFreeDriveLocationInfo(
             FreeDriveLocationInfo(
                 streetName = street,
                 city = lastKnownCity,
                 state = lastKnownState,
-                altitudeFeet = lastAltitudeFeet,
+                altitudeFeet = visibleAltitudeFeet,
                 updatedAtMs = nowMs
             )
         )
@@ -2810,6 +3465,10 @@ class RadarForegroundService : Service() {
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
         ) {
             clearPendingBreadcrumbQueue()
+            return
+        }
+        // Suppress GPX / 7-day breadcrumb recording of bounced 0 mph drift during Cold-Start Parked-Pin Mode
+        if (deadReckoningEngine.isColdStartParkedPinActive()) {
             return
         }
         // Actively record in both Free Drive and Active Navigation whenever the 7-day breadcrumb toggle is enabled
@@ -3316,7 +3975,10 @@ class RadarForegroundService : Service() {
     }
 
     internal fun enrichLocationSpeed(incoming: Location): Location =
-        speedEnricher.enrich(incoming)
+        speedEnricher.enrich(
+            incoming = incoming,
+            suppressSpeedDerivation = deadReckoningEngine.isColdStartParkedPinActive()
+        )
 
     private suspend fun pollSabreOnce(forcePluginRefresh: Boolean = false) {
         if (forcePluginRefresh) {
@@ -4347,6 +5009,7 @@ class RadarForegroundService : Service() {
         com.example.uniden.BlePacketLogger.flushToDiskNow()
         audioManager.shutdown()
         lastHealthyCarHardwareLocAtMs = 0L
+        NavigatorHolder.shutdownOfflineReturnRoutePrefetch()
         NavigatorHolder.cleanup()
         serviceScope.cancel()
         super.onDestroy()

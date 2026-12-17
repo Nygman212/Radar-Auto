@@ -17,13 +17,16 @@ import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
+import com.example.state.EvEfficiencyUnit
 import com.example.state.EvRangeAlertTier
+import com.example.state.EvRangeEstimator
 import com.example.state.EvTelemetryState
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
 import com.example.state.NextNavStepPreview
 import com.example.state.OpenRoutePlan
 import com.example.state.OpenRouteStep
+import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.legDistanceMeters
 import java.util.Locale
@@ -205,10 +208,10 @@ internal object TurnSubPillBinder {
     const val EV_RED_RANGE_KM: Double = 32.0
     const val EV_AMBER_RANGE_KM: Double = 80.0
     const val EV_TELEMETRY_STALE_WINDOW_MS: Long = 15L * 60L * 1_000L
-    val EV_ALERT_RED_COLOR_ARGB: Int = Color.rgb(239, 68, 68)        // #EF4444
-    val EV_ALERT_AMBER_COLOR_ARGB: Int = Color.rgb(245, 158, 11)     // #F59E0B
-    val EV_NORMAL_NIGHT_COLOR_ARGB: Int = Color.rgb(226, 232, 240)   // #E2E8F0
-    val EV_NORMAL_DAY_COLOR_ARGB: Int = Color.rgb(15, 23, 42)        // #0F172A
+    val EV_ALERT_RED_COLOR_ARGB: Int = 0xFFEF4444.toInt()        // #EF4444
+    val EV_ALERT_AMBER_COLOR_ARGB: Int = 0xFFF59E0B.toInt()     // #F59E0B
+    val EV_NORMAL_NIGHT_COLOR_ARGB: Int = 0xFFE2E8F0.toInt()   // #E2E8F0
+    val EV_NORMAL_DAY_COLOR_ARGB: Int = 0xFF0F172A.toInt()        // #0F172A
 
     fun isEvTelemetryFresh(
         evTelemetry: EvTelemetryState?,
@@ -222,41 +225,42 @@ internal object TurnSubPillBinder {
     }
 
     /**
-     * Formats Trip Average and Recent rolling EV efficiency (`Avg 3.6 • Rec 3.9 mi/kWh` or
-     * `km/kWh` when [useMetricUnits] is true) directly from [EvTelemetryState.tripAvgMiPerKwh]
-     * and [EvTelemetryState.recentWindowMiPerKwh].
+     * Formats Trip Average and Instant rolling EV efficiency (`Avg: 2.5 • Ins: 2.3`, 1 decimal,
+     * no unit suffix) using the active vehicle's [EvEfficiencyUnit] via
+     * [EvRangeEstimator.formatEfficiencyOneDecimal].
      *
-     * Individually omits `Avg` or `Rec` while `null` (never renders `--` placeholders) so trip
+     * Individually omits `Avg:` or `Ins:` while `null` (never renders `--` placeholders) so trip
      * start remains compact and each metric appends cleanly as soon as it populates.
      */
     fun formatEvEfficiencySummary(
         evTelemetry: EvTelemetryState?,
         useMetricUnits: Boolean = false,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        efficiencyUnit: EvEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit(useMetricUnits)
     ): String {
         if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
         val state = evTelemetry ?: return ""
-        val unit = if (useMetricUnits) "km/kWh" else "mi/kWh"
+        val resolvedUnit = EvEfficiencyUnit.resolve(efficiencyUnit, useMetricUnits)
         val tripAvgPart = state.tripAvgMiPerKwh
             ?.takeIf { it.isFinite() && it > 0.0 }
             ?.let { raw ->
-                val scaled = if (useMetricUnits) raw * KM_PER_MILE else raw
-                "Avg ${String.format(Locale.US, "%.1f", scaled)}"
+                val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
+                if (formatted == "--") null else "Avg: $formatted"
             }
         val recentPart = state.recentWindowMiPerKwh
             ?.takeIf { it.isFinite() && it > 0.0 }
             ?.let { raw ->
-                val scaled = if (useMetricUnits) raw * KM_PER_MILE else raw
-                "Rec ${String.format(Locale.US, "%.1f", scaled)}"
+                val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
+                if (formatted == "--") null else "Ins: $formatted"
             }
         val parts = listOfNotNull(tripAvgPart, recentPart)
         if (parts.isEmpty()) return ""
-        return "${parts.joinToString(" • ")} $unit"
+        return parts.joinToString(" • ")
     }
 
     /**
      * Returns true when fresh EV telemetry currently includes at least one populated Trip Avg or
-     * Recent rolling efficiency value so the top-left HUD column can safely claim available slack.
+     * Instant rolling efficiency value so the top-left HUD column can safely claim available slack.
      */
     fun hasActiveEvEfficiencyReadout(
         evTelemetry: EvTelemetryState?,
@@ -270,10 +274,11 @@ internal object TurnSubPillBinder {
     }
 
     /**
-     * Formats the Free-Drive EV telemetry line (e.g. `"⚡ 85% • 209 mi"` at trip start, expanding
-     * cleanly to `"⚡ 85% • 209 mi • Avg 3.6 • Rec 3.9 mi/kWh"` or `km` / `km/kWh` in Metric).
+     * Formats the primary Free-Drive EV telemetry row (`⚡ 86% • 208 mi` or `km` in Metric).
+     * Trip `Avg:` and `Ins:` efficiency render on a separate stacked row directly below via
+     * [formatEvEfficiencySummary].
      * Returns an empty string when not driving an EV (`!isElectricSourceActive`), when telemetry
-     * is stale, or when no battery, range, or efficiency metrics are available.
+     * is stale, or when neither live battery % nor range is available.
      */
     fun formatFreeDriveEvTelemetry(
         evTelemetry: EvTelemetryState?,
@@ -296,12 +301,7 @@ internal object TurnSubPillBinder {
                     "${rangeMiles.roundToInt().coerceAtLeast(0)} mi"
                 }
             }
-        val efficiencyText = formatEvEfficiencySummary(
-            evTelemetry = state,
-            useMetricUnits = useMetricUnits,
-            nowMs = nowMs
-        ).takeIf { it.isNotEmpty() }
-        val body = listOfNotNull(battText, rangeText, efficiencyText).joinToString(" • ")
+        val body = listOfNotNull(battText, rangeText).joinToString(" • ")
         if (body.isEmpty()) return ""
         return "⚡ $body"
     }
@@ -348,10 +348,9 @@ internal object TurnSubPillBinder {
     }
 
     /**
-     * Formats the Active-Trip EV arrival & efficiency readout inside the ETA column:
-     * - Trip start (before efficiency locks): `"⚡ 84%"`
-     * - Once Trip Avg / Recent populate: `"⚡ 84% • Avg 3.6 • Rec 3.9 mi/kWh"` (or `km/kWh` in Metric)
-     * Individually omits `Avg` / `Rec` when `null` so no `--` placeholders appear.
+     * Formats the compact inline Active-Trip estimated arrival EV battery segment (`"⚡ 76%"`, or
+     * `"⚡ ~76%"` when estimated from fallback/cached SoC rather than a live battery reading).
+     * Stacked `Avg:` and `Ins:` efficiency render separately via [formatEvEfficiencySummary].
      */
     fun formatActiveTripArrivalEvPercent(
         evTelemetry: EvTelemetryState?,
@@ -359,15 +358,11 @@ internal object TurnSubPillBinder {
         useMetricUnits: Boolean = false
     ): String {
         if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
-        val arrivalPart = evTelemetry?.estimatedArrivalPercent?.let { "${it.coerceIn(0, 99)}%" }
-        val efficiencyPart = formatEvEfficiencySummary(
-            evTelemetry = evTelemetry,
-            useMetricUnits = useMetricUnits,
-            nowMs = nowMs
-        ).takeIf { it.isNotEmpty() }
-        val body = listOfNotNull(arrivalPart, efficiencyPart).joinToString(" • ")
-        if (body.isEmpty()) return ""
-        return "⚡ $body"
+        val state = evTelemetry ?: return ""
+        val arrivalPct = state.estimatedArrivalPercent?.coerceIn(0, 99) ?: return ""
+        val isFallbackSoc = state.batteryPercent == null
+        val prefix = if (isFallbackSoc) "~" else ""
+        return "⚡ $prefix$arrivalPct%"
     }
 
     /**
@@ -423,8 +418,8 @@ enum class SecondaryTurnPillMode(
      */
     NEXT(
         badgeLabel = "NEXT",
-        borderColorArgb = Color.rgb(56, 189, 248), // #38BDF8
-        badgeBackgroundArgb = Color.rgb(2, 132, 199)
+        borderColorArgb = 0xFF38BDF8.toInt(), // #38BDF8
+        badgeBackgroundArgb = 0xFF0284C7.toInt()
     ),
 
     /**
@@ -432,8 +427,8 @@ enum class SecondaryTurnPillMode(
      */
     THEN(
         badgeLabel = "THEN",
-        borderColorArgb = Color.rgb(71, 85, 105), // #475569
-        badgeBackgroundArgb = Color.rgb(51, 65, 85)
+        borderColorArgb = 0xFF475569.toInt(), // #475569
+        badgeBackgroundArgb = 0xFF334155.toInt()
     )
 }
 

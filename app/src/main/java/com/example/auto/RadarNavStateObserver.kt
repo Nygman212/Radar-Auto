@@ -868,6 +868,8 @@ internal class RadarNavStateObserver(
             if (!notice.isNullOrBlank() && notice != lastTrafficNoticeShown) {
                 lastTrafficNoticeShown = notice
                 CarToast.makeText(screen.carContext, notice, CarToast.LENGTH_LONG).show()
+            } else if (notice.isNullOrBlank()) {
+                lastTrafficNoticeShown = null
             }
         }
         RadarAppState.routingFallbackNoticeLiveData.observe(screen) { notice ->

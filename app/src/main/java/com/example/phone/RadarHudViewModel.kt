@@ -28,6 +28,7 @@ import com.example.service.PlacesAutocompleteRepository
 import com.example.service.RadarForegroundService
 import com.example.state.AlertEncounter
 import com.example.state.CrowdVoteType
+import com.example.state.DeadReckoningState
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteSlotType
@@ -36,6 +37,9 @@ import com.example.state.HeatMapCluster
 import com.example.state.HeatmapBandQuickFilter
 import com.example.state.HeatmapFilterMode
 import com.example.state.HeatmapTimeWindow
+import com.example.state.HomeGarageParkingOrientation
+import com.example.state.LatLngPoint
+import com.example.state.ParkedVehiclePin
 import com.example.state.PoiCategory
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
@@ -165,6 +169,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val wasDetectorConnectedThisSession = RadarAppState.wasDetectorConnectedThisSession
     val vehicleProfiles = RadarAppState.vehicleProfiles
     val activeVehicleProfile = RadarAppState.activeVehicleProfile
+    val parkedVehiclePin: StateFlow<ParkedVehiclePin?> = RadarAppState.parkedVehiclePin
+    val homeGarageOrientationPromptVehicleId: StateFlow<String?> =
+        RadarAppState.homeGarageOrientationPromptVehicleId
     val evTelemetryState = RadarAppState.evTelemetryState
     val carHardwareIsElectric = RadarAppState.carHardwareIsElectric
     val connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity
@@ -504,6 +511,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             settingsStore.vehicleProfilesFlow.collect { savedProfiles ->
                 RadarAppState.updateVehicleProfiles(savedProfiles)
             }
+        }
+        // Strictly read-only hydration of persisted per-vehicle parked pins so standalone phone
+        // launches display saved pins without ever auto-saving or clearing them.
+        viewModelScope.launch {
+            settingsStore.parkedVehiclePinsFlow.collect { /* hydrated in flow map */ }
         }
         viewModelScope.launch {
             settingsStore.settingsFlow.collect { saved ->
@@ -1926,9 +1938,152 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             RadarAppState.applyActiveVehicleProfile(normalized)
             syncActiveProfileExtendedAppearanceToSettings(normalized)
         }
+        if (normalized.homeGarageOrientationPrompted &&
+            RadarAppState.homeGarageOrientationPromptVehicleId.value == normalized.id
+        ) {
+            RadarAppState.dismissHomeGarageOrientationPrompt()
+        }
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveVehicleProfile(normalized)
         }
+    }
+
+    /**
+     * Manually saves the current valid GPS location (or explicit map coordinate override)
+     * as the active vehicle's [ParkedVehiclePin] without requiring an Android Auto session.
+     */
+    fun setManualParkedPinHere(overrideLatLon: LatLngPoint? = null): ParkedVehiclePin? {
+        val activeProfile = RadarAppState.activeVehicleProfile.value
+        val vehicleId = activeProfile.id.trim()
+        if (vehicleId.isEmpty()) return null
+
+        val validatedOverride = overrideLatLon?.takeIf { pt ->
+            pt.lat.isFinite() && pt.lng.isFinite() &&
+                pt.lat in -90.0..90.0 && pt.lng in -180.0..180.0 &&
+                (pt.lat != 0.0 || pt.lng != 0.0)
+        }
+        val favorites = RadarAppState.favoriteDestinations.value
+        val fallbackHomePoint = favorites.firstOrNull { it.slotType == FavoriteSlotType.HOME }?.let { home ->
+            if (home.hasEntrancePin) {
+                LatLngPoint(home.entranceLat!!, home.entranceLon!!)
+            } else {
+                LatLngPoint(home.destination.lat, home.destination.lng)
+            }
+        }
+        val targetPoint = validatedOverride
+            ?: resolvePinHereCoordinates()
+            ?: fallbackHomePoint
+            ?: return null
+
+        val liveLoc = RadarAppState.currentLocation.value
+        val existingPin = RadarAppState.getParkedVehiclePin(vehicleId)
+        val liveBearingDeg = liveLoc?.takeIf { loc ->
+            loc.hasBearing() && loc.bearing.isFinite() &&
+                (!loc.hasSpeed() || !loc.speed.isFinite() || loc.speed >= 0.5f)
+        }?.let { loc ->
+            val mod = loc.bearing % 360f
+            if (mod < 0f) mod + 360f else mod
+        }
+        val entryBearingDeg = liveBearingDeg ?: existingPin?.entryBearingDeg
+
+        val isAtHomeGarage = RadarForegroundService.isPinAtHomeGarage(
+            pinLat = targetPoint.lat,
+            pinLon = targetPoint.lng,
+            favorites = favorites,
+            savedGpsLossZones = RadarAppState.gpsLossZones.value
+        )
+        val pin = ParkedVehiclePin(
+            vehicleId = vehicleId,
+            lat = targetPoint.lat,
+            lon = targetPoint.lng,
+            entryBearingDeg = entryBearingDeg,
+            savedAtMs = System.currentTimeMillis(),
+            isAtHomeGarage = isAtHomeGarage
+        ).normalized()
+        if (!pin.isValid()) return null
+
+        RadarAppState.saveParkedVehiclePin(pin)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveParkedVehiclePin(pin) }
+        }
+        val homeSuffix = if (pin.isAtHomeGarage) " (Home Garage)" else ""
+        RadarAppState.appendLog(
+            "PARKED PIN",
+            "Manually pinned ${activeProfile.displayName}$homeSuffix"
+        )
+        return pin
+    }
+
+    /**
+     * Clears the active (or specified) vehicle's [ParkedVehiclePin] and exits cold-start
+     * parked-pin hold/dead-reckoning state if currently active.
+     */
+    fun clearParkedPin(vehicleId: String = RadarAppState.activeVehicleProfile.value.id) {
+        val cleanId = vehicleId.trim()
+        if (cleanId.isEmpty()) return
+
+        RadarAppState.clearParkedVehiclePin(cleanId)
+        val drState = RadarAppState.deadReckoningState.value
+        val isColdStartPinDrState = drState.speedSource == "Parked Pin Hold" ||
+            drState.speedSource == "Backed-In Cap Hold" ||
+            drState.speedSource == "CarHardware (Backed-In)"
+        if (isColdStartPinDrState) {
+            RadarAppState.updateDeadReckoningState(DeadReckoningState())
+            RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.clearParkedVehiclePin(cleanId) }
+        }
+        RadarAppState.appendLog("PARKED PIN", "Cleared parked pin for $cleanId")
+    }
+
+    /**
+     * Persists a vehicle's Home garage parking orientation (`NOSE_IN_FORWARD` or
+     * `BACKED_IN_NOSE_OUT`), marks the one-time prompt as answered, and dismisses the prompt.
+     */
+    fun setHomeGarageOrientation(
+        vehicleId: String,
+        orientation: HomeGarageParkingOrientation
+    ) {
+        val cleanId = vehicleId.trim()
+        if (cleanId.isEmpty()) return
+
+        val existingMap = RadarAppState.vehicleProfiles.value
+        val target = existingMap[cleanId]
+            ?: RadarAppState.activeVehicleProfile.value.takeIf { it.id == cleanId }
+        if (target != null) {
+            val updated = target.copy(
+                homeGarageParkingOrientation = orientation,
+                homeGarageOrientationPrompted = true
+            )
+            val nextMap = LinkedHashMap(existingMap).apply {
+                put(updated.id, updated)
+            }
+            RadarAppState.updateVehicleProfiles(nextMap)
+            if (RadarAppState.activeVehicleProfile.value.id == updated.id) {
+                RadarAppState.applyActiveVehicleProfile(updated)
+            }
+        }
+        RadarAppState.dismissHomeGarageOrientationPrompt()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                settingsStore.saveVehicleHomeGarageOrientation(
+                    profileId = cleanId,
+                    orientation = orientation,
+                    markPrompted = true
+                )
+            }
+        }
+        val label = if (orientation == HomeGarageParkingOrientation.BACKED_IN_NOSE_OUT) {
+            "Backed In (Nose Out)"
+        } else {
+            "Pulled In Forward"
+        }
+        RadarAppState.appendLog("GARAGE", "Home garage orientation set to $label for $cleanId")
+    }
+
+    fun dismissHomeGarageOrientationPrompt() {
+        RadarAppState.dismissHomeGarageOrientationPrompt()
     }
 
     private fun syncActiveProfileExtendedAppearanceToSettings(profile: VehicleProfile) {

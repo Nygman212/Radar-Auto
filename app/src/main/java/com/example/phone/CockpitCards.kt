@@ -83,7 +83,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.service.NavigatorHolder
+import com.example.state.EvEfficiencyUnit
 import com.example.state.EvRangeAlertTier
+import com.example.state.EvRangeEstimator
 import com.example.state.EvTelemetryState
 import com.example.state.LaneDirection
 import com.example.state.LaneGuidanceOption
@@ -674,35 +676,37 @@ internal fun formatCockpitEvArrivalSummary(
     if (!isCockpitEvTelemetryFresh(evTelemetry, nowMs)) return ""
     val state = evTelemetry ?: return ""
     val arrivalPct = state.estimatedArrivalPercent?.coerceIn(0, 99) ?: return ""
+    val prefix = if (state.batteryPercent == null) "~" else ""
     val arrivalRangePart = formatCockpitEvRange(state.estimatedArrivalRangeMiles, useMetricUnits)
         .ifEmpty { null }
-    val body = listOfNotNull("$arrivalPct%", arrivalRangePart).joinToString(" • ")
+    val body = listOfNotNull("$prefix$arrivalPct%", arrivalRangePart).joinToString(" • ")
     return "⚡ $body"
 }
 
 internal fun formatCockpitEvEfficiencySummary(
     evTelemetry: EvTelemetryState?,
     useMetricUnits: Boolean,
-    nowMs: Long = System.currentTimeMillis()
+    nowMs: Long = System.currentTimeMillis(),
+    efficiencyUnit: EvEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit(useMetricUnits)
 ): String {
     if (!isCockpitEvTelemetryFresh(evTelemetry, nowMs)) return ""
     val state = evTelemetry ?: return ""
-    val unit = if (useMetricUnits) "km/kWh" else "mi/kWh"
+    val resolvedUnit = EvEfficiencyUnit.resolve(efficiencyUnit, useMetricUnits)
     val tripAvgPart = state.tripAvgMiPerKwh
         ?.takeIf { it.isFinite() && it > 0.0 }
         ?.let { raw ->
-            val scaled = if (useMetricUnits) raw * COCKPIT_EV_KM_PER_MILE else raw
-            "Avg ${String.format(Locale.US, "%.1f", scaled)}"
+            val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
+            if (formatted == "--") null else "Avg: $formatted"
         }
     val recentPart = state.recentWindowMiPerKwh
         ?.takeIf { it.isFinite() && it > 0.0 }
         ?.let { raw ->
-            val scaled = if (useMetricUnits) raw * COCKPIT_EV_KM_PER_MILE else raw
-            "Rec ${String.format(Locale.US, "%.1f", scaled)}"
+            val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
+            if (formatted == "--") null else "Ins: $formatted"
         }
     val parts = listOfNotNull(tripAvgPart, recentPart)
     if (parts.isEmpty()) return ""
-    return "${parts.joinToString(" • ")} $unit"
+    return parts.joinToString(" • ")
 }
 
 internal fun resolveCockpitEvRangeTier(
@@ -764,12 +768,18 @@ internal fun CockpitActiveTripInfoBar(
     val tc = RadarTheme.colors
     val liveEvTelemetry by RadarAppState.evTelemetryState.collectAsStateWithLifecycle()
     val liveSettings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val evTelemetry = evTelemetryOverride ?: liveEvTelemetry
     val useMetricUnits = useMetricUnitsOverride ?: liveSettings.useMetricUnits
+    val activeEfficiencyUnit = activeVehicleProfile.resolvedEvEfficiencyUnit(useMetricUnits)
 
     val currentEvSummary = formatCockpitEvCurrentSummary(evTelemetry, useMetricUnits)
     val arrivalEvSummary = formatCockpitEvArrivalSummary(evTelemetry, useMetricUnits)
-    val efficiencyEvSummary = formatCockpitEvEfficiencySummary(evTelemetry, useMetricUnits)
+    val efficiencyEvSummary = formatCockpitEvEfficiencySummary(
+        evTelemetry = evTelemetry,
+        useMetricUnits = useMetricUnits,
+        efficiencyUnit = activeEfficiencyUnit
+    )
     val currentEvTier = resolveCockpitEvRangeTier(
         rangeMiles = evTelemetry.currentRangeMiles,
         upstreamTier = evTelemetry.freeDriveAlertTier,
@@ -950,11 +960,17 @@ internal fun CockpitEvTelemetryCard(
 ) {
     val liveEvTelemetry by RadarAppState.evTelemetryState.collectAsStateWithLifecycle()
     val liveSettings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val resolvedEv = evTelemetry ?: liveEvTelemetry
     val resolvedMetric = useMetricUnits ?: liveSettings.useMetricUnits
+    val activeEfficiencyUnit = activeVehicleProfile.resolvedEvEfficiencyUnit(resolvedMetric)
 
     val currentSummary = formatCockpitEvCurrentSummary(resolvedEv, resolvedMetric)
-    val efficiencySummary = formatCockpitEvEfficiencySummary(resolvedEv, resolvedMetric)
+    val efficiencySummary = formatCockpitEvEfficiencySummary(
+        evTelemetry = resolvedEv,
+        useMetricUnits = resolvedMetric,
+        efficiencyUnit = activeEfficiencyUnit
+    )
     if (currentSummary.isEmpty() && efficiencySummary.isEmpty()) return
 
     val arrivalSummary = formatCockpitEvArrivalSummary(resolvedEv, resolvedMetric)

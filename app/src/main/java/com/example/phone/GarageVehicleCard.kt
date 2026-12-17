@@ -29,6 +29,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChevronRight
@@ -92,7 +94,10 @@ import com.example.service.VehicleProfileMonitor
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.ConvertibleInteriorColor
 import com.example.state.ConvertibleRoofMode
+import com.example.state.EvEfficiencyUnit
+import com.example.state.EvRangeEstimator
 import com.example.state.EvVehicleConfig
+import com.example.state.HomeGarageParkingOrientation
 import com.example.state.MustangBodyStyle
 import com.example.state.MysteryAnimationFrame
 import com.example.state.PairedBtDevice
@@ -497,7 +502,8 @@ internal fun GarageVehicleCard(
                         onForgetVehicle = onForgetVehicle,
                         onRefreshPairedDevices = onRefreshPairedDevices,
                         useMetricUnits = useMetricUnits,
-                        carHardwareIsElectric = carHardwareIsElectric
+                        carHardwareIsElectric = carHardwareIsElectric,
+                        editsLocked = editsLocked
                     )
                 }
             }
@@ -532,6 +538,7 @@ internal fun GarageVehicleExpandedEditor(
     scrollableSectionsState: ScrollState? = null,
     useMetricUnits: Boolean = false,
     carHardwareIsElectric: Boolean? = null,
+    editsLocked: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -866,8 +873,15 @@ internal fun GarageVehicleExpandedEditor(
                     profile = profile,
                     evConfig = evConfig,
                     useMetricUnits = useMetricUnits,
+                    editsLocked = editsLocked,
                     onSaveEvConfig = { nextConfig ->
                         onSaveProfile(profile.withEvConfig(nextConfig))
+                    },
+                    onSaveEfficiencyUnit = { nextUnit ->
+                        onSaveProfile(profile.copy(evEfficiencyUnit = nextUnit))
+                    },
+                    onSaveEvConfigAndUnit = { nextConfig, nextUnit ->
+                        onSaveProfile(profile.withEvConfig(nextConfig).copy(evEfficiencyUnit = nextUnit))
                     }
                 )
             }
@@ -1098,6 +1112,80 @@ internal fun GarageVehicleExpandedEditor(
                             R.string.garage_pin_garage_caption
                         }
                     ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+
+            // 6d-ii. Per-Vehicle Home Garage Orientation (Pulled In Forward vs. Backed In Nose Out)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (editsLocked) 0.5f else 1f)
+                    .testTag("garage_home_orientation_section_${profile.id}")
+            ) {
+                Text(
+                    text = "Home Garage Orientation",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val isBackedIn =
+                        profile.homeGarageParkingOrientation == HomeGarageParkingOrientation.BACKED_IN_NOSE_OUT
+                    GarageHomeGarageOrientationOptionPill(
+                        label = "Pulled In Forward",
+                        icon = Icons.Default.ArrowUpward,
+                        selected = !isBackedIn,
+                        enabled = !editsLocked,
+                        onClick = {
+                            if (!editsLocked &&
+                                (profile.homeGarageParkingOrientation != HomeGarageParkingOrientation.NOSE_IN_FORWARD ||
+                                    !profile.homeGarageOrientationPrompted)
+                            ) {
+                                onSaveProfile(
+                                    profile.copy(
+                                        homeGarageParkingOrientation = HomeGarageParkingOrientation.NOSE_IN_FORWARD,
+                                        homeGarageOrientationPrompted = true
+                                    )
+                                )
+                            }
+                        },
+                        contentDesc = "Home garage orientation Pulled In Forward for ${profile.displayName}",
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("garage_home_orientation_nose_in_${profile.id}")
+                    )
+                    GarageHomeGarageOrientationOptionPill(
+                        label = "Backed In (Nose Out)",
+                        icon = Icons.Default.ArrowDownward,
+                        selected = isBackedIn,
+                        enabled = !editsLocked,
+                        onClick = {
+                            if (!editsLocked &&
+                                (profile.homeGarageParkingOrientation != HomeGarageParkingOrientation.BACKED_IN_NOSE_OUT ||
+                                    !profile.homeGarageOrientationPrompted)
+                            ) {
+                                onSaveProfile(
+                                    profile.copy(
+                                        homeGarageParkingOrientation = HomeGarageParkingOrientation.BACKED_IN_NOSE_OUT,
+                                        homeGarageOrientationPrompted = true
+                                    )
+                                )
+                            }
+                        },
+                        contentDesc = "Home garage orientation Backed In Nose Out for ${profile.displayName}",
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("garage_home_orientation_backed_in_${profile.id}")
+                    )
+                }
+                Text(
+                    text = "Backed In reverses the driveway approach heading for forward cold-start dead reckoning; Pulled In Forward holds on the pin until GPS locks.",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary
                 )
@@ -1470,6 +1558,56 @@ private fun GaragePinOptionPill(
 }
 
 @Composable
+private fun GarageHomeGarageOrientationOptionPill(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    enabled: Boolean,
+    contentDesc: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) colors.accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) colors.accent else colors.outline
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .semantics { contentDescription = contentDesc }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) colors.accent else colors.textSecondary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) colors.accent else colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun GarageBluetoothBindingSelector(
     profile: VehicleProfile,
     connectedIdentity: VehicleIdentity?,
@@ -1783,13 +1921,8 @@ private fun buildGarageEvSummary(
 ): String {
     val resolvedKwh = profile.resolvedEvUsableBatteryKwh()
     val kwhLabel = resolvedKwh?.let { "${formatEvCompactDecimal(it)} kWh" } ?: "Auto kWh"
-    val effValue = if (useMetricUnits) {
-        evConfig.evBaselineMiPerKwh * EV_KM_PER_MILE
-    } else {
-        evConfig.evBaselineMiPerKwh
-    }
-    val effUnit = if (useMetricUnits) "km/kWh" else "mi/kWh"
-    val effLabel = "${String.format(Locale.US, "%.1f", effValue)} $effUnit"
+    val efficiencyUnit = profile.resolvedEvEfficiencyUnit(useMetricUnits)
+    val effLabel = "${EvRangeEstimator.formatEfficiencyOneDecimal(evConfig.evBaselineMiPerKwh, efficiencyUnit)} ${efficiencyUnit.label}"
     val rangeUnit = if (useMetricUnits) "km" else "mi"
     val amberDisplay = if (useMetricUnits) {
         (evConfig.evAmberRangeMiles * EV_KM_PER_MILE).roundToInt()
@@ -1809,7 +1942,10 @@ private fun GarageEvTelemetrySectionContent(
     profile: VehicleProfile,
     evConfig: EvVehicleConfig,
     useMetricUnits: Boolean,
-    onSaveEvConfig: (EvVehicleConfig) -> Unit
+    editsLocked: Boolean,
+    onSaveEvConfig: (EvVehicleConfig) -> Unit,
+    onSaveEfficiencyUnit: (EvEfficiencyUnit) -> Unit,
+    onSaveEvConfigAndUnit: (EvVehicleConfig, EvEfficiencyUnit) -> Unit
 ) {
     val colors = RadarTheme.colors
     val modelDefaultKwh = EvVehicleConfig.defaultUsableBatteryKwhForModel(profile.avatarModel)
@@ -1817,16 +1953,17 @@ private fun GarageEvTelemetrySectionContent(
     val effectiveMathKwh = resolvedPackKwh ?: EvVehicleConfig.DEFAULT_CROSSOVER_EV_USABLE_KWH
 
     val distanceUnit = if (useMetricUnits) "km" else "mi"
-    val efficiencyUnit = if (useMetricUnits) "km/kWh" else "mi/kWh"
+    val selectedUnit = profile.resolvedEvEfficiencyUnit(useMetricUnits)
+    val availableUnits = EvEfficiencyUnit.optionsForMetric(useMetricUnits)
+    val (minDisplayBound, maxDisplayBound) = EvRangeEstimator.displayEfficiencyBounds(selectedUnit)
 
     val formatNominalForUnits: (Double, Double) -> String = { packKwh, baselineMiPerKwh ->
         val nominalMi = packKwh * baselineMiPerKwh
         val nominalOut = if (useMetricUnits) nominalMi * EV_KM_PER_MILE else nominalMi
         nominalOut.roundToInt().coerceAtLeast(1).toString()
     }
-    val formatEfficiencyForUnits: (Double) -> String = { baselineMiPerKwh ->
-        val effOut = if (useMetricUnits) baselineMiPerKwh * EV_KM_PER_MILE else baselineMiPerKwh
-        String.format(Locale.US, "%.1f", effOut)
+    val formatEfficiencyForUnits: (Double, EvEfficiencyUnit) -> String = { baselineMiPerKwh, unit ->
+        EvRangeEstimator.formatEfficiencyOneDecimal(baselineMiPerKwh, unit)
     }
 
     var batteryKwhDraft by remember(profile.id) {
@@ -1836,7 +1973,7 @@ private fun GarageEvTelemetrySectionContent(
         mutableStateOf(formatNominalForUnits(effectiveMathKwh, evConfig.evBaselineMiPerKwh))
     }
     var efficiencyDraft by remember(profile.id, useMetricUnits) {
-        mutableStateOf(formatEfficiencyForUnits(evConfig.evBaselineMiPerKwh))
+        mutableStateOf(formatEfficiencyForUnits(evConfig.evBaselineMiPerKwh, selectedUnit))
     }
     var amberMilesSlider by remember(profile.id, evConfig.evAmberRangeMiles) {
         mutableFloatStateOf(evConfig.evAmberRangeMiles.toFloat())
@@ -1845,13 +1982,14 @@ private fun GarageEvTelemetrySectionContent(
         mutableFloatStateOf(evConfig.evRedRangeMiles.toFloat())
     }
 
-    // Re-sync drafts if profile EV fields change externally (e.g., reset defaults or model switch)
+    // Re-sync drafts if profile EV fields change externally (e.g., reset defaults, model switch, or unit toggle)
     LaunchedEffect(
         profile.id,
         profile.avatarModel,
         evConfig.evUsableBatteryKwh,
         evConfig.evBaselineMiPerKwh,
-        useMetricUnits
+        useMetricUnits,
+        selectedUnit
     ) {
         val currentDraftKwh = batteryKwhDraft.trim().toDoubleOrNull()
         val expectedKwh = profile.resolvedEvUsableBatteryKwh()
@@ -1862,13 +2000,14 @@ private fun GarageEvTelemetrySectionContent(
         }
 
         val currentDraftEff = efficiencyDraft.trim().toDoubleOrNull()
-        val expectedDisplayEff = if (useMetricUnits) {
-            evConfig.evBaselineMiPerKwh * EV_KM_PER_MILE
+        val expectedDisplayEff = EvRangeEstimator.fromMiPerKwh(evConfig.evBaselineMiPerKwh, selectedUnit)
+        val effTolerance = if (selectedUnit == EvEfficiencyUnit.WH_PER_MI || selectedUnit == EvEfficiencyUnit.WH_PER_KM) {
+            1.5
         } else {
-            evConfig.evBaselineMiPerKwh
+            0.15
         }
-        if (currentDraftEff == null || abs(currentDraftEff - expectedDisplayEff) > 0.15) {
-            efficiencyDraft = formatEfficiencyForUnits(evConfig.evBaselineMiPerKwh)
+        if (currentDraftEff == null || (expectedDisplayEff.isFinite() && abs(currentDraftEff - expectedDisplayEff) > effTolerance)) {
+            efficiencyDraft = formatEfficiencyForUnits(evConfig.evBaselineMiPerKwh, selectedUnit)
         }
 
         val currentDraftNom = nominalRangeDraft.trim().toDoubleOrNull()
@@ -1899,7 +2038,9 @@ private fun GarageEvTelemetrySectionContent(
         ) {
             OutlinedTextField(
                 value = batteryKwhDraft,
+                enabled = !editsLocked,
                 onValueChange = { raw ->
+                    if (editsLocked) return@OutlinedTextField
                     batteryKwhDraft = raw
                     val trimmed = raw.trim()
                     if (trimmed.isEmpty()) {
@@ -1931,7 +2072,9 @@ private fun GarageEvTelemetrySectionContent(
 
             OutlinedTextField(
                 value = nominalRangeDraft,
+                enabled = !editsLocked,
                 onValueChange = { raw ->
+                    if (editsLocked) return@OutlinedTextField
                     nominalRangeDraft = raw
                     val parsed = raw.trim().toDoubleOrNull()
                     if (parsed != null && parsed.isFinite() && parsed > 0.0) {
@@ -1953,7 +2096,7 @@ private fun GarageEvTelemetrySectionContent(
                                 evBaselineMiPerKwh = derivedBaselineMiPerKwh
                             )
                         )
-                        efficiencyDraft = formatEfficiencyForUnits(derivedBaselineMiPerKwh)
+                        efficiencyDraft = formatEfficiencyForUnits(derivedBaselineMiPerKwh, selectedUnit)
                     }
                 },
                 label = { Text("Nominal Range ($distanceUnit)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -1966,29 +2109,125 @@ private fun GarageEvTelemetrySectionContent(
             )
         }
 
-        // Trip / Baseline Efficiency (mi/kWh or km/kWh)
+        // Per-Car Efficiency Unit Selector scoped to global Imperial vs Metric system
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("garage_ev_efficiency_unit_section_${profile.id}"),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "Efficiency Unit",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                availableUnits.forEach { unit ->
+                    val selected = unit == selectedUnit
+                    val subHint = when (unit) {
+                        EvEfficiencyUnit.MI_PER_KWH -> "Standard"
+                        EvEfficiencyUnit.WH_PER_MI -> "Tesla"
+                        EvEfficiencyUnit.KWH_PER_100KM -> "Default"
+                        EvEfficiencyUnit.WH_PER_KM -> "Tesla"
+                        EvEfficiencyUnit.KM_PER_KWH -> null
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) colors.accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) colors.accent else colors.outline
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .alpha(if (editsLocked) 0.5f else 1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(
+                                enabled = !editsLocked,
+                                role = Role.RadioButton
+                            ) {
+                                efficiencyDraft = formatEfficiencyForUnits(evConfig.evBaselineMiPerKwh, unit)
+                                onSaveEfficiencyUnit(unit)
+                            }
+                            .testTag("garage_ev_efficiency_unit_${profile.id}_${unit.name}")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = unit.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontSize = if (availableUnits.size >= 3) 11.sp else 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) colors.accent else colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (subHint != null) {
+                                Text(
+                                    text = subHint,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontSize = 10.sp,
+                                    color = if (selected) colors.accent else colors.textMuted,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Trip / Baseline Efficiency (display converted in selectedUnit, saved as canonical mi/kWh)
         OutlinedTextField(
             value = efficiencyDraft,
+            enabled = !editsLocked,
             onValueChange = { raw ->
+                if (editsLocked) return@OutlinedTextField
                 efficiencyDraft = raw
                 val parsed = raw.trim().toDoubleOrNull()
-                if (parsed != null && parsed.isFinite() && parsed > 0.0) {
-                    val miPerKwh = if (useMetricUnits) parsed / EV_KM_PER_MILE else parsed
-                    if (miPerKwh in EvVehicleConfig.MIN_BASELINE_MI_PER_KWH..EvVehicleConfig.MAX_BASELINE_MI_PER_KWH) {
-                        onSaveEvConfig(evConfig.copy(evBaselineMiPerKwh = miPerKwh))
-                        nominalRangeDraft = formatNominalForUnits(effectiveMathKwh, miPerKwh)
+                if (parsed != null && parsed.isFinite() && parsed in minDisplayBound..maxDisplayBound) {
+                    val clampedDisplay = parsed.coerceIn(minDisplayBound, maxDisplayBound)
+                    val canonicalMiPerKwh = EvRangeEstimator.toMiPerKwh(clampedDisplay, selectedUnit)
+                    if (canonicalMiPerKwh.isFinite() && canonicalMiPerKwh > 0.0) {
+                        val boundedCanonical = canonicalMiPerKwh.coerceIn(
+                            EvVehicleConfig.MIN_BASELINE_MI_PER_KWH,
+                            EvVehicleConfig.MAX_BASELINE_MI_PER_KWH
+                        )
+                        onSaveEvConfigAndUnit(
+                            evConfig.copy(evBaselineMiPerKwh = boundedCanonical),
+                            selectedUnit
+                        )
+                        nominalRangeDraft = formatNominalForUnits(effectiveMathKwh, boundedCanonical)
                     }
                 }
             },
-            label = { Text("Trip / Baseline Efficiency ($efficiencyUnit)") },
+            label = {
+                Text(
+                    text = "Trip / Baseline Efficiency (${selectedUnit.label})",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
             supportingText = {
-                val minEff = formatEfficiencyForUnits(EvVehicleConfig.MIN_BASELINE_MI_PER_KWH)
-                val maxEff = formatEfficiencyForUnits(EvVehicleConfig.MAX_BASELINE_MI_PER_KWH)
+                val minEff = String.format(Locale.US, "%.1f", minDisplayBound)
+                val maxEff = String.format(Locale.US, "%.1f", maxDisplayBound)
                 val defaultHint = modelDefaultKwh?.let {
                     "Default pack ${formatEvCompactDecimal(it)} kWh • "
                 }.orEmpty()
                 Text(
-                    text = "${defaultHint}Valid $minEff–$maxEff $efficiencyUnit; blends with live trip burn.",
+                    text = "${defaultHint}Valid $minEff–$maxEff ${selectedUnit.label}; blends with live trip burn.",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textMuted
                 )
@@ -2046,7 +2285,9 @@ private fun GarageEvTelemetrySectionContent(
 
                     if (!isDefaultEvConfig) {
                         Surface(
+                            enabled = !editsLocked,
                             onClick = {
+                                if (editsLocked) return@Surface
                                 val reset = evConfig.copy(
                                     evUsableBatteryKwh = null,
                                     evBaselineMiPerKwh = EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH,
@@ -2058,7 +2299,10 @@ private fun GarageEvTelemetrySectionContent(
                                 redMilesSlider = EvVehicleConfig.DEFAULT_RED_RANGE_MILES.toFloat()
                                 val defaultKwh = modelDefaultKwh
                                 batteryKwhDraft = defaultKwh?.let { formatEvCompactDecimal(it) }.orEmpty()
-                                efficiencyDraft = formatEfficiencyForUnits(EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH)
+                                efficiencyDraft = formatEfficiencyForUnits(
+                                    EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH,
+                                    selectedUnit
+                                )
                                 nominalRangeDraft = formatNominalForUnits(
                                     defaultKwh ?: EvVehicleConfig.DEFAULT_CROSSOVER_EV_USABLE_KWH,
                                     EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH
@@ -2069,6 +2313,7 @@ private fun GarageEvTelemetrySectionContent(
                             border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.55f)),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
+                                .alpha(if (editsLocked) 0.5f else 1f)
                                 .testTag("garage_ev_reset_defaults_${profile.id}")
                         ) {
                             Box(
@@ -2121,7 +2366,9 @@ private fun GarageEvTelemetrySectionContent(
                     }
                     Slider(
                         value = amberMilesSlider,
+                        enabled = !editsLocked,
                         onValueChange = { raw ->
+                            if (editsLocked) return@Slider
                             val nextAmber = (((raw + 2.5f) / 5f).toInt() * 5).coerceIn(
                                 EvVehicleConfig.MIN_AMBER_RANGE_MILES,
                                 EvVehicleConfig.MAX_AMBER_RANGE_MILES
@@ -2227,7 +2474,9 @@ private fun GarageEvTelemetrySectionContent(
                             EvVehicleConfig.MIN_RED_RANGE_MILES.toFloat(),
                             EvVehicleConfig.MAX_RED_RANGE_MILES.toFloat()
                         ),
+                        enabled = !editsLocked,
                         onValueChange = { raw ->
+                            if (editsLocked) return@Slider
                             val rawSnap = (((raw + 2.5f) / 5f).toInt() * 5).coerceIn(
                                 EvVehicleConfig.MIN_RED_RANGE_MILES,
                                 EvVehicleConfig.MAX_RED_RANGE_MILES

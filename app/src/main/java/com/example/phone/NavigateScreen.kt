@@ -1,6 +1,10 @@
 package com.example.phone
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,21 +13,29 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,10 +54,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,9 +73,11 @@ import com.example.state.EvRangeEstimator
 import com.example.state.EvTelemetryState
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteSlotType
+import com.example.state.HomeGarageParkingOrientation
 import com.example.state.LatLngPoint
 import com.example.state.MapStyleMode
 import com.example.state.OpenRoutePlan
+import com.example.state.ParkedVehiclePin
 import com.example.state.RadarAppState
 import com.example.state.RoutingFallbackNotice
 import com.example.state.VehicleProfile
@@ -107,8 +125,23 @@ fun NavigateScreen(
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val routingFallbackNotice by viewModel.routingFallbackNotice.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
+    val vehicleProfiles by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
+    val parkedVehiclePin by viewModel.parkedVehiclePin.collectAsStateWithLifecycle()
+    val homeGarageOrientationPromptVehicleId by viewModel.homeGarageOrientationPromptVehicleId.collectAsStateWithLifecycle()
     val evTelemetryState by viewModel.evTelemetryState.collectAsStateWithLifecycle()
     val carHardwareIsElectric by viewModel.carHardwareIsElectric.collectAsStateWithLifecycle()
+    val activeVehicleParkedPin = remember(parkedVehiclePin, activeVehicleProfile.id) {
+        parkedVehiclePin?.takeIf { it.isValid() && it.vehicleId == activeVehicleProfile.id }
+    }
+    val homeGaragePromptVehicle = remember(
+        homeGarageOrientationPromptVehicleId,
+        vehicleProfiles,
+        activeVehicleProfile
+    ) {
+        val targetId = homeGarageOrientationPromptVehicleId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@remember null
+        vehicleProfiles[targetId] ?: activeVehicleProfile.takeIf { it.id == targetId }
+    }
     val isRouteInProgress = !tripCompleted && (
         activeDest != null || routeAlternatives.isNotEmpty() || routePoints.size >= 2
     )
@@ -237,6 +270,33 @@ fun NavigateScreen(
                 .fillMaxWidth()
         )
 
+        // 2a) Compact top-start Parked Pin action chip + subtle saved-pin indicator
+        if (!isSimulationLoopActive) {
+            val parkedPinDistanceMeters = remember(activeVehicleParkedPin, currentLocation) {
+                val pin = activeVehicleParkedPin ?: return@remember null
+                val loc = currentLocation ?: return@remember null
+                if (!loc.latitude.isFinite() || !loc.longitude.isFinite()) return@remember null
+                AheadFilter.haversineMeters(
+                    LatLngPoint(loc.latitude, loc.longitude),
+                    LatLngPoint(pin.lat, pin.lon)
+                ).takeIf { it.isFinite() && it >= 10.0 }
+            }
+            ParkedPinTopStartControl(
+                savedPin = activeVehicleParkedPin,
+                vehicleName = activeVehicleProfile.displayName,
+                distanceMeters = parkedPinDistanceMeters,
+                useMetricUnits = settings.useMetricUnits,
+                onSetPinHere = { viewModel.setManualParkedPinHere() },
+                onClearPin = { viewModel.clearParkedPin(activeVehicleProfile.id) },
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(
+                        top = 74.dp,
+                        start = if (isExpandedWidth) 24.dp else 14.dp
+                    )
+            )
+        }
+
         // 2b) Zero-key OSRM fallback / unmet avoidance status chip (clears immediately on TomTom or route end)
         if (isRouteInProgress && routingFallbackNotice.isZeroKeyOsrmFallback) {
             RoutingFallbackStatusChip(
@@ -244,7 +304,7 @@ fun NavigateScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(
-                        top = 122.dp,
+                        top = 130.dp,
                         start = if (isExpandedWidth) 24.dp else 14.dp,
                         end = if (isExpandedWidth) 24.dp else 14.dp
                     )
@@ -272,6 +332,33 @@ fun NavigateScreen(
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
             )
+        }
+
+        // 2d) One-time dismissible floating prompt asking how this vehicle parks in the Home garage
+        AnimatedVisibility(
+            visible = !isSimulationLoopActive && homeGaragePromptVehicle != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(
+                    start = if (isExpandedWidth) 24.dp else 14.dp,
+                    end = if (isExpandedWidth) 24.dp else 14.dp,
+                    bottom = if (isRouteInProgress && routeAlternatives.isNotEmpty()) 114.dp else 16.dp
+                )
+                .widthIn(max = 560.dp)
+                .fillMaxWidth()
+        ) {
+            homeGaragePromptVehicle?.let { targetVehicle ->
+                HomeGarageOrientationPromptCard(
+                    vehicle = targetVehicle,
+                    onSelectOrientation = { orientation ->
+                        viewModel.setHomeGarageOrientation(targetVehicle.id, orientation)
+                    },
+                    onDismiss = { viewModel.dismissHomeGarageOrientationPrompt() }
+                )
+            }
         }
     }
 
@@ -933,6 +1020,324 @@ private fun RoutingFallbackStatusChip(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+}
+
+@Composable
+private fun ParkedPinTopStartControl(
+    savedPin: ParkedVehiclePin?,
+    vehicleName: String,
+    distanceMeters: Double?,
+    useMetricUnits: Boolean,
+    onSetPinHere: () -> Unit,
+    onClearPin: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val hasSavedPin = savedPin != null
+    val pinAccent = if (savedPin?.isAtHomeGarage == true) tc.successAccent else tc.accent
+    val distanceSuffix = remember(distanceMeters, useMetricUnits) {
+        val meters = distanceMeters ?: return@remember null
+        if (useMetricUnits) {
+            if (meters < 1000.0) "${meters.roundToInt()} m"
+            else String.format(Locale.US, "%.1f km", meters / 1000.0)
+        } else {
+            val feet = meters * 3.2808399
+            if (feet < 1000.0) "${feet.roundToInt()} ft"
+            else String.format(Locale.US, "%.1f mi", meters / 1609.344)
+        }
+    }
+
+    if (!hasSavedPin) {
+        Surface(
+            onClick = onSetPinHere,
+            shape = RoundedCornerShape(18.dp),
+            color = tc.cardElevated.copy(alpha = 0.92f),
+            border = BorderStroke(1.dp, tc.outline),
+            shadowElevation = 4.dp,
+            modifier = modifier
+                .heightIn(min = 48.dp)
+                .semantics { contentDescription = "Set parked pin here for $vehicleName" }
+                .testTag("parked_pin_set_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PushPin,
+                    contentDescription = null,
+                    tint = tc.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Set Pin Here",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tc.textPrimary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+        return
+    }
+
+    val statusTitle = if (savedPin?.isAtHomeGarage == true) "Home Pin" else "Parked Pin"
+    val statusLine = if (distanceSuffix != null) "$statusTitle · $distanceSuffix" else statusTitle
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = tc.cardElevated.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, pinAccent.copy(alpha = 0.65f)),
+        shadowElevation = 4.dp,
+        modifier = modifier.testTag("parked_pin_saved_badge")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Subtle parked-car pin marker badge + tap to update pin to current position
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp))
+                    .clickable(role = Role.Button, onClick = onSetPinHere)
+                    .semantics {
+                        contentDescription = "$statusLine saved for $vehicleName. Tap to update parked pin here"
+                    }
+                    .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+                    .testTag("parked_pin_set_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(pinAccent.copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DirectionsCar,
+                        contentDescription = null,
+                        tint = pinAccent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = statusLine,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = pinAccent,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Tap to re-pin",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tc.textSecondary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(24.dp)
+                    .background(tc.outline.copy(alpha = 0.65f))
+            )
+
+            IconButton(
+                onClick = onClearPin,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Clear parked pin for $vehicleName" }
+                    .testTag("parked_pin_clear_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Clear Pin",
+                    tint = tc.textSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeGarageOrientationPromptCard(
+    vehicle: VehicleProfile,
+    onSelectOrientation: (HomeGarageParkingOrientation) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+        border = BorderStroke(1.5.dp, tc.accent.copy(alpha = 0.72f)),
+        shadowElevation = 8.dp,
+        modifier = modifier.testTag("home_garage_orientation_prompt_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(tc.accent.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Garage,
+                        contentDescription = null,
+                        tint = tc.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Home Garage • ${vehicle.displayName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = tc.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "How does this car park in your Home garage?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tc.textSecondary,
+                        maxLines = 2
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .semantics { contentDescription = "Dismiss Home garage parking prompt" }
+                        .testTag("home_garage_prompt_dismiss_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Dismiss",
+                        tint = tc.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    onClick = { onSelectOrientation(HomeGarageParkingOrientation.NOSE_IN_FORWARD) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = tc.accent.copy(alpha = 0.16f),
+                    border = BorderStroke(1.2.dp, tc.accent.copy(alpha = 0.75f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .semantics { contentDescription = "Pulled In Forward default for ${vehicle.displayName}" }
+                        .testTag("home_garage_prompt_nose_in_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowUpward,
+                            contentDescription = null,
+                            tint = tc.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Column(horizontalAlignment = Alignment.Start) {
+                            Text(
+                                text = "Pulled In Forward",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = tc.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Default · Hold pin",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tc.textSecondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    onClick = { onSelectOrientation(HomeGarageParkingOrientation.BACKED_IN_NOSE_OUT) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, tc.outline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .semantics { contentDescription = "Backed In Nose Out for ${vehicle.displayName}" }
+                        .testTag("home_garage_prompt_backed_in_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowDownward,
+                            contentDescription = null,
+                            tint = tc.textPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Column(horizontalAlignment = Alignment.Start) {
+                            Text(
+                                text = "Backed In",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = tc.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Nose Out · Exit DR",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tc.textSecondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

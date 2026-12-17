@@ -3,7 +3,9 @@ package com.example.service
 import android.location.Location
 import com.example.sabre.AheadFilter
 import com.example.state.DeadReckoningState
+import com.example.state.HomeGarageParkingOrientation
 import com.example.state.LatLngPoint
+import com.example.state.ParkedVehiclePin
 import com.example.state.PoiCategory
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
@@ -48,6 +50,40 @@ class TunnelDeadReckoningEngine(
         val isGarageMuteActive: Boolean = false
     )
 
+    enum class ColdStartParkedPinBranch {
+        PIN_HOLD,
+        HOME_BACKED_IN_DR
+    }
+
+    data class ColdStartParkedPinGateResult(
+        val isColdStartActive: Boolean,
+        val solidLockPassed: Boolean,
+        val shouldStartReconciliation: Boolean,
+        val suppressedFix: Boolean,
+        val state: DeadReckoningState,
+        val anchoredLocation: Location? = null
+    )
+
+    internal data class ColdStartPureStep(
+        val lat: Double,
+        val lng: Double,
+        val bearingDeg: Double,
+        val branch: ColdStartParkedPinBranch,
+        val isColdStartActive: Boolean,
+        val solidLockPassed: Boolean,
+        val suppressedFix: Boolean,
+        val state: DeadReckoningState
+    )
+
+    private data class SolidLockCandidate(
+        val lat: Double,
+        val lng: Double,
+        val timestampMs: Long,
+        val accuracyMeters: Float,
+        val speedMph: Double,
+        val headingDeg: Double?
+    )
+
     private data class RouteCursor(
         val segmentIndex: Int,
         val offsetInSegmentMeters: Double
@@ -88,6 +124,23 @@ class TunnelDeadReckoningEngine(
     private var reconcileFromBearingDeg: Double = 0.0
     private var reconcileToLocation: Location? = null
 
+    // Cold-Start Parked-Pin Mode & Solid-Lock Anti-Ping-Pong Gate state
+    private var coldStartActive: Boolean = false
+    private var coldStartVehicleId: String? = null
+    private var coldStartBranch: ColdStartParkedPinBranch = ColdStartParkedPinBranch.PIN_HOLD
+    private var coldStartPinLat: Double = 0.0
+    private var coldStartPinLng: Double = 0.0
+    private var coldStartCurrentLat: Double = 0.0
+    private var coldStartCurrentLng: Double = 0.0
+    private var coldStartBearingDeg: Double = 0.0
+    private var coldStartEnteredAtMs: Long = 0L
+    private var coldStartDrStartedAtMs: Long = 0L
+    private var coldStartLastTickMs: Long = 0L
+    private var coldStartImputedMeters: Double = 0.0
+    private var coldStartDrCapped: Boolean = false
+    private var coldStartHasMoved: Boolean = false
+    private val solidLockCandidates = ArrayDeque<SolidLockCandidate>()
+
     /**
      * Returns a snapshot of the ephemeral in-memory projected dead-reckoning path.
      * Empty when live GNSS is active.
@@ -101,6 +154,473 @@ class TunnelDeadReckoningEngine(
             carHardwareSpeedMps = speedMps
             carHardwareSpeedUpdatedMs = nowMs
         }
+    }
+
+    /**
+     * Enters Cold-Start Parked-Pin Mode using a fresh (< 14 days) [ParkedVehiclePin] for the active
+     * vehicle. Preserves any already-received live `CAR_SPEED` telemetry so the speedometer and
+     * Home `BACKED_IN_NOSE_OUT` driveway dead reckoning respond immediately.
+     */
+    @Synchronized
+    internal fun enterColdStartParkedPinPure(
+        pin: ParkedVehiclePin,
+        orientation: HomeGarageParkingOrientation,
+        nowMs: Long = System.currentTimeMillis()
+    ): ColdStartPureStep? {
+        val normalized = pin.normalized()
+        if (!normalized.isValid() || !isParkedPinFresh(normalized, nowMs)) {
+            return null
+        }
+        val branch = if (shouldUseHomeBackedInColdStartDr(normalized, orientation)) {
+            ColdStartParkedPinBranch.HOME_BACKED_IN_DR
+        } else {
+            ColdStartParkedPinBranch.PIN_HOLD
+        }
+        val initialBearing = if (branch == ColdStartParkedPinBranch.HOME_BACKED_IN_DR) {
+            computeBackedInExitBearingDeg(normalized.entryBearingDeg)
+        } else {
+            normalized.entryBearingDeg?.toDouble()?.let { normalizeBearing(it) } ?: lastKnownBearingDeg
+        }
+
+        // Reset stale mid-drive dropout/reconciliation state while preserving live carHardwareSpeedMps
+        lastLiveLocation = null
+        lastLiveGnssMs = 0L
+        lastDegradedFixAccuracyMeters = null
+        degradedLossStartedMs = null
+        holdAnchorLat = null
+        holdAnchorLng = null
+        holdAnchorRouteSnapped = false
+        drActive = false
+        drStartedMs = 0L
+        drLastTickMs = 0L
+        drImputedMeters = 0.0
+        drAccumulatedYawDeltaDeg = 0.0
+        drRouteCursor = null
+        drCapped = false
+        reconcileToLocation = null
+        if (ephemeralPreviewPath.isNotEmpty()) {
+            ephemeralPreviewPath.clear()
+            RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+        }
+
+        coldStartActive = true
+        coldStartVehicleId = normalized.vehicleId
+        coldStartBranch = branch
+        coldStartPinLat = normalized.lat
+        coldStartPinLng = normalized.lon
+        coldStartCurrentLat = normalized.lat
+        coldStartCurrentLng = normalized.lon
+        coldStartBearingDeg = initialBearing
+        lastKnownBearingDeg = initialBearing
+        coldStartEnteredAtMs = nowMs
+        coldStartDrStartedAtMs = 0L
+        coldStartLastTickMs = nowMs
+        coldStartImputedMeters = 0.0
+        coldStartDrCapped = false
+        coldStartHasMoved = false
+        solidLockCandidates.clear()
+
+        val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
+        if (branch == ColdStartParkedPinBranch.HOME_BACKED_IN_DR) {
+            imuTracker.onDropoutStateChanged(
+                inDropout = true,
+                seedSpeedMps = liveCarSpeedMps,
+                nowMs = nowMs
+            )
+        } else {
+            imuTracker.onDropoutStateChanged(
+                inDropout = false,
+                seedSpeedMps = 0.0,
+                nowMs = nowMs
+            )
+        }
+
+        return ColdStartPureStep(
+            lat = coldStartCurrentLat,
+            lng = coldStartCurrentLng,
+            bearingDeg = coldStartBearingDeg,
+            branch = branch,
+            isColdStartActive = true,
+            solidLockPassed = false,
+            suppressedFix = false,
+            state = buildColdStartState(nowMs, liveCarSpeedMps)
+        )
+    }
+
+    @Synchronized
+    fun enterColdStartParkedPinMode(
+        pin: ParkedVehiclePin,
+        orientation: HomeGarageParkingOrientation,
+        nowMs: Long = System.currentTimeMillis()
+    ): TickResult? {
+        val pure = enterColdStartParkedPinPure(pin, orientation, nowMs) ?: return null
+        val anchoredLoc = buildImputedLocation(
+            lat = pure.lat,
+            lng = pure.lng,
+            bearingDeg = pure.bearingDeg,
+            speedMps = pure.state.speedMps,
+            nowMs = nowMs
+        )
+        return TickResult(
+            location = anchoredLoc,
+            state = pure.state
+        )
+    }
+
+    @Synchronized
+    fun exitColdStartParkedPinMode() {
+        if (!coldStartActive && solidLockCandidates.isEmpty()) return
+        coldStartActive = false
+        coldStartVehicleId = null
+        coldStartBranch = ColdStartParkedPinBranch.PIN_HOLD
+        coldStartDrStartedAtMs = 0L
+        coldStartLastTickMs = 0L
+        coldStartImputedMeters = 0.0
+        coldStartDrCapped = false
+        coldStartHasMoved = false
+        solidLockCandidates.clear()
+        if (ephemeralPreviewPath.isNotEmpty()) {
+            ephemeralPreviewPath.clear()
+            RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+        }
+    }
+
+    @Synchronized
+    fun isColdStartParkedPinActive(): Boolean = coldStartActive
+
+    @Synchronized
+    fun isHomeBackedInColdStartDrActive(): Boolean =
+        coldStartActive && coldStartBranch == ColdStartParkedPinBranch.HOME_BACKED_IN_DR
+
+    @Synchronized
+    fun activeColdStartVehicleId(): String? = if (coldStartActive) coldStartVehicleId else null
+
+    @Synchronized
+    fun currentColdStartBranch(): ColdStartParkedPinBranch? = if (coldStartActive) coldStartBranch else null
+
+    @Synchronized
+    fun currentColdStartAnchorLocation(nowMs: Long = System.currentTimeMillis()): Location? {
+        if (!coldStartActive) return null
+        val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
+        return buildImputedLocation(
+            lat = coldStartCurrentLat,
+            lng = coldStartCurrentLng,
+            bearingDeg = coldStartBearingDeg,
+            speedMps = liveCarSpeedMps,
+            nowMs = nowMs
+        )
+    }
+
+    /**
+     * Evaluates an incoming phone GNSS or `CAR_LOC` fix against the Solid-Lock Anti-Ping-Pong Exit Gate
+     * while in Cold-Start Parked-Pin Mode:
+     * - Rejects sporadic/multipath fixes until **3 consecutive fixes** (or **>= 3.0s continuous**)
+     *   satisfy: `accuracy <= 20m`, realistic step delta (no single-tick teleport), AND either
+     *   `speedMph >= 10.0` or consistent heading (`<= 35 deg` spread across the window).
+     * - On passing, exits Cold-Start mode cleanly and initiates a smooth ~400ms glide reconciliation
+     *   from the parked/dead-reckoned anchor to the locked live GPS fix.
+     */
+    @Synchronized
+    internal fun evaluateColdStartSolidLockPure(
+        lat: Double,
+        lng: Double,
+        accuracyMeters: Float?,
+        speedMps: Double? = null,
+        bearingDeg: Double? = null,
+        arbitratedSpeedMph: Double? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): ColdStartPureStep {
+        if (!coldStartActive) {
+            return ColdStartPureStep(
+                lat = coldStartCurrentLat,
+                lng = coldStartCurrentLng,
+                bearingDeg = coldStartBearingDeg,
+                branch = coldStartBranch,
+                isColdStartActive = false,
+                solidLockPassed = false,
+                suppressedFix = false,
+                state = currentStateSnapshot(nowMs)
+            )
+        }
+
+        val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
+        fun suppressedPure(): ColdStartPureStep = ColdStartPureStep(
+            lat = coldStartCurrentLat,
+            lng = coldStartCurrentLng,
+            bearingDeg = coldStartBearingDeg,
+            branch = coldStartBranch,
+            isColdStartActive = true,
+            solidLockPassed = false,
+            suppressedFix = true,
+            state = buildColdStartState(nowMs, liveCarSpeedMps)
+        )
+
+        if (!lat.isFinite() || !lng.isFinite() ||
+            lat !in -90.0..90.0 || lng !in -180.0..180.0 ||
+            (lat == 0.0 && lng == 0.0)
+        ) {
+            solidLockCandidates.clear()
+            return suppressedPure()
+        }
+
+        val accuracyOk = accuracyMeters != null &&
+            accuracyMeters.isFinite() &&
+            accuracyMeters > 0f &&
+            accuracyMeters <= COLD_START_SOLID_LOCK_MAX_ACCURACY_METERS
+        if (!accuracyOk) {
+            solidLockCandidates.clear()
+            return suppressedPure()
+        }
+
+        var stepMetersFromPrev = 0.0
+        var prevCandidate: SolidLockCandidate? = solidLockCandidates.lastOrNull()
+        if (prevCandidate != null) {
+            val dtMs = (nowMs - prevCandidate.timestampMs).coerceAtLeast(0L)
+            if (dtMs > COLD_START_SOLID_LOCK_MAX_FIX_GAP_MS) {
+                solidLockCandidates.clear()
+                prevCandidate = null
+            } else {
+                stepMetersFromPrev = AheadFilter.haversineMeters(
+                    LatLngPoint(prevCandidate.lat, prevCandidate.lng),
+                    LatLngPoint(lat, lng)
+                )
+                val maxRealisticStep = computeMaxRealisticStepMeters(dtMs)
+                if (stepMetersFromPrev > maxRealisticStep) {
+                    solidLockCandidates.clear()
+                    return suppressedPure()
+                }
+            }
+        }
+
+        val locSpeedMph = if (speedMps != null && speedMps.isFinite() && speedMps >= 0.0) {
+            speedMps * MPS_TO_MPH
+        } else {
+            0.0
+        }
+        val effectiveSpeedMph = maxOf(
+            locSpeedMph,
+            arbitratedSpeedMph?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            liveCarSpeedMps * MPS_TO_MPH
+        )
+
+        val resolvedHeadingDeg: Double? = when {
+            bearingDeg != null && bearingDeg.isFinite() &&
+                (effectiveSpeedMph >= COLD_START_MIN_HEADING_SPEED_MPH || stepMetersFromPrev >= 2.0) ->
+                normalizeBearing(bearingDeg)
+            prevCandidate != null && stepMetersFromPrev >= 2.0 ->
+                AheadFilter.bearingDegrees(
+                    LatLngPoint(prevCandidate.lat, prevCandidate.lng),
+                    LatLngPoint(lat, lng)
+                )
+            else -> null
+        }
+
+        solidLockCandidates.addLast(
+            SolidLockCandidate(
+                lat = lat,
+                lng = lng,
+                timestampMs = nowMs,
+                accuracyMeters = accuracyMeters!!,
+                speedMph = effectiveSpeedMph,
+                headingDeg = resolvedHeadingDeg
+            )
+        )
+        while (solidLockCandidates.size > COLD_START_MAX_BUFFERED_CANDIDATES) {
+            solidLockCandidates.removeFirst()
+        }
+
+        val candidateList = solidLockCandidates.toList()
+        val hasConsecutiveCount = candidateList.size >= COLD_START_SOLID_LOCK_REQUIRED_FIXES
+        val continuousDurationMs = if (candidateList.size >= 2) {
+            (nowMs - candidateList.first().timestampMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val hasContinuousWindow = candidateList.size >= 2 &&
+            continuousDurationMs >= COLD_START_SOLID_LOCK_MIN_DURATION_MS
+
+        if (!hasConsecutiveCount && !hasContinuousWindow) {
+            return suppressedPure()
+        }
+
+        val recentWindow = if (candidateList.size >= COLD_START_SOLID_LOCK_REQUIRED_FIXES) {
+            candidateList.takeLast(COLD_START_SOLID_LOCK_REQUIRED_FIXES)
+        } else {
+            candidateList
+        }
+        val speedGatePassed = recentWindow.all { it.speedMph >= COLD_START_SOLID_LOCK_MIN_SPEED_MPH } ||
+            (effectiveSpeedMph >= COLD_START_SOLID_LOCK_MIN_SPEED_MPH &&
+                recentWindow.count { it.speedMph >= COLD_START_SOLID_LOCK_MIN_SPEED_MPH } >= 2)
+
+        val windowHeadings = recentWindow.mapNotNull { it.headingDeg }
+        val headingSpreadDeg = computeMaxHeadingSpreadDeg(windowHeadings)
+        val netDisplacementMeters = AheadFilter.haversineMeters(
+            LatLngPoint(recentWindow.first().lat, recentWindow.first().lng),
+            LatLngPoint(recentWindow.last().lat, recentWindow.last().lng)
+        )
+        val headingGatePassed = windowHeadings.size == recentWindow.size &&
+            headingSpreadDeg != null &&
+            headingSpreadDeg <= COLD_START_SOLID_LOCK_MAX_HEADING_SPREAD_DEG &&
+            (netDisplacementMeters >= COLD_START_MIN_CONSISTENT_HEADING_DISPLACEMENT_METERS ||
+                effectiveSpeedMph >= COLD_START_MIN_HEADING_SPEED_MPH)
+
+        if (!speedGatePassed && !headingGatePassed) {
+            return suppressedPure()
+        }
+
+        coldStartActive = false
+        coldStartVehicleId = null
+        coldStartBranch = ColdStartParkedPinBranch.PIN_HOLD
+        coldStartDrStartedAtMs = 0L
+        coldStartLastTickMs = 0L
+        coldStartImputedMeters = 0.0
+        coldStartDrCapped = false
+        coldStartHasMoved = false
+        solidLockCandidates.clear()
+
+        if (ephemeralPreviewPath.isNotEmpty()) {
+            ephemeralPreviewPath.clear()
+            RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+        }
+
+        return ColdStartPureStep(
+            lat = lat,
+            lng = lng,
+            bearingDeg = bearingDeg?.takeIf { it.isFinite() }?.let { normalizeBearing(it) } ?: coldStartBearingDeg,
+            branch = ColdStartParkedPinBranch.PIN_HOLD,
+            isColdStartActive = false,
+            solidLockPassed = true,
+            suppressedFix = false,
+            state = DeadReckoningState(
+                isActive = false,
+                isReconciling = false,
+                isRouteSnapped = false,
+                elapsedMs = 0L,
+                imputedDistanceMeters = 0.0,
+                speedMps = speedMps?.takeIf { it.isFinite() && it >= 0.0 } ?: liveCarSpeedMps,
+                speedSource = "GNSS Recovery",
+                isCapped = false
+            )
+        )
+    }
+
+    @Synchronized
+    fun evaluateColdStartSolidLockFix(
+        location: Location,
+        arbitratedSpeedMph: Double? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): ColdStartParkedPinGateResult {
+        val fromLat = coldStartCurrentLat
+        val fromLng = coldStartCurrentLng
+        val fromBearing = coldStartBearingDeg
+        val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
+
+        val pure = evaluateColdStartSolidLockPure(
+            lat = location.latitude,
+            lng = location.longitude,
+            accuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
+            speedMps = if (location.hasSpeed()) location.speed.toDouble() else null,
+            bearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null,
+            arbitratedSpeedMph = arbitratedSpeedMph,
+            nowMs = nowMs
+        )
+        if (!pure.solidLockPassed) {
+            return ColdStartParkedPinGateResult(
+                isColdStartActive = pure.isColdStartActive,
+                solidLockPassed = false,
+                shouldStartReconciliation = false,
+                suppressedFix = pure.suppressedFix,
+                state = pure.state,
+                anchoredLocation = if (pure.suppressedFix) {
+                    buildImputedLocation(
+                        lat = pure.lat,
+                        lng = pure.lng,
+                        bearingDeg = pure.bearingDeg,
+                        speedMps = pure.state.speedMps,
+                        nowMs = nowMs
+                    )
+                } else {
+                    null
+                }
+            )
+        }
+
+        if (ephemeralPreviewPath.isNotEmpty()) {
+            ephemeralPreviewPath.clear()
+            RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+        }
+
+        val copy = Location(location)
+        lastKnownBearingDeg = if (copy.hasBearing() && copy.bearing.isFinite()) {
+            normalizeBearing(copy.bearing.toDouble())
+        } else {
+            pure.bearingDeg
+        }
+        if (copy.hasSpeed() && copy.speed.isFinite() && copy.speed >= 0f) {
+            lastSteadySpeedMps = if (copy.speed >= MIN_STEADY_SPEED_MPS) {
+                copy.speed.toDouble()
+            } else if (copy.speed < 0.2f) {
+                0.0
+            } else {
+                lastSteadySpeedMps
+            }
+        }
+        lastLiveLocation = copy
+        lastLiveGnssMs = nowMs
+        lastDegradedFixAccuracyMeters = null
+        degradedLossStartedMs = null
+        holdAnchorLat = null
+        holdAnchorLng = null
+        holdAnchorRouteSnapped = false
+        drActive = false
+        drCapped = false
+        drRouteCursor = null
+        drAccumulatedYawDeltaDeg = 0.0
+        lastIsImuStopped = false
+        lastSpeedSource = "GNSS"
+        imuTracker.onDropoutStateChanged(
+            inDropout = false,
+            seedSpeedMps = lastSteadySpeedMps,
+            nowMs = nowMs
+        )
+
+        val handoverDistanceMeters = AheadFilter.haversineMeters(
+            LatLngPoint(fromLat, fromLng),
+            LatLngPoint(copy.latitude, copy.longitude)
+        )
+        val shouldReconcile = handoverDistanceMeters > 0.5
+        if (shouldReconcile) {
+            reconcileStartMs = nowMs
+            reconcileFromLat = fromLat
+            reconcileFromLng = fromLng
+            reconcileFromBearingDeg = fromBearing
+            reconcileToLocation = Location(copy)
+            return ColdStartParkedPinGateResult(
+                isColdStartActive = false,
+                solidLockPassed = true,
+                shouldStartReconciliation = true,
+                suppressedFix = false,
+                state = DeadReckoningState(
+                    isActive = false,
+                    isReconciling = true,
+                    isRouteSnapped = false,
+                    elapsedMs = 0L,
+                    imputedDistanceMeters = 0.0,
+                    speedMps = if (copy.hasSpeed()) copy.speed.toDouble() else liveCarSpeedMps,
+                    speedSource = "GNSS Recovery",
+                    isCapped = false
+                )
+            )
+        }
+
+        reconcileToLocation = null
+        return ColdStartParkedPinGateResult(
+            isColdStartActive = false,
+            solidLockPassed = true,
+            shouldStartReconciliation = false,
+            suppressedFix = false,
+            state = currentStateSnapshot(nowMs)
+        )
     }
 
     @Synchronized
@@ -397,6 +917,9 @@ class TunnelDeadReckoningEngine(
      */
     @Synchronized
     fun isPotentiallyInDropout(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (coldStartActive) {
+            return coldStartBranch == ColdStartParkedPinBranch.HOME_BACKED_IN_DR
+        }
         if (degradedLossStartedMs != null || drActive || reconcileToLocation != null) return true
         val lastLive = lastLiveLocation ?: return false
         val gnssGapMs = (nowMs - lastLiveGnssMs).coerceAtLeast(0L)
@@ -406,6 +929,7 @@ class TunnelDeadReckoningEngine(
 
     /**
      * Evaluates GPS dropout status at ~1 Hz, enforcing:
+     * - Cold-Start Parked-Pin Hold (Branch A) or Home Backed-In forward driveway DR (Branch B)
      * - 4.0-second freeze at the last valid road-snapped coordinate on initial signal loss
      * - IMU linear-acceleration stop gating (velocity -> 0 if speed < 2 mph)
      * - Gyroscope `z`-axis yaw integration for turns under overpasses
@@ -417,6 +941,9 @@ class TunnelDeadReckoningEngine(
         activeRoutePoints: List<LatLngPoint> = emptyList(),
         context: DeadReckoningContext = DeadReckoningContext()
     ): TickResult? {
+        if (coldStartActive) {
+            return tickColdStartParkedPin(nowMs)
+        }
         val lastLive = lastLiveLocation ?: return null
         val gnssGapMs = (nowMs - lastLiveGnssMs).coerceAtLeast(0L)
         val hasDegradedLoss = degradedLossStartedMs != null
@@ -750,6 +1277,10 @@ class TunnelDeadReckoningEngine(
 
     @Synchronized
     fun currentStateSnapshot(nowMs: Long = System.currentTimeMillis()): DeadReckoningState {
+        if (coldStartActive) {
+            val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
+            return buildColdStartState(nowMs, liveCarSpeedMps)
+        }
         val (speed, source) = resolveBaseSpeed(nowMs)
         val lossStarted = degradedLossStartedMs
         val lossElapsedMs = if (lossStarted != null) (nowMs - lossStarted).coerceAtLeast(0L) else 0L
@@ -796,6 +1327,21 @@ class TunnelDeadReckoningEngine(
         lastIsImuStopped = false
         lastSpeedSource = "GNSS"
         reconcileToLocation = null
+        coldStartActive = false
+        coldStartVehicleId = null
+        coldStartBranch = ColdStartParkedPinBranch.PIN_HOLD
+        coldStartPinLat = 0.0
+        coldStartPinLng = 0.0
+        coldStartCurrentLat = 0.0
+        coldStartCurrentLng = 0.0
+        coldStartBearingDeg = 0.0
+        coldStartEnteredAtMs = 0L
+        coldStartDrStartedAtMs = 0L
+        coldStartLastTickMs = 0L
+        coldStartImputedMeters = 0.0
+        coldStartDrCapped = false
+        coldStartHasMoved = false
+        solidLockCandidates.clear()
         if (ephemeralPreviewPath.isNotEmpty()) {
             ephemeralPreviewPath.clear()
             RadarAppState.updateDeadReckoningPreviewPath(emptyList())
@@ -803,9 +1349,170 @@ class TunnelDeadReckoningEngine(
         imuTracker.reset()
     }
 
+    @Synchronized
+    internal fun tickColdStartParkedPinPure(nowMs: Long): ColdStartPureStep {
+        val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
+
+        // Branch A: Default / Non-Home / NOSE_IN_FORWARD -> Calm Pin-Hold with zero drift
+        if (coldStartBranch != ColdStartParkedPinBranch.HOME_BACKED_IN_DR) {
+            coldStartLastTickMs = nowMs
+            return ColdStartPureStep(
+                lat = coldStartPinLat,
+                lng = coldStartPinLng,
+                bearingDeg = coldStartBearingDeg,
+                branch = coldStartBranch,
+                isColdStartActive = true,
+                solidLockPassed = false,
+                suppressedFix = false,
+                state = buildColdStartState(nowMs, liveCarSpeedMps)
+            )
+        }
+
+        // Branch B: Home + BACKED_IN_NOSE_OUT -> Forward driveway DR along exit heading + gyro yaw
+        // using live CAR_SPEED as soon as speed > 0.5 mph, capped at 150 m or 30 s.
+        val imuSnapshot = imuTracker.sampleAndConsumeYaw(nowMs)
+        val isMovingForward = liveCarSpeedMps > HOME_BACKED_IN_MIN_CAR_SPEED_MPS
+        if (!isMovingForward) {
+            coldStartLastTickMs = nowMs
+            return ColdStartPureStep(
+                lat = coldStartCurrentLat,
+                lng = coldStartCurrentLng,
+                bearingDeg = coldStartBearingDeg,
+                branch = coldStartBranch,
+                isColdStartActive = true,
+                solidLockPassed = false,
+                suppressedFix = false,
+                state = buildColdStartState(nowMs, 0.0)
+            )
+        }
+
+        if (coldStartDrStartedAtMs == 0L) {
+            coldStartDrStartedAtMs = nowMs
+            coldStartLastTickMs = (nowMs - TICK_INTERVAL_MS).coerceAtLeast(coldStartEnteredAtMs)
+            if (ephemeralPreviewPath.isEmpty()) {
+                ephemeralPreviewPath.add(LatLngPoint(coldStartCurrentLat, coldStartCurrentLng))
+            }
+        }
+
+        val elapsedDrMs = (nowMs - coldStartDrStartedAtMs).coerceAtLeast(0L)
+        val deltaSec = ((nowMs - coldStartLastTickMs).coerceIn(0L, 2_500L)) / 1000.0
+        coldStartLastTickMs = nowMs
+
+        if (abs(imuSnapshot.pendingYawDeltaDeg) > 0.01) {
+            coldStartBearingDeg = normalizeBearing(coldStartBearingDeg + imuSnapshot.pendingYawDeltaDeg)
+            lastKnownBearingDeg = coldStartBearingDeg
+        }
+
+        if (coldStartDrCapped ||
+            elapsedDrMs >= HOME_BACKED_IN_MAX_DURATION_MS ||
+            coldStartImputedMeters >= HOME_BACKED_IN_MAX_DISTANCE_METERS
+        ) {
+            coldStartDrCapped = true
+            return ColdStartPureStep(
+                lat = coldStartCurrentLat,
+                lng = coldStartCurrentLng,
+                bearingDeg = coldStartBearingDeg,
+                branch = coldStartBranch,
+                isColdStartActive = true,
+                solidLockPassed = false,
+                suppressedFix = false,
+                state = buildColdStartState(nowMs, liveCarSpeedMps)
+            )
+        }
+
+        val remainingMeters = (HOME_BACKED_IN_MAX_DISTANCE_METERS - coldStartImputedMeters).coerceAtLeast(0.0)
+        val stepMeters = minOf((liveCarSpeedMps * deltaSec).coerceAtLeast(0.0), remainingMeters)
+        if (stepMeters > 0.0) {
+            val nextPt = projectForward(
+                lat = coldStartCurrentLat,
+                lng = coldStartCurrentLng,
+                bearingDeg = coldStartBearingDeg,
+                distanceMeters = stepMeters
+            )
+            coldStartCurrentLat = nextPt.lat
+            coldStartCurrentLng = nextPt.lng
+            coldStartImputedMeters += stepMeters
+            coldStartHasMoved = true
+
+            val lastPreview = ephemeralPreviewPath.lastOrNull()
+            if (lastPreview == null || AheadFilter.haversineMeters(lastPreview, nextPt) >= 1.5) {
+                ephemeralPreviewPath.add(nextPt)
+                RadarAppState.updateDeadReckoningPreviewPath(ephemeralPreviewPath.toList())
+            }
+        }
+
+        if (coldStartImputedMeters >= HOME_BACKED_IN_MAX_DISTANCE_METERS ||
+            elapsedDrMs >= HOME_BACKED_IN_MAX_DURATION_MS
+        ) {
+            coldStartDrCapped = true
+        }
+
+        return ColdStartPureStep(
+            lat = coldStartCurrentLat,
+            lng = coldStartCurrentLng,
+            bearingDeg = coldStartBearingDeg,
+            branch = coldStartBranch,
+            isColdStartActive = true,
+            solidLockPassed = false,
+            suppressedFix = false,
+            state = buildColdStartState(nowMs, liveCarSpeedMps)
+        )
+    }
+
+    private fun tickColdStartParkedPin(nowMs: Long): TickResult {
+        val pure = tickColdStartParkedPinPure(nowMs)
+        val loc = buildImputedLocation(
+            lat = pure.lat,
+            lng = pure.lng,
+            bearingDeg = pure.bearingDeg,
+            speedMps = pure.state.speedMps,
+            nowMs = nowMs
+        )
+        return TickResult(
+            location = loc,
+            state = pure.state
+        )
+    }
+
+    private fun buildColdStartState(nowMs: Long, liveCarSpeedMps: Double): DeadReckoningState {
+        val isBackedInBranch = coldStartBranch == ColdStartParkedPinBranch.HOME_BACKED_IN_DR
+        val isMovingBackedIn = isBackedInBranch &&
+            !coldStartDrCapped &&
+            liveCarSpeedMps > HOME_BACKED_IN_MIN_CAR_SPEED_MPS
+        val elapsedMs = if (isBackedInBranch && coldStartDrStartedAtMs > 0L) {
+            (nowMs - coldStartDrStartedAtMs).coerceAtLeast(0L).coerceAtMost(HOME_BACKED_IN_MAX_DURATION_MS)
+        } else {
+            (nowMs - coldStartEnteredAtMs).coerceAtLeast(0L)
+        }
+        val sourceLabel = when {
+            !isBackedInBranch -> "Parked Pin Hold"
+            coldStartDrCapped -> "Backed-In Cap Hold"
+            isMovingBackedIn -> "CarHardware (Backed-In)"
+            else -> "Parked Pin Hold"
+        }
+        return DeadReckoningState(
+            isActive = isBackedInBranch && (isMovingBackedIn || coldStartHasMoved),
+            isReconciling = false,
+            isRouteSnapped = false,
+            elapsedMs = elapsedMs,
+            imputedDistanceMeters = if (isBackedInBranch) coldStartImputedMeters else 0.0,
+            speedMps = liveCarSpeedMps,
+            speedSource = sourceLabel,
+            isCapped = isBackedInBranch && coldStartDrCapped,
+            isHoldingGracePeriod = !isMovingBackedIn,
+            isImuStopped = !isMovingBackedIn
+        )
+    }
+
+    private fun resolveFreshCarHardwareSpeedMps(nowMs: Long): Double? {
+        val hw = carHardwareSpeedMps ?: return null
+        if (!hw.isFinite() || hw < 0.0) return null
+        return if ((nowMs - carHardwareSpeedUpdatedMs) <= CAR_SPEED_STALE_MS) hw else null
+    }
+
     private fun resolveBaseSpeed(nowMs: Long): Pair<Double, String> {
-        val hw = carHardwareSpeedMps
-        if (hw != null && (nowMs - carHardwareSpeedUpdatedMs) <= CAR_SPEED_STALE_MS) {
+        val hw = resolveFreshCarHardwareSpeedMps(nowMs)
+        if (hw != null) {
             return hw.coerceAtLeast(0.0) to "CarHardware"
         }
         return lastSteadySpeedMps.coerceAtLeast(0.0) to "Last Steady Speed"
@@ -956,11 +1663,70 @@ class TunnelDeadReckoningEngine(
         const val RECONCILIATION_DURATION_MS: Long = 400L
         const val TICK_INTERVAL_MS: Long = 1_000L
         const val CAR_SPEED_STALE_MS: Long = 5_000L
+        const val PARKED_PIN_FRESHNESS_MAX_AGE_MS: Long = 14L * 24L * 60L * 60L * 1000L
+        const val COLD_START_SOLID_LOCK_MAX_ACCURACY_METERS: Float = 20f
+        const val COLD_START_SOLID_LOCK_REQUIRED_FIXES: Int = 3
+        const val COLD_START_SOLID_LOCK_MIN_DURATION_MS: Long = 3_000L
+        const val COLD_START_SOLID_LOCK_MIN_SPEED_MPH: Double = 10.0
+        const val COLD_START_SOLID_LOCK_MAX_HEADING_SPREAD_DEG: Double = 35.0
+        const val COLD_START_SOLID_LOCK_MAX_STEP_SPEED_MPS: Double = 55.0
+        const val COLD_START_SOLID_LOCK_BASE_STEP_ALLOWANCE_METERS: Double = 35.0
+        const val COLD_START_SOLID_LOCK_MAX_FIX_GAP_MS: Long = 4_500L
+        const val COLD_START_MIN_HEADING_SPEED_MPH: Double = 1.5
+        const val COLD_START_MIN_CONSISTENT_HEADING_DISPLACEMENT_METERS: Double = 4.0
+        private const val COLD_START_MAX_BUFFERED_CANDIDATES: Int = 12
+        const val HOME_BACKED_IN_MIN_CAR_SPEED_MPH: Double = 0.5
+        const val HOME_BACKED_IN_MIN_CAR_SPEED_MPS: Double = 0.5 * 0.44704
+        const val HOME_BACKED_IN_MAX_DISTANCE_METERS: Double = 150.0
+        const val HOME_BACKED_IN_MAX_DURATION_MS: Long = 30_000L
+        private const val MPS_TO_MPH: Double = 2.23693629
         private const val GARAGE_ANCHOR_STALE_MS: Long = 15_000L
         private const val GARAGE_ESCAPE_DISPLACEMENT_METERS: Double = 8.0
         private const val MIN_STEADY_SPEED_MPS: Float = 0.5f
         private const val TUNNEL_MATCH_RADIUS_METERS: Double = 65.0
         private const val EARTH_RADIUS_METERS: Double = 6_371_000.0
+
+        fun isParkedPinFresh(
+            pin: ParkedVehiclePin?,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (pin == null || !pin.isValid() || pin.savedAtMs <= 0L) return false
+            val ageMs = nowMs - pin.savedAtMs
+            return ageMs >= -60_000L && ageMs <= PARKED_PIN_FRESHNESS_MAX_AGE_MS
+        }
+
+        fun shouldUseHomeBackedInColdStartDr(
+            pin: ParkedVehiclePin,
+            orientation: HomeGarageParkingOrientation
+        ): Boolean = pin.isAtHomeGarage && orientation == HomeGarageParkingOrientation.BACKED_IN_NOSE_OUT
+
+        fun computeBackedInExitBearingDeg(entryBearingDeg: Float?): Double {
+            val raw = entryBearingDeg?.takeIf { it.isFinite() }?.toDouble() ?: 0.0
+            return normalizeBearing(raw + 180.0)
+        }
+
+        fun computeMaxRealisticStepMeters(dtMs: Long): Double {
+            val dtSec = (dtMs.coerceAtLeast(0L)) / 1000.0
+            return COLD_START_SOLID_LOCK_BASE_STEP_ALLOWANCE_METERS +
+                (dtSec * COLD_START_SOLID_LOCK_MAX_STEP_SPEED_MPS)
+        }
+
+        fun computeMaxHeadingSpreadDeg(headingsDeg: List<Double>): Double? {
+            if (headingsDeg.size < 2) return null
+            val sorted = headingsDeg
+                .filter { it.isFinite() }
+                .map { normalizeBearing(it) }
+                .sorted()
+            if (sorted.size < 2) return null
+            var maxGap = 0.0
+            for (i in 0 until sorted.lastIndex) {
+                val gap = sorted[i + 1] - sorted[i]
+                if (gap > maxGap) maxGap = gap
+            }
+            val wrapGap = (sorted.first() + 360.0) - sorted.last()
+            if (wrapGap > maxGap) maxGap = wrapGap
+            return (360.0 - maxGap).coerceIn(0.0, 360.0)
+        }
 
         private val PARKING_GARAGE_KEYWORDS = listOf(
             "garage",

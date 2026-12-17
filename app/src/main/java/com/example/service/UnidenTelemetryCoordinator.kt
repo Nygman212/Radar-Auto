@@ -148,7 +148,7 @@ class UnidenTelemetryCoordinator(
         /** Post-mute/unmute TX silence holdover window to survive R4/R8 ~2s notification gap & 0&0&0&0. */
         const val POST_MUTE_TX_SILENCE_HOLDOVER_MS: Long = com.example.uniden.RadarAdapterCoordinator.POST_MUTE_TX_SILENCE_HOLDOVER_MS
         /** Continuity window while moving before a returning same-band/frequency alert counts as a new distinct encounter. */
-        const val SESSION_HIT_CONTINUITY_GAP_MS: Long = 8_000L
+        const val SESSION_HIT_CONTINUITY_GAP_MS: Long = AlertEncounterTracker.IN_MOTION_RELOCK_WINDOW_MS
         /** Continuity window while stationary (< 3 mph) to coalesce stopped re-locks within the same encounter. */
         const val SESSION_HIT_STATIONARY_GAP_MS: Long = 30_000L
         private const val SESSION_HIT_STATIONARY_SPEED_MPH: Double = 3.0
@@ -998,6 +998,30 @@ class UnidenTelemetryCoordinator(
     }
 
     /**
+     * Keeps active session radar continuity records alive across post-mute TX silence holdover
+     * (`0&0&0&0` absorption) so resuming muted packets from the same pass never double-count.
+     */
+    private fun refreshActiveSessionRadarHitsForHoldover(nowMs: Long) {
+        val heldAlert = RadarAppState.activeRadarAlert.value?.takeIf { !it.isGhostTail }
+        val heldFreqMhz = heldAlert?.let { it.frequencyMhz ?: Bogey.normalizeGhzToMhz(it.frequencyGhz) }
+        val heldBand = heldAlert?.let { resolveBandForFrequencyMhz(it.band, heldFreqMhz) }
+        synchronized(sessionHitLock) {
+            activeSessionRadarEncounters.forEach { record ->
+                val matchesHeld = heldBand != null &&
+                    record.band == heldBand &&
+                    (heldBand == RadarBand.LASER ||
+                        record.frequencyMhz == null ||
+                        heldFreqMhz == null ||
+                        abs(record.frequencyMhz!! - heldFreqMhz) <= SESSION_HIT_FREQ_TOLERANCE_MHZ)
+                val withinHoldoverAge = (nowMs - record.lastSeenMs) in 0L..SESSION_HIT_CONTINUITY_GAP_MS
+                if ((matchesHeld || heldBand == null) && withinHoldoverAge && nowMs > record.lastSeenMs) {
+                    record.lastSeenMs = nowMs
+                }
+            }
+        }
+    }
+
+    /**
      * Reconciles finalized non-BSM radar encounters into `TripSessionTracker` as a safety net
      * if an encounter finalized without being counted live, while guaranteeing zero double-counts
      * and continuing to exclude BSM-filtered and detector-junked falses.
@@ -1037,6 +1061,35 @@ class UnidenTelemetryCoordinator(
     ) {
         reconcileCompletedEncounterWithTripSession(encounter, autoMuteZones)
         onCompletedEncounter(encounter)
+    }
+
+    /**
+     * Schedules a post-clear encounter finalization aligned with [AlertEncounterTracker.IDLE_FLUSH_MS]
+     * (`4,000 ms`) using [clockMs], deferring while a Uniden post-mute TX silence holdover is active
+     * so mid-pass muted Ka passes never stay unfinalized after `0&0&0&0` or prematurely flush mid-gap.
+     */
+    private fun scheduleEncounterClearFlush(
+        scheduledAtMs: Long,
+        onCompletedEncounter: (AlertEncounter) -> Unit
+    ) {
+        if (!encounterTracker.hasActiveSession()) return
+        if (encounterFlushJob?.isActive == true) return
+        encounterFlushJob = scope.launch {
+            delay(AlertEncounterTracker.IDLE_FLUSH_MS)
+            var flushNowMs = maxOf(clockMs(), scheduledAtMs + AlertEncounterTracker.IDLE_FLUSH_MS)
+            val isUniden = RadarAppState.activeDetectorCapabilities.value.adapterType == com.example.state.AdapterType.UNIDEN
+            if (isUniden && com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(flushNowMs)) {
+                delay(POST_MUTE_TX_SILENCE_HOLDOVER_MS)
+                flushNowMs = maxOf(clockMs(), flushNowMs + POST_MUTE_TX_SILENCE_HOLDOVER_MS)
+                if (com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(flushNowMs)) {
+                    return@launch
+                }
+            }
+            encounterTracker.flushIfIdle(
+                nowMs = flushNowMs,
+                weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
+            )?.let { completed -> deliverCompletedEncounter(completed, onCompletedEncounter) }
+        }
     }
 
     val currentSessionState: RadarSessionState
@@ -1157,7 +1210,7 @@ class UnidenTelemetryCoordinator(
             onActiveRadarVisualChanged()
             lastCompletedEncounterCallback?.let { cb ->
                 encounterTracker.flushIfIdle(
-                    nowMs = nowMs + 3_000L,
+                    nowMs = nowMs + AlertEncounterTracker.IDLE_FLUSH_MS,
                     weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
                 )?.let { completed -> deliverCompletedEncounter(completed, cb) }
             }
@@ -1208,6 +1261,7 @@ class UnidenTelemetryCoordinator(
             val hasHeldLiveAlert = RadarAppState.activeRadarAlert.value?.let { !it.isGhostTail } == true ||
                 synchronized(bogeyFreshnessLock) { activeBogeyLastSeenMs.isNotEmpty() }
             if (hasHeldLiveAlert) {
+                refreshActiveSessionRadarHitsForHoldover(nowMs)
                 startActiveBogeyWatchdog()
                 return
             }
@@ -1216,7 +1270,14 @@ class UnidenTelemetryCoordinator(
             capabilities.adapterType == com.example.state.AdapterType.UNIDEN &&
             com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(nowMs)
         ) {
-            com.example.uniden.RadarAdapterCoordinator.clearPostMuteTxSilenceHoldover()
+            val expectedMuted = com.example.uniden.RadarAdapterCoordinator.getPostMuteTxHoldoverExpectedMuted(nowMs)
+            val candidatePrimary = validBogeys.firstOrNull { it.isPriority } ?: validBogeys.first()
+            val primaryReportedMuted = !(candidatePrimary.band == RadarBand.LASER && candidatePrimary.hardwareMuteCode == 6) &&
+                (candidatePrimary.isMuted ||
+                    com.example.uniden.RadarAdapterCoordinator.isHardwareReportedMutedCode(candidatePrimary.hardwareMuteCode))
+            if (expectedMuted == null || primaryReportedMuted == expectedMuted) {
+                com.example.uniden.RadarAdapterCoordinator.clearPostMuteTxSilenceHoldover()
+            }
         }
         reconcileLaserJammerStateFromBogeys(validBogeys)
         val presentTrackedKeys = HashSet<String>(validBogeys.size)
@@ -1476,6 +1537,7 @@ class UnidenTelemetryCoordinator(
             val hasHeldLiveAlert = RadarAppState.activeRadarAlert.value?.let { !it.isGhostTail } == true ||
                 synchronized(bogeyFreshnessLock) { activeBogeyLastSeenMs.isNotEmpty() }
             if (hasHeldLiveAlert) {
+                refreshActiveSessionRadarHitsForHoldover(nowMs)
                 startActiveBogeyWatchdog()
                 return
             }
@@ -1485,7 +1547,11 @@ class UnidenTelemetryCoordinator(
             capabilities.adapterType == com.example.state.AdapterType.UNIDEN &&
             com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(nowMs)
         ) {
-            com.example.uniden.RadarAdapterCoordinator.clearPostMuteTxSilenceHoldover()
+            val expectedMuted = com.example.uniden.RadarAdapterCoordinator.getPostMuteTxHoldoverExpectedMuted(nowMs)
+            val alertReportedMuted = isAlertHardwareReportedMuted(alert)
+            if (expectedMuted == null || alertReportedMuted == expectedMuted) {
+                com.example.uniden.RadarAdapterCoordinator.clearPostMuteTxSilenceHoldover()
+            }
         }
         val loc = RadarAppState.currentLocation.value
         val speedMph = RadarAppState.currentSpeedMph.value
@@ -1879,14 +1945,10 @@ class UnidenTelemetryCoordinator(
         if (sessionUpdate.state == RadarSessionState.GHOST_TAIL && sessionUpdate.displayAlert != null) {
             if (effectiveAlert == null) {
                 splitAutoMuteTracker.pruneExpired(nowMs)
-                if (encounterFlushJob?.isActive != true) {
-                    encounterFlushJob = scope.launch {
-                        delay(2_500L)
-                        encounterTracker.flushIfIdle(
-                            weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
-                        )?.let { completed -> deliverCompletedEncounter(completed, onCompletedEncounter) }
-                    }
-                }
+                scheduleEncounterClearFlush(
+                    scheduledAtMs = nowMs,
+                    onCompletedEncounter = onCompletedEncounter
+                )
             }
             publishGhostTailVisualState(sessionUpdate, nowMs)
             startGhostTailTicker(nowMs)
@@ -1901,14 +1963,10 @@ class UnidenTelemetryCoordinator(
             clearAlertHardwareMuteTracking()
             splitAutoMuteTracker.pruneExpired(nowMs)
             RadarAppState.clearAlertScopedMuteAndSuppressionStates(nowMs)
-            if (encounterFlushJob?.isActive != true) {
-                encounterFlushJob = scope.launch {
-                    delay(2_500L)
-                    encounterTracker.flushIfIdle(
-                        weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
-                    )?.let { completed -> deliverCompletedEncounter(completed, onCompletedEncounter) }
-                }
-            }
+            scheduleEncounterClearFlush(
+                scheduledAtMs = nowMs,
+                onCompletedEncounter = onCompletedEncounter
+            )
             RadarAppState.updateActiveRadarAlert(null)
             onActiveRadarVisualChanged()
             return
@@ -2885,9 +2943,16 @@ class UnidenTelemetryCoordinator(
 
     fun startNewTripSession() {
         encounterTracker.startNewTrip()
+        clearActiveSessionRadarEncounters()
     }
 
     fun flushIfIdle(nowMs: Long, onCompletedEncounter: (AlertEncounter) -> Unit) {
+        lastCompletedEncounterCallback = onCompletedEncounter
+        if (RadarAppState.activeDetectorCapabilities.value.adapterType == com.example.state.AdapterType.UNIDEN &&
+            com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(nowMs)
+        ) {
+            return
+        }
         encounterTracker.flushIfIdle(
             nowMs = nowMs,
             weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
@@ -2911,6 +2976,15 @@ class UnidenTelemetryCoordinator(
             RadarAppState.pruneTrackedBogeys(nowMs)
             RadarAppState.updateActiveRadarAlert(null)
             onActiveRadarVisualChanged()
+            lastCompletedEncounterCallback?.let { cb ->
+                val isUniden = RadarAppState.activeDetectorCapabilities.value.adapterType == com.example.state.AdapterType.UNIDEN
+                if (!isUniden || !com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(nowMs)) {
+                    encounterTracker.flushIfIdle(
+                        nowMs = nowMs,
+                        weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
+                    )?.let { completed -> deliverCompletedEncounter(completed, cb) }
+                }
+            }
         }
         return update
     }

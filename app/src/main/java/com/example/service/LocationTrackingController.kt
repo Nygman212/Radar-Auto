@@ -29,8 +29,11 @@ internal data class LocationCadence(
 internal class LocationSpeedEnricher {
     private var lastSpeedSampleLocation: Location? = null
 
-    fun enrich(incoming: Location): Location {
+    fun enrich(incoming: Location, suppressSpeedDerivation: Boolean = false): Location {
         val copy = Location(incoming)
+        if (suppressSpeedDerivation) {
+            return copy
+        }
         val prev = lastSpeedSampleLocation
         if (prev == null || incoming.time < prev.time) {
             lastSpeedSampleLocation = Location(incoming)
@@ -81,6 +84,8 @@ internal class LocationTrackingController(
     private var locationFallbackWatchdogJob: Job? = null
     private var stationarySinceMs: Long? = null
     private var activeCadence: LocationCadence = ACTIVE_DRIVING_CADENCE
+    @Volatile
+    private var coldStartParkedPinActive: Boolean = false
 
     private val fusedLocationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -136,6 +141,22 @@ internal class LocationTrackingController(
         }
     }
 
+    @SuppressLint("MissingPermission")
+    fun setColdStartParkedPinActive(active: Boolean) {
+        val changed = coldStartParkedPinActive != active
+        coldStartParkedPinActive = active
+        if (changed) {
+            speedEnricher.reset()
+        }
+        if (active && locationTrackingStarted && activeCadence != ACTIVE_DRIVING_CADENCE) {
+            stationarySinceMs = null
+            activeCadence = ACTIVE_DRIVING_CADENCE
+            requestFusedUpdates(ACTIVE_DRIVING_CADENCE, fetchLastLocation = false)
+        }
+    }
+
+    fun isColdStartParkedPinActive(): Boolean = coldStartParkedPinActive
+
     /**
      * Relaxes GPS update cadence gently when the vehicle has been stationary for 45+ seconds
      * with no active turn-by-turn route, and snaps immediately back to 1 Hz when moving or routing.
@@ -148,11 +169,21 @@ internal class LocationTrackingController(
         allowExternalWake: Boolean = false
     ) {
         if (!locationTrackingStarted) return
-        val isExternalWake = allowExternalWake && speedMph.isFinite() && speedMph >= STATIONARY_THRESHOLD_MPH
+        val wakeThresholdMph = if (coldStartParkedPinActive) {
+            COLD_START_WAKE_SPEED_MPH
+        } else {
+            STATIONARY_THRESHOLD_MPH
+        }
+        val isExternalWake = allowExternalWake && speedMph.isFinite() && speedMph >= wakeThresholdMph
         if (!fusedFixReceived && !isExternalWake) return
+        val cadenceSpeedMph = if (coldStartParkedPinActive && isExternalWake) {
+            maxOf(speedMph, STATIONARY_THRESHOLD_MPH)
+        } else {
+            speedMph
+        }
         val nextCadence = computeAdaptiveCadence(
-            speedMph = speedMph,
-            isNavigating = isNavigating,
+            speedMph = cadenceSpeedMph,
+            isNavigating = isNavigating || coldStartParkedPinActive,
             stationarySinceMs = stationarySinceMs,
             nowMs = nowMs
         ).also { (cadence, nextStationarySince) ->
@@ -168,7 +199,8 @@ internal class LocationTrackingController(
     /**
      * Immediately wakes GPS polling out of [STATIONARY_CADENCE] (4,000ms) back to
      * [ACTIVE_DRIVING_CADENCE] (1,500ms) when external speed telemetry (car hardware speed or
-     * Uniden R8 GPS speed >= 2.0 mph) confirms movement while exiting a garage.
+     * Uniden R8 GPS speed >= 2.0 mph, or >= 0.5 mph during Cold-Start Parked-Pin Mode)
+     * confirms movement while exiting a garage.
      */
     @SuppressLint("MissingPermission")
     fun wakeFromExternalSpeed(
@@ -176,7 +208,12 @@ internal class LocationTrackingController(
         isNavigating: Boolean,
         nowMs: Long = System.currentTimeMillis()
     ) {
-        if (!speedMph.isFinite() || speedMph < STATIONARY_THRESHOLD_MPH) return
+        val wakeThresholdMph = if (coldStartParkedPinActive) {
+            COLD_START_WAKE_SPEED_MPH
+        } else {
+            STATIONARY_THRESHOLD_MPH
+        }
+        if (!speedMph.isFinite() || speedMph < wakeThresholdMph) return
         updateMotionState(
             speedMph = speedMph,
             isNavigating = isNavigating,
@@ -194,9 +231,9 @@ internal class LocationTrackingController(
             .build()
 
         return runCatching {
-            if (fetchLastLocation) {
+            if (fetchLastLocation && !coldStartParkedPinActive) {
                 fusedLocationClient.lastLocation.addOnSuccessListener { lastLoc ->
-                    if (lastLoc != null) {
+                    if (lastLoc != null && !coldStartParkedPinActive) {
                         onLocationSample(lastLoc)
                     }
                 }
@@ -246,7 +283,10 @@ internal class LocationTrackingController(
         runCatching { locationManager?.removeUpdates(systemLocationListener) }
     }
 
-    fun enrichLocationSpeed(incoming: Location): Location = speedEnricher.enrich(incoming)
+    fun enrichLocationSpeed(
+        incoming: Location,
+        suppressSpeedDerivation: Boolean = coldStartParkedPinActive
+    ): Location = speedEnricher.enrich(incoming, suppressSpeedDerivation)
 
     fun stop() {
         locationFallbackWatchdogJob?.cancel()
@@ -254,12 +294,14 @@ internal class LocationTrackingController(
         locationTrackingStarted = false
         fusedFixReceived = false
         stationarySinceMs = null
+        coldStartParkedPinActive = false
         speedEnricher.reset()
         runCatching { fusedLocationClient.removeLocationUpdates(fusedLocationCallback) }
         unregisterFallbackLocationListener()
     }
 
     companion object {
+        const val COLD_START_WAKE_SPEED_MPH = 0.5
         const val STATIONARY_THRESHOLD_MPH = 2.0
         const val STATIONARY_DWELL_MS = 45_000L
 

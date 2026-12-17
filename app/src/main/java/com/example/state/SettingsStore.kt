@@ -192,6 +192,7 @@ class SettingsStore(private val context: Context) {
         val LEGACY_LAST_OVERPASS_CAMERA_REFRESH_AT_MS =
             longPreferencesKey("last_overpass_camera_refresh_at_ms")
         val HAS_COMPLETED_FIRST_INSTALL_SETUP = booleanPreferencesKey("has_completed_first_install_setup")
+        val PARKED_VEHICLE_PINS_JSON = stringPreferencesKey("parked_vehicle_pins_json")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -723,6 +724,11 @@ class SettingsStore(private val context: Context) {
         if (!RadarAppState.isPlayCompliantAaLayoutEnabledHydrated()) {
             RadarAppState.updatePlayCompliantAaLayoutEnabled(
                 parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
+            )
+        }
+        if (!RadarAppState.isParkedVehiclePinsHydrated()) {
+            RadarAppState.hydrateParkedVehiclePins(
+                ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
             )
         }
         liveSettings
@@ -1267,6 +1273,136 @@ class SettingsStore(private val context: Context) {
         return finalProfile
     }
 
+    /**
+     * Persists the per-vehicle EV efficiency display unit override (`null` = follow Imperial/Metric default).
+     */
+    suspend fun saveVehicleEvEfficiencyUnit(
+        profileId: String,
+        unit: EvEfficiencyUnit?
+    ): VehicleProfile? {
+        val cleanId = profileId.trim()
+        if (cleanId.isEmpty()) return null
+
+        var persistedProfile: VehicleProfile? = null
+        var updatedMap: Map<String, VehicleProfile>? = null
+        var forgottenIds: Set<String> = emptySet()
+
+        context.radarSettingsDataStore.edit { prefs ->
+            val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
+            val legacyColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
+            val legacyStripe = VehicleStripeStyle.normalizeForModel(
+                model = legacyModel,
+                stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+            )
+            val alreadyInitialized = isGarageAlreadyInitialized(prefs)
+            forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+            val existing = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
+                legacyModel = legacyModel,
+                legacyColor = legacyColor,
+                legacyStripe = legacyStripe,
+                forgottenPresetIds = forgottenIds,
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+                isGarageInitialized = alreadyInitialized
+            )
+            val target = existing[cleanId] ?: return@edit
+            val updated = target.copy(evEfficiencyUnit = unit)
+            if (updated == target) {
+                persistedProfile = target
+                return@edit
+            }
+            val mutable = LinkedHashMap(existing)
+            mutable[cleanId] = updated
+            updatedMap = mutable
+            persistedProfile = updated
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(mutable)
+            prefs[Keys.GARAGE_INITIALIZED] = true
+        }
+
+        val finalMap = updatedMap
+        val finalProfile = persistedProfile
+        if (finalMap != null && finalProfile != null) {
+            RadarAppState.updateVehicleProfiles(
+                profiles = finalMap,
+                forgottenPresets = forgottenIds,
+                isGarageInitialized = true
+            )
+            if (RadarAppState.activeVehicleProfile.value.id == finalProfile.id) {
+                RadarAppState.applyActiveVehicleProfile(finalProfile)
+            }
+        }
+        return finalProfile
+    }
+
+    /**
+     * Persists a vehicle's Home garage parking orientation and marks the one-time prompt as handled.
+     */
+    suspend fun saveVehicleHomeGarageOrientation(
+        profileId: String,
+        orientation: HomeGarageParkingOrientation,
+        markPrompted: Boolean = true
+    ): VehicleProfile? {
+        val cleanId = profileId.trim()
+        if (cleanId.isEmpty()) return null
+
+        var persistedProfile: VehicleProfile? = null
+        var updatedMap: Map<String, VehicleProfile>? = null
+        var forgottenIds: Set<String> = emptySet()
+
+        context.radarSettingsDataStore.edit { prefs ->
+            val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
+            val legacyColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
+            val legacyStripe = VehicleStripeStyle.normalizeForModel(
+                model = legacyModel,
+                stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+            )
+            val alreadyInitialized = isGarageAlreadyInitialized(prefs)
+            forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+            val existing = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
+                legacyModel = legacyModel,
+                legacyColor = legacyColor,
+                legacyStripe = legacyStripe,
+                forgottenPresetIds = forgottenIds,
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+                isGarageInitialized = alreadyInitialized
+            )
+            val target = existing[cleanId] ?: return@edit
+            val nextPrompted = markPrompted || target.homeGarageOrientationPrompted
+            val updated = target.copy(
+                homeGarageParkingOrientation = orientation,
+                homeGarageOrientationPrompted = nextPrompted
+            )
+            if (updated == target) {
+                persistedProfile = target
+                return@edit
+            }
+            val mutable = LinkedHashMap(existing)
+            mutable[cleanId] = updated
+            updatedMap = mutable
+            persistedProfile = updated
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(mutable)
+            prefs[Keys.GARAGE_INITIALIZED] = true
+        }
+
+        val finalMap = updatedMap
+        val finalProfile = persistedProfile
+        if (finalMap != null && finalProfile != null) {
+            RadarAppState.updateVehicleProfiles(
+                profiles = finalMap,
+                forgottenPresets = forgottenIds,
+                isGarageInitialized = true
+            )
+            if (RadarAppState.activeVehicleProfile.value.id == finalProfile.id) {
+                RadarAppState.applyActiveVehicleProfile(finalProfile)
+            }
+        }
+        if (markPrompted && RadarAppState.homeGarageOrientationPromptVehicleId.value == cleanId) {
+            RadarAppState.dismissHomeGarageOrientationPrompt()
+        }
+        return finalProfile
+    }
+
     suspend fun replaceVehicleProfiles(profiles: Map<String, VehicleProfile>): Map<String, VehicleProfile> {
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
         var forgottenIds: Set<String> = emptySet()
@@ -1371,7 +1507,18 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
             prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS] = encodeForgottenPresetIds(forgottenIds)
             prefs[Keys.GARAGE_INITIALIZED] = true
+            val existingPins = ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+            if (existingPins.containsKey(profileId)) {
+                val prunedPins = LinkedHashMap(existingPins)
+                prunedPins.remove(profileId)
+                if (prunedPins.isEmpty()) {
+                    prefs.remove(Keys.PARKED_VEHICLE_PINS_JSON)
+                } else {
+                    prefs[Keys.PARKED_VEHICLE_PINS_JSON] = ParkedVehiclePinJsonCodec.encode(prunedPins)
+                }
+            }
         }
+        RadarAppState.clearParkedVehiclePin(profileId)
         RadarAppState.updateVehicleProfiles(
             profiles = updatedMap,
             forgottenPresets = forgottenIds,
@@ -2154,6 +2301,65 @@ class SettingsStore(private val context: Context) {
                 db.gpsLossMuteZoneDao().getAllZones().isNotEmpty()
         }.getOrDefault(false)
         return hasRoomRecords
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-Vehicle Parked Pin Persistence
+    // -------------------------------------------------------------------------
+
+    /**
+     * Read-only flow of all persisted [ParkedVehiclePin] entries keyed by `vehicleId`.
+     * Hydrates [RadarAppState] without mutating DataStore so standalone phone-only app opens
+     * never overwrite or clear parked vehicle pins.
+     */
+    val parkedVehiclePinsFlow: Flow<Map<String, ParkedVehiclePin>> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            val decoded = ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+            RadarAppState.hydrateParkedVehiclePins(decoded)
+            decoded
+        }
+
+    suspend fun getParkedVehiclePins(): Map<String, ParkedVehiclePin> =
+        parkedVehiclePinsFlow.first()
+
+    suspend fun getParkedVehiclePin(vehicleId: String): ParkedVehiclePin? {
+        val cleanId = vehicleId.trim()
+        if (cleanId.isEmpty()) return null
+        return getParkedVehiclePins()[cleanId]
+    }
+
+    suspend fun saveParkedVehiclePin(pin: ParkedVehiclePin): Map<String, ParkedVehiclePin> {
+        val normalized = pin.normalized()
+        if (!normalized.isValid()) return getParkedVehiclePins()
+        var updatedPins: Map<String, ParkedVehiclePin> = emptyMap()
+        context.radarSettingsDataStore.edit { prefs ->
+            val existing = ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+            val mutable = LinkedHashMap(existing)
+            mutable[normalized.vehicleId] = normalized
+            updatedPins = mutable
+            prefs[Keys.PARKED_VEHICLE_PINS_JSON] = ParkedVehiclePinJsonCodec.encode(mutable)
+        }
+        RadarAppState.saveParkedVehiclePin(normalized)
+        return updatedPins
+    }
+
+    suspend fun clearParkedVehiclePin(vehicleId: String): Map<String, ParkedVehiclePin> {
+        val cleanId = vehicleId.trim()
+        if (cleanId.isEmpty()) return getParkedVehiclePins()
+        var updatedPins: Map<String, ParkedVehiclePin> = emptyMap()
+        context.radarSettingsDataStore.edit { prefs ->
+            val existing = ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+            val mutable = LinkedHashMap(existing)
+            mutable.remove(cleanId)
+            updatedPins = mutable
+            if (mutable.isEmpty()) {
+                prefs.remove(Keys.PARKED_VEHICLE_PINS_JSON)
+            } else {
+                prefs[Keys.PARKED_VEHICLE_PINS_JSON] = ParkedVehiclePinJsonCodec.encode(mutable)
+            }
+        }
+        RadarAppState.clearParkedVehiclePin(cleanId)
+        return updatedPins
     }
 
     companion object {

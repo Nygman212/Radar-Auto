@@ -21,6 +21,8 @@ class TripSessionTracker {
 
     companion object {
         private const val RADAR_COUNT_COOLDOWN_MS = 15_000L
+        private const val MOVING_FREQ_DEDUP_WINDOW_MS = 10_000L
+        private const val MOVING_FREQ_TOLERANCE_MHZ = 15
         private const val STATIONARY_SPEED_THRESHOLD_MPH = 3.0
         private const val STATIONARY_RADAR_COOLDOWN_MS = 30_000L
         private const val STATIONARY_FREQ_TOLERANCE_MHZ = 15
@@ -72,6 +74,12 @@ class TripSessionTracker {
         val lng: Double?
     )
 
+    private data class MovingRadarRecord(
+        val band: RadarBand,
+        var frequencyMhz: Int,
+        var lastSeenMs: Long
+    )
+
     private var radarAlertCount = 0
     private var lastKnownSpeedMph: Double? = null
     private var inColdStartOrGpsRecovery = true
@@ -85,6 +93,7 @@ class TripSessionTracker {
     private val bandAlertCounts = mutableMapOf<RadarBand, Int>()
     private val lastRadarTimes = mutableMapOf<String, Long>()
     private val stationaryRadarRecords = mutableListOf<StationaryRadarRecord>()
+    private val movingRadarRecords = mutableListOf<MovingRadarRecord>()
     private val encounteredSabreIds = mutableSetOf<String>()
     private val encounteredSpeedTrapIds = mutableSetOf<String>()
     private val drivenRoutePoints = mutableListOf<LatLngPoint>()
@@ -109,6 +118,7 @@ class TripSessionTracker {
         bandAlertCounts.clear()
         lastRadarTimes.clear()
         stationaryRadarRecords.clear()
+        movingRadarRecords.clear()
         encounteredSabreIds.clear()
         encounteredSpeedTrapIds.clear()
         drivenRoutePoints.clear()
@@ -467,7 +477,29 @@ class TripSessionTracker {
             }
         }
 
-        if (!keyDuplicate && !stationaryDuplicate) {
+        var movingFreqDuplicate = false
+        val validFreqMhz = frequencyMhz?.takeIf { it > 0 }
+        if (validFreqMhz != null) {
+            movingRadarRecords.removeAll { rec ->
+                (nowMs - rec.lastSeenMs) >= MOVING_FREQ_DEDUP_WINDOW_MS
+            }
+            val matchingMoving = movingRadarRecords.firstOrNull { rec ->
+                rec.band == effectiveBand &&
+                    abs(nowMs - rec.lastSeenMs) < MOVING_FREQ_DEDUP_WINDOW_MS &&
+                    abs(rec.frequencyMhz - validFreqMhz) <= MOVING_FREQ_TOLERANCE_MHZ
+            }
+            if (matchingMoving != null) {
+                if (!isStationary) {
+                    movingFreqDuplicate = true
+                }
+                if (nowMs > matchingMoving.lastSeenMs) {
+                    matchingMoving.lastSeenMs = nowMs
+                }
+                matchingMoving.frequencyMhz = validFreqMhz
+            }
+        }
+
+        if (!keyDuplicate && !stationaryDuplicate && !movingFreqDuplicate) {
             radarAlertCount++
             bandAlertCounts[effectiveBand] = (bandAlertCounts[effectiveBand] ?: 0) + 1
             if (pinLat != null && pinLng != null && encounterPinsById.size < MAX_TRIP_ENCOUNTER_PINS) {
@@ -484,11 +516,20 @@ class TripSessionTracker {
                 stationaryRadarRecords.add(
                     StationaryRadarRecord(
                         band = effectiveBand,
-                        frequencyMhz = frequencyMhz?.takeIf { it > 0 },
+                        frequencyMhz = validFreqMhz,
                         bucketKey = stationaryBucketKey,
                         lastSeenMs = nowMs,
                         lat = pinLat,
                         lng = pinLng
+                    )
+                )
+            }
+            if (validFreqMhz != null) {
+                movingRadarRecords.add(
+                    MovingRadarRecord(
+                        band = effectiveBand,
+                        frequencyMhz = validFreqMhz,
+                        lastSeenMs = nowMs
                     )
                 )
             }
