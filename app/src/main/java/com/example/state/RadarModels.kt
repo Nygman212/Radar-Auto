@@ -987,6 +987,7 @@ data class RadarHudSettings(
     val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8,
     val volumeKeyQuickMuteEnabled: Boolean = false,
     val topHudFontScale: Float = TopHudFontScale.DEFAULT_SCALE,
+    val phoneAlertCardSize: PhoneAlertCardSize = PhoneAlertCardSize.STANDARD,
     val playCompliantAaLayoutEnabled: Boolean = com.example.BuildConfig.IS_PLAY_STORE,
     val wazeAlertFilters: WazeAlertFilterConfig = WazeAlertFilterConfig(),
     val showRoadControlsEnabled: Boolean = false,
@@ -1100,8 +1101,9 @@ data class RadarHudSettings(
     }
 
     fun autoMuteDelaySecondsForBand(band: RadarBand): Int = when (band) {
+        RadarBand.LASER -> 0
         RadarBand.X, RadarBand.K -> xKAutoMuteDelaySec.coerceIn(0, 20)
-        RadarBand.KA, RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP, RadarBand.LASER, RadarBand.UNKNOWN ->
+        RadarBand.KA, RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP, RadarBand.UNKNOWN ->
             kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20)
     }
 
@@ -1295,6 +1297,31 @@ enum class TopHudFontScale(
         }
 
         fun snap(raw: Float): Float = fromScale(raw).scale
+    }
+}
+
+/**
+ * Global phone Cockpit active-alert card size presets persisted outside [DriverModeSilo]
+ * so switching between Standard and Enthusiast modes or Garage vehicles never resets
+ * the driver's selected alert card scale.
+ */
+enum class PhoneAlertCardSize(
+    val storageKey: String,
+    val displayLabel: String
+) {
+    STANDARD(storageKey = "standard", displayLabel = "Standard"),
+    LARGE(storageKey = "large", displayLabel = "Large"),
+    XL(storageKey = "xl", displayLabel = "XL");
+
+    companion object {
+        fun fromStorageKey(raw: String?): PhoneAlertCardSize {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return STANDARD
+            return entries.firstOrNull {
+                it.storageKey.equals(cleaned, ignoreCase = true) ||
+                    it.name.equals(cleaned, ignoreCase = true)
+            } ?: STANDARD
+        }
     }
 }
 
@@ -2810,8 +2837,9 @@ data class SpeedSourceSnapshot(
 
 enum class BogeyTelemetryStatus(val label: String, val sortPriority: Int) {
     LIVE_THREAT("LIVE THREAT", 0),
-    LOCKED_OUT("LOCKED OUT", 1),
-    BSM("BSM", 2)
+    MUTED("MUTED", 1),
+    LOCKED_OUT("LOCKED OUT", 2),
+    BSM("BSM", 3)
 }
 
 data class TrackedBogey(

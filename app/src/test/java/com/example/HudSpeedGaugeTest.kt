@@ -232,4 +232,133 @@ class HudSpeedGaugeTest {
         val third = service.enrichLocationSpeed(loc3)
         assertEquals(19.5f, third.speed, 0.01f)
     }
+
+    @Test
+    fun `formatConnectedDetectorStatus and computeGaugeSnapshot reflect V1 and Uniden models dynamically`() {
+        val v1Cap = com.example.state.DetectorCapabilities.VALENTINE_V1_GEN2
+        assertEquals(
+            "V1 LIVE",
+            SpeedLimitEvaluator.formatConnectedDetectorStatus(
+                adapterType = com.example.state.AdapterType.V1_GEN2,
+                capabilities = v1Cap,
+                selectedUnidenModel = com.example.state.UnidenDetectorModel.R8
+            )
+        )
+        assertEquals(
+            "V1 LIVE",
+            SpeedLimitEvaluator.formatConnectedDetectorStatus(
+                adapterType = com.example.state.AdapterType.AUTO,
+                capabilities = v1Cap,
+                selectedUnidenModel = com.example.state.UnidenDetectorModel.R8
+            )
+        )
+
+        val r8wCap = com.example.state.DetectorCapabilities.UNIDEN_R8.copy(modelName = "Uniden R8W")
+        assertEquals(
+            "R8W LIVE",
+            SpeedLimitEvaluator.formatConnectedDetectorStatus(
+                adapterType = com.example.state.AdapterType.UNIDEN,
+                capabilities = r8wCap,
+                selectedUnidenModel = com.example.state.UnidenDetectorModel.R8
+            )
+        )
+
+        val r4wCap = com.example.state.DetectorCapabilities.UNIDEN_R4.copy(modelName = "R4W@1234")
+        assertEquals(
+            "R4W LIVE",
+            SpeedLimitEvaluator.formatConnectedDetectorStatus(
+                adapterType = com.example.state.AdapterType.UNIDEN,
+                capabilities = r4wCap,
+                selectedUnidenModel = com.example.state.UnidenDetectorModel.R4
+            )
+        )
+
+        val v1Snap = SpeedLimitEvaluator.computeGaugeSnapshot(
+            speedMph = 55.0,
+            speedLimitMph = 55,
+            activeRadar = null,
+            unidenState = UnidenConnectionState.Connected("V1connection", "AA:BB:CC:DD:EE:01"),
+            isMuted = false,
+            adapterType = com.example.state.AdapterType.V1_GEN2,
+            capabilities = v1Cap,
+            preferredAddress = "",
+            selectedUnidenModel = com.example.state.UnidenDetectorModel.R8
+        )
+        assertEquals("V1 LIVE", v1Snap.radarSubtitle)
+        assertEquals("ARMED", v1Snap.radarTitle)
+    }
+
+    @Test
+    fun `hasGenuineVehicleMovementForAutoLockout rejects stationary bench bursts and enforces 50m displacement between passes`() {
+        val sigA = com.example.service.RadarForegroundService.autoLockoutMovementSignatureKey(
+            band = RadarBand.K,
+            frequencyMhz = 24_150,
+            frequencyGhz = 24.150
+        )
+        val sigB = com.example.service.RadarForegroundService.autoLockoutMovementSignatureKey(
+            band = RadarBand.K,
+            frequencyMhz = 24_155,
+            frequencyGhz = 24.155
+        )
+        assertEquals(sigA, sigB)
+
+        // Stationary bench burst (< 5 mph and < 50 m travel) must be rejected even on pass 1
+        assertFalse(
+            com.example.service.RadarForegroundService.hasGenuineVehicleMovementForAutoLockout(
+                encounterLat = 42.3314,
+                encounterLng = -83.0458,
+                encounterSpeedMph = 0.0,
+                encounterTravelDistanceMeters = 4.0,
+                currentSpeedMph = 1.5,
+                currentOdometerMeters = 0.0,
+                previousPass = null
+            )
+        )
+
+        // First genuinely moving pass (>= 5 mph) is accepted
+        assertTrue(
+            com.example.service.RadarForegroundService.hasGenuineVehicleMovementForAutoLockout(
+                encounterLat = 42.3314,
+                encounterLng = -83.0458,
+                encounterSpeedMph = 32.0,
+                encounterTravelDistanceMeters = 25.0,
+                currentSpeedMph = 30.0,
+                currentOdometerMeters = 120.0,
+                previousPass = null
+            )
+        )
+
+        val pass1 = com.example.service.RadarForegroundService.Companion.AutoLockoutPassMovementRecord(
+            lat = 42.3314,
+            lng = -83.0458,
+            odometerMeters = 120.0,
+            recordedAtMs = 1_000_000L
+        )
+
+        // Subsequent pass at same spot (< 50 m displacement and < 50 m odometer delta) is rejected even if speed >= 5 mph
+        assertFalse(
+            com.example.service.RadarForegroundService.hasGenuineVehicleMovementForAutoLockout(
+                encounterLat = 42.33145,
+                encounterLng = -83.0458,
+                encounterSpeedMph = 12.0,
+                encounterTravelDistanceMeters = 10.0,
+                currentSpeedMph = 12.0,
+                currentOdometerMeters = 140.0,
+                previousPass = pass1
+            )
+        )
+
+        // Subsequent pass after driving >= 50 m (odometer delta or direct displacement) is accepted
+        assertTrue(
+            com.example.service.RadarForegroundService.hasGenuineVehicleMovementForAutoLockout(
+                encounterLat = 42.3320,
+                encounterLng = -83.0458,
+                encounterSpeedMph = 35.0,
+                encounterTravelDistanceMeters = 15.0,
+                currentSpeedMph = 35.0,
+                currentOdometerMeters = 185.0,
+                previousPass = pass1
+            )
+        )
+    }
 }

@@ -61,6 +61,9 @@ data class V1DisplayData(
     val isLaserActive: Boolean,
     val laserDirection: RadarDirection
 ) {
+    val signalStrengthLedBars: Int
+        get() = Integer.bitCount(signalStrengthBarMask and 0xFF).coerceIn(0, 8)
+
     /**
      * Produces a normalized priority Laser [Bogey] when [isLaserActive] is `true`, or `null`
      * when no Laser alert is currently illuminated on the V1 display.
@@ -357,6 +360,7 @@ object V1EspPacketCodec {
     const val PACKET_REQ_START_ALERT_DATA: Byte = 0x41.toByte()
     const val PACKET_REQ_STOP_ALERT_DATA: Byte = 0x42.toByte()
     const val PACKET_INF_ALERT_DATA: Byte = 0x43.toByte()
+    const val PACKET_INF_V1_BUSY: Byte = 0x68.toByte()
 
     // reqChangeMode (0x36) mode argument bytes
     const val MODE_BYTE_ALL_BOGEYS: Byte = 0x01.toByte()
@@ -379,8 +383,9 @@ object V1EspPacketCodec {
     const val BIT_ARROW_SIDE: Int = 0x40
     const val BIT_ARROW_REAR: Int = 0x80
 
-    // infDisplayData aux0 bits
+    // infDisplayData aux0 & band-arrow display image mute bits
     const val DISPLAY_AUX0_SOFT_MUTE_BIT: Int = 0x01
+    const val DISPLAY_BAND_ARROW_MUTE_BIT: Int = 0x10
 
     // infAlertData aux0 bits
     const val ALERT_AUX0_JUNKED_BIT: Int = 0x40 // Bit 6: K-Verifier false-alarm retraction
@@ -478,9 +483,10 @@ object V1EspPacketCodec {
         val aux1 = payload[6].toInt() and 0xFF
         val aux2 = payload[7].toInt() and 0xFF
 
-        val isMuted = (aux0 and DISPLAY_AUX0_SOFT_MUTE_BIT) != 0
-        val analyzerMode = decodeAnalyzerModeFromDisplayImages(d0, d1)
         val combinedBandArrow = d3 or d4
+        val isMuted = (aux0 and DISPLAY_AUX0_SOFT_MUTE_BIT) != 0 ||
+            (combinedBandArrow and DISPLAY_BAND_ARROW_MUTE_BIT) != 0
+        val analyzerMode = decodeAnalyzerModeFromDisplayImages(d0, d1)
         val isLaserActive = (combinedBandArrow and BIT_BAND_LASER) != 0
         val laserDirection = decodeArrowDirection(combinedBandArrow)
 
@@ -566,12 +572,22 @@ object V1EspPacketCodec {
 
     /**
      * Normalizes a raw V1 ESP 8-bit signal strength byte (`0..255`) into `0..8` bars
-     * (`0` when inactive, `1..8` when non-zero).
+     * (`0` when inactive, `1..8` monotonic progression calibrated to real V1 hardware
+     * strengths where `~130..182` maps into `5..6` bars and `180+` reaches `>= 6` bars).
      */
     fun normalizeRawStrengthToBars(rawStrength: Int): Int {
         val clamped = rawStrength.coerceIn(0, 255)
-        if (clamped == 0) return 0
-        return (((clamped - 1) * 7) / 254 + 1).coerceIn(1, 8)
+        return when {
+            clamped == 0 -> 0
+            clamped < 40 -> 1
+            clamped < 70 -> 2
+            clamped < 100 -> 3
+            clamped < 130 -> 4
+            clamped < 165 -> 5
+            clamped < 195 -> 6
+            clamped < 225 -> 7
+            else -> 8
+        }
     }
 
     fun decodeBand(bandArrowByte: Int): RadarBand = when {
@@ -617,6 +633,7 @@ object V1EspPacketCodec {
         PACKET_REQ_START_ALERT_DATA -> "reqStartAlertData(0x41)"
         PACKET_REQ_STOP_ALERT_DATA -> "reqStopAlertData(0x42)"
         PACKET_INF_ALERT_DATA -> "infAlertData(0x43)"
+        PACKET_INF_V1_BUSY -> "infV1Busy(0x68)"
         else -> String.format(Locale.US, "esp(0x%02X)", packetId.toInt() and 0xFF)
     }
 

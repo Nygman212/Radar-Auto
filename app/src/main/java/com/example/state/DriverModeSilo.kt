@@ -623,6 +623,7 @@ object DriverModeSilo {
             mysteryTestAnimationsEnabled = currentGlobal.mysteryTestAnimationsEnabled,
             clusterTelemetryMode = currentGlobal.clusterTelemetryMode,
             topHudFontScale = TopHudFontScale.snap(currentGlobal.topHudFontScale),
+            phoneAlertCardSize = currentGlobal.phoneAlertCardSize,
             playCompliantAaLayoutEnabled = currentGlobal.playCompliantAaLayoutEnabled,
             cameraDownloadRadiusMi = currentGlobal.clampedCameraDownloadRadiusMi,
             cameraWeeklyWifiAutoRefreshEnabled = currentGlobal.cameraWeeklyWifiAutoRefreshEnabled,

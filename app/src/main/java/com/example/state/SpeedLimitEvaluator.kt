@@ -1,5 +1,6 @@
 package com.example.state
 
+import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -69,12 +70,129 @@ object SpeedLimitEvaluator {
         return evaluateSpeedZone(speedMph = speedMph, speedLimitMph = speedLimitMph) != SpeedZone.NORMAL
     }
 
+    /**
+     * Single source of truth for disconnected detector status labels across the HUD gauge,
+     * cockpit standalone banner, and Devices screen.
+     */
+    fun formatDisconnectedDetectorStatus(
+        adapterType: AdapterType,
+        capabilities: DetectorCapabilities,
+        preferredAddress: String,
+        selectedUnidenModel: UnidenDetectorModel
+    ): String {
+        return when (adapterType) {
+            AdapterType.V1_GEN2 -> "NO V1"
+            AdapterType.UNIDEN -> {
+                val shortLabel = resolveUnidenShortLabel(
+                    capabilities = capabilities,
+                    selectedUnidenModel = selectedUnidenModel,
+                    preferSelectedModel = true
+                )
+                "NO $shortLabel"
+            }
+            AdapterType.AUTO -> {
+                val hasPreferredAddress = preferredAddress.isNotBlank()
+                val capShort = capabilities.shortName.trim()
+                val isV1Capabilities = capabilities.adapterType == AdapterType.V1_GEN2 ||
+                    capShort.startsWith("V1", ignoreCase = true)
+                when {
+                    isV1Capabilities -> "NO V1"
+                    hasPreferredAddress -> {
+                        val shortLabel = resolveUnidenShortLabel(
+                            capabilities = capabilities,
+                            selectedUnidenModel = selectedUnidenModel,
+                            preferSelectedModel = false
+                        )
+                        if (shortLabel.isNotBlank()) "NO $shortLabel" else "NO DETECTOR"
+                    }
+                    else -> "NO DETECTOR"
+                }
+            }
+        }
+    }
+
+    /**
+     * Single source of truth for connected detector live status labels (e.g., `"V1 LIVE"`,
+     * `"R8W LIVE"`, `"R8 LIVE"`, `"R4W LIVE"`, `"R9W LIVE"`) matching
+     * [formatDisconnectedDetectorStatus].
+     */
+    fun formatConnectedDetectorStatus(
+        adapterType: AdapterType,
+        capabilities: DetectorCapabilities,
+        selectedUnidenModel: UnidenDetectorModel
+    ): String {
+        val capShort = capabilities.shortName.trim()
+        val isV1Capabilities = capabilities.adapterType == AdapterType.V1_GEN2 ||
+            capShort.startsWith("V1", ignoreCase = true) ||
+            capabilities.modelName.contains("Valentine", ignoreCase = true)
+
+        val shortLabel = when {
+            isV1Capabilities || adapterType == AdapterType.V1_GEN2 -> "V1"
+            else -> {
+                val resolved = resolveUnidenShortLabel(
+                    capabilities = capabilities,
+                    selectedUnidenModel = selectedUnidenModel,
+                    preferSelectedModel = false
+                )
+                resolved.ifBlank {
+                    UnidenDetectorModel.displayShortCode(
+                        selectedUnidenModel.shortCode,
+                        capabilities.modelName
+                    ).uppercase(Locale.US)
+                }
+            }
+        }
+        return "$shortLabel LIVE"
+    }
+
+    private fun resolveUnidenShortLabel(
+        capabilities: DetectorCapabilities,
+        selectedUnidenModel: UnidenDetectorModel,
+        preferSelectedModel: Boolean
+    ): String {
+        val baseSelected = selectedUnidenModel.shortCode.uppercase(Locale.US)
+        val capShort = capabilities.shortName.trim().uppercase(Locale.US)
+        val isUnidenCap = capabilities.adapterType == AdapterType.UNIDEN
+        val capMatchesSelected = isUnidenCap && (
+            capShort == baseSelected ||
+                capShort == "${baseSelected}W" ||
+                UnidenDetectorModel.detectFromAdvertisedName(
+                    capabilities.modelName,
+                    selectedUnidenModel
+                ) == selectedUnidenModel
+            )
+
+        if (preferSelectedModel) {
+            val withWireless = if (capMatchesSelected) {
+                when {
+                    capShort == "${baseSelected}W" -> capShort
+                    UnidenDetectorModel.hasWirelessSuffix(capabilities.modelName) -> "${baseSelected}W"
+                    else -> baseSelected
+                }
+            } else {
+                baseSelected
+            }
+            return withWireless
+        }
+
+        if (isUnidenCap && capShort.isNotBlank() && !capShort.equals("DET", ignoreCase = true)) {
+            return UnidenDetectorModel.displayShortCode(capShort, capabilities.modelName)
+                .uppercase(Locale.US)
+        }
+        return UnidenDetectorModel.displayShortCode(baseSelected, capabilities.modelName)
+            .uppercase(Locale.US)
+    }
+
     fun computeGaugeSnapshot(
         speedMph: Double,
         speedLimitMph: Int?,
         activeRadar: UnidenAlert?,
         unidenState: UnidenConnectionState,
-        isMuted: Boolean
+        isMuted: Boolean,
+        adapterType: AdapterType = RadarAppState.settings.value.adapterType,
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        preferredAddress: String = RadarAppState.settings.value.preferredR8Address,
+        selectedUnidenModel: UnidenDetectorModel = RadarAppState.settings.value.unidenDetectorModel
     ): HudGaugeSnapshot {
         val actualMph = speedMph.roundToInt().coerceAtLeast(0)
         val validLimit = speedLimitMph?.takeIf { it > 0 }
@@ -104,8 +222,17 @@ object SpeedLimitEvaluator {
         }
         val radarSubtitle = when {
             activeRadar != null -> "${activeRadar.direction.shortLabel} $bars/$maxBars"
-            connected -> "R8 LIVE"
-            else -> "NO R8"
+            connected -> formatConnectedDetectorStatus(
+                adapterType = adapterType,
+                capabilities = capabilities,
+                selectedUnidenModel = selectedUnidenModel
+            )
+            else -> formatDisconnectedDetectorStatus(
+                adapterType = adapterType,
+                capabilities = capabilities,
+                preferredAddress = preferredAddress,
+                selectedUnidenModel = selectedUnidenModel
+            )
         }
 
         return HudGaugeSnapshot(

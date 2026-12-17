@@ -1287,8 +1287,55 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun connectR8ByAddress(address: String) {
-        if (address.isBlank()) return
+    private fun resolveKnownDeviceNameForAddress(
+        address: String,
+        explicitName: String? = null
+    ): String? {
+        explicitName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        scannedBleDevices.value.firstOrNull { it.address.equals(address, ignoreCase = true) }
+            ?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        pairedDevices.value.firstOrNull { it.address.equals(address, ignoreCase = true) }
+            ?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        (RadarAppState.unidenConnectionState.value as? com.example.state.UnidenConnectionState.Connected)
+            ?.takeIf { it.deviceAddress.equals(address, ignoreCase = true) }
+            ?.deviceName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        return null
+    }
+
+    private fun isV1DeviceName(name: String?): Boolean {
+        val upper = name?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+        if (upper.isEmpty()) return false
+        return upper.startsWith("V1") ||
+            upper.contains("V1G2") ||
+            upper.contains("V1C") ||
+            upper.contains("VALENTINE")
+    }
+
+    private fun detectExplicitUnidenModelFromName(name: String?): com.example.state.UnidenDetectorModel? {
+        val upper = name?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+        if (upper.isEmpty()) return null
+        return when {
+            Regex("""\bR4W?\b|^R4W?[@_\-\s]|UNIDEN\s*R4W?""").containsMatchIn(upper) ->
+                com.example.state.UnidenDetectorModel.R4
+            Regex("""\bR9W?\b|^R9W?[@_\-\s]|UNIDEN\s*R9W?""").containsMatchIn(upper) ->
+                com.example.state.UnidenDetectorModel.R9
+            Regex("""\bR8W?\b|^R8W?[@_\-\s]|UNIDEN\s*R8W?""").containsMatchIn(upper) ->
+                com.example.state.UnidenDetectorModel.R8
+            else -> null
+        }
+    }
+
+    private fun isUnidenDeviceName(name: String?): Boolean {
+        val upper = name?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+        if (upper.isEmpty()) return false
+        return detectExplicitUnidenModelFromName(upper) != null ||
+            upper.contains("UNIDEN") ||
+            upper.contains("RD-")
+    }
+
+    fun connectR8ByAddress(address: String, deviceName: String? = null) {
+        val targetAddress = address.trim()
+        if (targetAddress.isBlank()) return
         val snap = readPermissionsSnapshot()
         _permissions.value = snap
         if (!UnidenR8BleManager.hasBluetoothPermissions(getApplication())) {
@@ -1299,19 +1346,75 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             )
             RadarAppState.appendLog(
                 "R8 BLE",
-                "Bluetooth permissions required to connect to $address",
+                "Bluetooth permissions required to connect to $targetAddress",
                 isWarning = true
             )
             return
         }
-        if (!serviceRunning.value) {
-            startHudService()
-            viewModelScope.launch {
-                delay(250L)
-                RadarAppState.requestConnectR8Address(address)
+
+        val knownName = resolveKnownDeviceNameForAddress(targetAddress, deviceName)
+        val isTargetV1 = isV1DeviceName(knownName)
+        val explicitUnidenModel = if (isTargetV1) null else detectExplicitUnidenModelFromName(knownName)
+        val isTargetUniden = !isTargetV1 && isUnidenDeviceName(knownName)
+
+        // Strict 11.19.2a-1 adapter isolation blocks cross-family routing: align adapter family first.
+        val currentAdapterType = RadarAppState.settings.value.adapterType
+        val alignedAdapterType = when {
+            isTargetV1 && currentAdapterType == com.example.state.AdapterType.UNIDEN -> {
+                selectAdapterType(com.example.state.AdapterType.V1_GEN2)
+                com.example.state.AdapterType.V1_GEN2
             }
+            isTargetUniden && currentAdapterType == com.example.state.AdapterType.V1_GEN2 -> {
+                selectAdapterType(com.example.state.AdapterType.UNIDEN)
+                com.example.state.AdapterType.UNIDEN
+            }
+            else -> currentAdapterType
+        }
+
+        // Persist explicit target MAC immediately into settings before dispatching connect so
+        // 11.19.2a-1's strict preferred-MAC priority honors the user's pick right away.
+        val latestSettings = RadarAppState.settings.value
+        val nextUnidenModel = if (isTargetUniden && explicitUnidenModel != null) {
+            explicitUnidenModel
         } else {
-            RadarAppState.requestConnectR8Address(address)
+            latestSettings.unidenDetectorModel
+        }
+        RadarAppState.updateSettings(
+            latestSettings.copy(
+                preferredR8Address = targetAddress,
+                adapterType = alignedAdapterType,
+                unidenDetectorModel = nextUnidenModel
+            )
+        )
+        if (isTargetUniden && explicitUnidenModel != null) {
+            RadarAppState.updateActiveDetectorCapabilities(explicitUnidenModel.capabilities)
+        } else if (isTargetV1) {
+            RadarAppState.updateActiveDetectorCapabilities(com.example.state.DetectorCapabilities.VALENTINE_V1_GEN2)
+        }
+
+        val wasServiceRunning = serviceRunning.value
+        if (!wasServiceRunning) {
+            startHudService()
+        }
+        viewModelScope.launch {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                settingsStore.savePreferredR8Address(
+                    address = targetAddress,
+                    serviceOrCharUuid = if (isTargetV1) {
+                        com.example.uniden.V1Gen2Adapter.ESP_SERVICE_UUID.toString()
+                    } else {
+                        null
+                    },
+                    adapterType = alignedAdapterType
+                )
+                if (isTargetUniden && explicitUnidenModel != null) {
+                    settingsStore.saveUnidenDetectorModel(explicitUnidenModel)
+                }
+            }
+            if (!wasServiceRunning) {
+                delay(250L)
+            }
+            RadarAppState.requestConnectR8Address(targetAddress)
         }
     }
 
@@ -2269,9 +2372,39 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         } else {
             com.example.state.AdapterType.UNIDEN
         }
+        val savedPreferred = currentSettings.preferredR8Address.trim()
+        val shouldClearStalePreferred = if (!autoDetect && savedPreferred.isNotEmpty()) {
+            val savedDeviceName = resolveKnownDeviceNameForAddress(savedPreferred)
+            val savedIsV1 = isV1DeviceName(savedDeviceName) ||
+                currentSettings.lastPairedBleUuid.equals(
+                    com.example.uniden.V1Gen2Adapter.ESP_SERVICE_UUID.toString(),
+                    ignoreCase = true
+                )
+            val savedExplicitModel = detectExplicitUnidenModelFromName(savedDeviceName)
+            when {
+                savedIsV1 -> true
+                savedExplicitModel != null -> savedExplicitModel != resolvedModel
+                else -> resolvedModel != currentSettings.unidenDetectorModel
+            }
+        } else {
+            false
+        }
+        val nextPreferredAddress = if (shouldClearStalePreferred) "" else savedPreferred
+        val nextLastPairedUuid = if (shouldClearStalePreferred &&
+            currentSettings.lastPairedBleUuid.equals(
+                com.example.uniden.V1Gen2Adapter.ESP_SERVICE_UUID.toString(),
+                ignoreCase = true
+            )
+        ) {
+            ""
+        } else {
+            currentSettings.lastPairedBleUuid
+        }
         val updatedSettings = currentSettings.copy(
             adapterType = nextAdapterType,
-            unidenDetectorModel = resolvedModel
+            unidenDetectorModel = resolvedModel,
+            preferredR8Address = nextPreferredAddress,
+            lastPairedBleUuid = nextLastPairedUuid
         )
         RadarAppState.updateSettings(updatedSettings)
         if (!autoDetect || RadarAppState.activeDetectorCapabilities.value.adapterType != com.example.state.AdapterType.V1_GEN2) {
@@ -2285,6 +2418,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             )
         )
         viewModelScope.launch(Dispatchers.IO) {
+            if (shouldClearStalePreferred) {
+                settingsStore.savePreferredR8Address(
+                    address = "",
+                    adapterType = nextAdapterType
+                )
+            }
             settingsStore.saveAdapterType(nextAdapterType)
             settingsStore.saveUnidenDetectorModel(resolvedModel)
         }

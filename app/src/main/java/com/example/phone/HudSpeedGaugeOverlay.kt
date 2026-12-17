@@ -43,7 +43,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.state.HudGaugeSnapshot
+import com.example.state.RadarAppState
 import com.example.state.SpeedLimitEvaluator
 import com.example.state.SpeedZone
 import com.example.state.TelemetryGaugeState
@@ -95,13 +97,42 @@ fun HudSpeedRadarGaugeOverlay(
     onSelectTelemetryTripMode: (TelemetryTripMode) -> Unit = {},
     onHoldResetTelemetryTrip: (TelemetryTripMode) -> Unit = {}
 ) {
-    val snapshot = remember(speedMph, speedLimitMph, activeRadar, unidenState, isMuted) {
+    val settings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val detectorCapabilities by RadarAppState.activeDetectorCapabilities.collectAsStateWithLifecycle()
+    val disconnectedStatusLabel = remember(
+        settings.adapterType,
+        detectorCapabilities,
+        settings.preferredR8Address,
+        settings.unidenDetectorModel
+    ) {
+        SpeedLimitEvaluator.formatDisconnectedDetectorStatus(
+            adapterType = settings.adapterType,
+            capabilities = detectorCapabilities,
+            preferredAddress = settings.preferredR8Address,
+            selectedUnidenModel = settings.unidenDetectorModel
+        )
+    }
+    val snapshot = remember(
+        speedMph,
+        speedLimitMph,
+        activeRadar,
+        unidenState,
+        isMuted,
+        settings.adapterType,
+        detectorCapabilities,
+        settings.preferredR8Address,
+        settings.unidenDetectorModel
+    ) {
         SpeedLimitEvaluator.computeGaugeSnapshot(
             speedMph = speedMph,
             speedLimitMph = speedLimitMph,
             activeRadar = activeRadar,
             unidenState = unidenState,
-            isMuted = isMuted
+            isMuted = isMuted,
+            adapterType = settings.adapterType,
+            capabilities = detectorCapabilities,
+            preferredAddress = settings.preferredR8Address,
+            selectedUnidenModel = settings.unidenDetectorModel
         )
     }
 
@@ -233,6 +264,7 @@ fun HudSpeedRadarGaugeOverlay(
                     RadarIntensityArcGauge(
                         snapshot = snapshot,
                         activeRadar = activeRadar,
+                        disconnectedStatusLabel = disconnectedStatusLabel,
                         size = gaugeSize,
                         compact = compact,
                         onClick = onRadarGaugeClick
@@ -396,6 +428,7 @@ private fun SpeedAndLimitPlaquesRow(
 private fun RadarIntensityArcGauge(
     snapshot: HudGaugeSnapshot,
     activeRadar: UnidenAlert?,
+    disconnectedStatusLabel: String,
     size: Dp,
     compact: Boolean,
     onClick: (() -> Unit)? = null
@@ -524,7 +557,7 @@ private fun RadarIntensityArcGauge(
             val badgeLabel = when {
                 snapshot.isRadarAlertActive -> snapshot.radarTitle
                 snapshot.isR8Connected -> snapshot.radarTitle
-                else -> "NO R8"
+                else -> disconnectedStatusLabel
             }
             Surface(
                 shape = RoundedCornerShape(6.dp),

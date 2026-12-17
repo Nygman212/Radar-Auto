@@ -73,6 +73,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         const val JAMMER_ACTION_DISARM: String = "DISARM"
         const val JAMMER_ACTION_MUTE: String = "MUTE"
         const val JAMMER_ACTION_UNMUTE: String = "UNMUTE"
+        const val MUTE_BADGE_SHORT_LABEL: String = "MUTE"
+        const val MUTE_BADGE_ICON_LABEL: String = "🔇"
 
         /**
          * Returns `true` strictly for Uniden detector profiles (R4/R4W/R8/R8W/R9/R9W) and `false`
@@ -279,6 +281,46 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         /**
+         * Pure progressive step-down chain for the top-right radar `MUTED` badge so narrow ~200 px
+         * 720p Android Auto cards never ellipsize `"MUTED"` mid-word into `"MUTE..."`:
+         * - Verbose suffixes step down cleanly (`MUTED · <= LIM` -> `MUTED · LIM` -> `MUTED`,
+         *   `MUTED · LOCKOUT` -> `MUTED · LOCK` -> `MUTED`, `MUTED · LOW SPD` -> `MUTED · LOW` -> `MUTED`,
+         *   `MUTED · GPS LOSS` -> `MUTED · GPS` -> `MUTED`).
+         * - Under extreme multi-badge crowding, `"MUTED"` steps cleanly to `"MUTE"` and then `"🔇"`.
+         */
+        fun resolveMuteBadgeStepDownCandidates(fullLabel: String): List<String> {
+            val trimmed = fullLabel.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val upper = trimmed.uppercase(Locale.US)
+            val candidates = mutableListOf(trimmed)
+            when {
+                upper.contains("<= LIM") -> {
+                    candidates.add("MUTED · LIM")
+                    candidates.add("MUTED")
+                }
+                upper.contains("LOCKOUT") -> {
+                    candidates.add("MUTED · LOCK")
+                    candidates.add("MUTED")
+                }
+                upper.contains("LOW SPD") || upper.contains("LOW SPEED") -> {
+                    candidates.add("MUTED · LOW")
+                    candidates.add("MUTED")
+                }
+                upper.contains("GPS LOSS") -> {
+                    candidates.add("MUTED · GPS")
+                    candidates.add("MUTED")
+                }
+                upper.contains("·") || (upper.startsWith("MUTED ") && upper.endsWith("S")) -> {
+                    candidates.add("MUTED")
+                }
+            }
+            candidates.add("MUTED")
+            candidates.add(MUTE_BADGE_SHORT_LABEL)
+            candidates.add(MUTE_BADGE_ICON_LABEL)
+            return candidates.distinct()
+        }
+
+        /**
          * Formats the primary header band + frequency title, omitting the trailing `" GHz"` unit
          * when a mute pill or status chip shares the top row so full frequency digits (`MRCD 24.119`)
          * never ellipsize.
@@ -410,6 +452,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     }
 
     protected var compactLowDpiEnabled: Boolean = false
+    protected var compactHeightEnabled: Boolean = false
     protected var topHudFontScaleValue: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     private var lastIsNight: Boolean = true
     private var lastIsCritical: Boolean = false
@@ -420,6 +463,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastGhostRemainingSec: Int = 0
     private var lastIoBadgeFullLabel: String = ""
     private var lastIoBadgeCompactLabel: String = ""
+    private var lastMuteBadgeFullLabel: String = ""
     private var lastMutedSeconds: Int = 0
     private var lastMuteReason: String? = null
     private var lastPrimaryBand: RadarBand = RadarBand.KA
@@ -434,6 +478,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 / Step 9.7.3 / Step 9.8.3a verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
+    val isCompactHeightMode: Boolean get() = compactHeightEnabled
     val currentTopHudFontScale: Float get() = topHudFontScaleValue
     protected var viewportMaxWidthOverridePx: Int = 0
     open val maxCardWidthPx: Int
@@ -708,7 +753,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             background = muteHintDrawable
             maxLines = 1
             isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
+            ellipsize = null
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -893,6 +938,12 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         applyRadarDensityAndTypography()
     }
 
+    open fun setCompactHeightMode(enabled: Boolean) {
+        if (compactHeightEnabled == enabled) return
+        compactHeightEnabled = enabled
+        applyRadarDensityAndTypography()
+    }
+
     open fun setTopHudFontScale(scale: Float) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
         topHudFontScaleValue = snapped
@@ -901,14 +952,19 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     private fun applyRadarDensityAndTypography() {
         val enabled = compactLowDpiEnabled
+        val tightVertical = compactHeightEnabled || compactLowDpiEnabled
         val fontScale = topHudFontScaleValue
-        val hPad = if (enabled) dp(7f) else dp(9f)
-        val vPad = if (enabled) dp(5f) else dp(6f)
+        val hPad = when {
+            enabled -> dp(7f)
+            compactHeightEnabled -> dp(8f)
+            else -> dp(9f)
+        }
+        val vPad = if (tightVertical) dp(4f) else dp(6f)
         setPadding(hPad, vPad, hPad, vPad)
 
         (v1ArrowClusterView.layoutParams as? LayoutParams)?.let { lp ->
             lp.width = dp((if (enabled) 28f else 32f) * (1f + (fontScale - 1f) * 0.2f))
-            lp.height = dp((if (enabled) 44f else 50f) * (1f + (fontScale - 1f) * 0.2f))
+            lp.height = dp((if (tightVertical) 42f else 50f) * (1f + (fontScale - 1f) * 0.2f))
             v1ArrowClusterView.layoutParams = lp
         }
         (bogeyCountBadgeView.layoutParams as? LayoutParams)?.let { lp ->
@@ -917,10 +973,45 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             lp.height = badgeDim
             bogeyCountBadgeView.layoutParams = lp
         }
+        (primarySignalMeterView.layoutParams as? LayoutParams)?.let { lp ->
+            val nextTop = dp(if (tightVertical) 3.5f else 5f)
+            if (lp.topMargin != nextTop) {
+                lp.topMargin = nextTop
+                primarySignalMeterView.layoutParams = lp
+            }
+        }
+        (laserJammerRow.layoutParams as? LayoutParams)?.let { lp ->
+            val nextTop = dp(if (tightVertical) 2.5f else 4f)
+            if (lp.topMargin != nextTop) {
+                lp.topMargin = nextTop
+                laserJammerRow.layoutParams = lp
+            }
+        }
+        (secondaryDividerView.layoutParams as? LayoutParams)?.let { lp ->
+            val nextTop = dp(if (tightVertical) 4f else 6f)
+            val nextBottom = dp(if (tightVertical) 2.5f else 4f)
+            if (lp.topMargin != nextTop || lp.bottomMargin != nextBottom) {
+                lp.topMargin = nextTop
+                lp.bottomMargin = nextBottom
+                secondaryDividerView.layoutParams = lp
+            }
+        }
+        secondaryBogeyRowViews.forEachIndexed { idx, row ->
+            if (idx > 0) {
+                (row.layoutParams as? LayoutParams)?.let { lp ->
+                    val nextTop = dp(if (tightVertical) 2.5f else 4f)
+                    if (lp.topMargin != nextTop) {
+                        lp.topMargin = nextTop
+                        row.layoutParams = lp
+                    }
+                }
+            }
+        }
         AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(ioHitBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(confirmedThreatBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        muteHintView.ellipsize = null
         AutoHudTextFit.applyScaledSingleLineText(moreBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(bogeyCountBadgeView, 11.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(laserJammerStatusBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
@@ -932,15 +1023,20 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     /**
      * Ensures the primary band + frequency numerals (`primaryTitleView`) and any active mute/status
-     * chips fit within [availWidthPx] without ever truncating frequency digits (`MRCD 24.119`) or
-     * clipping `IO • 10s` or `CONFIRMED` mid-word (`CONFIRME`) on compact ~200 px 720p Android Auto cards.
+     * chips fit within [availWidthPx] without ever truncating frequency digits (`MRCD 24.119`),
+     * clipping `IO • 10s` or `CONFIRMED` mid-word (`CONFIRME`), or ellipsizing `MUTED` into
+     * `MUTE...` on compact ~200 px 720p Android Auto cards.
      *
      * Progression when crowded:
-     * 1. Flexible primary frequency & companion badge font scaling while keeping full `IO HIT • Xs` & `CONFIRMED`.
-     * 2. Compact `IO • Xs` fallback with tighter pill padding so double-digit `10s` and `CONFIRMED` fit cleanly.
-     * 3. Compact `CONF` label fallback with tighter pill padding.
-     * 4. Compact checkmark (`✓`) icon-badge fallback under extreme multi-bogey chip load.
-     * 5. `muteHintView` ellipsized maxWidth clamp + final primary title fit guard.
+     * 1. Flexible primary frequency & companion badge font scaling while keeping full `IO HIT • Xs`,
+     *    `CONFIRMED`, and full mute badge labels (`MUTED · <= LIM`, `MUTED · LOCKOUT`, `MUTED 24s`, `MUTED`).
+     * 2. Compact `IO • Xs` fallback + progressive mute suffix step-down (`MUTED · <= LIM` -> `MUTED · LIM` -> `MUTED`,
+     *    `MUTED · LOCKOUT` -> `MUTED · LOCK` -> `MUTED`, `MUTED · LOW SPD` -> `MUTED · LOW` -> `MUTED`,
+     *    `MUTED · GPS LOSS` -> `MUTED · GPS` -> `MUTED`).
+     * 3. Compact `CONF` -> `✓` confirmed-badge fallback under multi-bogey chip load.
+     * 4. Protect `MUTED` measured intrinsic width with compact horizontal padding (never `MUTE...`);
+     *    if even `MUTED` overflows a crowded row, step cleanly to `MUTE` or `🔇`.
+     * 5. Final primary frequency flex guard so right-side chips never clip at card edge.
      */
     private fun fitPrimaryHeaderRowToWidth(availWidthPx: Int) {
         val enabled = compactLowDpiEnabled
@@ -965,13 +1061,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val defaultConfirmedHPad = dp(4.5f)
         val compactConfirmedHPad = dp(3.5f)
         val iconConfirmedHPad = dp(4f)
+        val defaultMuteHPad = dp(4f)
+        val compactMuteHPad = dp(3f)
+        val iconMuteHPad = dp(3.5f)
         val badgeVPad = dp(1.5f)
 
         val fullIoLabel = lastIoBadgeFullLabel.ifEmpty { ioHitBadgeView.text.toString() }
         val compactIoLabel = lastIoBadgeCompactLabel.ifEmpty { fullIoLabel }
+        val fullMuteLabel = lastMuteBadgeFullLabel.ifEmpty { muteHintView.text.toString() }
+        val muteCandidates = if (fullMuteLabel.isNotEmpty()) {
+            resolveMuteBadgeStepDownCandidates(fullMuteLabel)
+        } else {
+            emptyList()
+        }
         val showIo = ioHitBadgeView.visibility == View.VISIBLE && fullIoLabel.isNotEmpty()
         val showConfirmed = confirmedThreatBadgeView.visibility == View.VISIBLE
-        val showMute = muteHintView.visibility == View.VISIBLE && muteHintView.text.isNotEmpty()
+        val showMute = muteHintView.visibility == View.VISIBLE && fullMuteLabel.isNotEmpty()
         val showMore = moreBadgeView.visibility == View.VISIBLE && moreBadgeView.text.isNotEmpty()
 
         fun measureTextWidth(view: TextView, text: String, textSizePx: Float): Float {
@@ -987,7 +1092,6 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         val titleText = primaryTitleView.text.toString()
-        val muteText = muteHintView.text.toString()
         val moreText = moreBadgeView.text.toString()
 
         var targetTitlePx = baseTitlePx
@@ -999,7 +1103,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         var targetIoHPad = defaultIoHPad
         var targetConfirmedLabel = CONFIRMED_BADGE_FULL_LABEL
         var targetConfirmedHPad = defaultConfirmedHPad
-        var targetMuteMaxW = Int.MAX_VALUE
+        var targetMuteLabel = fullMuteLabel
+        var targetMuteHPad = defaultMuteHPad
 
         fun measureRowNeededPx(): Float {
             var total = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
@@ -1015,14 +1120,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                     viewMarginsPx(confirmedThreatBadgeView) + 1f
             }
             if (showMute) {
-                val rawMuteW = measureTextWidth(muteHintView, muteText, targetMutePx) +
-                    muteHintView.paddingLeft + muteHintView.paddingRight
-                val clampedMuteW = if (targetMuteMaxW < Int.MAX_VALUE) {
-                    minOf(rawMuteW, targetMuteMaxW.toFloat())
-                } else {
-                    rawMuteW
-                }
-                total += clampedMuteW + viewMarginsPx(muteHintView) + 1f
+                total += measureTextWidth(muteHintView, targetMuteLabel, targetMutePx) +
+                    (targetMuteHPad * 2) +
+                    viewMarginsPx(muteHintView) + 1f
             }
             if (showMore) {
                 total += measureTextWidth(moreBadgeView, moreText, targetMorePx) +
@@ -1041,7 +1141,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 targetTitlePx = baseTitlePx * ratio
             }
         } else if (needed > availWidthPx) {
-            // Step 1: Flex primary frequency & companion chips gently while preserving full labels
+            // Step 1: Flex primary frequency first & gently scale companion chips while keeping full labels
             val firstRatio = (availWidthPx.toFloat() / needed).coerceIn(0.68f, 0.98f)
             targetTitlePx = baseTitlePx * firstRatio.coerceAtLeast(0.70f)
             val badgeRatio = firstRatio.coerceIn(0.82f, 0.98f)
@@ -1063,7 +1163,32 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 }
             }
 
-            // Step 2: Compact `CONF` label fallback before clipping can ever occur
+            // Step 2: Step verbose mute suffixes down cleanly (`<= LIM` -> `LIM` -> `MUTED`,
+            // `LOCKOUT` -> `LOCK` -> `MUTED`, `LOW SPD` -> `LOW` -> `MUTED`, `GPS LOSS` -> `GPS` -> `MUTED`)
+            if (showMute && needed > availWidthPx) {
+                val verboseToMutedCandidates = muteCandidates.filter { candidate ->
+                    candidate != targetMuteLabel &&
+                        candidate != MUTE_BADGE_SHORT_LABEL &&
+                        candidate != MUTE_BADGE_ICON_LABEL
+                }
+                for (candidate in verboseToMutedCandidates) {
+                    if (needed <= availWidthPx) break
+                    targetMuteLabel = candidate
+                    targetMuteHPad = compactMuteHPad
+                    needed = measureRowNeededPx()
+                }
+                if (needed > availWidthPx && targetMuteHPad != compactMuteHPad) {
+                    targetMuteHPad = compactMuteHPad
+                    needed = measureRowNeededPx()
+                }
+                if (needed > availWidthPx) {
+                    val extraScale = (availWidthPx.toFloat() / needed).coerceIn(0.84f, 0.99f)
+                    targetTitlePx = maxOf(baseTitlePx * 0.66f, targetTitlePx * extraScale)
+                    needed = measureRowNeededPx()
+                }
+            }
+
+            // Step 2b: Compact `CONF` label fallback before clipping can ever occur
             if (showConfirmed && needed > availWidthPx) {
                 targetConfirmedLabel = CONFIRMED_BADGE_COMPACT_LABEL
                 targetConfirmedHPad = compactConfirmedHPad
@@ -1083,31 +1208,34 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 needed = measureRowNeededPx()
             }
 
-            // Step 4: Ellipsize mute pill cleanly if still crowded
+            // Step 4: Protect `MUTED` measured intrinsic width (never ellipsize to `MUTE...`);
+            // if even `MUTED` cannot fit alongside a crowded row, step cleanly to `MUTE` or `🔇`.
             if (showMute && needed > availWidthPx) {
-                val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
-                    primaryTitleView.paddingLeft + primaryTitleView.paddingRight
-                var otherBadgesW = 0f
-                if (showIo) {
-                    otherBadgesW += measureTextWidth(ioHitBadgeView, targetIoLabel, targetIoPx) +
-                        (targetIoHPad * 2) +
-                        viewMarginsPx(ioHitBadgeView) + 1f
-                }
-                if (showConfirmed) {
-                    otherBadgesW += measureTextWidth(confirmedThreatBadgeView, targetConfirmedLabel, targetConfirmedPx) +
-                        (targetConfirmedHPad * 2) +
-                        viewMarginsPx(confirmedThreatBadgeView) + 1f
-                }
-                if (showMore) {
-                    otherBadgesW += measureTextWidth(moreBadgeView, moreText, targetMorePx) +
-                        moreBadgeView.paddingLeft + moreBadgeView.paddingRight +
-                        viewMarginsPx(moreBadgeView) + 1f
-                }
-                val muteMargins = viewMarginsPx(muteHintView)
-                targetMuteMaxW = (availWidthPx - titleW - otherBadgesW - muteMargins - dp(2f))
-                    .roundToInt()
-                    .coerceAtLeast(dp(36f))
+                targetMuteHPad = compactMuteHPad
+                targetMutePx = minOf(targetMutePx, baseMutePx * 0.78f)
                 needed = measureRowNeededPx()
+                if (needed > availWidthPx) {
+                    val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
+                        primaryTitleView.paddingLeft + primaryTitleView.paddingRight
+                    val nonTitleW = (needed - titleW).coerceAtLeast(0f)
+                    val availForTitle = (availWidthPx - nonTitleW).coerceAtLeast(dp(48f).toFloat())
+                    if (titleW > 0f && availForTitle < titleW) {
+                        val shrink = (availForTitle / titleW).coerceIn(0.62f, 0.99f)
+                        targetTitlePx = maxOf(baseTitlePx * 0.62f, targetTitlePx * shrink)
+                        needed = measureRowNeededPx()
+                    }
+                }
+                if (needed > availWidthPx && muteCandidates.contains(MUTE_BADGE_SHORT_LABEL)) {
+                    targetMuteLabel = MUTE_BADGE_SHORT_LABEL
+                    targetMuteHPad = compactMuteHPad
+                    needed = measureRowNeededPx()
+                }
+                if (needed > availWidthPx && muteCandidates.contains(MUTE_BADGE_ICON_LABEL)) {
+                    targetMuteLabel = MUTE_BADGE_ICON_LABEL
+                    targetMutePx = baseMutePx
+                    targetMuteHPad = iconMuteHPad
+                    needed = measureRowNeededPx()
+                }
             }
 
             // Step 5: Final primary frequency flex guard so right-side chips never clip at card edge
@@ -1154,9 +1282,28 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
         if (showMute) {
             applyTextSizeIfChanged(muteHintView, targetMutePx)
-        }
-        if (muteHintView.maxWidth != targetMuteMaxW) {
-            muteHintView.maxWidth = targetMuteMaxW
+            if (muteHintView.paddingLeft != targetMuteHPad ||
+                muteHintView.paddingRight != targetMuteHPad
+            ) {
+                muteHintView.setPadding(targetMuteHPad, badgeVPad, targetMuteHPad, badgeVPad)
+            }
+            if (muteHintView.text != targetMuteLabel) {
+                muteHintView.text = targetMuteLabel
+            }
+            val protectedMinW = (measureTextWidth(muteHintView, targetMuteLabel, targetMutePx) +
+                (targetMuteHPad * 2) + 2f).roundToInt()
+            if (muteHintView.minWidth != protectedMinW) {
+                muteHintView.minWidth = protectedMinW
+            }
+            if (muteHintView.maxWidth != Int.MAX_VALUE) {
+                muteHintView.maxWidth = Int.MAX_VALUE
+            }
+            if (muteHintView.ellipsize != null) {
+                muteHintView.ellipsize = null
+            }
+        } else {
+            if (muteHintView.minWidth != 0) muteHintView.minWidth = 0
+            if (muteHintView.maxWidth != Int.MAX_VALUE) muteHintView.maxWidth = Int.MAX_VALUE
         }
         if (showMore) applyTextSizeIfChanged(moreBadgeView, targetMorePx)
     }
@@ -1716,9 +1863,11 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 muteReason = resolvedMuteReason ?: primary.detailLabel,
                 primaryStatus = primary.status
             )
+            lastMuteBadgeFullLabel = mutedStr
             if (muteHintView.text != mutedStr) muteHintView.text = mutedStr
             muteHintView.visibility = View.VISIBLE
         } else {
+            lastMuteBadgeFullLabel = ""
             if (muteHintView.text.isNotEmpty()) muteHintView.text = ""
             muteHintView.visibility = View.GONE
         }

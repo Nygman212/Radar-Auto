@@ -427,6 +427,70 @@ class UnidenTelemetryCoordinator(
         else -> reason.badgeLabel
     }
 
+    private fun normalizeLaserJammerStateForAlert(
+        rawState: LaserJammerState,
+        jammerConnected: Boolean
+    ): LaserJammerState = when (rawState) {
+        LaserJammerState.JAMMING -> LaserJammerState.JAMMING
+        LaserJammerState.RECEIVE_ONLY -> LaserJammerState.RECEIVE_ONLY
+        LaserJammerState.DISARMED, LaserJammerState.NONE ->
+            if (jammerConnected && RadarAppState.isLaserJammerReceiveOnlyLatched()) {
+                LaserJammerState.RECEIVE_ONLY
+            } else {
+                LaserJammerState.NONE
+            }
+    }
+
+    /**
+     * Preserves R8W/R9W laser jammer connectivity, live jammer state, and LIDAR gun identity
+     * (`laserJammerConnected`, `laserJammerState`, `laserGunIdCode`, `laserGunName`) across
+     * `promotedAlert` / `effectiveAlert` / `displayAlert` copies passed to
+     * [RadarAppState.updateActiveRadarAlert], never overwriting live fields with blank/stale defaults
+     * and never emitting `DISARMED`.
+     */
+    private fun preserveLaserMetadata(
+        target: UnidenAlert,
+        source: UnidenAlert? = null
+    ): UnidenAlert {
+        if (target.band != RadarBand.LASER) return target
+        val liveLaserBogey = RadarAppState.activeNormalizedBogeys.value
+            .asSequence()
+            .filter { !it.isJunked && it.band == RadarBand.LASER }
+            .maxByOrNull { laserJammerSeverityRank(it.laserJammerState) }
+        val connected = target.laserJammerConnected ||
+            source?.laserJammerConnected == true ||
+            liveLaserBogey?.laserJammerConnected == true
+        val gunId = target.laserGunIdCode
+            ?: source?.laserGunIdCode
+            ?: liveLaserBogey?.laserGunIdCode
+        val gunName = target.laserGunName?.takeIf { it.isNotBlank() }
+            ?: source?.laserGunName?.takeIf { it.isNotBlank() }
+            ?: liveLaserBogey?.laserGunName?.takeIf { it.isNotBlank() }
+        val rawState = when {
+            source != null && source.band == RadarBand.LASER -> source.laserJammerState
+            target.laserJammerState != LaserJammerState.NONE &&
+                target.laserJammerState != LaserJammerState.DISARMED -> target.laserJammerState
+            liveLaserBogey != null -> liveLaserBogey.laserJammerState
+            else -> target.laserJammerState
+        }
+        val effectiveState = normalizeLaserJammerStateForAlert(rawState, connected)
+        return if (
+            target.laserJammerConnected == connected &&
+            target.laserJammerState == effectiveState &&
+            target.laserGunIdCode == gunId &&
+            target.laserGunName == gunName
+        ) {
+            target
+        } else {
+            target.copy(
+                laserJammerConnected = connected,
+                laserJammerState = effectiveState,
+                laserGunIdCode = gunId,
+                laserGunName = gunName
+            )
+        }
+    }
+
     private fun bogeyToEnrichedUnidenAlert(
         bogey: Bogey,
         capabilities: DetectorCapabilities,
@@ -437,15 +501,20 @@ class UnidenTelemetryCoordinator(
         val effectiveMuteCode = if (isLaser && bogey.hardwareMuteCode == 6) null else bogey.hardwareMuteCode
         val (codeMuted, codeReason) = UnidenPacketParser.decodeR8wField7MuteState(effectiveMuteCode)
         val effectiveMuted = if (isLaser && bogey.hardwareMuteCode == 6) false else (bogey.isMuted || codeMuted)
+        val effectiveJammerState = if (isLaser) {
+            normalizeLaserJammerStateForAlert(bogey.laserJammerState, bogey.laserJammerConnected)
+        } else {
+            LaserJammerState.NONE
+        }
         return bogey.copy(direction = dir, isMuted = effectiveMuted)
             .toUnidenAlert(timestampMs = nowMs)
             .copy(
                 hardwareMuteReason = codeReason,
                 hardwareMuteCode = effectiveMuteCode,
-                laserJammerConnected = bogey.laserJammerConnected,
-                laserJammerState = bogey.laserJammerState,
-                laserGunIdCode = bogey.laserGunIdCode,
-                laserGunName = bogey.laserGunName
+                laserJammerConnected = isLaser && bogey.laserJammerConnected,
+                laserJammerState = effectiveJammerState,
+                laserGunIdCode = if (isLaser) bogey.laserGunIdCode else null,
+                laserGunName = if (isLaser) bogey.laserGunName else null
             )
     }
 
@@ -460,13 +529,7 @@ class UnidenTelemetryCoordinator(
         when (bogeyJammerState) {
             LaserJammerState.JAMMING -> RadarAppState.updateLaserJammerState(LaserJammerState.JAMMING)
             LaserJammerState.RECEIVE_ONLY -> RadarAppState.updateLaserJammerState(LaserJammerState.RECEIVE_ONLY)
-            LaserJammerState.DISARMED -> {
-                if (RadarAppState.isLaserJammerReceiveOnlyLatched()) {
-                    RadarAppState.updateLaserJammerState(LaserJammerState.RECEIVE_ONLY)
-                } else {
-                    RadarAppState.updateLaserJammerState(LaserJammerState.DISARMED)
-                }
-            }
+            LaserJammerState.DISARMED,
             LaserJammerState.NONE -> RadarAppState.clearTransientLaserJammerState()
         }
     }
@@ -475,7 +538,13 @@ class UnidenTelemetryCoordinator(
         val bestLaserState = validBogeys
             .asSequence()
             .filter { !it.isJunked && it.band == RadarBand.LASER }
-            .map { it.laserJammerState }
+            .map { bogey ->
+                if (bogey.laserJammerState == LaserJammerState.DISARMED) {
+                    LaserJammerState.NONE
+                } else {
+                    bogey.laserJammerState
+                }
+            }
             .maxByOrNull { laserJammerSeverityRank(it) }
         if (bestLaserState != null) {
             reconcileLaserJammerStateForActiveLaser(bestLaserState)
@@ -1590,11 +1659,12 @@ class UnidenTelemetryCoordinator(
             } else {
                 antiFlashApplied.isMuted || codeMuted
             }
-            if (resolvedMuted != antiFlashApplied.isMuted || resolvedReason != antiFlashApplied.hardwareMuteReason) {
+            val mutedReconciled = if (resolvedMuted != antiFlashApplied.isMuted || resolvedReason != antiFlashApplied.hardwareMuteReason) {
                 antiFlashApplied.copy(isMuted = resolvedMuted, hardwareMuteReason = resolvedReason)
             } else {
                 antiFlashApplied
             }
+            preserveLaserMetadata(mutedReconciled)
         }
         if (!skipField7MuteReconcile &&
             capabilityNormalizedAlert != null &&
@@ -1883,7 +1953,9 @@ class UnidenTelemetryCoordinator(
                     instantOn = false,
                     suppressionReason = lockoutReason
                 )
-                RadarAppState.updateActiveRadarAlert(effectiveAlert.copy(isMuted = true))
+                RadarAppState.updateActiveRadarAlert(
+                    preserveLaserMetadata(effectiveAlert.copy(isMuted = true), effectiveAlert)
+                )
                 onActiveRadarVisualChanged()
                 val lockoutSigKey = bogeyFreshnessKey(
                     effectiveAlert.band,
@@ -1957,7 +2029,7 @@ class UnidenTelemetryCoordinator(
 
         cancelGhostTailTicker()
 
-        val promotedAlert = sessionUpdate.displayAlert
+        val promotedAlert = sessionUpdate.displayAlert?.let { preserveLaserMetadata(it, effectiveAlert) }
         if (promotedAlert == null) {
             clearTrackedActiveBogeyMap()
             clearAlertHardwareMuteTracking()
@@ -1983,11 +2055,14 @@ class UnidenTelemetryCoordinator(
         val tapMuted = RadarAppState.isAlertMuted(promotedAlert.id, nowMs)
         val isProtectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(promotedAlert.band) || isCorrelatedThreat
         val inUnmuteGrace = com.example.uniden.RadarAdapterCoordinator.isUnmuteGraceWindowActive(nowMs)
-        val displayAlert = if (inUnmuteGrace && promotedAlert.isMuted) {
-            promotedAlert.copy(isMuted = false)
-        } else {
-            promotedAlert
-        }
+        val displayAlert = preserveLaserMetadata(
+            target = if (inUnmuteGrace && promotedAlert.isMuted) {
+                promotedAlert.copy(isMuted = false)
+            } else {
+                promotedAlert
+            },
+            source = effectiveAlert
+        )
 
         RadarAppState.updateActiveRadarAlert(displayAlert)
         onActiveRadarVisualChanged()
@@ -2097,7 +2172,7 @@ class UnidenTelemetryCoordinator(
             rearChatterMuted ||
             speedThresholdMuted ||
             lowLevelSilentReason != null
-        val timedAutoMute = if (!preTimerMuted) {
+        val timedAutoMute = if (!preTimerMuted && promotedAlert.band != RadarBand.LASER) {
             splitAutoMuteTracker.evaluate(promotedAlert, settings, nowMs)
         } else {
             SplitBandAutoMuteTracker.Decision(isMutedByTimer = false, shouldSendBleMute = false, delaySec = 0)
@@ -2243,6 +2318,7 @@ class UnidenTelemetryCoordinator(
                 signatureKey = promotedSignatureKey
             )
         } else if (timedAutoMute.shouldSendBleMute &&
+            promotedAlert.band != RadarBand.LASER &&
             !isAlertHardwareReportedMuted(promotedAlert) &&
             !isHardwareLockout &&
             !isHardwareAutoMute &&
@@ -2616,7 +2692,7 @@ class UnidenTelemetryCoordinator(
             RadarAppState.syncActiveAlertMuteFlag(false)
             RadarAppState.clearManualAlertSuppressionReason()
             if (activeAlert.isMuted) {
-                RadarAppState.updateActiveRadarAlert(effectiveAlert)
+                RadarAppState.updateActiveRadarAlert(preserveLaserMetadata(effectiveAlert, activeAlert))
             }
             sessionManager.updateActiveSessionMuteState(false)
             val sent = dispatchAutomatedUnmuteIfAllowed(
@@ -2831,7 +2907,9 @@ class UnidenTelemetryCoordinator(
             speedLimitHysteresisState = null
             sessionManager.updateActiveSessionMuteState(false)
             if (activeAlert.isMuted) {
-                RadarAppState.updateActiveRadarAlert(activeAlert.copy(isMuted = false))
+                RadarAppState.updateActiveRadarAlert(
+                    preserveLaserMetadata(activeAlert.copy(isMuted = false), activeAlert)
+                )
             }
             if (isConnected) {
                 val sent = dispatchAutomatedUnmuteIfAllowed(

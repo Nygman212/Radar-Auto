@@ -127,6 +127,78 @@ class RadarForegroundService : Service() {
         internal const val RESIDENTIAL_GEOCODE_STATIONARY_MOVE_METERS = 18.0f
         internal const val RESIDENTIAL_STREET_CHANGE_MIN_INTERVAL_MS = 1_500L
         private const val ANDROID_GEOCODER_TIMEOUT_MS = 2_500L
+        internal const val AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH: Double = 5.0
+        internal const val AUTO_LOCKOUT_MIN_DISPLACEMENT_METERS: Double = 50.0
+        private const val AUTO_LOCKOUT_ODOMETER_MIN_STEP_METERS: Double = 3.0
+        private const val AUTO_LOCKOUT_ODOMETER_MAX_STEP_METERS: Double = 500.0
+
+        internal data class AutoLockoutPassMovementRecord(
+            val lat: Double,
+            val lng: Double,
+            val odometerMeters: Double,
+            val recordedAtMs: Long
+        )
+
+        internal fun autoLockoutMovementSignatureKey(
+            band: RadarBand,
+            frequencyMhz: Int?,
+            frequencyGhz: Double?
+        ): String {
+            val effectiveMhz = frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(frequencyGhz)
+            val freqBucket = effectiveMhz?.let { (it / 20) * 20 } ?: 0
+            return "${band.name}:$freqBucket"
+        }
+
+        /**
+         * Requires genuine vehicle movement before recording an auto-lockout candidate pass:
+         * - Stationary bursts (`< 5 mph` and `< 50 m` encounter travel) are rejected so bench tests
+         *   never seed pass 1 or accumulate to 3 passes and trigger `BTreqMMEM`.
+         * - Subsequent passes on the same signature also require `>= 50 m` of vehicle displacement
+         *   or odometer travel since the previous candidate pass on that signature.
+         */
+        internal fun hasGenuineVehicleMovementForAutoLockout(
+            encounterLat: Double,
+            encounterLng: Double,
+            encounterSpeedMph: Double,
+            encounterTravelDistanceMeters: Double,
+            currentSpeedMph: Double,
+            currentOdometerMeters: Double,
+            previousPass: AutoLockoutPassMovementRecord?
+        ): Boolean {
+            val peakSpeedMph = maxOf(
+                encounterSpeedMph.takeIf { it.isFinite() } ?: 0.0,
+                currentSpeedMph.takeIf { it.isFinite() } ?: 0.0
+            )
+            val safeEncounterTravel = encounterTravelDistanceMeters
+                .takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val isMoving = peakSpeedMph >= AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH ||
+                safeEncounterTravel >= AUTO_LOCKOUT_MIN_DISPLACEMENT_METERS
+            if (!isMoving) return false
+
+            if (previousPass == null) return true
+
+            val odometerDeltaMeters = (currentOdometerMeters - previousPass.odometerMeters)
+                .takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val directDisplacementMeters = if (
+                encounterLat.isFinite() && encounterLng.isFinite() &&
+                previousPass.lat.isFinite() && previousPass.lng.isFinite() &&
+                !(encounterLat == 0.0 && encounterLng == 0.0) &&
+                !(previousPass.lat == 0.0 && previousPass.lng == 0.0)
+            ) {
+                AheadFilter.haversineMeters(
+                    LatLngPoint(previousPass.lat, previousPass.lng),
+                    LatLngPoint(encounterLat, encounterLng)
+                )
+            } else {
+                0.0
+            }
+            val movementSinceLastPassMeters = maxOf(
+                odometerDeltaMeters,
+                directDisplacementMeters,
+                safeEncounterTravel
+            )
+            return movementSinceLastPassMeters >= AUTO_LOCKOUT_MIN_DISPLACEMENT_METERS
+        }
 
         internal fun shouldForwardUrbanGnssToNavigator(location: Location): Boolean {
             if (!location.latitude.isFinite() || !location.longitude.isFinite()) return false
@@ -515,6 +587,9 @@ class RadarForegroundService : Service() {
     private val lastMrcdConfirmPersistByZoneMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val lastMrcdSuggestionLogByKeyMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val lockoutCandidates = mutableListOf<LockoutEngine.LockoutCandidate>()
+    private val autoLockoutPassMovementBySignature = mutableMapOf<String, AutoLockoutPassMovementRecord>()
+    @Volatile private var autoLockoutOdometerMeters: Double = 0.0
+    @Volatile private var lastAutoLockoutOdometerPoint: LatLngPoint? = null
     @Volatile private var cachedEncounters: List<AlertEncounter> = emptyList()
     @Volatile private var cachedClusters: List<HeatMapCluster> = emptyList()
     @Volatile private var cachedGpsLossZones: List<GpsLossZone> = emptyList()
@@ -1553,6 +1628,28 @@ class RadarForegroundService : Service() {
         }
     }
 
+    private fun updateAutoLockoutOdometer(location: Location, speedMph: Double) {
+        if (!location.latitude.isFinite() || !location.longitude.isFinite()) return
+        if (location.latitude == 0.0 && location.longitude == 0.0) return
+        if (location.hasAccuracy() && (!location.accuracy.isFinite() || location.accuracy <= 0f || location.accuracy > 50f)) {
+            return
+        }
+        val pt = LatLngPoint(location.latitude, location.longitude)
+        val prev = lastAutoLockoutOdometerPoint
+        if (prev == null) {
+            lastAutoLockoutOdometerPoint = pt
+            return
+        }
+        val stepMeters = AheadFilter.haversineMeters(prev, pt)
+        if (stepMeters < AUTO_LOCKOUT_ODOMETER_MIN_STEP_METERS) return
+        if (speedMph >= AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH || stepMeters >= 25.0) {
+            if (stepMeters <= AUTO_LOCKOUT_ODOMETER_MAX_STEP_METERS) {
+                autoLockoutOdometerMeters += stepMeters
+            }
+            lastAutoLockoutOdometerPoint = pt
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -2447,6 +2544,7 @@ class RadarForegroundService : Service() {
             snapshot = resolvedSpeedTelemetry.snapshot
         )
         val speedMph = resolvedSpeedTelemetry.speedMph
+        updateAutoLockoutOdometer(enrichedLocation, speedMph)
         if (!fromSimulation) {
             updateSteadyApproachTracking(enrichedLocation, speedMph)
         }
@@ -4523,6 +4621,14 @@ class RadarForegroundService : Service() {
             if (currentSettings.autoLockoutsEnabled &&
                 LockoutEngine.isEligibleForAutoLockout(effectiveEncounter.band)
             ) {
+                val movementSignature = autoLockoutMovementSignatureKey(
+                    band = effectiveEncounter.band,
+                    frequencyMhz = effectiveEncounter.frequencyMhz,
+                    frequencyGhz = effectiveEncounter.frequencyGhz
+                )
+                val nowPassMs = effectiveEncounter.endedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                val currentOdoMeters = autoLockoutOdometerMeters
+                val currentSpeedNowMph = RadarAppState.currentSpeedMph.value
                 val effectiveRadiusMeters = DriverModeSilo
                     .effectiveDefaultLockoutRadiusMeters(activeMode, currentSettings)
                     .toDouble()
@@ -4530,24 +4636,48 @@ class RadarForegroundService : Service() {
                     .effectiveDefaultLockoutHeadingConeDeg(activeMode, currentSettings)
                     .toDouble()
                 val learnedRule = synchronized(lockoutCandidates) {
-                    LockoutEngine.recordCandidatePass(
-                        candidates = lockoutCandidates,
-                        lat = effectiveEncounter.lat,
-                        lng = effectiveEncounter.lng,
-                        band = effectiveEncounter.band,
-                        frequencyGhz = effectiveEncounter.frequencyGhz,
-                        frequencyMhz = effectiveEncounter.frequencyMhz,
-                        isJunked = effectiveEncounter.isJunked,
-                        bearingDeg = effectiveEncounter.bearingDeg,
-                        capabilities = RadarAppState.activeDetectorCapabilities.value,
-                        roadName = effectiveEncounter.roadName,
-                        sabreCorroborated = effectiveEncounter.sabreCorroborated,
-                        existingRules = cachedLockoutRules,
-                        requiredPassCount = currentSettings.autoLockoutPassCount,
-                        nowMs = effectiveEncounter.endedAtMs,
-                        defaultRadiusMeters = effectiveRadiusMeters,
-                        headingToleranceDeg = effectiveHeadingConeDeg
+                    val previousPass = autoLockoutPassMovementBySignature[movementSignature]
+                    val hasMoved = hasGenuineVehicleMovementForAutoLockout(
+                        encounterLat = effectiveEncounter.lat,
+                        encounterLng = effectiveEncounter.lng,
+                        encounterSpeedMph = effectiveEncounter.speedMph,
+                        encounterTravelDistanceMeters = effectiveEncounter.travelDistanceMeters,
+                        currentSpeedMph = currentSpeedNowMph,
+                        currentOdometerMeters = currentOdoMeters,
+                        previousPass = previousPass
                     )
+                    if (!hasMoved) {
+                        RadarAppState.appendLog(
+                            "AUTO-LOCKOUT",
+                            "Skipped stationary ${effectiveEncounter.band.displayName} candidate pass (< ${AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH.toInt()} mph / < ${AUTO_LOCKOUT_MIN_DISPLACEMENT_METERS.toInt()} m movement)"
+                        )
+                        null
+                    } else {
+                        autoLockoutPassMovementBySignature[movementSignature] = AutoLockoutPassMovementRecord(
+                            lat = effectiveEncounter.lat,
+                            lng = effectiveEncounter.lng,
+                            odometerMeters = currentOdoMeters,
+                            recordedAtMs = nowPassMs
+                        )
+                        LockoutEngine.recordCandidatePass(
+                            candidates = lockoutCandidates,
+                            lat = effectiveEncounter.lat,
+                            lng = effectiveEncounter.lng,
+                            band = effectiveEncounter.band,
+                            frequencyGhz = effectiveEncounter.frequencyGhz,
+                            frequencyMhz = effectiveEncounter.frequencyMhz,
+                            isJunked = effectiveEncounter.isJunked,
+                            bearingDeg = effectiveEncounter.bearingDeg,
+                            capabilities = RadarAppState.activeDetectorCapabilities.value,
+                            roadName = effectiveEncounter.roadName,
+                            sabreCorroborated = effectiveEncounter.sabreCorroborated,
+                            existingRules = cachedLockoutRules,
+                            requiredPassCount = currentSettings.autoLockoutPassCount,
+                            nowMs = effectiveEncounter.endedAtMs,
+                            defaultRadiusMeters = effectiveRadiusMeters,
+                            headingToleranceDeg = effectiveHeadingConeDeg
+                        )
+                    }
                 }
                 if (learnedRule != null) {
                     alertDbRepository.saveGeoLockoutRule(learnedRule, AutoMuteOrigin.LIVE_LOCKOUT)

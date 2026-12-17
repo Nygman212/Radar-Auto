@@ -80,6 +80,7 @@ internal class RadarNavHudBinder(
         private val STALE_RADAR_TAG_REGEX = Regex("\\bR\\d{1,3}\\b")
         private const val TOP_LEFT_INSET_SLIDE_DURATION_MS = 180L
         internal const val POST_SURFACE_REANCHOR_DELAY_MS = 400L
+        const val SESSION_ALERT_HIDE_CUSHION_MS: Long = 6_000L
         private const val MAX_CUSTOM_FULLSCREEN_TOP_SYSTEM_BAR_DP = 32f
 
         internal fun formatAvgZoneTopLeftText(
@@ -663,6 +664,7 @@ internal class RadarNavHudBinder(
 
         val sessionPanel = DrivingSessionPanelView(carContext).apply {
             setCompactTopBarMode(true)
+            setUltraCompactSingleRowMode(screen.viewportMetrics.isCompactHeightViewport)
             visibility = View.VISIBLE
         }
         screen.drivingSessionPanelView = sessionPanel
@@ -688,6 +690,7 @@ internal class RadarNavHudBinder(
         // ── 1.2b Right-Side Multi-Bogey Radar Card + Play-Compliant Waze Slot + Hotspot Countdown Column (below SESSION) ──
         val radarAlertCard = TopRightAlertHudView(carContext).apply {
             applyCapabilities(screen.activeDetectorCapabilities)
+            setCompactHeightMode(screen.viewportMetrics.isCompactHeightViewport)
             onDisarmLaserJammer = { dispatchOneWayLaserJammerDisarm() }
             onMuteAlert = { dispatchRadarAlertMuteFromCard() }
             onUnmuteAlert = { dispatchRadarAlertUnmuteFromCard() }
@@ -1025,6 +1028,7 @@ internal class RadarNavHudBinder(
 
     internal fun applyCompactLowDpiToHudViews() {
         val lowDpi = screen.viewportMetrics.isCompactLowDpi
+        val compactHeight = screen.viewportMetrics.isCompactHeightViewport
         val topFontScale = screen.viewportMetrics.topHudFontScale
         val density = screen.viewportMetrics.surfaceDensity
         screen.hudGaugeView?.setCompactLowDpiMode(lowDpi)
@@ -1053,6 +1057,7 @@ internal class RadarNavHudBinder(
         screen.trafficStatusBoxView?.setCompactLowDpiMode(lowDpi)
         screen.quickReportButton?.setCompactLowDpiMode(lowDpi)
         screen.topRightAlertView?.setCompactLowDpiMode(lowDpi)
+        screen.topRightAlertView?.setCompactHeightMode(compactHeight)
         screen.topRightAlertView?.setTopHudFontScale(topFontScale)
         screen.topLeftWazeHazardView?.setCompactLowDpiMode(lowDpi)
         screen.topLeftWazeHazardView?.setTopHudFontScale(topFontScale)
@@ -1061,7 +1066,11 @@ internal class RadarNavHudBinder(
         screen.hotspotCountdownAlertView?.setCompactLowDpiMode(lowDpi)
         screen.hotspotCountdownAlertView?.setTopHudFontScale(topFontScale)
         screen.drivingSessionPanelView?.setCompactLowDpiMode(lowDpi)
+        screen.drivingSessionPanelView?.setUltraCompactSingleRowMode(compactHeight)
         screen.drivingSessionPanelView?.setTopHudFontScale(topFontScale)
+        if (!compactHeight && (screen.isSessionHiddenForAlert || screen.sessionAlertRestoreJob != null)) {
+            syncSessionVisibilityForActiveAlert(isRadarOrLaserAlertVisible = false)
+        }
         screen.topLeftTurnStackView?.setCompactLowDpiMode(lowDpi)
         screen.topLeftTurnStackView?.setTopHudFontScale(topFontScale)
         screen.turnManeuverView?.setCompactLowDpiMode(lowDpi)
@@ -1358,11 +1367,7 @@ internal class RadarNavHudBinder(
         )
         screen.rightAlertStackContainer?.let { stack ->
             val lp = stack.layoutParams as? FrameLayout.LayoutParams ?: return@let
-            val desiredTop = computeDynamicTopClearancePx(
-                metrics = metrics,
-                baselineTopPx = metrics.rightRailTopOffsetPx,
-                forRightRailOnly = true
-            )
+            val desiredTop = resolveRightAlertStackTopMarginPx(metrics)
             val desiredRight = metrics.computeRightAlertRightMarginPx(
                 actionRailLeftPx = activeRailLeft,
                 actionRailWidthPx = activeRailWidth,
@@ -1485,7 +1490,8 @@ internal class RadarNavHudBinder(
             bottomLeftWidthPx = bottomLeftW,
             speedLimitWidthPx = speedLimitW,
             availableVisibleHeightPx = availableVisibleH,
-            density = density
+            density = density,
+            isCompactHeightViewport = metrics.isCompactHeightViewport
         )
         screen.currentTelemetryPodTier = tier
         when (tier) {
@@ -2544,11 +2550,7 @@ internal class RadarNavHudBinder(
             gravity = Gravity.TOP or Gravity.END
             setMargins(
                 metrics.topContainerLeftMarginPx,
-                computeDynamicTopClearancePx(
-                    metrics = metrics,
-                    baselineTopPx = metrics.rightRailTopOffsetPx,
-                    forRightRailOnly = true
-                ),
+                resolveRightAlertStackTopMarginPx(metrics),
                 metrics.computeRightAlertRightMarginPx(
                     actionRailLeftPx = activeRailLeft,
                     actionRailWidthPx = activeRailWidth,
@@ -3040,11 +3042,86 @@ internal class RadarNavHudBinder(
             standaloneLockoutCue = screen.activeStandaloneLockoutCue,
             isWazeAlertLive = hasLiveWazeThreat
         )
-        panel.visibility = View.VISIBLE
+        val targetSessionVis = if (isSessionSuppressedByAlertCushion()) View.GONE else View.VISIBLE
+        if (panel.visibility != targetSessionVis) {
+            panel.visibility = targetSessionVis
+        }
         updateRightActionRail()
         screen.topRightContainer?.post {
             syncDynamicTopClearance()
             syncHudSafeZones()
+        }
+    }
+
+    internal fun isSessionSuppressedByAlertCushion(): Boolean =
+        screen.viewportMetrics.isCompactHeightViewport && screen.isSessionHiddenForAlert
+
+    private fun cancelSessionAlertRestoreCushion(resetHiddenFlag: Boolean = true) {
+        screen.sessionAlertRestoreJob?.cancel()
+        screen.sessionAlertRestoreJob = null
+        if (resetHiddenFlag) {
+            screen.isSessionHiddenForAlert = false
+        }
+    }
+
+    internal fun resolveRightAlertStackTopMarginPx(metrics: AutoViewportMetrics): Int {
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val resolvedTopMarginPx = resolveTopHudTopMarginPx(metrics, playCompliant)
+        if (isSessionSuppressedByAlertCushion()) {
+            return resolvedTopMarginPx
+        }
+        return computeDynamicTopClearancePx(
+            metrics = metrics,
+            baselineTopPx = metrics.rightRailTopOffsetPx,
+            forRightRailOnly = true
+        )
+    }
+
+    internal fun syncSessionVisibilityForActiveAlert(isRadarOrLaserAlertVisible: Boolean) {
+        val metrics = screen.viewportMetrics
+        if (!metrics.isCompactHeightViewport) {
+            if (screen.isSessionHiddenForAlert || screen.sessionAlertRestoreJob != null) {
+                cancelSessionAlertRestoreCushion(resetHiddenFlag = true)
+                val shouldShowSession = screen.completedTripSummary == null &&
+                    !screen.isRouteOverviewMode &&
+                    RadarAppState.settings.value.showDrivingSessionPanel
+                screen.drivingSessionPanelView?.let { panel ->
+                    val nextVis = if (shouldShowSession) View.VISIBLE else View.GONE
+                    if (panel.visibility != nextVis) {
+                        panel.visibility = nextVis
+                    }
+                }
+            }
+            return
+        }
+
+        val sessionPanel = screen.drivingSessionPanelView
+        if (isRadarOrLaserAlertVisible) {
+            cancelSessionAlertRestoreCushion(resetHiddenFlag = false)
+            screen.isSessionHiddenForAlert = true
+            if (sessionPanel != null && sessionPanel.visibility != View.GONE) {
+                sessionPanel.visibility = View.GONE
+            }
+            return
+        }
+
+        if (screen.isSessionHiddenForAlert && screen.sessionAlertRestoreJob == null) {
+            if (sessionPanel != null && sessionPanel.visibility != View.GONE) {
+                sessionPanel.visibility = View.GONE
+            }
+            screen.sessionAlertRestoreJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
+                delay(SESSION_ALERT_HIDE_CUSHION_MS)
+                screen.sessionAlertRestoreJob = null
+                screen.isSessionHiddenForAlert = false
+                if (screen.completedTripSummary == null &&
+                    !screen.isRouteOverviewMode &&
+                    RadarAppState.settings.value.showDrivingSessionPanel
+                ) {
+                    updateDrivingSessionOverlay()
+                }
+                syncDynamicTopClearance()
+                scheduleDeferredHudSafeZoneSync()
+            }
         }
     }
 
@@ -3058,6 +3135,7 @@ internal class RadarNavHudBinder(
         val prevWazeKeys = screen.activeTopLeftWazeKeys
 
         if (screen.completedTripSummary != null || screen.isRouteOverviewMode) {
+            cancelSessionAlertRestoreCushion(resetHiddenFlag = true)
             boundWazeBannerTarget = null
             screen.activeTopLeftWazeKeys = emptySet()
             stack?.setHazardAlertVisible(false)
@@ -3256,8 +3334,14 @@ internal class RadarNavHudBinder(
             !resolvedMuteReason.isNullOrBlank()
         screen.riskCircleBadgeView?.updateMuted(isMuted = resolveRiskBadgeMutedState())
         val density = screen.viewportMetrics.surfaceDensity.coerceAtLeast(1f)
-        val radarStackTop = (screen.rightAlertStackContainer?.layoutParams as? FrameLayout.LayoutParams)?.topMargin
-            ?: screen.viewportMetrics.rightRailTopOffsetPx
+        val willPromoteToTopRightSlot = screen.viewportMetrics.isCompactHeightViewport &&
+            (liveBogeys.isNotEmpty() || screen.isSessionHiddenForAlert)
+        val radarStackTop = if (willPromoteToTopRightSlot) {
+            resolveTopHudTopMarginPx(screen.viewportMetrics, playCompliant)
+        } else {
+            (screen.rightAlertStackContainer?.layoutParams as? FrameLayout.LayoutParams)?.topMargin
+                ?: screen.viewportMetrics.rightRailTopOffsetPx
+        }
         val bottomPodTop = screen.hudContainer?.let { pod ->
             val podLoc = IntArray(2)
             pod.getLocationInWindow(podLoc)
@@ -3342,6 +3426,9 @@ internal class RadarNavHudBinder(
             laserJammerState = resolvedJammerState,
             laserGunIdCode = resolvedLaserGunIdCode,
             laserGunName = resolvedLaserGunName
+        )
+        syncSessionVisibilityForActiveAlert(
+            isRadarOrLaserAlertVisible = radarCard?.visibility == View.VISIBLE
         )
 
         if (playCompliant) {
@@ -4614,6 +4701,7 @@ internal class RadarNavHudBinder(
         screen.secondaryTurnPreviewView = null
         screen.thenTurnPreviewView = null
         screen.drivingSessionPanelView = null
+        cancelSessionAlertRestoreCushion(resetHiddenFlag = true)
         laserJammerStateObserverJob?.cancel()
         laserJammerStateObserverJob = null
         evTelemetryStateObserverJob?.cancel()

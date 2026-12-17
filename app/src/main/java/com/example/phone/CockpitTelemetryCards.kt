@@ -75,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.AverageSpeedZoneState
@@ -87,6 +88,7 @@ import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RiskTier
 import com.example.state.SabreStatus
+import com.example.state.SpeedLimitEvaluator
 import com.example.state.UnidenAlert
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
@@ -138,6 +140,13 @@ internal fun HeroTelemetryBanner(
         0.35f
     }
 
+    val settings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val disconnectedDetectorStatus = SpeedLimitEvaluator.formatDisconnectedDetectorStatus(
+        adapterType = settings.adapterType,
+        capabilities = detectorCapabilities,
+        preferredAddress = settings.preferredR8Address,
+        selectedUnidenModel = settings.unidenDetectorModel
+    )
     val themeColors = RadarTheme.colors
     val cardShape = RoundedCornerShape(themeColors.cardCornerRadius)
     val topScrimAlpha = if (themeColors.isDark) 0.58f else 0.78f
@@ -340,7 +349,7 @@ internal fun HeroTelemetryBanner(
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
-                                text = stringResource(R.string.detector_standalone_gps_label),
+                                text = disconnectedDetectorStatus,
                                 fontFamily = MonoFontFamily,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,

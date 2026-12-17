@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -64,6 +65,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -77,6 +80,7 @@ import com.example.state.BsmManufacturer
 import com.example.state.DetectorCapabilities
 import com.example.state.DetectorSessionMode
 import com.example.state.LaserJammerState
+import com.example.state.PhoneAlertCardSize
 import com.example.state.R8TelemetryRecord
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
@@ -105,6 +109,166 @@ private val LaserJammerReceiveOnlySlate = Color(0xFF94A3B8)
 private val LaserJammerReceiveOnlySlateLight = Color(0xFFCBD5E1)
 private val LaserJammerReceiveOnlyDarkBg = Color(0xFF334155)
 private val LaserJammerReceiveOnlyLightInk = Color(0xFF1E293B)
+private val MutedAlertSlateDark = Color(0xFF94A3B8)
+private val MutedAlertSlateLight = Color(0xFF64748B)
+private val MutedAlertContainerDark = Color(0xFF334155)
+private val MutedAlertContainerLight = Color(0xFFE2E8F0)
+private val MutedAlertInkDark = Color(0xFFE2E8F0)
+private val MutedAlertInkLight = Color(0xFF334155)
+private val HARDWARE_LOCKOUT_MUTE_CODES: Set<Int> = setOf(3, 4, 5)
+
+internal data class PhoneAlertCardTokens(
+    val size: PhoneAlertCardSize,
+    val bogeyListSpacing: Dp,
+    val rowCornerRadius: Dp,
+    val rowHorizontalPadding: Dp,
+    val rowVerticalPadding: Dp,
+    val sectionSpacing: Dp,
+    val bandBadgeCornerRadius: Dp,
+    val bandBadgeHorizontalPadding: Dp,
+    val bandBadgeVerticalPadding: Dp,
+    val bandLabelFontSize: TextUnit,
+    val compactBandLabelFontSize: TextUnit,
+    val frequencyFontSize: TextUnit,
+    val mediumFrequencyFontSize: TextUnit,
+    val compactFrequencyFontSize: TextUnit,
+    val directionIconSize: Dp,
+    val compactDirectionIconSize: Dp,
+    val directionFontSize: TextUnit,
+    val directionHorizontalPadding: Dp,
+    val directionVerticalPadding: Dp,
+    val signalReadoutFontSize: TextUnit,
+    val signalMeterHeight: Dp,
+    val signalMeterCornerRadius: Dp,
+    val signalMeterGap: Dp,
+    val compactSignalMeterWidth: Dp,
+    val wideSignalMeterWidth: Dp,
+    val detailCaptionFontSize: TextUnit,
+    val laserStripHorizontalPadding: Dp,
+    val laserStripVerticalPadding: Dp,
+    val laserGunFontSize: TextUnit,
+    val laserStatusFontSize: TextUnit,
+    val liveBorderWidth: Dp,
+    val jammingBorderWidth: Dp,
+    val actionMinHeight: Dp
+)
+
+internal fun resolvePhoneAlertCardTokens(size: PhoneAlertCardSize): PhoneAlertCardTokens = when (size) {
+    PhoneAlertCardSize.STANDARD -> PhoneAlertCardTokens(
+        size = PhoneAlertCardSize.STANDARD,
+        bogeyListSpacing = 10.dp,
+        rowCornerRadius = 14.dp,
+        rowHorizontalPadding = 12.dp,
+        rowVerticalPadding = 10.dp,
+        sectionSpacing = 8.dp,
+        bandBadgeCornerRadius = 8.dp,
+        bandBadgeHorizontalPadding = 8.dp,
+        bandBadgeVerticalPadding = 3.dp,
+        bandLabelFontSize = 12.sp,
+        compactBandLabelFontSize = 12.sp,
+        frequencyFontSize = 16.sp,
+        mediumFrequencyFontSize = 16.sp,
+        compactFrequencyFontSize = 16.sp,
+        directionIconSize = 15.dp,
+        compactDirectionIconSize = 15.dp,
+        directionFontSize = 11.sp,
+        directionHorizontalPadding = 8.dp,
+        directionVerticalPadding = 4.dp,
+        signalReadoutFontSize = 12.sp,
+        signalMeterHeight = 10.dp,
+        signalMeterCornerRadius = 3.dp,
+        signalMeterGap = 4.dp,
+        compactSignalMeterWidth = 64.dp,
+        wideSignalMeterWidth = 84.dp,
+        detailCaptionFontSize = 11.sp,
+        laserStripHorizontalPadding = 10.dp,
+        laserStripVerticalPadding = 8.dp,
+        laserGunFontSize = 12.sp,
+        laserStatusFontSize = 11.sp,
+        liveBorderWidth = 1.5.dp,
+        jammingBorderWidth = 2.dp,
+        actionMinHeight = 48.dp
+    )
+    PhoneAlertCardSize.LARGE -> PhoneAlertCardTokens(
+        size = PhoneAlertCardSize.LARGE,
+        bogeyListSpacing = 12.dp,
+        rowCornerRadius = 16.dp,
+        rowHorizontalPadding = 14.dp,
+        rowVerticalPadding = 13.dp,
+        sectionSpacing = 10.dp,
+        bandBadgeCornerRadius = 9.dp,
+        bandBadgeHorizontalPadding = 10.dp,
+        bandBadgeVerticalPadding = 4.dp,
+        bandLabelFontSize = 15.sp,
+        compactBandLabelFontSize = 14.sp,
+        frequencyFontSize = 20.sp,
+        mediumFrequencyFontSize = 19.sp,
+        compactFrequencyFontSize = 18.sp,
+        directionIconSize = 19.dp,
+        compactDirectionIconSize = 17.dp,
+        directionFontSize = 13.sp,
+        directionHorizontalPadding = 10.dp,
+        directionVerticalPadding = 5.dp,
+        signalReadoutFontSize = 14.sp,
+        signalMeterHeight = 14.dp,
+        signalMeterCornerRadius = 4.dp,
+        signalMeterGap = 3.dp,
+        compactSignalMeterWidth = 64.dp,
+        wideSignalMeterWidth = 86.dp,
+        detailCaptionFontSize = 13.sp,
+        laserStripHorizontalPadding = 12.dp,
+        laserStripVerticalPadding = 10.dp,
+        laserGunFontSize = 15.sp,
+        laserStatusFontSize = 12.sp,
+        liveBorderWidth = 2.dp,
+        jammingBorderWidth = 2.5.dp,
+        actionMinHeight = 48.dp
+    )
+    PhoneAlertCardSize.XL -> PhoneAlertCardTokens(
+        size = PhoneAlertCardSize.XL,
+        bogeyListSpacing = 14.dp,
+        rowCornerRadius = 18.dp,
+        rowHorizontalPadding = 14.dp,
+        rowVerticalPadding = 15.dp,
+        sectionSpacing = 12.dp,
+        bandBadgeCornerRadius = 10.dp,
+        bandBadgeHorizontalPadding = 10.dp,
+        bandBadgeVerticalPadding = 5.dp,
+        bandLabelFontSize = 18.sp,
+        compactBandLabelFontSize = 15.sp,
+        frequencyFontSize = 24.sp,
+        mediumFrequencyFontSize = 22.sp,
+        compactFrequencyFontSize = 20.sp,
+        directionIconSize = 22.dp,
+        compactDirectionIconSize = 18.dp,
+        directionFontSize = 14.sp,
+        directionHorizontalPadding = 10.dp,
+        directionVerticalPadding = 6.dp,
+        signalReadoutFontSize = 15.sp,
+        signalMeterHeight = 18.dp,
+        signalMeterCornerRadius = 5.dp,
+        signalMeterGap = 2.5.dp,
+        compactSignalMeterWidth = 64.dp,
+        wideSignalMeterWidth = 88.dp,
+        detailCaptionFontSize = 14.sp,
+        laserStripHorizontalPadding = 12.dp,
+        laserStripVerticalPadding = 10.dp,
+        laserGunFontSize = 18.sp,
+        laserStatusFontSize = 13.sp,
+        liveBorderWidth = 2.5.dp,
+        jammingBorderWidth = 3.dp,
+        actionMinHeight = 48.dp
+    )
+}
+
+internal fun resolveNormalizedBogeyTelemetryStatus(
+    isMuted: Boolean,
+    hardwareMuteCode: Int?
+): BogeyTelemetryStatus = when {
+    isMuted && hardwareMuteCode in HARDWARE_LOCKOUT_MUTE_CODES -> BogeyTelemetryStatus.LOCKED_OUT
+    isMuted -> BogeyTelemetryStatus.MUTED
+    else -> BogeyTelemetryStatus.LIVE_THREAT
+}
 
 internal fun isUnidenPhoneDetectorCapabilities(
     capabilities: DetectorCapabilities
@@ -148,16 +312,21 @@ internal fun formatCockpitLastHitSummary(
         ageSec < 3600 -> "${ageSec / 60}m ago"
         else -> "${ageSec / 3600}h ago"
     }
-    if (shouldSuppressPhoneUnidenLaserMeterAndArrows(detectorCapabilities, hit.band)) {
+    if (hit.band == RadarBand.LASER) {
         val gunLabel = normalizePhoneLaserGunLabel(
             laserGunName = hit.laserGunName,
             laserGunIdCode = hit.laserGunIdCode
         )
         val detail = gunLabel.ifBlank { "904 nm" }
-        return "${hit.band.displayName} • $detail • $ageLabel"
+        val suppressDir = shouldSuppressPhoneUnidenLaserMeterAndArrows(detectorCapabilities, hit.band)
+        val dirSegment = if (supportsArrows && !suppressDir && hit.direction != RadarDirection.UNKNOWN) {
+            " • ${hit.direction.displayName}"
+        } else {
+            ""
+        }
+        return "${hit.band.displayName} • $detail$dirSegment • $ageLabel"
     }
     val freqText = when {
-        hit.band == RadarBand.LASER -> "904 nm"
         hit.frequencyGhz != null && hit.frequencyGhz > 0.0 ->
             String.format(Locale.US, "%.3f GHz", hit.frequencyGhz)
         else -> hit.band.displayName
@@ -264,9 +433,14 @@ internal fun ActiveBandBogeyTelemetryCard(
         )
     }
 
+    val alertCardTokens = remember(settings.phoneAlertCardSize) {
+        resolvePhoneAlertCardTokens(settings.phoneAlertCardSize)
+    }
+
     val prioritySortedBogeys = remember(
         trackedBogeys,
         cleanNormalizedBogeys,
+        cleanActiveAlert,
         isUnidenDetector,
         supportsArrows,
         supportsFrequency,
@@ -292,6 +466,28 @@ internal fun ActiveBandBogeyTelemetryCard(
                 } else {
                     null
                 }
+                val matchingActiveAlert = cleanActiveAlert?.takeIf { active ->
+                    val activeBand = com.example.state.resolveBandForFrequencyGhz(active.band, active.frequencyGhz)
+                    if (activeBand != resolvedBand) return@takeIf false
+                    val activeMhz = active.frequencyMhz ?: Bogey.normalizeGhzToMhz(active.frequencyGhz)
+                    active.id == bogey.alertId ||
+                        active.id == bogey.key ||
+                        resolvedBand == RadarBand.LASER ||
+                        (activeMhz != null && bogeyMhz != null && kotlin.math.abs(activeMhz - bogeyMhz) <= 10) ||
+                        cleanTracked.size == 1
+                }
+                val resolvedStatus = when {
+                    bogey.status != BogeyTelemetryStatus.LIVE_THREAT -> bogey.status
+                    matchingNorm?.isMuted == true -> resolveNormalizedBogeyTelemetryStatus(
+                        isMuted = true,
+                        hardwareMuteCode = matchingNorm.hardwareMuteCode
+                    )
+                    matchingActiveAlert?.isMuted == true -> resolveNormalizedBogeyTelemetryStatus(
+                        isMuted = true,
+                        hardwareMuteCode = matchingActiveAlert.hardwareMuteCode
+                    )
+                    else -> bogey.status
+                }
                 val candidateFreqGhz = matchingNorm?.frequencyMhz?.let { Bogey.mhzToGhz(it) } ?: bogey.frequencyGhz
                 val sanitizedFreqGhz = if (supportsFrequency && resolvedBand != RadarBand.LASER) {
                     com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, candidateFreqGhz)
@@ -309,6 +505,8 @@ internal fun ActiveBandBogeyTelemetryCard(
                     band = resolvedBand,
                     frequencyGhz = sanitizedFreqGhz,
                     direction = effectiveDir,
+                    signalBars = if (resolvedBand == RadarBand.LASER) 0 else bogey.signalBars,
+                    status = resolvedStatus,
                     isPriority = matchingNorm?.isPriority ?: bogey.isPriority
                 )
             }
@@ -325,9 +523,12 @@ internal fun ActiveBandBogeyTelemetryCard(
                         null
                     },
                     direction = if (supportsArrows && !suppressUnidenLaserDir) norm.direction else RadarDirection.UNKNOWN,
-                    signalBars = norm.signalStrength.coerceIn(1, 8),
+                    signalBars = if (resolvedBand == RadarBand.LASER) 0 else norm.signalStrength.coerceIn(1, 8),
                     maxBars = 8,
-                    status = if (norm.isMuted) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT,
+                    status = resolveNormalizedBogeyTelemetryStatus(
+                        isMuted = norm.isMuted,
+                        hardwareMuteCode = norm.hardwareMuteCode
+                    ),
                     isPriority = norm.isPriority
                 )
             }
@@ -436,10 +637,15 @@ internal fun ActiveBandBogeyTelemetryCard(
         }
     }
 
+    val hasMutedOnlyBogeys = prioritySortedBogeys.isNotEmpty() &&
+        !hasLiveThreat &&
+        prioritySortedBogeys.all { it.status == BogeyTelemetryStatus.MUTED }
+    val mutedCardAccent = if (tc.isDark) MutedAlertSlateDark else MutedAlertSlateLight
     val targetAccent = when {
         isJammerActivelyJamming -> LaserJammerActiveRed
         hasLaserThreat -> tc.dangerAccent
         hasLiveThreat -> tc.warningAccent
+        hasMutedOnlyBogeys -> mutedCardAccent
         prioritySortedBogeys.isNotEmpty() -> tc.accent
         isConnected && resolvedJammerConnected && displayedJammerState == LaserJammerState.DISARMED ->
             LaserJammerDisarmedAmber
@@ -540,6 +746,11 @@ internal fun ActiveBandBogeyTelemetryCard(
                 }
                 val (badgeBg, badgeFg) = when {
                     hasLiveThreat -> tc.dangerBg to tc.onDanger
+                    hasMutedOnlyBogeys -> if (tc.isDark) {
+                        MutedAlertContainerDark to MutedAlertInkDark
+                    } else {
+                        MutedAlertContainerLight to MutedAlertInkLight
+                    }
                     prioritySortedBogeys.isNotEmpty() -> tc.accentContainer to tc.onAccentContainer
                     isConnected && isMuted -> tc.warningBg to tc.onWarning
                     isConnected -> tc.successBg to tc.onSuccess
@@ -685,7 +896,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                 if (hasActiveBogeys) {
                     val hasLaserBogeyRow = prioritySortedBogeys.any { it.band == RadarBand.LASER }
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(alertCardTokens.bogeyListSpacing),
                         modifier = Modifier.testTag("cockpit_active_bogeys_list")
                     ) {
                         if (!hasLaserBogeyRow &&
@@ -700,6 +911,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                                 showMuteAction = displayedJammerState == LaserJammerState.DISARMED ||
                                     displayedJammerState == LaserJammerState.RECEIVE_ONLY,
                                 isAlertMuted = isMuted || activeMuteRemainingSec > 0,
+                                tokens = alertCardTokens,
                                 onDisarmLaserJammer = handleDisarmLaserJammer,
                                 onMuteAction = { RadarAppState.sendR8Mute() },
                                 onUnmuteAction = onUnmuteLaserAlert,
@@ -727,43 +939,71 @@ internal fun ActiveBandBogeyTelemetryCard(
                                 cleanNormalizedBogeys.firstOrNull { norm ->
                                     com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz) == RadarBand.LASER &&
                                         (norm.id == bogey.key || norm.id == bogey.alertId)
+                                } ?: cleanNormalizedBogeys.firstOrNull { norm ->
+                                    com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz) == RadarBand.LASER
                                 } ?: laserNormalizedBogey
+                            } else {
+                                null
+                            }
+                            val activeLaserAlert = if (isLaserRow) {
+                                cleanActiveAlert?.takeIf { alert ->
+                                    com.example.state.resolveBandForFrequencyGhz(alert.band, alert.frequencyGhz) == RadarBand.LASER ||
+                                        alert.laserJammerConnected ||
+                                        alert.laserJammerState != LaserJammerState.NONE ||
+                                        !alert.laserGunName.isNullOrBlank() ||
+                                        alert.laserGunIdCode != null
+                                }
                             } else {
                                 null
                             }
                             val rowLaserGunLabel = if (isLaserRow) {
                                 normalizePhoneLaserGunLabel(
                                     laserGunName = rowNormLaser?.laserGunName?.takeIf { it.isNotBlank() }
-                                        ?: cleanActiveAlert?.takeIf { it.band == RadarBand.LASER }?.laserGunName?.takeIf { it.isNotBlank() }
+                                        ?: laserNormalizedBogey?.laserGunName?.takeIf { it.isNotBlank() }
+                                        ?: activeLaserAlert?.laserGunName?.takeIf { it.isNotBlank() }
                                         ?: resolvedLaserGunLabel.takeIf { it.isNotBlank() },
                                     laserGunIdCode = rowNormLaser?.laserGunIdCode
-                                        ?: cleanActiveAlert?.takeIf { it.band == RadarBand.LASER }?.laserGunIdCode
+                                        ?: laserNormalizedBogey?.laserGunIdCode
+                                        ?: activeLaserAlert?.laserGunIdCode
                                 )
                             } else {
                                 ""
                             }
-                            val rowJammerConnected = isLaserRow &&
-                                (resolvedJammerConnected || rowNormLaser?.laserJammerConnected == true)
                             val rowJammerState = if (isLaserRow) {
                                 when {
                                     displayedJammerState != LaserJammerState.NONE -> displayedJammerState
-                                    rowNormLaser != null -> rowNormLaser.laserJammerState
+                                    rowNormLaser != null && rowNormLaser.laserJammerState != LaserJammerState.NONE ->
+                                        rowNormLaser.laserJammerState
+                                    laserNormalizedBogey != null && laserNormalizedBogey.laserJammerState != LaserJammerState.NONE ->
+                                        laserNormalizedBogey.laserJammerState
+                                    activeLaserAlert != null && activeLaserAlert.laserJammerState != LaserJammerState.NONE ->
+                                        activeLaserAlert.laserJammerState
                                     else -> LaserJammerState.NONE
                                 }
                             } else {
                                 LaserJammerState.NONE
                             }
-                            val rowIsMuted = isMuted ||
-                                activeMuteRemainingSec > 0 ||
+                            val rowJammerConnected = isLaserRow && (
+                                resolvedJammerConnected ||
+                                    rowNormLaser?.laserJammerConnected == true ||
+                                    laserNormalizedBogey?.laserJammerConnected == true ||
+                                    activeLaserAlert?.laserJammerConnected == true ||
+                                    rowJammerState != LaserJammerState.NONE
+                            )
+                            val rowIsMuted = bogey.status == BogeyTelemetryStatus.MUTED ||
                                 bogey.status == BogeyTelemetryStatus.LOCKED_OUT ||
+                                isMuted ||
+                                activeMuteRemainingSec > 0 ||
                                 (isLaserRow && (
                                     rowNormLaser?.isMuted == true ||
-                                        cleanActiveAlert?.takeIf { it.band == RadarBand.LASER }?.isMuted == true
+                                        laserNormalizedBogey?.isMuted == true ||
+                                        activeLaserAlert?.isMuted == true
                                     ))
                             TrackedBogeyRow(
                                 bogey = bogey,
+                                tokens = alertCardTokens,
                                 supportsArrows = supportsArrows && !suppressUnidenLaserChrome,
-                                showSignalMeter = !suppressUnidenLaserChrome,
+                                showSignalMeter = !isLaserRow && !suppressUnidenLaserChrome,
                                 activeMuteRemainingSec = if (
                                     bogey.status == BogeyTelemetryStatus.LIVE_THREAT &&
                                     rowGhostRemainingSec <= 0
@@ -1048,6 +1288,7 @@ private fun ClearTelemetryStandbyPanel(
 @Composable
 private fun TrackedBogeyRow(
     bogey: TrackedBogey,
+    tokens: PhoneAlertCardTokens = resolvePhoneAlertCardTokens(PhoneAlertCardSize.STANDARD),
     supportsArrows: Boolean,
     showSignalMeter: Boolean = true,
     activeMuteRemainingSec: Int,
@@ -1065,13 +1306,16 @@ private fun TrackedBogeyRow(
 ) {
     val tc = RadarTheme.colors
     val isLive = bogey.status == BogeyTelemetryStatus.LIVE_THREAT
+    val isMutedStatus = bogey.status == BogeyTelemetryStatus.MUTED
     val activeGhostSec = ghostTailRemainingSec.coerceIn(0, 10)
     val isGhostTailRow = activeGhostSec > 0
     val isLaserRow = bogey.band == RadarBand.LASER
+    val effectiveShowSignalMeter = showSignalMeter && !isLaserRow
     val isLaserJamming = isLaserRow && laserJammerConnected && laserJammerState == LaserJammerState.JAMMING
     val isLaserDisarmed = isLaserRow && laserJammerConnected && laserJammerState == LaserJammerState.DISARMED
     val isLaserReceiveOnly = isLaserRow && laserJammerConnected && laserJammerState == LaserJammerState.RECEIVE_ONLY
     val showLaserContextStrip = isLaserRow
+    val mutedSlate = if (tc.isDark) MutedAlertSlateDark else MutedAlertSlateLight
     val rowAccent = when {
         isLaserJamming -> LaserJammerActiveRed
         isLaserDisarmed -> LaserJammerDisarmedAmber
@@ -1082,11 +1326,17 @@ private fun TrackedBogeyRow(
             } else {
                 tc.warningAccent
             }
+        bogey.status == BogeyTelemetryStatus.MUTED -> mutedSlate
         bogey.status == BogeyTelemetryStatus.LOCKED_OUT -> tc.accent
         else -> tc.successAccent
     }
     val (statusBg, statusFg) = when (bogey.status) {
         BogeyTelemetryStatus.LIVE_THREAT -> tc.dangerBg to tc.onDanger
+        BogeyTelemetryStatus.MUTED -> if (tc.isDark) {
+            MutedAlertContainerDark to MutedAlertInkDark
+        } else {
+            MutedAlertContainerLight to MutedAlertInkLight
+        }
         BogeyTelemetryStatus.LOCKED_OUT -> tc.infoBg to tc.onInfo
         BogeyTelemetryStatus.BSM -> tc.card to tc.textSecondary
     }
@@ -1094,217 +1344,853 @@ private fun TrackedBogeyRow(
     val rowContainerColor = when {
         isLaserJamming -> LaserJammerActiveRed.copy(alpha = if (tc.isDark) 0.14f else 0.08f)
         isLaserDisarmed -> LaserJammerDisarmedAmber.copy(alpha = if (tc.isDark) 0.10f else 0.08f)
+        isMutedStatus -> if (tc.isDark) {
+            MutedAlertContainerDark.copy(alpha = 0.42f)
+        } else {
+            MutedAlertContainerLight.copy(alpha = 0.65f)
+        }
         else -> tc.cardElevated
     }
     val rowBorderWidth = when {
-        isLaserJamming -> 2.dp
-        isLive || isLaserDisarmed -> 1.5.dp
+        isLaserJamming -> tokens.jammingBorderWidth
+        isLive || isLaserDisarmed -> tokens.liveBorderWidth
         else -> 1.dp
     }
     val rowBorderColor = when {
         isLaserJamming -> LaserJammerActiveRed
         isLaserDisarmed -> LaserJammerDisarmedAmber
         isLaserReceiveOnly -> LaserJammerReceiveOnlySlate
+        isMutedStatus -> mutedSlate.copy(alpha = 0.7f)
         isLive -> rowAccent.copy(alpha = 0.8f)
         else -> tc.outline
     }
+    val showDirectionPill = supportsArrows && bogey.direction != RadarDirection.UNKNOWN
+    val detailCaption = bogey.detailLabel?.takeIf {
+        it.isNotBlank() && !it.equals(laserGunLabel, ignoreCase = true)
+    }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(tokens.rowCornerRadius),
         color = rowContainerColor,
         border = BorderStroke(width = rowBorderWidth, color = rowBorderColor),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = isLive || isLaserJamming || (isLaserRow && isAlertMuted)) {
+            .clip(RoundedCornerShape(tokens.rowCornerRadius))
+            .clickable(enabled = isLive || isMutedStatus || isLaserJamming || (isLaserRow && isAlertMuted)) {
                 when {
                     isLaserJamming -> onDisarmLaserJammer()
-                    isLaserRow && isAlertMuted -> onUnmuteAlert()
+                    isMutedStatus || (isLaserRow && isAlertMuted) -> onUnmuteAlert()
                     else -> onTapBogey()
                 }
             }
             .testTag("tracked_bogey_row_${bogey.key}")
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // Top row: Band + exact GHz frequency + Status Badge
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        if (tokens.size == PhoneAlertCardSize.STANDARD) {
+            // Standard preset: preserve 100% pixel-identical layout structure
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                // Top row: Band + exact GHz frequency + Status Badge
                 Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = rowAccent.copy(alpha = 0.2f),
-                        border = BorderStroke(1.dp, rowAccent.copy(alpha = 0.65f))
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = rowAccent.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, rowAccent.copy(alpha = 0.65f))
+                        ) {
+                            Text(
+                                text = bogey.band.displayName.uppercase(Locale.US),
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.ExtraBold,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = rowAccent,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                         Text(
-                            text = bogey.band.displayName.uppercase(Locale.US),
+                            text = bogey.formattedFrequency(),
                             fontFamily = MonoFontFamily,
                             fontWeight = FontWeight.ExtraBold,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = rowAccent,
+                            fontSize = 16.sp,
+                            color = if (isLive) tc.textPrimary else tc.textSecondary,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    SolidStatusBadge(
+                        text = bogey.status.label,
+                        containerColor = statusBg,
+                        contentColor = statusFg
+                    )
+                }
+
+                if (showLaserContextStrip) {
+                    LaserJammerControlStrip(
+                        laserJammerConnected = laserJammerConnected,
+                        laserJammerState = laserJammerState,
+                        laserGunLabel = laserGunLabel,
+                        isDisarmFeedbackPending = isDisarmFeedbackPending,
+                        showMuteAction = !isLaserJamming,
+                        isAlertMuted = isAlertMuted,
+                        tokens = tokens,
+                        onDisarmLaserJammer = onDisarmLaserJammer,
+                        onMuteAction = onTapBogey,
+                        onUnmuteAction = onUnmuteAlert,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                // Middle row: Front/Side/Rear direction arrow + signal bar readout (omitted on Laser) + badges + Lock Out
+                val showMiddleBadges = bogey.isCorrelatedThreat ||
+                    isGhostTailRow ||
+                    (bogey.isInstantOn && !suppressStaleIoBadge) ||
+                    activeMuteRemainingSec > 0
+                if (showDirectionPill || effectiveShowSignalMeter || showMiddleBadges || canLockOut) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FlowWrapRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalSpacing = 6.dp,
+                            verticalSpacing = 6.dp
+                        ) {
+                            if (showDirectionPill) {
+                                BogeyDirectionPill(
+                                    direction = bogey.direction,
+                                    accent = rowAccent,
+                                    tokens = tokens
+                                )
+                            }
+                            if (effectiveShowSignalMeter) {
+                                Text(
+                                    text = "${bogey.signalBars}/${bogey.maxBars} BARS",
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isLive) tc.textPrimary else tc.textMuted,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(vertical = 3.dp)
+                                )
+                            }
+                            if (bogey.isCorrelatedThreat) {
+                                SolidStatusBadge(
+                                    text = stringResource(R.string.cockpit_confirmed_badge),
+                                    containerColor = tc.dangerBg,
+                                    contentColor = tc.onDanger,
+                                    modifier = Modifier.testTag("cockpit_confirmed_threat_badge")
+                                )
+                            }
+                            if (isGhostTailRow) {
+                                SolidStatusBadge(
+                                    text = "IO HIT • ${activeGhostSec}s",
+                                    containerColor = tc.dangerBg,
+                                    contentColor = tc.onDanger,
+                                    modifier = Modifier.testTag("cockpit_io_hit_ghost_tail_badge")
+                                )
+                            } else if (bogey.isInstantOn && !suppressStaleIoBadge) {
+                                SolidStatusBadge(
+                                    text = "I/O",
+                                    containerColor = tc.dangerBg,
+                                    contentColor = tc.onDanger,
+                                    modifier = Modifier.testTag("cockpit_io_hit_badge")
+                                )
+                            }
+                            if (activeMuteRemainingSec > 0) {
+                                SolidStatusBadge(
+                                    text = "MUTED ${activeMuteRemainingSec}s",
+                                    containerColor = tc.warningBg,
+                                    contentColor = tc.onWarning
+                                )
+                            }
+                        }
+
+                        if (canLockOut) {
+                            OutlinedButton(
+                                onClick = onLockoutActive,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("lockout_active_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Lock Out",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Segmented signal bar meter (omitted cleanly on ALL LASER rows; preserved on all radar bands)
+                if (effectiveShowSignalMeter) {
+                    BogeySignalMeter(
+                        bars = bogey.signalBars,
+                        maxBars = bogey.maxBars,
+                        activeColor = rowAccent,
+                        isSuppressed = !isLive,
+                        meterHeight = tokens.signalMeterHeight,
+                        cornerRadius = tokens.signalMeterCornerRadius,
+                        barGap = tokens.signalMeterGap
+                    )
+                }
+
+                if (detailCaption != null) {
                     Text(
-                        text = bogey.formattedFrequency(),
-                        fontFamily = MonoFontFamily,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 16.sp,
-                        color = if (isLive) tc.textPrimary else tc.textSecondary,
+                        text = detailCaption,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isLive) tc.accent else tc.textMuted,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(modifier = Modifier.width(6.dp))
-                SolidStatusBadge(
-                    text = bogey.status.label,
-                    containerColor = statusBg,
-                    contentColor = statusFg
-                )
             }
+        } else {
+            // Large & XL presets: discrete token scaling with responsive 2-row stacked banner on XL & tight widths
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = tokens.rowHorizontalPadding, vertical = tokens.rowVerticalPadding)
+            ) {
+                val useTwoRowStackedLayout = tokens.size == PhoneAlertCardSize.XL || maxWidth < 400.dp
+                val isCompactWidth = maxWidth < 305.dp
+                val isMediumWidth = maxWidth < 360.dp
 
-            if (showLaserContextStrip) {
-                LaserJammerControlStrip(
-                    laserJammerConnected = laserJammerConnected,
-                    laserJammerState = laserJammerState,
-                    laserGunLabel = laserGunLabel,
-                    isDisarmFeedbackPending = isDisarmFeedbackPending,
-                    showMuteAction = !isLaserJamming,
-                    isAlertMuted = isAlertMuted,
-                    onDisarmLaserJammer = onDisarmLaserJammer,
-                    onMuteAction = onTapBogey,
-                    onUnmuteAction = onUnmuteAlert,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
+                if (useTwoRowStackedLayout) {
+                    val resolvedBandFontSize = if (isCompactWidth) {
+                        tokens.compactBandLabelFontSize
+                    } else {
+                        tokens.bandLabelFontSize
+                    }
+                    val resolvedFreqFontSize = when {
+                        isCompactWidth -> tokens.compactFrequencyFontSize
+                        isMediumWidth -> tokens.mediumFrequencyFontSize
+                        else -> tokens.frequencyFontSize
+                    }
+                    val resolvedArrowIconSize = if (isCompactWidth) {
+                        tokens.compactDirectionIconSize
+                    } else {
+                        tokens.directionIconSize
+                    }
+                    val resolvedMeterWidth = if (isCompactWidth) {
+                        tokens.compactSignalMeterWidth
+                    } else {
+                        tokens.wideSignalMeterWidth
+                    }
+                    val primaryReadoutText = if (isLaserRow) {
+                        laserGunLabel.ifBlank { "904 nm" }
+                    } else {
+                        bogey.formattedFrequency()
+                    }
 
-            // Middle row: Front/Side/Rear direction arrow (when supportsArrows) + signal bar readout (when showSignalMeter) + CONFIRMED / I/O / Mute / Lock Out
-            val showDirectionPill = supportsArrows && bogey.direction != RadarDirection.UNKNOWN
-            val showMiddleBadges = bogey.isCorrelatedThreat ||
-                isGhostTailRow ||
-                (bogey.isInstantOn && !suppressStaleIoBadge) ||
-                activeMuteRemainingSec > 0
-            if (showDirectionPill || showSignalMeter || showMiddleBadges || canLockOut) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FlowWrapRow(
-                        modifier = Modifier.weight(1f),
-                        horizontalSpacing = 6.dp,
-                        verticalSpacing = 6.dp
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(tokens.sectionSpacing)
                     ) {
-                        if (showDirectionPill) {
-                            BogeyDirectionPill(direction = bogey.direction, accent = rowAccent)
+                        // Row 1 (Primary Threat): Bold Band + Full GHz frequency (or LASER + Gun ID) + Arrow + right-aligned taller meter (radar only)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 6.dp else 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 6.dp else 8.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(tokens.bandBadgeCornerRadius),
+                                    color = rowAccent.copy(alpha = 0.22f),
+                                    border = BorderStroke(1.dp, rowAccent.copy(alpha = 0.7f))
+                                ) {
+                                    Text(
+                                        text = bogey.band.displayName.uppercase(Locale.US),
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = resolvedBandFontSize,
+                                        color = rowAccent,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(
+                                            horizontal = if (isCompactWidth) 7.dp else tokens.bandBadgeHorizontalPadding,
+                                            vertical = tokens.bandBadgeVerticalPadding
+                                        )
+                                    )
+                                }
+                                Text(
+                                    text = primaryReadoutText,
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = resolvedFreqFontSize,
+                                    color = when {
+                                        isLaserJamming -> if (tc.isDark) Color.White else LaserJammerDisarmedInk
+                                        isLive -> tc.textPrimary
+                                        else -> tc.textSecondary
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = if (isLaserRow && laserGunLabel.isNotBlank()) {
+                                        TextOverflow.Ellipsis
+                                    } else {
+                                        TextOverflow.Visible
+                                    },
+                                    modifier = Modifier
+                                        .then(
+                                            if (isLaserRow) {
+                                                Modifier
+                                                    .weight(1f, fill = false)
+                                                    .testTag(
+                                                        if (laserGunLabel.isNotBlank()) {
+                                                            "cockpit_laser_gun_id_label"
+                                                        } else {
+                                                            "cockpit_laser_jammer_title_label"
+                                                        }
+                                                    )
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                )
+                                if (showDirectionPill) {
+                                    CompactBogeyDirectionArrow(
+                                        direction = bogey.direction,
+                                        accent = rowAccent,
+                                        iconSize = resolvedArrowIconSize
+                                    )
+                                }
+                            }
+
+                            if (effectiveShowSignalMeter) {
+                                Column(
+                                    modifier = Modifier.width(resolvedMeterWidth),
+                                    horizontalAlignment = Alignment.End,
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    BogeySignalMeter(
+                                        bars = bogey.signalBars,
+                                        maxBars = bogey.maxBars,
+                                        activeColor = rowAccent,
+                                        isSuppressed = !isLive,
+                                        meterHeight = tokens.signalMeterHeight,
+                                        cornerRadius = tokens.signalMeterCornerRadius,
+                                        barGap = tokens.signalMeterGap
+                                    )
+                                    Text(
+                                        text = "${bogey.signalBars}/${bogey.maxBars}",
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        color = if (isLive) tc.textPrimary else tc.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                         }
-                        if (showSignalMeter) {
+
+                        // Row 2 (Status & Action Strip): compact metadata badges on left + anchored action chip(s) on right
+                        val jammerStatusText = when {
+                            isLaserJamming -> stringResource(R.string.cockpit_laser_jammer_status_jamming)
+                            isLaserDisarmed -> stringResource(R.string.cockpit_laser_jammer_status_disarmed)
+                            isLaserReceiveOnly -> stringResource(R.string.cockpit_laser_jammer_status_receive_only)
+                            else -> ""
+                        }
+                        val (jammerBadgeBg, jammerBadgeBorder, jammerBadgeFg) = when {
+                            isLaserJamming -> Triple(LaserJammerActiveRed, LaserJammerActiveRedBorder, Color.White)
+                            isLaserDisarmed -> Triple(LaserJammerDisarmedAmber, LaserJammerDisarmedAmber, LaserJammerDisarmedInk)
+                            isLaserReceiveOnly -> if (tc.isDark) {
+                                Triple(LaserJammerReceiveOnlyDarkBg, LaserJammerReceiveOnlySlate, LaserJammerReceiveOnlySlateLight)
+                            } else {
+                                Triple(LaserJammerReceiveOnlySlateLight, LaserJammerReceiveOnlySlate, LaserJammerReceiveOnlyLightInk)
+                            }
+                            else -> Triple(tc.cardElevated, tc.outline, tc.textSecondary)
+                        }
+                        val compactStatusLabel = when (bogey.status) {
+                            BogeyTelemetryStatus.LIVE_THREAT -> "LIVE"
+                            BogeyTelemetryStatus.MUTED -> "MUTED"
+                            BogeyTelemetryStatus.LOCKED_OUT -> "LOCKOUT"
+                            BogeyTelemetryStatus.BSM -> "BSM"
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (isLaserRow) {
+                                        Modifier.testTag("cockpit_laser_jammer_strip")
+                                    } else {
+                                        Modifier
+                                    }
+                                ),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FlowWrapRow(
+                                modifier = Modifier.weight(1f),
+                                horizontalSpacing = 6.dp,
+                                verticalSpacing = 6.dp
+                            ) {
+                                if (jammerStatusText.isNotEmpty()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = jammerBadgeBg,
+                                        border = BorderStroke(1.dp, jammerBadgeBorder),
+                                        modifier = Modifier.testTag("cockpit_laser_jammer_status_badge")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Shield,
+                                                contentDescription = null,
+                                                tint = jammerBadgeFg,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = jammerStatusText,
+                                                fontFamily = MonoFontFamily,
+                                                fontSize = tokens.laserStatusFontSize,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = jammerBadgeFg,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                                if (!isLaserJamming) {
+                                    SolidStatusBadge(
+                                        text = compactStatusLabel,
+                                        containerColor = statusBg,
+                                        contentColor = statusFg
+                                    )
+                                }
+                                if (bogey.isCorrelatedThreat) {
+                                    SolidStatusBadge(
+                                        text = stringResource(R.string.cockpit_confirmed_badge),
+                                        containerColor = tc.dangerBg,
+                                        contentColor = tc.onDanger,
+                                        modifier = Modifier.testTag("cockpit_confirmed_threat_badge")
+                                    )
+                                }
+                                if (isGhostTailRow) {
+                                    SolidStatusBadge(
+                                        text = "IO HIT • ${activeGhostSec}s",
+                                        containerColor = tc.dangerBg,
+                                        contentColor = tc.onDanger,
+                                        modifier = Modifier.testTag("cockpit_io_hit_ghost_tail_badge")
+                                    )
+                                } else if (bogey.isInstantOn && !suppressStaleIoBadge) {
+                                    SolidStatusBadge(
+                                        text = "I/O",
+                                        containerColor = tc.dangerBg,
+                                        contentColor = tc.onDanger,
+                                        modifier = Modifier.testTag("cockpit_io_hit_badge")
+                                    )
+                                }
+                                if (activeMuteRemainingSec > 0 && !isMutedStatus) {
+                                    SolidStatusBadge(
+                                        text = "MUTED ${activeMuteRemainingSec}s",
+                                        containerColor = tc.warningBg,
+                                        contentColor = tc.onWarning
+                                    )
+                                }
+                            }
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (canLockOut) {
+                                    OutlinedButton(
+                                        onClick = onLockoutActive,
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = tokens.actionMinHeight)
+                                            .testTag("lockout_active_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "Lockout",
+                                            fontFamily = MonoFontFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+
+                                if (isLaserJamming) {
+                                    Button(
+                                        onClick = onDisarmLaserJammer,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = LaserJammerActiveRed,
+                                            contentColor = Color.White
+                                        ),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = tokens.actionMinHeight)
+                                            .testTag("cockpit_laser_jammer_disarm_button")
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.cockpit_laser_jammer_action_disarm),
+                                            fontFamily = MonoFontFamily,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                } else {
+                                    val actionBorderColor = when {
+                                        isAlertMuted -> tc.accent
+                                        isLaserDisarmed -> LaserJammerDisarmedAmber
+                                        isLaserReceiveOnly -> LaserJammerReceiveOnlySlate
+                                        else -> tc.outline
+                                    }
+                                    val actionIconTint = when {
+                                        isAlertMuted -> tc.accent
+                                        isLaserDisarmed -> LaserJammerDisarmedAmber
+                                        isLaserReceiveOnly -> LaserJammerReceiveOnlySlate
+                                        else -> tc.textSecondary
+                                    }
+                                    OutlinedButton(
+                                        onClick = if (isAlertMuted) onUnmuteAlert else onTapBogey,
+                                        border = BorderStroke(1.dp, actionBorderColor),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = tokens.actionMinHeight)
+                                            .testTag(
+                                                if (isLaserRow) {
+                                                    if (isAlertMuted) {
+                                                        "cockpit_laser_jammer_unmute_button"
+                                                    } else {
+                                                        "cockpit_laser_jammer_mute_button"
+                                                    }
+                                                } else {
+                                                    if (isAlertMuted) {
+                                                        "cockpit_bogey_unmute_button"
+                                                    } else {
+                                                        "cockpit_bogey_mute_button"
+                                                    }
+                                                }
+                                            )
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isAlertMuted) {
+                                                Icons.AutoMirrored.Filled.VolumeUp
+                                            } else {
+                                                Icons.AutoMirrored.Filled.VolumeOff
+                                            },
+                                            contentDescription = if (isAlertMuted) {
+                                                "Unmute alert"
+                                            } else {
+                                                stringResource(R.string.cockpit_laser_jammer_mute_cd)
+                                            },
+                                            tint = actionIconTint,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (isAlertMuted) {
+                                                "UNMUTE"
+                                            } else {
+                                                stringResource(R.string.cockpit_laser_jammer_action_mute)
+                                            },
+                                            fontFamily = MonoFontFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (tc.isDark) Color.White else tc.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (isLaserRow && isDisarmFeedbackPending) {
                             Text(
-                                text = "${bogey.signalBars}/${bogey.maxBars} BARS",
+                                text = stringResource(R.string.cockpit_laser_jammer_disarming_feedback),
                                 fontFamily = MonoFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (isLive) tc.textPrimary else tc.textMuted,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = LaserJammerDisarmedAmber,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(vertical = 3.dp)
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("cockpit_laser_jammer_disarm_feedback")
                             )
                         }
-                        if (bogey.isCorrelatedThreat) {
-                            SolidStatusBadge(
-                                text = stringResource(R.string.cockpit_confirmed_badge),
-                                containerColor = tc.dangerBg,
-                                contentColor = tc.onDanger,
-                                modifier = Modifier.testTag("cockpit_confirmed_threat_badge")
-                            )
-                        }
-                        if (isGhostTailRow) {
-                            SolidStatusBadge(
-                                text = "IO HIT • ${activeGhostSec}s",
-                                containerColor = tc.dangerBg,
-                                contentColor = tc.onDanger,
-                                modifier = Modifier.testTag("cockpit_io_hit_ghost_tail_badge")
-                            )
-                        } else if (bogey.isInstantOn && !suppressStaleIoBadge) {
-                            SolidStatusBadge(
-                                text = "I/O",
-                                containerColor = tc.dangerBg,
-                                contentColor = tc.onDanger,
-                                modifier = Modifier.testTag("cockpit_io_hit_badge")
-                            )
-                        }
-                        if (activeMuteRemainingSec > 0) {
-                            SolidStatusBadge(
-                                text = "MUTED ${activeMuteRemainingSec}s",
-                                containerColor = tc.warningBg,
-                                contentColor = tc.onWarning
+
+                        if (detailCaption != null) {
+                            Text(
+                                text = detailCaption,
+                                fontSize = tokens.detailCaptionFontSize,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isLive) tc.accent else tc.textMuted,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-
-                    if (canLockOut) {
-                        OutlinedButton(
-                            onClick = onLockoutActive,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("lockout_active_button")
+                } else {
+                    // Wide LARGE preset (>= 400dp inner width): spacious scaled single-column layout
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(tokens.sectionSpacing)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Lock,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp)
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(tokens.bandBadgeCornerRadius),
+                                    color = rowAccent.copy(alpha = 0.2f),
+                                    border = BorderStroke(1.dp, rowAccent.copy(alpha = 0.65f))
+                                ) {
+                                    Text(
+                                        text = bogey.band.displayName.uppercase(Locale.US),
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = tokens.bandLabelFontSize,
+                                        color = rowAccent,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(
+                                            horizontal = tokens.bandBadgeHorizontalPadding,
+                                            vertical = tokens.bandBadgeVerticalPadding
+                                        )
+                                    )
+                                }
+                                Text(
+                                    text = bogey.formattedFrequency(),
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = tokens.frequencyFontSize,
+                                    color = if (isLive) tc.textPrimary else tc.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            SolidStatusBadge(
+                                text = bogey.status.label,
+                                containerColor = statusBg,
+                                contentColor = statusFg
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+
+                        if (showLaserContextStrip) {
+                            LaserJammerControlStrip(
+                                laserJammerConnected = laserJammerConnected,
+                                laserJammerState = laserJammerState,
+                                laserGunLabel = laserGunLabel,
+                                isDisarmFeedbackPending = isDisarmFeedbackPending,
+                                showMuteAction = !isLaserJamming,
+                                isAlertMuted = isAlertMuted,
+                                tokens = tokens,
+                                onDisarmLaserJammer = onDisarmLaserJammer,
+                                onMuteAction = onTapBogey,
+                                onUnmuteAction = onUnmuteAlert,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        val showMiddleBadges = bogey.isCorrelatedThreat ||
+                            isGhostTailRow ||
+                            (bogey.isInstantOn && !suppressStaleIoBadge) ||
+                            activeMuteRemainingSec > 0
+                        if (showDirectionPill || effectiveShowSignalMeter || showMiddleBadges || canLockOut) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FlowWrapRow(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalSpacing = 8.dp,
+                                    verticalSpacing = 6.dp
+                                ) {
+                                    if (showDirectionPill) {
+                                        BogeyDirectionPill(
+                                            direction = bogey.direction,
+                                            accent = rowAccent,
+                                            tokens = tokens
+                                        )
+                                    }
+                                    if (effectiveShowSignalMeter) {
+                                        Text(
+                                            text = "${bogey.signalBars}/${bogey.maxBars} BARS",
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = tokens.signalReadoutFontSize,
+                                            color = if (isLive) tc.textPrimary else tc.textMuted,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(vertical = 3.dp)
+                                        )
+                                    }
+                                    if (bogey.isCorrelatedThreat) {
+                                        SolidStatusBadge(
+                                            text = stringResource(R.string.cockpit_confirmed_badge),
+                                            containerColor = tc.dangerBg,
+                                            contentColor = tc.onDanger,
+                                            modifier = Modifier.testTag("cockpit_confirmed_threat_badge")
+                                        )
+                                    }
+                                    if (isGhostTailRow) {
+                                        SolidStatusBadge(
+                                            text = "IO HIT • ${activeGhostSec}s",
+                                            containerColor = tc.dangerBg,
+                                            contentColor = tc.onDanger,
+                                            modifier = Modifier.testTag("cockpit_io_hit_ghost_tail_badge")
+                                        )
+                                    } else if (bogey.isInstantOn && !suppressStaleIoBadge) {
+                                        SolidStatusBadge(
+                                            text = "I/O",
+                                            containerColor = tc.dangerBg,
+                                            contentColor = tc.onDanger,
+                                            modifier = Modifier.testTag("cockpit_io_hit_badge")
+                                        )
+                                    }
+                                    if (activeMuteRemainingSec > 0) {
+                                        SolidStatusBadge(
+                                            text = "MUTED ${activeMuteRemainingSec}s",
+                                            containerColor = tc.warningBg,
+                                            contentColor = tc.onWarning
+                                        )
+                                    }
+                                }
+
+                                if (canLockOut) {
+                                    OutlinedButton(
+                                        onClick = onLockoutActive,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = tokens.actionMinHeight)
+                                            .testTag("lockout_active_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Lock Out",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (effectiveShowSignalMeter) {
+                            BogeySignalMeter(
+                                bars = bogey.signalBars,
+                                maxBars = bogey.maxBars,
+                                activeColor = rowAccent,
+                                isSuppressed = !isLive,
+                                meterHeight = tokens.signalMeterHeight,
+                                cornerRadius = tokens.signalMeterCornerRadius,
+                                barGap = tokens.signalMeterGap
+                            )
+                        }
+
+                        if (detailCaption != null) {
                             Text(
-                                text = "Lock Out",
-                                style = MaterialTheme.typography.labelSmall,
+                                text = detailCaption,
+                                fontSize = tokens.detailCaptionFontSize,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isLive) tc.accent else tc.textMuted,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 }
             }
+        }
+    }
+}
 
-            // Segmented signal bar meter (omitted cleanly on Uniden LASER rows; preserved on V1 Gen2 & all radar bands)
-            if (showSignalMeter) {
-                BogeySignalMeter(
-                    bars = bogey.signalBars,
-                    maxBars = bogey.maxBars,
-                    activeColor = rowAccent,
-                    isSuppressed = !isLive
-                )
-            }
-
-            // Optional detail caption (gun family, BSM OEM, or lockout zone) — avoid repeating shown LIDAR Gun ID
-            val detailCaption = bogey.detailLabel?.takeIf {
-                it.isNotBlank() && !it.equals(laserGunLabel, ignoreCase = true)
-            }
-            if (detailCaption != null) {
-                Text(
-                    text = detailCaption,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isLive) tc.accent else tc.textMuted,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+@Composable
+private fun CompactBogeyDirectionArrow(
+    direction: RadarDirection,
+    accent: Color,
+    iconSize: Dp
+) {
+    val icon = when (direction) {
+        RadarDirection.FRONT -> Icons.Default.ArrowUpward
+        RadarDirection.REAR -> Icons.Default.ArrowDownward
+        RadarDirection.SIDE -> Icons.Default.SwapHoriz
+        RadarDirection.UNKNOWN -> Icons.Default.GpsFixed
+    }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = accent.copy(alpha = 0.16f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+        modifier = Modifier.testTag("bogey_direction_pill_${direction.name.lowercase(Locale.US)}")
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = direction.displayName,
+                tint = accent,
+                modifier = Modifier.size(iconSize)
+            )
         }
     }
 }
@@ -1317,6 +2203,7 @@ private fun LaserJammerControlStrip(
     isDisarmFeedbackPending: Boolean,
     showMuteAction: Boolean,
     isAlertMuted: Boolean = false,
+    tokens: PhoneAlertCardTokens = resolvePhoneAlertCardTokens(PhoneAlertCardSize.STANDARD),
     onDisarmLaserJammer: () -> Unit,
     onMuteAction: () -> Unit,
     onUnmuteAction: () -> Unit = { RadarAppState.unmuteAllAndSyncHardware() },
@@ -1368,7 +2255,7 @@ private fun LaserJammerControlStrip(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = tokens.laserStripHorizontalPadding, vertical = tokens.laserStripVerticalPadding),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Row(
@@ -1397,7 +2284,7 @@ private fun LaserJammerControlStrip(
                             Text(
                                 text = statusText,
                                 fontFamily = MonoFontFamily,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = tokens.laserStatusFontSize),
                                 fontWeight = FontWeight.ExtraBold,
                                 color = badgeFg,
                                 maxLines = 1,
@@ -1419,7 +2306,7 @@ private fun LaserJammerControlStrip(
                     Text(
                         text = centerLabel,
                         fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = tokens.laserGunFontSize),
                         fontWeight = FontWeight.Bold,
                         color = when {
                             isJamming -> if (tc.isDark) Color.White else LaserJammerDisarmedInk
@@ -1453,7 +2340,7 @@ private fun LaserJammerControlStrip(
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
+                            .heightIn(min = tokens.actionMinHeight)
                             .testTag("cockpit_laser_jammer_disarm_button")
                     ) {
                         Text(
@@ -1487,7 +2374,7 @@ private fun LaserJammerControlStrip(
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
+                            .heightIn(min = tokens.actionMinHeight)
                             .testTag(
                                 if (isAlertMuted) {
                                     "cockpit_laser_jammer_unmute_button"
@@ -1548,7 +2435,8 @@ private fun LaserJammerControlStrip(
 @Composable
 private fun BogeyDirectionPill(
     direction: RadarDirection,
-    accent: Color
+    accent: Color,
+    tokens: PhoneAlertCardTokens = resolvePhoneAlertCardTokens(PhoneAlertCardSize.STANDARD)
 ) {
     val icon = when (direction) {
         RadarDirection.FRONT -> Icons.Default.ArrowUpward
@@ -1563,7 +2451,10 @@ private fun BogeyDirectionPill(
         modifier = Modifier.testTag("bogey_direction_pill_${direction.name.lowercase(Locale.US)}")
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(
+                horizontal = tokens.directionHorizontalPadding,
+                vertical = tokens.directionVerticalPadding
+            ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -1571,12 +2462,12 @@ private fun BogeyDirectionPill(
                 imageVector = icon,
                 contentDescription = direction.displayName,
                 tint = accent,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(tokens.directionIconSize)
             )
             Text(
                 text = direction.displayName.uppercase(Locale.US),
                 fontFamily = MonoFontFamily,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = tokens.directionFontSize),
                 fontWeight = FontWeight.Bold,
                 color = accent,
                 maxLines = 1,
@@ -1591,18 +2482,22 @@ private fun BogeySignalMeter(
     bars: Int,
     maxBars: Int,
     activeColor: Color,
-    isSuppressed: Boolean
+    isSuppressed: Boolean,
+    meterHeight: Dp = 10.dp,
+    cornerRadius: Dp = 3.dp,
+    barGap: Dp = 4.dp
 ) {
     val inactiveColor = RadarTheme.colors.card
     val safeMax = maxBars.coerceAtLeast(1)
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
-            .height(10.dp)
+            .height(meterHeight)
     ) {
-        val gap = 4.dp.toPx()
+        val gap = barGap.toPx()
         val totalGap = gap * (safeMax - 1)
         val barWidth = ((size.width - totalGap) / safeMax).coerceAtLeast(2f)
+        val radiusPx = cornerRadius.toPx()
         for (i in 0 until safeMax) {
             val active = i < bars
             val barColor = when {
@@ -1616,7 +2511,7 @@ private fun BogeySignalMeter(
                 color = barColor,
                 topLeft = Offset(x = i * (barWidth + gap), y = 0f),
                 size = Size(width = barWidth, height = size.height),
-                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                cornerRadius = CornerRadius(radiusPx, radiusPx)
             )
         }
     }

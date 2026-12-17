@@ -41,6 +41,7 @@ import com.example.R
 import com.example.state.AppThemeMode
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
+import com.example.state.PhoneAlertCardSize
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.TopHudFontScale
@@ -50,6 +51,7 @@ import kotlin.math.roundToInt
 /**
  * Accordion 1 (**General & Setup**) content:
  * - App Theme (`Auto / Day / Night` — does not duplicate Garage's Cockpit Theme Engine)
+ * - Phone Alert Card Size (`Standard / Large / XL`, global across driver modes & vehicles)
  * - Global Units (`Imperial` / `Metric`)
  * - Re-run Setup Wizard (passenger-gated above 5 mph)
  */
@@ -186,7 +188,102 @@ internal fun SettingsGeneralAndSetupContent(
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-        // 2. Global Units (Imperial mi/mph vs Metric km/km/h)
+        // 2. Global Phone Alert Card Size (Standard / Large / XL)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_phone_alert_card_size_section"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Text(
+                        text = "Phone Alert Card Size",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = "Enlarges active radar and laser alerts on the phone Cockpit without changing Android Auto.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+                SolidStatusBadge(
+                    text = settings.phoneAlertCardSize.displayLabel,
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("phone_alert_card_size_status_badge")
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("phone_alert_card_size_selector_row"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                PhoneAlertCardSize.entries.forEach { size ->
+                    val selected = settings.phoneAlertCardSize == size
+                    val optionTag = "phone_alert_card_size_${size.storageKey}"
+                    if (selected) {
+                        Button(
+                            onClick = { viewModel.saveSettings(settings.copy(phoneAlertCardSize = size)) },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(optionTag),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = contrastSafeOnAccent(colors.accent)
+                            )
+                        ) {
+                            Text(
+                                text = size.displayLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { viewModel.saveSettings(settings.copy(phoneAlertCardSize = size)) },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(optionTag),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            border = BorderStroke(1.dp, colors.outline)
+                        ) {
+                            Text(
+                                text = size.displayLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        // 3. Global Units (Imperial mi/mph vs Metric km/km/h)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

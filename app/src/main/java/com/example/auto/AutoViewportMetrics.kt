@@ -89,7 +89,8 @@ data class AutoViewportMetrics(
     val effectiveTopHudFontScale: Float = hudTextScaleMultiplier,
     val topBoxWidthMultiplier: Float = 1.0f,
     val availableTopRowWidthPx: Int = topMergedBarMaxWidthPx,
-    val minCenterGapPx: Int = topRowInterCardGapPx
+    val minCenterGapPx: Int = topRowInterCardGapPx,
+    val isCompactHeightViewport: Boolean = isCompactLowDpi
 ) {
     /**
      * Computes the exact right margin from the surface right edge so right-side alert overlays
@@ -311,6 +312,7 @@ data class AutoViewportMetrics(
         private const val PORTRAIT_ASPECT_THRESHOLD = 0.85f
         const val COMPACT_LOW_DPI_SHORT_EDGE_PX: Int = 520
         const val COMPACT_LOW_DPI_MAX_DPI: Int = 160
+        const val COMPACT_HEIGHT_VIEWPORT_MAX_DP: Float = 480f
         const val AVATAR_STABLE_HEIGHT_FRACTION: Float = 0.14f
         const val AVATAR_MIN_SIZE_PX: Int = 72
         const val AVATAR_MAX_SIZE_PX: Int = 140
@@ -425,6 +427,10 @@ data class AutoViewportMetrics(
             // Compact/Low-DPI trigger (Ford Flex 800x480 SYNC 3 and similar displays)
             val isCompactLowDpi = (safeW > 0 && safeH > 0) &&
                 (minOf(visW, visH) <= COMPACT_LOW_DPI_SHORT_EDGE_PX || effectiveDpi <= COMPACT_LOW_DPI_MAX_DPI)
+            // Compact-height viewport trigger (720p landscape / DHU, 800x480 SYNC 3, Coolwalk split-screen)
+            // while remaining false on tall portrait SYNC 4A (visibleHeightDp >= 480f).
+            val isCompactHeightViewport = isCompactLowDpi ||
+                (effectiveVisible.height() > 0 && (visH / density) < COMPACT_HEIGHT_VIEWPORT_MAX_DP)
             val hudTextScaleMultiplier = if (isCompactLowDpi) {
                 AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
             } else {
@@ -751,7 +757,8 @@ data class AutoViewportMetrics(
                 effectiveTopHudFontScale = effectiveTopHudFontScale,
                 topBoxWidthMultiplier = topBoxWidthMultiplier,
                 availableTopRowWidthPx = availableTopRowWidthPx,
-                minCenterGapPx = minCenterGapPx
+                minCenterGapPx = minCenterGapPx,
+                isCompactHeightViewport = isCompactHeightViewport
             )
         }
 

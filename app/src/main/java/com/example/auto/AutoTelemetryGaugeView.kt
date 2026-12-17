@@ -74,6 +74,7 @@ object AutoTelemetrySlotLayoutPolicy {
     private const val TIER2_SINGLE_MIN_REMAINING_DP = 76f
     private const val TIER1_DUAL_MIN_REMAINING_DP = 84f
     private const val TIER1_DUAL_MIN_VISIBLE_HEIGHT_DP = 332f
+    const val COMPACT_HEIGHT_POD_COLLAPSE_THRESHOLD_DP = 420f
     const val POD_RECLAIMED_FOOTER_HEIGHT_DP = 28f
     private const val STANDARD_MIN_REMAINING_DP = 96f
     private const val SAFE_HORIZONTAL_BUFFER_DP = 24f
@@ -86,12 +87,19 @@ object AutoTelemetrySlotLayoutPolicy {
         bottomLeftWidthPx: Int,
         speedLimitWidthPx: Int,
         availableVisibleHeightPx: Int,
-        density: Float
+        density: Float,
+        isCompactHeightViewport: Boolean = isCompactLowDpi
     ): AutoTelemetryPodTier {
         if (!slotMode.isEnabled || !showOnAndroidAuto) {
             return AutoTelemetryPodTier.TIER_3_HIDDEN
         }
         val safeDensity = density.coerceAtLeast(1f)
+        if (isCompactHeightViewport) {
+            val minCompactVisibleHeightPx = (COMPACT_HEIGHT_POD_COLLAPSE_THRESHOLD_DP * safeDensity).roundToInt()
+            if (availableVisibleHeightPx <= 0 || availableVisibleHeightPx < minCompactVisibleHeightPx) {
+                return AutoTelemetryPodTier.TIER_3_HIDDEN
+            }
+        }
         val singleFits: Boolean
         val dualFits: Boolean
 
@@ -163,7 +171,8 @@ object AutoTelemetrySlotLayoutPolicy {
         availableBottomRowWidthPx: Int,
         bottomLeftWidthPx: Int,
         speedRadarWidthPx: Int,
-        density: Float
+        density: Float,
+        isCompactHeightViewport: Boolean = isCompactLowDpi
     ): AutoTelemetrySlotPresentation {
         val tier = resolvePodTier(
             slotMode = slotMode,
@@ -173,7 +182,8 @@ object AutoTelemetrySlotLayoutPolicy {
             bottomLeftWidthPx = bottomLeftWidthPx,
             speedLimitWidthPx = speedRadarWidthPx,
             availableVisibleHeightPx = if (isCompactLowDpi) 320 else 720,
-            density = density
+            density = density,
+            isCompactHeightViewport = isCompactHeightViewport
         )
         return when (tier) {
             AutoTelemetryPodTier.TIER_3_HIDDEN -> AutoTelemetrySlotPresentation.HIDDEN

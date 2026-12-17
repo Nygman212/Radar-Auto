@@ -82,6 +82,7 @@ import com.example.R
 import com.example.state.AdapterType
 import com.example.state.RadarAppState
 import com.example.state.SabreStatus
+import com.example.state.SpeedLimitEvaluator
 import com.example.state.UnidenConnectionState
 import com.example.state.UnidenDetectorModel
 import com.example.state.V1AnalyzerModeOption
@@ -162,11 +163,16 @@ fun DevicesScreen(
         )
     }
 
-    LaunchedEffect(connectedBtAddress, allBluetoothDevices) {
+    LaunchedEffect(connectedBtAddress, allBluetoothDevices, settings.preferredR8Address) {
         when {
             connectedBtAddress != null -> selectedBtAddress = connectedBtAddress
             selectedBtAddress == null || allBluetoothDevices.none { it.address.equals(selectedBtAddress, ignoreCase = true) } -> {
-                selectedBtAddress = allBluetoothDevices.firstOrNull()?.address
+                val preferredMatch = settings.preferredR8Address
+                    .takeIf { it.isNotBlank() }
+                    ?.let { pref ->
+                        allBluetoothDevices.firstOrNull { it.address.equals(pref, ignoreCase = true) }?.address
+                    }
+                selectedBtAddress = preferredMatch ?: allBluetoothDevices.firstOrNull()?.address
             }
         }
     }
@@ -325,6 +331,12 @@ fun DevicesScreen(
                         connectedDeviceName
                     )
                 }
+                val disconnectedStatusLabel = SpeedLimitEvaluator.formatDisconnectedDetectorStatus(
+                    adapterType = settings.adapterType,
+                    capabilities = detectorCapabilities,
+                    preferredAddress = settings.preferredR8Address,
+                    selectedUnidenModel = settings.unidenDetectorModel
+                )
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
                     border = BorderStroke(
@@ -369,7 +381,8 @@ fun DevicesScreen(
                                         is UnidenConnectionState.Scanning -> "Scanning nearby BLE peripherals..."
                                         is UnidenConnectionState.PairingRequired -> s.message
                                         is UnidenConnectionState.Error -> s.message
-                                        UnidenConnectionState.Disconnected -> "Idle • Tap Scan BLE to discover detector"
+                                        UnidenConnectionState.Disconnected ->
+                                            "$disconnectedStatusLabel • Tap Scan BLE to discover detector"
                                     }
                                     Text(
                                         text = stateLabel,
@@ -862,7 +875,12 @@ fun DevicesScreen(
                                         }
                                     } else {
                                         FilledTonalButton(
-                                            onClick = { viewModel.connectR8ByAddress(selectedDevice.address) },
+                                            onClick = {
+                                                viewModel.connectR8ByAddress(
+                                                    address = selectedDevice.address,
+                                                    deviceName = selectedDevice.name
+                                                )
+                                            },
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .heightIn(min = 48.dp)

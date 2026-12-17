@@ -426,7 +426,7 @@ class UnidenAdapter(
     private fun dispatchCommandFrames(frames: List<ByteArray>, label: String): Boolean {
         if (frames.isEmpty()) {
             if (UnidenPacketParser.isR8wNativeProfile(activeProfileLabel)) {
-                if (label.startsWith("MODE_") || label == "USER_MARK") {
+                if (label == "USER_MARK") {
                     RadarAppState.appendLog(
                         "R8 CMD",
                         "$label TX suppressed on R8w 2C86686A (deferred pending HCI snoop; avoiding RDrespNAK)"
@@ -704,13 +704,11 @@ class UnidenAdapter(
                         } else {
                             UnidenPacketParser.ParsedSlotMetadata()
                         }
-                    // Force non-directional `RadarDirection.UNKNOWN` for ALL Uniden LASER alerts
-                    // (even when `caps.supportsArrows == true` on R8/R8W/R9/R9W), while preserving
-                    // `caps.supportsArrows` for all radar bands and never suppressing
-                    // `laserJammerConnected`, `laserJammerState`, `laserGunIdCode`, or `laserGunName`.
-                    val normalizedDirection = if (slotAlert.band == RadarBand.LASER) {
-                        RadarDirection.UNKNOWN
-                    } else if (caps.supportsArrows) {
+                    // Preserve R9W LASER directional arrows (`F`/`R`) when `caps.supportsArrows` is
+                    // true, while R4/R8/R8W LASER slots (`field[6] == "0"`) naturally parse as
+                    // `RadarDirection.UNKNOWN`, and never suppress `laserJammerConnected`,
+                    // `laserJammerState`, `laserGunIdCode`, or `laserGunName`.
+                    val normalizedDirection = if (caps.supportsArrows) {
                         slotAlert.direction
                     } else {
                         RadarDirection.UNKNOWN

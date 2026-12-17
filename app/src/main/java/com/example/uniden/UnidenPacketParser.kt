@@ -51,9 +51,9 @@ object UnidenPacketParser {
 
     /**
      * Enables outbound R8w `2C86686A` TX writes for HCI-verified UTF-8 commands
-     * (`BTreqMUTE:1`, `BTreqMUTE:0`, `BTreqMMEM:1,<freqMHz>`). Unverified legacy
-     * `SetSensitivityMode` and `UserMark` writes remain suppressed on native R8w
-     * sessions to avoid `RDrespNAK`.
+     * (`BTreqMUTE:1`, `BTreqMUTE:0`, `BTreqMUTE:4`, `BTreqMMEM:1,<freqMHz>`,
+     * `BTreqMMEM:0,<freqMHz>`, `BTreqSETC:1=<v>`). Unverified legacy `UserMark`
+     * writes remain suppressed on native R8w sessions to avoid `RDrespNAK`.
      */
     const val UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED: Boolean = true
 
@@ -62,9 +62,10 @@ object UnidenPacketParser {
     const val R8W_CMD_JAMMER_DISARM: String = "BTreqMUTE:4"
     const val R8W_CMD_MMEM_PREFIX: String = "BTreqMMEM:1,"
     const val R8W_CMD_MMEM_REMOVE_PREFIX: String = "BTreqMMEM:0,"
+    const val R8W_CMD_SETC_MODE_PREFIX: String = "BTreqSETC:1="
     const val R8W_MRCD_MMEM_OFFSET_MHZ: Int = 5_000
     const val R9W_MAX_ASCII_SLOTS: Int = 8
-    const val R9W_DEDUPE_FREQ_TOLERANCE_MHZ: Int = 3
+    const val R9W_DEDUPE_FREQ_TOLERANCE_MHZ: Int = 1
 
     fun isR8wNativeProfile(profileLabel: String): Boolean {
         val lower = profileLabel.lowercase(Locale.US)
@@ -511,16 +512,32 @@ object UnidenPacketParser {
     }
 
     /**
+     * Builds the native Uniden R4/R8/R8W/R9W UTF-8 sensitivity mode command frame for `2C86686A`
+     * (`WRITE_TYPE_NO_RESPONSE`, no `\r\n`): `"BTreqSETC:1=<v>"` where `0` = Highway, `1` = City,
+     * `2` = Auto, and `3` = Advanced.
+     */
+    fun buildR8wModeCommand(mode: UnidenSensitivityMode): ByteArray {
+        val modeCode = when (mode) {
+            UnidenSensitivityMode.HIGHWAY -> 0
+            UnidenSensitivityMode.CITY -> 1
+            UnidenSensitivityMode.AUTO -> 2
+            UnidenSensitivityMode.ADVANCED -> 3
+        }
+        return "$R8W_CMD_SETC_MODE_PREFIX$modeCode".toByteArray(StandardCharsets.UTF_8)
+    }
+
+    /**
      * Builds protocol-matched sensitivity mode payloads for the connected GATT profile.
-     * Legacy `CITY\r\n`/`HWY\r\n`/`AA 55 12` writes are suppressed on native R8w (`2C86686A`)
-     * until verified via HCI snoop so invalid frames stop triggering `RDrespNAK`.
+     * - Native Uniden R4/R8/R8W/R9W (`6EB675AB` / `2C86686A`): sends UTF-8 `"BTreqSETC:1=<v>"` (no `\r\n`).
+     * - Nordic UART / Vendor UART bridges: sends binary frame + ASCII command.
+     * - Uniden B6xx: sends the standard binary `0xAA 0x55 0x12` frame.
      */
     fun buildModeCommandsForProfile(profileLabel: String, mode: UnidenSensitivityMode): List<ByteArray> {
         val lower = profileLabel.lowercase(Locale.US)
         val asciiCmd = mode.asciiCommand.toByteArray(StandardCharsets.US_ASCII)
         val binaryCmd = buildModeCommand(mode)
         return when {
-            isR8wNativeProfile(profileLabel) -> emptyList()
+            isR8wNativeProfile(profileLabel) -> listOf(buildR8wModeCommand(mode))
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryCmd, asciiCmd)
             else -> listOf(binaryCmd)
         }
@@ -843,6 +860,7 @@ object UnidenPacketParser {
 
     private data class ParsedAsciiSlotResult(
         val alert: UnidenAlert? = null,
+        val slotIndex: Int = 0,
         val rawStrength: Int? = null,
         val frequencyMhz: Int? = null,
         val isMuted: Boolean = false,
@@ -908,7 +926,13 @@ object UnidenPacketParser {
             RadarBand.K, RadarBand.KA, RadarBand.X, RadarBand.MRCD, RadarBand.GATSO -> {
                 val f1 = existing.frequencyMhz ?: existingAlert.frequencyMhz
                 val f2 = candidate.frequencyMhz ?: candidateAlert.frequencyMhz
-                f1 != null && f2 != null && abs(f1 - f2) <= R9W_DEDUPE_FREQ_TOLERANCE_MHZ
+                if (f1 == null || f2 == null) return false
+                val sameAntennaGroup = (existing.slotIndex / 4) == (candidate.slotIndex / 4)
+                if (sameAntennaGroup) {
+                    f1 == f2
+                } else {
+                    abs(f1 - f2) <= R9W_DEDUPE_FREQ_TOLERANCE_MHZ
+                }
             }
             else -> false
         }
@@ -929,10 +953,18 @@ object UnidenPacketParser {
         val loser = if (candidateStronger) existing else candidate
         val winnerAlert = winner.alert!!
 
-        val hasLockedOut = existing.hardwareMuteCode == 3 || candidate.hardwareMuteCode == 3
-        val mergedMuteCode = if (hasLockedOut) 3 else (winner.hardwareMuteCode ?: loser.hardwareMuteCode)
-        val mergedMuted = if (hasLockedOut) true else winner.isMuted
-        val mergedMuteReason = if (hasLockedOut) RadarMuteReason.LOCKOUT else winner.hardwareMuteReason
+        val mergedMuted = existing.isMuted && candidate.isMuted
+        val hasLockedOut = mergedMuted && (existing.hardwareMuteCode == 3 || candidate.hardwareMuteCode == 3)
+        val mergedMuteCode = when {
+            !mergedMuted -> if (!winner.isMuted) winner.hardwareMuteCode else loser.hardwareMuteCode
+            hasLockedOut -> 3
+            else -> winner.hardwareMuteCode ?: loser.hardwareMuteCode
+        }
+        val mergedMuteReason = when {
+            !mergedMuted -> null
+            hasLockedOut -> RadarMuteReason.LOCKOUT
+            else -> winner.hardwareMuteReason ?: loser.hardwareMuteReason
+        }
 
         val mergedJammerConnected = existing.laserJammerConnected || candidate.laserJammerConnected
         val mergedJammerState = higherPriorityJammerState(existing.laserJammerState, candidate.laserJammerState)
@@ -1009,11 +1041,13 @@ object UnidenPacketParser {
                 }
                 continue
             }
-            if (slotResult.isMuted) anyMuted = true
             if (slotResult.alert != null) {
                 parsedSlotResults.add(slotResult)
-            } else if (firstHeartbeatSummary == null && !slotResult.heartbeatSummary.isNullOrBlank()) {
-                firstHeartbeatSummary = slotResult.heartbeatSummary
+            } else {
+                if (slotResult.isMuted) anyMuted = true
+                if (firstHeartbeatSummary == null && !slotResult.heartbeatSummary.isNullOrBlank()) {
+                    firstHeartbeatSummary = slotResult.heartbeatSummary
+                }
             }
         }
 
@@ -1084,30 +1118,26 @@ object UnidenPacketParser {
             }
         }
 
-        // Strict trailing 9th-field guard: R9W radar slots 0 and 4 may emit a trailing empty
-        // 9th field (`...,1,`). Treat a 9th field as laser jammer connected STRICTLY on LASER slots
-        // with a non-empty 9th token (so trailing empty commas never falsely assert jammers, while
-        // `"0"` and `"-1"` both mark jammers connected).
+        // Detect linked laser jammers on BOTH 9-field R4/R8/R8W/R9W LASER frames (non-empty
+        // field[8], e.g. `"0"` or `"-1"`) AND 8-field R8 jamming frames (`field[1] == 2`).
+        // R9W radar slots 0 and 4 may emit a trailing empty 9th comma (`...,1,`); gating on
+        // `parsedBand == RadarBand.LASER` ensures radar slots never assert jammer presence.
+        val field1Code = tokens.getOrNull(1)?.toIntOrNull()
+        val field8Token = tokens.getOrNull(8)?.trim().orEmpty()
         val laserJammerConnected = parsedBand == RadarBand.LASER &&
-            tokens.size >= 9 &&
-            tokens[8].trim().isNotEmpty()
+            (field8Token.isNotEmpty() || field1Code == 2)
 
-        val muteToken = if (bandIdx >= 2) tokens[1].uppercase(Locale.US) else ""
         val hasExplicitMuteKeyword = tokens.any {
             it.equals("MUTE", ignoreCase = true) || it.equals("MUTED", ignoreCase = true)
         }
-        val hasMuteFlag = if (parsedBand == RadarBand.LASER) {
-            // For ALL Uniden LASER slots (both 8-field without jammers and 9-field with jammers),
-            // tokens[1] carries laser jamming state (01=not jamming, 02=jamming), NEVER a mute flag.
-            hasExplicitMuteKeyword
-        } else {
-            muteToken == "01" || muteToken == "1" || muteToken == "M" || muteToken == "MUTE" ||
-                hasExplicitMuteKeyword
-        }
+        // On standard Uniden CSV slots, field[1] is the alert ID (`00`) on radar slots or the
+        // laser jamming state (`01`/`02`) on LASER slots — NEVER a mute flag (live mute state
+        // is reported in field[7] codes 1..6).
+        val hasMuteFlag = hasExplicitMuteKeyword
 
         val activeToken = tokens.firstOrNull()?.toIntOrNull()
         if (parsedBand == null || (activeToken != null && activeToken == 0)) {
-            return ParsedAsciiSlotResult(isMuted = hasMuteFlag, heartbeatSummary = slotText)
+            return ParsedAsciiSlotResult(slotIndex = slotIndex, isMuted = hasMuteFlag, heartbeatSummary = slotText)
         }
 
         val nonEmptyTokenCount = tokens.count { it.isNotEmpty() }
@@ -1124,19 +1154,21 @@ object UnidenPacketParser {
             // Reject truncated pre-MTU fragments that lack complete band/bar/frequency fields
             // so field 5 (raw strength like 90) can never be misread as S8/8.
             return ParsedAsciiSlotResult(
+                slotIndex = slotIndex,
                 isMuted = hasMuteFlag,
                 heartbeatSummary = "Truncated R8w CSV (${rawByteCount}B): $slotText"
             )
         }
 
-        // Strictly on LASER slots: parse R9W laser jammer state (`field[8]` + `field[1]`) and Gun ID (`field[5]`)
+        // Strictly on LASER slots: parse laser jammer state (`field[8]` + `field[1]`) and Gun ID (`field[5]`).
+        // - `field[8] == "-1"` -> RECEIVE_ONLY (even while `field[1]` lingers at `02` after BTreqMUTE:4)
+        // - `field[1] == 2` -> JAMMING
+        // - `field[1] == 1` with `field[8] == "0"` (armed Pulse off-phase) -> NONE (never DISARMED)
         val laserJammerState: LaserJammerState = if (parsedBand == RadarBand.LASER && laserJammerConnected) {
-            val field8Token = tokens.getOrNull(8)?.trim().orEmpty()
-            val field1Code = tokens.getOrNull(1)?.toIntOrNull()
             when {
                 field8Token == "-1" -> LaserJammerState.RECEIVE_ONLY
                 field1Code == 2 -> LaserJammerState.JAMMING
-                field1Code == 1 -> LaserJammerState.DISARMED
+                field1Code == 1 && field8Token == "0" -> LaserJammerState.NONE
                 else -> LaserJammerState.NONE
             }
         } else {
@@ -1168,25 +1200,20 @@ object UnidenPacketParser {
             }
         }
 
-        var direction: RadarDirection? = if (parsedBand == RadarBand.LASER) RadarDirection.UNKNOWN else null
+        var direction: RadarDirection? = null
         var dirTokenIdx = -1
-        if (parsedBand != RadarBand.LASER) {
-            if (isStandardR8wLayout) {
-                val field6Dir = tokens.getOrNull(6)?.let { parseDirectionLetterToken(it) }
-                if (field6Dir != null) {
-                    direction = field6Dir
-                    dirTokenIdx = 6
-                }
-            }
-            if (direction == null) {
-                for (i in (bandIdx + 1) until tokens.size) {
-                    if (i == freqTokenIdx) continue
-                    val letterDir = parseDirectionLetterToken(tokens[i])
-                    if (letterDir != null) {
-                        direction = letterDir
-                        dirTokenIdx = i
-                        break
-                    }
+        if (isStandardR8wLayout && tokens.size > 6) {
+            direction = parseDirectionFieldToken(tokens[6])
+            dirTokenIdx = 6
+        } else {
+            for (i in (bandIdx + 1) until tokens.size) {
+                if (i == freqTokenIdx) continue
+                if (parsedBand == RadarBand.LASER && isStandardR8wLayout && i == 5) continue
+                val letterDir = parseDirectionLetterToken(tokens[i])
+                if (letterDir != null) {
+                    direction = letterDir
+                    dirTokenIdx = i
+                    break
                 }
             }
         }
@@ -1196,12 +1223,12 @@ object UnidenPacketParser {
         if (isStandardR8wLayout) {
             // Strict R8w/R9w 6EB675AB CSV layout:
             // Field 0 [0]: active (1)
-            // Field 1 [1]: flags/mute (00) or LASER jamming flag (01=not jamming/disarmed, 02=jamming)
+            // Field 1 [1]: alert ID (00) or LASER jamming flag (01=not jamming/Pulse off-phase, 02=jamming)
             // Field 2 [2]: band (K / KA / X / LASER / MRCD / GATSO)
             // Field 3 [3]: bar count (1..8) — NEVER read Field 4 (raw signal strength e.g. 90) as bars!
             // Field 4 [4]: raw signal strength / quality (diagnostic & dedupe tie-breaker)
             // Field 5 [5]: frequency GHz (e.g. 24.1840) or LASER Gun ID (e.g. 1=LTI 20/20, 2=Stalker)
-            // Field 6 [6]: arrow/direction (F/S/R or numeric code for radar bands; LASER always forces UNKNOWN)
+            // Field 6 [6]: arrow/direction (F/1=FRONT, S/2=SIDE, R/3=REAR, 0/other=UNKNOWN for radar & LASER)
             // Field 7 [7]: hardware mute/status code (1..6)
             // Field 8 [8]: optional 9th field (non-empty strictly on LASER with jammers: "0" or "-1"=RECEIVE_ONLY)
             val field4Bars = tokens.getOrNull(3)?.toIntOrNull()
@@ -1209,6 +1236,7 @@ object UnidenPacketParser {
                 // Ignore 0-bar decaying bogey entries (e.g., `1,00,K,0,42,24.1980,R,1`) so fading
                 // slots never trigger new chimes, encounters, or mute resets right before clearing.
                 return ParsedAsciiSlotResult(
+                    slotIndex = slotIndex,
                     isMuted = false,
                     isDecayingZeroBar = true,
                     heartbeatSummary = "Decaying 0-bar slot ignored ($slotText)"
@@ -1216,20 +1244,15 @@ object UnidenPacketParser {
             }
             if (parsedBand != RadarBand.LASER && (field4Bars == null || field4Bars !in 1..8)) {
                 return ParsedAsciiSlotResult(
+                    slotIndex = slotIndex,
                     isMuted = hasMuteFlag,
                     heartbeatSummary = "Invalid/truncated bar field ($slotText)"
                 )
             }
             bars = if (parsedBand == RadarBand.LASER) 8 else field4Bars!!.coerceIn(1, 8)
             rawStrength = tokens.getOrNull(4)?.toIntOrNull()
-            if (parsedBand != RadarBand.LASER && direction == null) {
-                val trailingDirCode = tokens.getOrNull(6)?.toIntOrNull()
-                direction = when (trailingDirCode) {
-                    1 -> RadarDirection.FRONT
-                    2 -> RadarDirection.SIDE
-                    3 -> RadarDirection.REAR
-                    else -> RadarDirection.FRONT
-                }
+            if (direction == null) {
+                direction = tokens.getOrNull(6)?.let { parseDirectionFieldToken(it) } ?: RadarDirection.UNKNOWN
             }
         } else {
             // Non-standard / legacy CSV layout fallback
@@ -1244,6 +1267,7 @@ object UnidenPacketParser {
                 val secondVal = numericAfterBand[1].second
                 if (firstVal == 0 && parsedBand != RadarBand.LASER) {
                     return ParsedAsciiSlotResult(
+                        slotIndex = slotIndex,
                         isMuted = false,
                         isDecayingZeroBar = true,
                         heartbeatSummary = "Decaying 0-bar slot ignored ($slotText)"
@@ -1254,15 +1278,11 @@ object UnidenPacketParser {
                     bars = if (parsedBand == RadarBand.LASER) 8 else firstVal.coerceIn(1, 8)
                 } else {
                     rawStrength = firstVal
-                    direction = if (parsedBand == RadarBand.LASER) {
-                        RadarDirection.UNKNOWN
-                    } else {
-                        when (secondVal) {
-                            1 -> RadarDirection.FRONT
-                            2 -> RadarDirection.SIDE
-                            3 -> RadarDirection.REAR
-                            else -> RadarDirection.FRONT
-                        }
+                    direction = when (secondVal) {
+                        1 -> RadarDirection.FRONT
+                        2 -> RadarDirection.SIDE
+                        3 -> RadarDirection.REAR
+                        else -> RadarDirection.UNKNOWN
                     }
                     bars = normalizeR8wSignalBars(rawStrength, parsedBand)
                 }
@@ -1290,11 +1310,7 @@ object UnidenPacketParser {
             }
         }
 
-        val resolvedDirection = if (parsedBand == RadarBand.LASER) {
-            RadarDirection.UNKNOWN
-        } else {
-            direction ?: RadarDirection.FRONT
-        }
+        val resolvedDirection = direction ?: RadarDirection.UNKNOWN
         val freqMhz = sanitizeFrequencyMhzForBand(parsedBand, Bogey.normalizeGhzToMhz(freqGhz))
         val validFreqGhz = freqMhz?.let { it / 1_000.0 }
 
@@ -1311,6 +1327,7 @@ object UnidenPacketParser {
                 frequencyMhz = freqMhz,
                 hardwareMuteReason = resolvedHardwareMuteReason
             ),
+            slotIndex = slotIndex,
             rawStrength = rawStrength,
             frequencyMhz = freqMhz,
             isMuted = resolvedMuted,
@@ -1352,9 +1369,7 @@ object UnidenPacketParser {
                             } else {
                                 ParsedSlotMetadata()
                             }
-                        val direction = if (slotAlert.band == RadarBand.LASER) {
-                            RadarDirection.UNKNOWN
-                        } else if (capabilities.supportsArrows) {
+                        val direction = if (capabilities.supportsArrows) {
                             slotAlert.direction
                         } else {
                             RadarDirection.UNKNOWN
@@ -1419,6 +1434,16 @@ object UnidenPacketParser {
             "S", "SD", "SIDE" -> RadarDirection.SIDE
             "R", "RR", "REAR", "BACK" -> RadarDirection.REAR
             else -> null
+        }
+    }
+
+    private fun parseDirectionFieldToken(token: String): RadarDirection {
+        parseDirectionLetterToken(token)?.let { return it }
+        return when (token.trim().toIntOrNull()) {
+            1 -> RadarDirection.FRONT
+            2 -> RadarDirection.SIDE
+            3 -> RadarDirection.REAR
+            else -> RadarDirection.UNKNOWN
         }
     }
 
@@ -1842,8 +1867,8 @@ object UnidenPacketParser {
         if (parts.size < 2) return null
 
         val batteryVolts = parts.getOrNull(0)?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 4.0..24.0 }
-        val muteRaw = parts.getOrNull(1)?.uppercase(Locale.US).orEmpty()
-        val isMuted = muteRaw == "1" || muteRaw == "M" || muteRaw == "MUTE" || muteRaw == "TRUE"
+        // parts[1] is the camera warning (`0` or `SPEEDCAM,<dist>,<limit>`), NOT a mute flag.
+        val isMuted = false
 
         var compass: String? = null
         var speedMph: Double? = null

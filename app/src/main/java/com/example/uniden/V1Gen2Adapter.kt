@@ -101,6 +101,36 @@ class V1Gen2Adapter(
             adapterType = AdapterType.V1_GEN2
         )
 
+        val V1_GEN1_CAPABILITIES: DetectorCapabilities = V1_GEN2_CAPABILITIES.copy(
+            modelName = "Valentine One V1 Gen1",
+            shortName = "V1"
+        )
+
+        /**
+         * Detects Valentine One Gen1 (`V3`) vs. Gen2 (`V4`) display model name from a parsed
+         * `respVersion` (`0x02`) firmware string, or returns `null` if unrecognized.
+         */
+        fun detectV1GenerationModelName(version: String?): String? {
+            val clean = version?.trim()?.uppercase(Locale.US).orEmpty()
+            return when {
+                clean.startsWith("V3") || clean.startsWith("3.") -> V1_GEN1_CAPABILITIES.modelName
+                clean.startsWith("V4") || clean.startsWith("4.") -> V1_GEN2_CAPABILITIES.modelName
+                else -> null
+            }
+        }
+
+        /**
+         * Resolves [DetectorCapabilities] for a parsed `respVersion` (`0x02`) firmware string
+         * (`V3` -> `"Valentine One V1 Gen1"`, `V4` -> `"Valentine One V1 Gen2"`), keeping
+         * `shortName = "V1"` and preserving `0x31` display-data laser detection for Gen1.
+         */
+        fun resolveCapabilitiesForVersion(version: String?): DetectorCapabilities {
+            return when (detectV1GenerationModelName(version)) {
+                V1_GEN1_CAPABILITIES.modelName -> V1_GEN1_CAPABILITIES
+                else -> V1_GEN2_CAPABILITIES
+            }
+        }
+
         /**
          * Reusable advertisement matcher for `DetectorBleUuidRegistry` registration.
          * Matches connectable V1 Gen2 adverts (`V1G2xxxx` / ESP service
@@ -163,6 +193,9 @@ class V1Gen2Adapter(
         private const val MTU_SAFETY_TIMEOUT_MS: Long = 1_500L
         private const val CCCD_SAFETY_TIMEOUT_MS: Long = 1_500L
         private const val TX_WRITE_SAFETY_TIMEOUT_MS: Long = 400L
+        private const val ALERT_DATA_START_RETRY_INTERVAL_MS: Long = 1_500L
+        private const val ALERT_DATA_START_MAX_RETRY_ATTEMPTS: Int = 8
+        private const val LIVE_DISPLAY_BAR_RECENCY_MS: Long = 2_000L
     }
 
     private data class QueuedEspTx(
@@ -172,7 +205,11 @@ class V1Gen2Adapter(
 
     override val adapterType: AdapterType = AdapterType.V1_GEN2
 
-    override val capabilities: DetectorCapabilities = V1_GEN2_CAPABILITIES
+    @Volatile
+    private var currentCapabilities: DetectorCapabilities = V1_GEN2_CAPABILITIES
+
+    override val capabilities: DetectorCapabilities
+        get() = currentCapabilities
 
     private val streamReassembler = V1EspStreamReassembler()
     private val alertTableAssembler = V1AlertTableAssembler()
@@ -222,10 +259,20 @@ class V1Gen2Adapter(
     private var mtuSafetyJob: Job? = null
     private var cccdSafetyJob: Job? = null
     private var txSafetyJob: Job? = null
+    private var alertDataStartRetryJob: Job? = null
     private var reconnectJob: Job? = null
 
     @Volatile
     private var manualDisconnect: Boolean = false
+
+    @Volatile
+    private var receivedFirstAlertDataFrame: Boolean = false
+
+    @Volatile
+    private var lastDisplayDataAtMs: Long = 0L
+
+    @Volatile
+    private var currentPacketNowMs: Long = 0L
 
     @Volatile
     var isMuted: Boolean = false
@@ -256,6 +303,20 @@ class V1Gen2Adapter(
     val pendingTxQueueSize: Int get() = synchronized(txLock) { txQueue.size }
     fun isGattConnected(): Boolean = bluetoothGatt != null && state == DetectorAdapterState.CONNECTED
     fun getActiveDeviceAddress(): String? = activeDeviceAddress
+    internal fun isManualDisconnectForTest(): Boolean = manualDisconnect
+    internal fun isReconnectScheduledForTest(): Boolean = reconnectJob?.isActive == true
+    internal fun hasReceivedFirstAlertDataForTest(): Boolean = receivedFirstAlertDataFrame
+    internal fun isAlertDataStartRetryActiveForTest(): Boolean = alertDataStartRetryJob?.isActive == true
+
+    internal fun shouldTriggerUnexpectedDisconnectReconnect(
+        currentState: DetectorAdapterState = state,
+        isManualDisconnect: Boolean = manualDisconnect
+    ): Boolean {
+        val wasConnectedOrActive = currentState == DetectorAdapterState.CONNECTED ||
+            currentState == DetectorAdapterState.STALE ||
+            currentState == DetectorAdapterState.RECONNECTING
+        return wasConnectedOrActive && !isManualDisconnect
+    }
 
     init {
         context?.let { BlePacketLogger.init(it) }
@@ -263,6 +324,12 @@ class V1Gen2Adapter(
 
     override fun connect() {
         context?.let { BlePacketLogger.init(it) }
+        manualDisconnect = false
+        receivedFirstAlertDataFrame = false
+        alertDataStartRetryJob?.cancel()
+        alertDataStartRetryJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
         transitionToState(DetectorAdapterState.RECONNECTING)
         onConnectRequested?.invoke()
 
@@ -331,6 +398,10 @@ class V1Gen2Adapter(
         reconnectJob?.cancel()
         reconnectJob = null
         closeGattInternal(resetBuffers = true)
+        if (!activeDeviceAddress.equals(device.address, ignoreCase = true)) {
+            currentCapabilities = V1_GEN2_CAPABILITIES
+            firmwareVersion = null
+        }
         activeDeviceAddress = device.address
         val resolvedName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: capabilities.modelName
@@ -365,23 +436,32 @@ class V1Gen2Adapter(
 
     @SuppressLint("MissingPermission")
     override fun disconnect() {
+        val disconnectedAddress = activeDeviceAddress
         val wasActiveOrConnected = bluetoothGatt != null ||
-            activeDeviceAddress != null ||
+            disconnectedAddress != null ||
+            reconnectJob?.isActive == true ||
             state != DetectorAdapterState.DISCONNECTED ||
             handshakeComplete
         manualDisconnect = true
         reconnectJob?.cancel()
         reconnectJob = null
+        alertDataStartRetryJob?.cancel()
+        alertDataStartRetryJob = null
+        receivedFirstAlertDataFrame = false
         cancelWatchdogJobs()
         if (wasActiveOrConnected) {
             BlePacketLogger.logDiagnosticEvent(
                 eventType = "V1_DISCONNECT",
-                detail = "Disconnecting V1 Gen2 adapter (${activeDeviceAddress ?: "headless"})",
+                detail = "Disconnecting V1 Gen2 adapter (${disconnectedAddress ?: "headless"})",
                 characteristicLabel = "V1GATT",
                 flushImmediately = true
             )
         }
         closeGattInternal(resetBuffers = true)
+        activeDeviceAddress = null
+        activeDeviceName = null
+        firmwareVersion = null
+        currentCapabilities = V1_GEN2_CAPABILITIES
         clearAlertStateLocked()
         transitionToState(DetectorAdapterState.DISCONNECTED)
         onConnectionStateChanged(UnidenConnectionState.Disconnected)
@@ -471,6 +551,11 @@ class V1Gen2Adapter(
     }
 
     fun setHandshakeReadyForTest(ready: Boolean) {
+        if (!ready) {
+            alertDataStartRetryJob?.cancel()
+            alertDataStartRetryJob = null
+            receivedFirstAlertDataFrame = false
+        }
         synchronized(txLock) {
             handshakeComplete = ready
             txInFlight = false
@@ -502,6 +587,7 @@ class V1Gen2Adapter(
         characteristicUuid: UUID? = V1_TO_CLIENT_SHORT_NOTIFY_UUID,
         nowMs: Long = currentClockMs()
     ): Int {
+        currentPacketNowMs = nowMs
         if (bytes.isEmpty()) {
             ingestRawPacket(bytes = bytes, characteristicUuid = characteristicUuid, nowMs = nowMs)
             return 0
@@ -586,7 +672,19 @@ class V1Gen2Adapter(
             return null
         }
 
+        val nowMs = effectiveNowMs()
+        val prevLiveLedBars = lastDisplayData
+            ?.signalStrengthBarMask
+            ?.let { mask ->
+                val cleanMask = mask and 0xFF
+                if (cleanMask != 0) Integer.bitCount(cleanMask).coerceIn(1, 8) else null
+            }
+        val newLiveLedBars = (display.signalStrengthBarMask and 0xFF).let { cleanMask ->
+            if (cleanMask != 0) Integer.bitCount(cleanMask).coerceIn(1, 8) else null
+        }
+
         lastDisplayData = display
+        lastDisplayDataAtMs = nowMs
         val prevMuted = isMuted
         if (display.isMuted != prevMuted) {
             isMuted = display.isMuted
@@ -605,8 +703,15 @@ class V1Gen2Adapter(
         synchronized(bogeyMergeLock) {
             val laserChanged = activeLaserBogey != laserBogey
             activeLaserBogey = laserBogey
-            mergedBogeys = if (laserChanged || (display.isMuted != prevMuted && (laserBogey != null || activeRadarRows.isNotEmpty()))) {
-                buildMergedBogeysLocked(muted = display.isMuted)
+            val ledBarsChangedWithAlerts = newLiveLedBars != prevLiveLedBars &&
+                activeRadarRows.isNotEmpty() &&
+                laserBogey == null
+            mergedBogeys = if (
+                laserChanged ||
+                ledBarsChangedWithAlerts ||
+                (display.isMuted != prevMuted && (laserBogey != null || activeRadarRows.isNotEmpty()))
+            ) {
+                buildMergedBogeysLocked(muted = display.isMuted, nowMs = nowMs)
             } else {
                 null
             }
@@ -614,11 +719,12 @@ class V1Gen2Adapter(
 
         val modeLabel = display.analyzerMode?.name ?: activeAnalyzerMode.name
         val laserNote = if (display.isLaserActive) " • LASER(${display.laserDirection.shortLabel})" else ""
+        val ledNote = if (newLiveLedBars != null) " • LED=$newLiveLedBars/8" else ""
         BlePacketLogger.logPacket(
             direction = BlePacketDirection.RX_NOTIFY,
             characteristicUuid = characteristicUuid,
             bytes = frame.rawBytes,
-            parseSummary = "V1 infDisplayData: muted=${display.isMuted} mode=$modeLabel$laserNote",
+            parseSummary = "V1 infDisplayData: muted=${display.isMuted} mode=$modeLabel$ledNote$laserNote",
             isParserMatch = true
         )
         RadarAppState.recordTelemetryPacket(isAlert = display.isLaserActive)
@@ -629,6 +735,11 @@ class V1Gen2Adapter(
         frame: V1EspFrame,
         characteristicUuid: UUID?
     ): List<Bogey>? {
+        if (!receivedFirstAlertDataFrame) {
+            receivedFirstAlertDataFrame = true
+            alertDataStartRetryJob?.cancel()
+            alertDataStartRetryJob = null
+        }
         val row = V1EspPacketCodec.parseInfAlertDataRow(frame.payload)
         if (row == null) {
             BlePacketLogger.logPacket(
@@ -662,9 +773,10 @@ class V1Gen2Adapter(
         RadarAppState.recordTelemetryPacket(isAlert = row.count > 0)
 
         val snapshot = alertTableAssembler.onAlertRow(row) ?: return null
+        val nowMs = effectiveNowMs()
         return synchronized(bogeyMergeLock) {
             activeRadarRows = snapshot.rows
-            buildMergedBogeysLocked(muted = isMuted)
+            buildMergedBogeysLocked(muted = isMuted, nowMs = nowMs)
         }
     }
 
@@ -675,21 +787,87 @@ class V1Gen2Adapter(
         val version = V1EspPacketCodec.parseRespVersion(frame.payload)
         if (version != null) {
             firmwareVersion = version
+            val detectedModelName = detectV1GenerationModelName(version)
+            if (detectedModelName != null) {
+                val updatedCaps = resolveCapabilitiesForVersion(version)
+                currentCapabilities = updatedCaps
+                if (RadarAppState.activeDetectorCapabilities.value.adapterType == AdapterType.V1_GEN2) {
+                    RadarAppState.updateActiveDetectorCapabilities(updatedCaps)
+                }
+                val addr = activeDeviceAddress
+                if (bluetoothGatt != null && !addr.isNullOrBlank()) {
+                    val currentName = activeDeviceName?.trim().orEmpty()
+                    val isGenericOrV1CName = currentName.isBlank() ||
+                        currentName.equals(V1_GEN2_CAPABILITIES.modelName, ignoreCase = true) ||
+                        currentName.equals(V1_GEN1_CAPABILITIES.modelName, ignoreCase = true) ||
+                        currentName.contains("V1C", ignoreCase = true) ||
+                        currentName.contains("V1connection", ignoreCase = true)
+                    if (isGenericOrV1CName) {
+                        activeDeviceName = updatedCaps.modelName
+                        onConnectionStateChanged(
+                            UnidenConnectionState.Connected(
+                                deviceName = updatedCaps.modelName,
+                                deviceAddress = addr,
+                                isMuted = isMuted
+                            )
+                        )
+                    }
+                }
+            }
             onVersionReceived(version)
         }
         BlePacketLogger.logPacket(
             direction = BlePacketDirection.RX_NOTIFY,
             characteristicUuid = characteristicUuid,
             bytes = frame.rawBytes,
-            parseSummary = "V1 respVersion: ${version ?: "<empty>"}",
+            parseSummary = "V1 respVersion: ${version ?: "<empty>"} (model=${currentCapabilities.modelName})",
             isParserMatch = version != null
         )
         RadarAppState.recordTelemetryPacket(isAlert = false)
         return null
     }
 
-    private fun buildMergedBogeysLocked(muted: Boolean): List<Bogey> {
-        val radarBogeys = activeRadarRows.map { it.toBogey(isMuted = muted) }
+    private fun effectiveNowMs(): Long = currentPacketNowMs.takeIf { it > 0L } ?: currentClockMs()
+
+    private fun resolveLiveDisplayLedBars(nowMs: Long): Int? {
+        val display = lastDisplayData ?: return null
+        val updatedAt = lastDisplayDataAtMs
+        if (updatedAt <= 0L) return null
+        val ageMs = nowMs - updatedAt
+        if (ageMs < 0L || ageMs > LIVE_DISPLAY_BAR_RECENCY_MS) return null
+        val mask = display.signalStrengthBarMask and 0xFF
+        if (mask == 0) return null
+        return Integer.bitCount(mask).coerceIn(1, 8)
+    }
+
+    private fun buildMergedBogeysLocked(
+        muted: Boolean,
+        nowMs: Long = effectiveNowMs()
+    ): List<Bogey> {
+        val baseRadarBogeys = activeRadarRows.map { it.toBogey(isMuted = muted) }
+        val liveLedBars = if (activeLaserBogey == null) {
+            resolveLiveDisplayLedBars(nowMs)
+        } else {
+            null
+        }
+        val priorityNonLaserIdx = if (liveLedBars != null) {
+            baseRadarBogeys.indexOfFirst { it.isPriority && it.band != com.example.state.RadarBand.LASER }
+                .takeIf { it >= 0 }
+                ?: baseRadarBogeys.indexOfFirst { it.band != com.example.state.RadarBand.LASER }
+        } else {
+            -1
+        }
+        val radarBogeys = if (liveLedBars != null && priorityNonLaserIdx >= 0) {
+            baseRadarBogeys.mapIndexed { idx, bogey ->
+                if (idx == priorityNonLaserIdx && bogey.band != com.example.state.RadarBand.LASER) {
+                    bogey.copy(signalStrength = liveLedBars)
+                } else {
+                    bogey
+                }
+            }
+        } else {
+            baseRadarBogeys
+        }
         val laser = activeLaserBogey?.copy(isMuted = muted, isPriority = true)
         if (laser == null) {
             return radarBogeys
@@ -705,6 +883,8 @@ class V1Gen2Adapter(
             activeLaserBogey = null
             activeRadarRows = emptyList()
         }
+        lastDisplayData = null
+        lastDisplayDataAtMs = 0L
         alertTableAssembler.reset()
         streamReassembler.reset()
     }
@@ -728,6 +908,7 @@ class V1Gen2Adapter(
     }
 
     override fun onWatchdogReconnectTriggered() {
+        if (manualDisconnect) return
         BlePacketLogger.logDiagnosticEvent(
             eventType = "V1_WATCHDOG_RECONNECT_TRIGGERED",
             detail = "Stale watchdog backoff (${reconnectBackoffMs}ms) elapsed — reconnecting V1 Gen2",
@@ -784,8 +965,32 @@ class V1Gen2Adapter(
                 }
             }
             recordValidHeartbeat(currentClockMs())
+            startAlertDataStartRetryJobIfNeeded()
         }
         drainTxQueue()
+    }
+
+    private fun startAlertDataStartRetryJobIfNeeded() {
+        alertDataStartRetryJob?.cancel()
+        alertDataStartRetryJob = null
+        if (receivedFirstAlertDataFrame || manualDisconnect || !handshakeComplete) return
+        alertDataStartRetryJob = scope?.launch {
+            for (attempt in 1..ALERT_DATA_START_MAX_RETRY_ATTEMPTS) {
+                delay(ALERT_DATA_START_RETRY_INTERVAL_MS)
+                if (receivedFirstAlertDataFrame || manualDisconnect || !handshakeComplete) {
+                    return@launch
+                }
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_ALERT_DATA_START_RETRY",
+                    detail = "No infAlertData(0x43) yet — re-enqueuing reqStartAlertData(0x41) (attempt $attempt/$ALERT_DATA_START_MAX_RETRY_ATTEMPTS)",
+                    characteristicLabel = "V1TX"
+                )
+                enqueueEspTx(
+                    frame = V1EspPacketCodec.encodeReqStartAlertData(),
+                    label = "REQ_START_ALERT_DATA_RETRY_$attempt"
+                )
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1016,6 +1221,9 @@ class V1Gen2Adapter(
         cccdSafetyJob = null
         txSafetyJob?.cancel()
         txSafetyJob = null
+        alertDataStartRetryJob?.cancel()
+        alertDataStartRetryJob = null
+        receivedFirstAlertDataFrame = false
 
         val gatt = bluetoothGatt
         bluetoothGatt = null
@@ -1056,12 +1264,18 @@ class V1Gen2Adapter(
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (bluetoothGatt != null && bluetoothGatt !== gatt) {
+            if (manualDisconnect || (bluetoothGatt != null && bluetoothGatt !== gatt)) {
+                runCatching { gatt.disconnect() }
                 runCatching { gatt.close() }
                 return
             }
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    if (bluetoothGatt == null || manualDisconnect) {
+                        runCatching { gatt.disconnect() }
+                        runCatching { gatt.close() }
+                        return
+                    }
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         BlePacketLogger.logDiagnosticEvent(
                             eventType = "V1_GATT_CONNECT_BAD_STATUS",
@@ -1070,7 +1284,11 @@ class V1Gen2Adapter(
                             flushImmediately = true
                         )
                         closeGattInternal(resetBuffers = false)
-                        transitionToState(DetectorAdapterState.RECONNECTING)
+                        if (!manualDisconnect) {
+                            transitionToState(DetectorAdapterState.RECONNECTING)
+                        } else {
+                            transitionToState(DetectorAdapterState.DISCONNECTED)
+                        }
                         return
                     }
                     BlePacketLogger.logDiagnosticEvent(
@@ -1087,7 +1305,7 @@ class V1Gen2Adapter(
                         mtuSafetyJob?.cancel()
                         mtuSafetyJob = scope?.launch {
                             delay(MTU_SAFETY_TIMEOUT_MS)
-                            if (!servicesDiscoveryRequested && bluetoothGatt === gatt) {
+                            if (!manualDisconnect && !servicesDiscoveryRequested && bluetoothGatt === gatt) {
                                 servicesDiscoveryRequested = true
                                 BlePacketLogger.logDiagnosticEvent(
                                     eventType = "V1_MTU_SAFETY_FALLBACK",
@@ -1100,18 +1318,27 @@ class V1Gen2Adapter(
                     }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    val wasConnected = state == DetectorAdapterState.CONNECTED
-                    val unexpectedDrop = wasConnected && !manualDisconnect && status != BluetoothGatt.GATT_SUCCESS
+                    if (bluetoothGatt == null) {
+                        runCatching { gatt.close() }
+                        return
+                    }
+                    val wasConnectedOrActive = state == DetectorAdapterState.CONNECTED ||
+                        state == DetectorAdapterState.STALE ||
+                        state == DetectorAdapterState.RECONNECTING
+                    val unexpectedDrop = shouldTriggerUnexpectedDisconnectReconnect(
+                        currentState = state,
+                        isManualDisconnect = manualDisconnect
+                    )
                     BlePacketLogger.logDiagnosticEvent(
                         eventType = "V1_GATT_DISCONNECTED",
-                        detail = "GATT disconnected (status=$status, wasConnected=$wasConnected, manual=$manualDisconnect)",
+                        detail = "GATT disconnected (status=$status, state=$state, wasConnectedOrActive=$wasConnectedOrActive, manual=$manualDisconnect)",
                         characteristicLabel = "V1GATT",
                         flushImmediately = true
                     )
                     closeGattInternal(resetBuffers = true)
                     clearAlertStateLocked()
                     publishBogeyFrame(emptyList())
-                    if (unexpectedDrop) {
+                    if (unexpectedDrop && !manualDisconnect) {
                         val targetName = activeDeviceName ?: capabilities.modelName
                         val targetAddr = activeDeviceAddress
                         transitionToState(DetectorAdapterState.RECONNECTING)
@@ -1120,12 +1347,18 @@ class V1Gen2Adapter(
                             reconnectJob?.cancel()
                             reconnectJob = scope?.launch {
                                 delay(reconnectBackoffMs)
-                                if (!manualDisconnect && bluetoothGatt == null) {
+                                if (!manualDisconnect &&
+                                    bluetoothGatt == null &&
+                                    activeDeviceAddress.equals(targetAddr, ignoreCase = true)
+                                ) {
                                     connectByAddress(targetAddr)
                                 }
                             }
                         }
                     } else {
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        cancelWatchdogJobs()
                         transitionToState(DetectorAdapterState.DISCONNECTED)
                         onConnectionStateChanged(UnidenConnectionState.Disconnected)
                     }
@@ -1136,7 +1369,7 @@ class V1Gen2Adapter(
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (bluetoothGatt !== gatt) return
+            if (manualDisconnect || bluetoothGatt !== gatt) return
             mtuSafetyJob?.cancel()
             mtuSafetyJob = null
             negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) mtu else 23
@@ -1152,7 +1385,7 @@ class V1Gen2Adapter(
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (bluetoothGatt !== gatt) return
+            if (manualDisconnect || bluetoothGatt !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 BlePacketLogger.logDiagnosticEvent(
                     eventType = "V1_DISCOVER_FAILED",
@@ -1231,7 +1464,7 @@ class V1Gen2Adapter(
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
-            if (bluetoothGatt !== gatt) return
+            if (manualDisconnect || bluetoothGatt !== gatt) return
             val charUuid = descriptor.characteristic?.uuid
             var activeSnapshot: UUID? = null
             var inFlightSnapshot = false
@@ -1275,7 +1508,7 @@ class V1Gen2Adapter(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (bluetoothGatt !== gatt) return
+            if (manualDisconnect || bluetoothGatt !== gatt) return
             txSafetyJob?.cancel()
             txSafetyJob = null
             synchronized(txLock) {
@@ -1296,7 +1529,7 @@ class V1Gen2Adapter(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            if (bluetoothGatt !== gatt) return
+            if (manualDisconnect || bluetoothGatt !== gatt) return
             onEspBytesReceived(
                 bytes = value,
                 characteristicUuid = characteristic.uuid,
@@ -1311,7 +1544,7 @@ class V1Gen2Adapter(
             characteristic: BluetoothGattCharacteristic
         ) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
-            if (bluetoothGatt !== gatt) return
+            if (manualDisconnect || bluetoothGatt !== gatt) return
             val value = characteristic.value ?: return
             onEspBytesReceived(
                 bytes = value,

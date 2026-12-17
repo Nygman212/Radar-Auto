@@ -462,6 +462,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var secondaryTurnPreviewView: SecondaryTurnPreviewHudView? = null
     internal var thenTurnPreviewView: SecondaryTurnPreviewHudView? = null
     internal var drivingSessionPanelView: DrivingSessionPanelView? = null
+    internal var sessionAlertRestoreJob: Job? = null
+    internal var isSessionHiddenForAlert: Boolean = false
     internal var hotspotCountdownAlertView: HotspotCountdownAlertView? = null
     internal var topRightAlertView: TopRightAlertHudView? = null
     internal var tripSummaryOverlay: TripSummaryOverlayView? = null
@@ -650,6 +652,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 isScreenStarted = false
                 isOsmMapPaused = false
                 alertAutoHideJob?.cancel()
+                sessionAlertRestoreJob?.cancel()
+                sessionAlertRestoreJob = null
+                isSessionHiddenForAlert = false
                 reportOverlayAutoDismissJob?.cancel()
                 wazeBannerLifecycleTracker.clear()
                 lastRecordedSabreIpcResponseAtMs = null

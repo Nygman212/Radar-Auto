@@ -169,6 +169,7 @@ class SettingsStore(private val context: Context) {
         val PIT_WALL_LIVERY_INDEX = intPreferencesKey("pit_wall_livery_index")
         val PIT_WALL_CAR_NUMBER = stringPreferencesKey("pit_wall_car_number")
         val TOP_HUD_FONT_SCALE = floatPreferencesKey("top_hud_font_scale")
+        val PHONE_ALERT_CARD_SIZE = stringPreferencesKey("phone_alert_card_size")
         val PLAY_COMPLIANT_AA_LAYOUT_ENABLED = booleanPreferencesKey("play_compliant_aa_layout_enabled")
         val WAZE_FILTER_POLICE = booleanPreferencesKey("waze_filter_police")
         val WAZE_FILTER_ACCIDENTS = booleanPreferencesKey("waze_filter_accidents")
@@ -462,6 +463,7 @@ class SettingsStore(private val context: Context) {
             topHudFontScale = TopHudFontScale.snap(
                 prefs[Keys.TOP_HUD_FONT_SCALE] ?: TopHudFontScale.DEFAULT_SCALE
             ),
+            phoneAlertCardSize = PhoneAlertCardSize.fromStorageKey(prefs[Keys.PHONE_ALERT_CARD_SIZE]),
             playCompliantAaLayoutEnabled = if (com.example.BuildConfig.IS_PLAY_STORE) {
                 true
             } else {
@@ -895,6 +897,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.UNIDEN_DETECTOR_MODEL] = settings.unidenDetectorModel.name
         prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] = settings.volumeKeyQuickMuteEnabled
         prefs[Keys.TOP_HUD_FONT_SCALE] = TopHudFontScale.snap(settings.topHudFontScale)
+        prefs[Keys.PHONE_ALERT_CARD_SIZE] = settings.phoneAlertCardSize.storageKey
         if (!com.example.BuildConfig.IS_PLAY_STORE) {
             prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = settings.playCompliantAaLayoutEnabled
         }

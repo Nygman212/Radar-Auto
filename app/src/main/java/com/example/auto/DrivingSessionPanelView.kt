@@ -6,6 +6,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -64,6 +65,22 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         fun formatAvgSpeed(avgSpeedMph: Double): String {
             val rounded = avgSpeedMph.roundToInt()
             return if (rounded > 0) "$rounded mph" else "-- mph"
+        }
+
+        fun formatCompactSpeedNumber(speedMph: Double): String {
+            val rounded = speedMph.roundToInt()
+            return if (rounded > 0) "$rounded" else "--"
+        }
+
+        fun formatUltraCompactSingleRowSummary(
+            elapsedMs: Long,
+            avgSpeedMph: Double,
+            maxSpeedMph: Double
+        ): String {
+            val duration = formatSessionDuration(elapsedMs)
+            val avg = formatCompactSpeedNumber(avgSpeedMph)
+            val max = formatCompactSpeedNumber(maxSpeedMph)
+            return "$duration • AVG $avg • MAX $max"
         }
 
         fun formatAltitudeFeet(altitudeFeet: Int?): String {
@@ -126,14 +143,16 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private val freeDriveAltitudeView: TextView
 
     // 2. Header Row + Top-Right Summary Pill
+    private val headerRow: LinearLayout
     private val headerDotView: View
     private val headerTitleView: TextView
     private val drivingModeBadgeView: TextView
     private val distanceView: TextView
     private val statusSummaryPillView: TextView
 
-    // 3. Stats Row (TIME | AVG | MAX)
+    // 3. Stats Row (TIME | AVG | MAX) + Ultra-Compact Single-Row Summary
     private val statsRow: LinearLayout
+    private val ultraCompactSummaryView: TextView
     private val timeLabelView: TextView
     private val timeValueView: TextView
     private val avgLabelView: TextView
@@ -219,11 +238,16 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var lastStandaloneLockoutCue: StandaloneLockoutCue? = null
     private var lastIsWazeAlertLive: Boolean = false
     private var compactTopBarMode: Boolean = false
+    private var ultraCompactSingleRowMode: Boolean = false
     private var isCompactLowDpiMode: Boolean = false
     private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     val isCompactTopBarMode: Boolean get() = compactTopBarMode
+    val isUltraCompactSingleRow: Boolean get() = ultraCompactSingleRowMode
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
     val currentTopHudFontScale: Float get() = topHudFontScale
+    val ultraCompactSummaryText: String get() = ultraCompactSummaryView.text.toString()
+    val isHeaderRowVisible: Boolean get() = headerRow.visibility == View.VISIBLE
+    val isUltraCompactSummaryVisible: Boolean get() = ultraCompactSummaryView.visibility == View.VISIBLE
 
     val durationText: String get() = timeValueView.text.toString()
     val avgSpeedText: String get() = avgValueView.text.toString()
@@ -316,7 +340,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
 
         // ── 2. Header Row: live status dot + DRIVING SESSION + mode + distance ──
-        val headerRow = LinearLayout(context).apply {
+        headerRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(
@@ -441,6 +465,22 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         statsRow.addView(avgCol)
         statsRow.addView(maxCol)
 
+        ultraCompactSummaryView = TextView(context).apply {
+            text = formatUltraCompactSingleRowSummary(elapsedMs = 0L, avgSpeedMph = 0.0, maxSpeedMph = 0.0)
+            textSize = 11.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            maxLines = 1
+            isSingleLine = true
+            includeFontPadding = false
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
         dividerView = View(context).apply {
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -501,6 +541,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             textSize = 11.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
+            isSingleLine = true
+            includeFontPadding = false
             ellipsize = TextUtils.TruncateAt.END
             background = standaloneLockoutBannerDrawable
             setPadding(dp(9f), dp(4.5f), dp(9f), dp(4.5f))
@@ -542,6 +584,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         addView(headerRow)
         addView(statusSummaryPillView)
         addView(statsRow)
+        addView(ultraCompactSummaryView)
         addView(dividerView)
         addView(bandsRow)
         addView(gpsLossBannerView)
@@ -597,8 +640,97 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         applyDensityTypographyAndPadding()
     }
 
+    /**
+     * Switches the Driving Session card into an ultra-compact single-row strip for short/compact-height
+     * Android Auto viewports: hides the title row and alert counter badges, placing
+     * `<duration> • AVG <avg> • MAX <max>` on a single right-aligned row with compact 4dp top/bottom
+     * padding and in-place transient banner swapping.
+     */
+    fun setUltraCompactSingleRowMode(enabled: Boolean) {
+        if (ultraCompactSingleRowMode == enabled) return
+        ultraCompactSingleRowMode = enabled
+        applyDensityTypographyAndPadding()
+        applyThemeAndValues(
+            trip = lastTrip,
+            isNight = lastIsNight,
+            nowMs = lastNowMs,
+            drivingMode = lastDrivingMode,
+            isFreeDrive = lastIsFreeDrive,
+            freeDriveLocation = lastFreeDriveLocation,
+            showAltitudeInStatusPill = lastShowAltitudeInPill,
+            bearingDeg = lastBearingDeg,
+            currentRoadName = lastCurrentRoadName,
+            gpsLossMuteState = lastGpsLossState,
+            activeRadarBand = lastActiveRadarBand,
+            driverMode = lastDriverMode,
+            standaloneLockoutCue = lastStandaloneLockoutCue,
+            isWazeAlertLive = lastIsWazeAlertLive
+        )
+    }
+
+    private fun fitUltraCompactSummaryTextSize() {
+        val lowDpi = isCompactLowDpiMode
+        val fontScale = topHudFontScale
+        AutoHudTextFit.applyScaledSingleLineText(
+            textView = ultraCompactSummaryView,
+            baseSp = 11.5f,
+            isCompactLowDpi = lowDpi,
+            minSpRatio = 0.72f,
+            topHudFontScale = fontScale
+        )
+        ultraCompactSummaryView.isSingleLine = true
+        ultraCompactSummaryView.maxLines = 1
+        ultraCompactSummaryView.ellipsize = TextUtils.TruncateAt.END
+        val text = ultraCompactSummaryView.text?.toString().orEmpty()
+        if (text.isEmpty()) return
+        val availableWidthPx = (maxCardWidthPx - paddingLeft - paddingRight)
+            .coerceAtLeast(dp(120f))
+            .toFloat()
+        val desiredPx = ultraCompactSummaryView.textSize
+        val minPx = (8.5f * density).coerceAtMost(desiredPx)
+        val fittedPx = AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = ultraCompactSummaryView.paint,
+            text = text,
+            desiredSizePx = desiredPx,
+            minSizePx = minPx,
+            maxWidthPx = availableWidthPx
+        )
+        ultraCompactSummaryView.setTextSize(TypedValue.COMPLEX_UNIT_PX, fittedPx)
+    }
+
+    private fun syncUltraCompactTransientSwap(
+        isGpsLossActive: Boolean,
+        isStandaloneLockoutActive: Boolean
+    ) {
+        if (!ultraCompactSingleRowMode) return
+        headerRow.visibility = View.GONE
+        statusSummaryPillView.visibility = View.GONE
+        statsRow.visibility = View.GONE
+        dividerView.visibility = View.GONE
+        bandsRow.visibility = View.GONE
+        nowTravelingBarView.visibility = View.GONE
+        when {
+            isGpsLossActive -> {
+                if (gpsLossBannerView.visibility != View.VISIBLE) gpsLossBannerView.visibility = View.VISIBLE
+                if (standaloneLockoutBannerView.visibility != View.GONE) standaloneLockoutBannerView.visibility = View.GONE
+                if (ultraCompactSummaryView.visibility != View.GONE) ultraCompactSummaryView.visibility = View.GONE
+            }
+            isStandaloneLockoutActive -> {
+                if (gpsLossBannerView.visibility != View.GONE) gpsLossBannerView.visibility = View.GONE
+                if (standaloneLockoutBannerView.visibility != View.VISIBLE) standaloneLockoutBannerView.visibility = View.VISIBLE
+                if (ultraCompactSummaryView.visibility != View.GONE) ultraCompactSummaryView.visibility = View.GONE
+            }
+            else -> {
+                if (gpsLossBannerView.visibility != View.GONE) gpsLossBannerView.visibility = View.GONE
+                if (standaloneLockoutBannerView.visibility != View.GONE) standaloneLockoutBannerView.visibility = View.GONE
+                if (ultraCompactSummaryView.visibility != View.VISIBLE) ultraCompactSummaryView.visibility = View.VISIBLE
+            }
+        }
+    }
+
     private fun applyDensityTypographyAndPadding() {
         val compact = compactTopBarMode
+        val ultraCompact = ultraCompactSingleRowMode
         val lowDpi = isCompactLowDpiMode
         val fontScale = topHudFontScale
         val allCounterBadges = listOf(
@@ -609,6 +741,52 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             mrcdBadgeView,
             wazeBadgeView
         )
+        if (ultraCompact) {
+            val hPadPx = dp(if (lowDpi) 6f else 8f)
+            val vPadPx = dp(4f)
+            setPadding(hPadPx, vPadPx, hPadPx, vPadPx)
+            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = 0
+            freeDriveLocationBox.visibility = View.GONE
+            headerRow.visibility = View.GONE
+            statusSummaryPillView.visibility = View.GONE
+            statsRow.visibility = View.GONE
+            dividerView.visibility = View.GONE
+            bandsRow.visibility = View.GONE
+            nowTravelingBarView.visibility = View.GONE
+
+            AutoHudTextFit.applyScaledSingleLineText(gpsLossBannerView, 10f, lowDpi, topHudFontScale = fontScale)
+            gpsLossBannerView.isSingleLine = true
+            gpsLossBannerView.setPadding(
+                dp(if (lowDpi) 5f else 6f),
+                dp(2f),
+                dp(if (lowDpi) 5f else 6f),
+                dp(2f)
+            )
+            (gpsLossBannerView.layoutParams as? LayoutParams)?.topMargin = 0
+
+            AutoHudTextFit.applyScaledSingleLineText(standaloneLockoutBannerView, 10f, lowDpi, topHudFontScale = fontScale)
+            standaloneLockoutBannerView.isSingleLine = true
+            standaloneLockoutBannerView.setPadding(
+                dp(if (lowDpi) 5f else 6f),
+                dp(2f),
+                dp(if (lowDpi) 5f else 6f),
+                dp(2f)
+            )
+            (standaloneLockoutBannerView.layoutParams as? LayoutParams)?.topMargin = 0
+
+            fitUltraCompactSummaryTextSize()
+            syncUltraCompactTransientSwap(
+                isGpsLossActive = lastGpsLossState.isMutedForGpsLoss || lastGpsLossState.shouldPromptSaveZone,
+                isStandaloneLockoutActive = lastStandaloneLockoutCue != null
+            )
+            requestLayout()
+            return
+        }
+
+        headerRow.visibility = View.VISIBLE
+        statsRow.visibility = View.VISIBLE
+        ultraCompactSummaryView.visibility = View.GONE
+
         if (compact) {
             if (lowDpi) {
                 setPadding(dp(5f), dp(3.5f), dp(5f), dp(3.5f))
@@ -708,6 +886,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             nowTravelingBarView.visibility = View.VISIBLE
             AutoHudTextFit.applyScaledSingleLineText(statusSummaryPillView, 13f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(nowTravelingBarView, 13f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(gpsLossBannerView, 11f, lowDpi, topHudFontScale = fontScale)
+            gpsLossBannerView.setPadding(dp(7f), dp(3.5f), dp(7f), dp(3.5f))
+            (gpsLossBannerView.layoutParams as? LayoutParams)?.topMargin = dp(4f)
             AutoHudTextFit.applyScaledSingleLineText(standaloneLockoutBannerView, 11.5f, lowDpi, topHudFontScale = fontScale)
             (standaloneLockoutBannerView.layoutParams as? LayoutParams)?.topMargin = dp(if (lowDpi) 4f else 6f)
 
@@ -1109,6 +1290,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             avgLabelView.setTextColor(labelColor)
             maxLabelView.setTextColor(labelColor)
             timeValueView.setTextColor(primaryValueColor)
+            ultraCompactSummaryView.setTextColor(primaryValueColor)
             avgValueView.setTextColor(
                 when {
                     isBandit -> banditGold
@@ -1175,12 +1357,24 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
         val nextDist = formatDistance(trip.distanceMiles)
         if (distanceView.text != nextDist) distanceView.text = nextDist
-        val nextDuration = formatSessionDuration(trip.elapsedMs(nowMs))
+        val elapsedMs = trip.elapsedMs(nowMs)
+        val nextDuration = formatSessionDuration(elapsedMs)
         if (timeValueView.text != nextDuration) timeValueView.text = nextDuration
         val nextAvg = formatAvgSpeed(avgMph)
         if (avgValueView.text != nextAvg) avgValueView.text = nextAvg
         val nextMax = formatMaxSpeed(trip.maxSpeedMph)
         if (maxValueView.text != nextMax) maxValueView.text = nextMax
+        val nextUltraCompact = formatUltraCompactSingleRowSummary(
+            elapsedMs = elapsedMs,
+            avgSpeedMph = avgMph,
+            maxSpeedMph = trip.maxSpeedMph
+        )
+        if (ultraCompactSummaryView.text != nextUltraCompact) {
+            ultraCompactSummaryView.text = nextUltraCompact
+            if (ultraCompactSingleRowMode) {
+                fitUltraCompactSummaryTextSize()
+            }
+        }
 
         val ka = trip.kaBandCount
         val k = trip.kBandCount
@@ -1268,7 +1462,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         )
 
         val uiPolicy = DriverModeSilo.uiPolicyFor(driverMode)
-        val bandRowVis = if (uiPolicy.showSessionBandHitCounterBadges) View.VISIBLE else View.GONE
+        val bandRowVis = if (!ultraCompactSingleRowMode && uiPolicy.showSessionBandHitCounterBadges) View.VISIBLE else View.GONE
         if (dividerView.visibility != bandRowVis) dividerView.visibility = bandRowVis
         if (bandsRow.visibility != bandRowVis) bandsRow.visibility = bandRowVis
 
@@ -1316,6 +1510,13 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         } else if (standaloneLockoutBannerView.visibility != View.GONE) {
             standaloneLockoutBannerView.visibility = View.GONE
+        }
+
+        if (ultraCompactSingleRowMode) {
+            syncUltraCompactTransientSwap(
+                isGpsLossActive = gpsLossMuteState.isMutedForGpsLoss || gpsLossMuteState.shouldPromptSaveZone,
+                isStandaloneLockoutActive = standaloneLockoutCue != null
+            )
         }
 
         // Permanently positioned lower "Now Traveling" bar
