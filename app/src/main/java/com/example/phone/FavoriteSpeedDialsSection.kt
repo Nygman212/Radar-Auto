@@ -15,16 +15,20 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.EditLocationAlt
+import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Star
@@ -42,8 +46,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +58,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -69,6 +79,7 @@ import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteEtaSummary
 import com.example.state.FavoriteSlotType
 import com.example.state.LatLngPoint
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RouteDestination
@@ -536,8 +547,21 @@ internal fun EntrancePinEditorDialog(
     pinHereCoordinates: LatLngPoint?,
     onDismiss: () -> Unit,
     onSavePin: (Double, Double) -> Unit,
-    onClearPin: () -> Unit
+    onClearPin: () -> Unit,
+    onToggleGarageMuteZone: (Boolean) -> Unit = { enabled ->
+        RadarAppState.requestToggleFavoriteGarageMuteZone(favorite, enabled)
+    }
 ) {
+    val gpsLossZones by RadarAppState.gpsLossZones.collectAsStateWithLifecycle()
+    val currentSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
+    val passengerOverrideConfirmed by RadarAppState.passengerOverrideConfirmed.collectAsStateWithLifecycle()
+
+    val isGarageMuteZoneEnabled = remember(favorite, gpsLossZones) {
+        RadarAppState.hasEnabledGarageMuteZoneForFavorite(favorite, gpsLossZones)
+    }
+    val isMotionLocked = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH &&
+        !passengerOverrideConfirmed
+
     var latInput by remember(favorite.id, favorite.entranceLat) {
         mutableStateOf(
             favorite.entranceLat?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
@@ -574,7 +598,82 @@ internal fun EntrancePinEditorDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CockpitCardElevated,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isGarageMuteZoneEnabled) SignalEmerald.copy(alpha = 0.55f) else CockpitOutline
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("favorite_garage_mute_card")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isMotionLocked) Icons.Default.Lock else Icons.Default.Garage,
+                            contentDescription = null,
+                            tint = when {
+                                isMotionLocked -> RadarAmber
+                                isGarageMuteZoneEnabled -> SignalEmerald
+                                else -> TextSecondary
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Garage Mute Zone (150 m)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (isMotionLocked) {
+                                    "Disabled while driving > 5 mph"
+                                } else {
+                                    "Auto-mutes inside 150 m at <= 12 mph"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isMotionLocked) RadarAmber else TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = isGarageMuteZoneEnabled,
+                            onCheckedChange = { enabled ->
+                                if (!isMotionLocked) {
+                                    onToggleGarageMuteZone(enabled)
+                                }
+                            },
+                            enabled = !isMotionLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = CockpitObsidian,
+                                checkedTrackColor = SignalEmerald
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .semantics {
+                                    contentDescription = "Garage Mute Zone 150 meters for ${favorite.label}"
+                                }
+                                .testTag("favorite_garage_mute_toggle")
+                        )
+                    }
+                }
+
                 Text(
                     text = "Route directly to exact driveway or garage entrance coordinates while keeping \"${favorite.label}\" as the display name.",
                     style = MaterialTheme.typography.bodySmall,

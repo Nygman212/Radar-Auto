@@ -624,6 +624,7 @@ object DriverModeSilo {
             clusterTelemetryMode = currentGlobal.clusterTelemetryMode,
             topHudFontScale = TopHudFontScale.snap(currentGlobal.topHudFontScale),
             phoneAlertCardSize = currentGlobal.phoneAlertCardSize,
+            use24HourTime = currentGlobal.use24HourTime,
             playCompliantAaLayoutEnabled = currentGlobal.playCompliantAaLayoutEnabled,
             cameraDownloadRadiusMi = currentGlobal.clampedCameraDownloadRadiusMi,
             cameraWeeklyWifiAutoRefreshEnabled = currentGlobal.cameraWeeklyWifiAutoRefreshEnabled,

@@ -33,6 +33,7 @@ import com.example.state.NavStepPreview
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
+import com.example.state.TimeDisplayFormatter
 import kotlin.math.roundToInt
 
 /**
@@ -75,8 +76,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         const val SECONDARY_PILL_SUPPRESS_REMAINING_FEET: Int = 300
         const val ETA_COLUMN_MIN_WIDTH_DP: Float = 96f
         const val ETA_COLUMN_COMPACT_MIN_WIDTH_DP: Float = 84f
-        val NORMAL_TURN_CYAN_ARGB: Int = Color.rgb(0, 229, 255)      // #00E5FF
-        val CLOSE_APPROACH_AMBER_ARGB: Int = Color.rgb(245, 158, 11) // #F59E0B
+        val NORMAL_TURN_CYAN_ARGB: Int = 0xFF00E5FF.toInt()      // #00E5FF
+        val CLOSE_APPROACH_AMBER_ARGB: Int = 0xFFF59E0B.toInt() // #F59E0B
         private const val METERS_PER_MILE = 1609.344
         private const val FEET_PER_METER = 3.2808399
 
@@ -325,16 +326,58 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             isLowEnergy = isLowEnergy
         )
 
+        /**
+         * Normalizes EV efficiency summary prefixes to compact title case (`Avg 3.6 • Ins 3.7`),
+         * replacing uppercase `AVG` / `INS` or colon-delimited `Avg:` / `Ins:` labels while
+         * preserving existing EV numeric and unit formatting (`mi/kWh`, `km/kWh`, etc.).
+         */
+        fun normalizeTitleCaseEvEfficiencyLabel(raw: String): String {
+            if (raw.isBlank()) return ""
+            return raw
+                .replace(Regex("""\bAVG\s*:?\s*""", RegexOption.IGNORE_CASE), "Avg ")
+                .replace(Regex("""\bINS\s*:?\s*""", RegexOption.IGNORE_CASE), "Ins ")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+        }
+
+        /**
+         * Pure-JVM formatter for the compact active-trip ETA Line 1 (`15m • 6:54a` or `15m • 06:54`).
+         */
+        fun formatActiveTripEtaLine1Plain(
+            remainingSeconds: Int,
+            remainingMeters: Int,
+            use24HourTime: Boolean,
+            nowEpochMillis: Long = System.currentTimeMillis(),
+            zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): String {
+            val clampedSec = EtaStabilizer.clampRemainingSeconds(
+                remainingSeconds = remainingSeconds,
+                remainingMeters = remainingMeters.toDouble()
+            ).toLong()
+            val arrivalEpochMs = TimeDisplayFormatter.resolveArrivalEpochMillis(
+                durationSeconds = clampedSec,
+                nowEpochMillis = nowEpochMillis
+            )
+            return TimeDisplayFormatter.formatEtaDurationAndClockPlain(
+                durationSeconds = clampedSec,
+                arrivalEpochMillis = arrivalEpochMs,
+                use24HourTime = use24HourTime,
+                zoneId = zoneId
+            )
+        }
+
         fun formatEvEfficiencySummary(
             evTelemetry: EvTelemetryState?,
             useMetricUnits: Boolean = false,
             nowMs: Long = System.currentTimeMillis(),
             efficiencyUnit: EvEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit(useMetricUnits)
-        ): String = TurnSubPillBinder.formatEvEfficiencySummary(
-            evTelemetry = evTelemetry,
-            useMetricUnits = useMetricUnits,
-            nowMs = nowMs,
-            efficiencyUnit = efficiencyUnit
+        ): String = normalizeTitleCaseEvEfficiencyLabel(
+            TurnSubPillBinder.formatEvEfficiencySummary(
+                evTelemetry = evTelemetry,
+                useMetricUnits = useMetricUnits,
+                nowMs = nowMs,
+                efficiencyUnit = efficiencyUnit
+            )
         )
 
         fun formatActiveTripArrivalEvPercent(
@@ -440,6 +483,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal var lastDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
     internal var lastFreeDriveEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
     internal var lastArrivalEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
+    internal var lastEtaPrimaryBaseSp: Float = 19.5f
     internal var lastEtaRemainingBaseSp: Float = 12.5f
     internal var lastFreeDriveEvBaseSp: Float = 12.5f
     internal var lastFreeDriveEffBaseSp: Float = 12f
@@ -447,6 +491,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal var lastRemainingBaseText: String = ""
     internal var lastInlineArrivalEvText: String = ""
     internal var lastArrivalEvColorArgb: Int = TurnSubPillBinder.EV_NORMAL_NIGHT_COLOR_ARGB
+    private var lastRenderedEtaPrimaryKey: String = ""
     private var lastRenderedEtaRemainingKey: String = ""
     private var lastAppliedEtaArrivalColor: Int = 0
     private val evFitMeasurePaint = Paint()
@@ -676,7 +721,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(2f)
+                topMargin = dp(1.5f)
             }
         }
 
@@ -704,21 +749,22 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(1.5f)
+                topMargin = dp(1f)
             }
         }
 
         etaContainer = object : LinearLayout(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val hasWideEvRow = (etaRemainingDistanceView.visibility == View.VISIBLE &&
-                    lastInlineArrivalEvText.isNotEmpty()) ||
+                val hasCompactEtaStack = etaView.text.isNotEmpty() ||
+                    (etaRemainingDistanceView.visibility == View.VISIBLE &&
+                        lastInlineArrivalEvText.isNotEmpty()) ||
                     (etaEvEfficiencyView.visibility == View.VISIBLE &&
                         etaEvEfficiencyView.text.isNotEmpty())
                 val parentWidth = (parent as? View)?.let { p ->
                     val measured = p.measuredWidth
                     if (measured > 0) measured else MeasureSpec.getSize(widthMeasureSpec)
                 } ?: MeasureSpec.getSize(widthMeasureSpec)
-                if (hasWideEvRow && parentWidth > 0) {
+                if (hasCompactEtaStack && parentWidth > 0) {
                     val maxRatio = if (isCompactLowDpiMode) 0.46f else 0.50f
                     val maxEtaPx = (parentWidth * maxRatio).roundToInt()
                         .coerceAtLeast(minimumWidth)
@@ -730,6 +776,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                         else -> MeasureSpec.makeMeasureSpec(maxEtaPx, MeasureSpec.AT_MOST)
                     }
                     val innerAvailW = (maxEtaPx - paddingLeft - paddingRight).coerceAtLeast(1)
+                    if (etaView.visibility == View.VISIBLE && etaView.text.isNotEmpty()) {
+                        fitSingleLineEvTextView(etaView, lastEtaPrimaryBaseSp, innerAvailW)
+                    }
                     if (etaRemainingDistanceView.visibility == View.VISIBLE && etaRemainingDistanceView.text.isNotEmpty()) {
                         fitSingleLineEvTextView(etaRemainingDistanceView, lastEtaRemainingBaseSp, innerAvailW)
                     }
@@ -745,7 +794,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             orientation = VERTICAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             minimumWidth = dp(ETA_COLUMN_MIN_WIDTH_DP)
-            setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1115,14 +1164,24 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     }
 
     private fun applyEvHudTypography() {
+        val etaPrimarySp = if (compactTopBarMode) 15f else 19.5f
         val etaRemainingSp = if (compactTopBarMode) 10.5f else 12.5f
         val freeDriveSp = if (compactTopBarMode) 11.5f else 12.5f
         val freeDriveEffSp = if (compactTopBarMode) 11f else 12f
         val arrivalSp = if (compactTopBarMode) 10.5f else 11.5f
+        lastEtaPrimaryBaseSp = etaPrimarySp
         lastEtaRemainingBaseSp = etaRemainingSp
         lastFreeDriveEvBaseSp = freeDriveSp
         lastFreeDriveEffBaseSp = freeDriveEffSp
         lastArrivalEvBaseSp = arrivalSp
+        val etaHPadDp = when {
+            compactTopBarMode && (isCompactLowDpiMode || isMultiLaneTightPaddingActive) -> 4f
+            compactTopBarMode -> 5f
+            isCompactLowDpiMode || isMultiLaneTightPaddingActive -> 5.5f
+            else -> 7f
+        }
+        val etaVPadDp = if (compactTopBarMode) 2f else 3f
+        etaContainer.setPadding(dp(etaHPadDp), dp(etaVPadDp), dp(etaHPadDp), dp(etaVPadDp))
         AutoHudTextFit.applyScaledSingleLineText(
             freeDriveEvTelemetryView,
             freeDriveSp,
@@ -1260,7 +1319,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         useMetricUnits: Boolean = false,
         highwayAdvanceMiles: Float = 1.5f,
         surfaceAdvanceFeet: Int = 750,
-        evTelemetry: EvTelemetryState? = null
+        evTelemetry: EvTelemetryState? = null,
+        use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime
     ) {
         if (!navState.isActive) {
             val street = navState.currentRoad.ifBlank { fallbackCurrentRoadName.orEmpty() }
@@ -1326,7 +1386,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             useMetricUnits = useMetricUnits,
             alwaysShowCurrentRoadBelowProgressBar = true,
             preserveCurrentRoadHouseNumber = isFinalApproachHouseRoad,
-            evTelemetry = evTelemetry
+            evTelemetry = evTelemetry,
+            use24HourTime = use24HourTime
         )
     }
 
@@ -1452,6 +1513,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         lastArrivalEvTier = EvRangeAlertTier.NORMAL
         lastRemainingBaseText = ""
         lastInlineArrivalEvText = ""
+        lastRenderedEtaPrimaryKey = ""
         lastRenderedEtaRemainingKey = ""
         lastAppliedEtaArrivalColor = 0
         if (etaEvEfficiencyView.text.isNotEmpty()) etaEvEfficiencyView.text = ""
@@ -1478,7 +1540,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         useMetricUnits: Boolean = false,
         alwaysShowCurrentRoadBelowProgressBar: Boolean = false,
         preserveCurrentRoadHouseNumber: Boolean = false,
-        evTelemetry: EvTelemetryState? = null
+        evTelemetry: EvTelemetryState? = null,
+        use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime
     ) {
         setFreeDriveLayoutVisible(false)
         lastFreeDriveEvTier = EvRangeAlertTier.NORMAL
@@ -1562,22 +1625,16 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         val isArrivedBadgeState = isArrivalBadgeState(step)
         val isImminentArrival = isImminentArrivalWindow(step)
         val hasRemainingTrip = !step.isRecalculating && (step.remainingMeters > 0 || step.remainingSeconds > 0)
-        val nextArrivalClock = when {
+        val clampedRemainingSec = EtaStabilizer.clampRemainingSeconds(
+            remainingSeconds = step.remainingSeconds,
+            remainingMeters = step.remainingMeters.toDouble()
+        ).toLong()
+        val nextArrivalClock: CharSequence = when {
             isArrivedBadgeState -> "Arrived"
             isImminentArrival -> "Arrival"
-            hasRemainingTrip -> EtaStabilizer.formatArrivalClockTime(
-                remainingSeconds = step.remainingSeconds,
-                remainingMeters = step.remainingMeters,
-                is24Hour = android.text.format.DateFormat.is24HourFormat(context)
-            )
-            else -> ""
-        }
-        val nextRemainingDuration = when {
-            isArrivedBadgeState -> "0 min"
-            isImminentArrival -> "< 1 min"
-            hasRemainingTrip -> EtaStabilizer.formatRemainingMinutes(
-                remainingSeconds = step.remainingSeconds,
-                remainingMeters = step.remainingMeters
+            hasRemainingTrip -> TimeDisplayFormatter.formatEtaDurationAndClockSpannable(
+                durationSeconds = clampedRemainingSec,
+                use24HourTime = use24HourTime
             )
             else -> ""
         }
@@ -1589,15 +1646,17 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         val nextRemainingSummary = when {
             isArrivedBadgeState -> "0 min"
             isImminentArrival -> "< 1 min"
-            else -> listOf(nextRemainingDuration, nextRemainingDist)
-                .filter { it.isNotBlank() }
-                .joinToString(" • ")
+            else -> nextRemainingDist
         }
 
         if (nextArrivalClock.isNotBlank()) {
             etaView.ellipsize = null
             etaRemainingDistanceView.ellipsize = null
-            if (etaView.text != nextArrivalClock) etaView.text = nextArrivalClock
+            val primaryRenderKey = "$use24HourTime:$nextArrivalClock"
+            if (lastRenderedEtaPrimaryKey != primaryRenderKey || etaView.text.toString() != nextArrivalClock.toString()) {
+                etaView.text = nextArrivalClock
+                lastRenderedEtaPrimaryKey = primaryRenderKey
+            }
             if (etaContainer.visibility != View.VISIBLE) etaContainer.visibility = View.VISIBLE
             if (etaDividerView.visibility != View.VISIBLE) etaDividerView.visibility = View.VISIBLE
 
@@ -1643,6 +1702,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             lastArrivalEvTier = EvRangeAlertTier.NORMAL
             lastRemainingBaseText = ""
             lastInlineArrivalEvText = ""
+            lastRenderedEtaPrimaryKey = ""
             lastRenderedEtaRemainingKey = ""
             lastAppliedEtaArrivalColor = 0
             if (etaView.text.isNotEmpty()) etaView.text = ""

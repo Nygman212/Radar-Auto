@@ -53,6 +53,7 @@ import kotlin.math.roundToInt
  * - App Theme (`Auto / Day / Night` — does not duplicate Garage's Cockpit Theme Engine)
  * - Phone Alert Card Size (`Standard / Large / XL`, global across driver modes & vehicles)
  * - Global Units (`Imperial` / `Metric`)
+ * - Global Time Format (`12h` / `24h`, passenger-gated above 5 mph)
  * - Re-run Setup Wizard (passenger-gated above 5 mph)
  */
 @Composable
@@ -373,7 +374,130 @@ internal fun SettingsGeneralAndSetupContent(
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-        // 3. Re-run Setup Wizard (passenger-gated above 5 mph)
+        // 4. Global Time Format (12h vs 24h — global across driver modes, passenger-gated > 5 mph)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_time_format_section"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Text(
+                        text = "Time Format",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = if (isMotionLocked) {
+                            "Clock & ETA display across Phone & Android Auto (locked > 5 mph)"
+                        } else {
+                            "Clock & ETA display across Phone & Android Auto (6:54p vs. 18:54)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+                SolidStatusBadge(
+                    text = if (settings.use24HourTime) "24h" else "12h",
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("settings_time_format_badge")
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_time_format_row"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val timeFormatOptions = listOf(
+                    false to "12h (6:54p)",
+                    true to "24h (18:54)"
+                )
+                timeFormatOptions.forEach { (is24Hour, label) ->
+                    val selected = settings.use24HourTime == is24Hour
+                    val tag = if (is24Hour) "settings_time_format_24h" else "settings_time_format_12h"
+                    val onSelect: () -> Unit = {
+                        if (isMotionLocked) {
+                            onRequirePassengerConfirm()
+                        } else {
+                            viewModel.saveSettings(settings.copy(use24HourTime = is24Hour))
+                        }
+                    }
+                    if (selected) {
+                        Button(
+                            onClick = onSelect,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(tag),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = contrastSafeOnAccent(colors.accent)
+                            )
+                        ) {
+                            if (isMotionLocked) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onSelect,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(tag),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            border = BorderStroke(1.dp, colors.outline)
+                        ) {
+                            if (isMotionLocked) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = colors.warningAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        // 5. Re-run Setup Wizard (passenger-gated above 5 mph)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = "Initial Setup Wizard",

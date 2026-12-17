@@ -14,6 +14,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 
 private val Context.radarSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "radar_hud_settings"
@@ -68,6 +69,8 @@ class SettingsStore(private val context: Context) {
         val AVERAGE_SPEED_ZONES_ENABLED = booleanPreferencesKey("average_speed_zones_enabled")
         val SPEED_AUTO_ZOOM_ENABLED = booleanPreferencesKey("speed_auto_zoom_enabled")
         val HIGHWAY_FOLLOW_ZOOM_MODE = stringPreferencesKey("highway_follow_zoom_mode")
+        val HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 =
+            booleanPreferencesKey(HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98_KEY_NAME)
         val SPEED_THRESHOLD_SUPPRESSION_ENABLED = booleanPreferencesKey("speed_threshold_suppression_enabled")
         val SPEED_THRESHOLD_MARGIN_PERCENT = intPreferencesKey("speed_threshold_margin_percent")
         val XK_AUTO_MUTE_DELAY_SEC = intPreferencesKey("xk_auto_mute_delay_sec")
@@ -119,6 +122,7 @@ class SettingsStore(private val context: Context) {
         val FORGOTTEN_VEHICLE_PRESET_IDS = stringPreferencesKey("forgotten_vehicle_preset_ids")
         val GARAGE_INITIALIZED = booleanPreferencesKey("garage_initialized")
         val USE_METRIC_UNITS = booleanPreferencesKey("use_metric_units")
+        val USE_24_HOUR_TIME = booleanPreferencesKey("use_24_hour_time")
         val TELEMETRY_SLOT_MODE = stringPreferencesKey("telemetry_slot_mode")
         val ACTIVE_TELEMETRY_GAUGE = stringPreferencesKey("active_telemetry_gauge")
         val TELEMETRY_TRIP_MODE = stringPreferencesKey("telemetry_trip_mode")
@@ -312,7 +316,10 @@ class SettingsStore(private val context: Context) {
             riskScoreEnabled = prefs[Keys.RISK_SCORE_ENABLED] ?: true,
             averageSpeedZonesEnabled = prefs[Keys.AVERAGE_SPEED_ZONES_ENABLED] ?: true,
             speedAutoZoomEnabled = prefs[Keys.SPEED_AUTO_ZOOM_ENABLED] ?: true,
-            highwayFollowZoomMode = HighwayFollowZoomMode.fromStorageName(prefs[Keys.HIGHWAY_FOLLOW_ZOOM_MODE]),
+            highwayFollowZoomMode = resolveHighwayZoomDefaultTightMigration(
+                alreadyMigrated = prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] == true,
+                storedModeRaw = prefs[Keys.HIGHWAY_FOLLOW_ZOOM_MODE]
+            ).resolvedMode,
             speedThresholdSuppressionEnabled = prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] ?: true,
             speedThresholdMarginPercent = (prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] ?: 3).coerceIn(-15, 25),
             xKAutoMuteDelaySec = (prefs[Keys.XK_AUTO_MUTE_DELAY_SEC] ?: 4).coerceIn(0, 20),
@@ -479,7 +486,8 @@ class SettingsStore(private val context: Context) {
                 trafficJamsEnabled = prefs[Keys.WAZE_FILTER_TRAFFIC_JAMS] ?: true
             ),
             showRoadControlsEnabled = prefs[Keys.SHOW_ROAD_CONTROLS_ENABLED] ?: false,
-            roadControlLearningEnabled = prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] ?: false
+            roadControlLearningEnabled = prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] ?: false,
+            use24HourTime = prefs[Keys.USE_24_HOUR_TIME] ?: false
         )
     }
 
@@ -513,8 +521,17 @@ class SettingsStore(private val context: Context) {
     ): DriverModeProfilesState {
         // Default existing installs upgrading from v34 (where ACTIVE_DRIVER_MODE is unset) to ENTHUSIAST
         val activeMode = DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE])
-        val rawEnthusiastJson = prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON]
-        val rawStandardJson = prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON]
+        val isHighwayZoomMigrated = prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] == true
+        val rawEnthusiastJson = if (isHighwayZoomMigrated) {
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON]
+        } else {
+            rewriteProfileSnapshotHighwayZoomToTight(prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON])
+        }
+        val rawStandardJson = if (isHighwayZoomMigrated) {
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON]
+        } else {
+            rewriteProfileSnapshotHighwayZoomToTight(prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON])
+        }
 
         val enthusiastFallback = if (activeMode == DriverMode.ENTHUSIAST) {
             liveSettings
@@ -697,17 +714,92 @@ class SettingsStore(private val context: Context) {
             parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
         }
 
-    val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data.map { prefs ->
-        val liveSettings = parseSettingsFromPreferences(prefs)
-        val state = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
-        RadarAppState.updateDriverModeState(state)
-        state
+    val use24HourTimeFlow: Flow<Boolean> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            prefs[Keys.USE_24_HOUR_TIME] ?: false
+        }
+
+    private fun hasOnlyMigrationKeys(prefs: Preferences): Boolean =
+        prefs.asMap().keys.all { it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 }
+
+    /**
+     * One-time v98 migration that moves existing installs from the legacy `WIDE` default to
+     * [HighwayFollowZoomMode.TIGHT] (including siloed driver-mode profile snapshots) and sets
+     * `highway_zoom_default_tight_migrated_v98 = true`. Once migrated, subsequent user choices
+     * of [HighwayFollowZoomMode.WIDE] are never overwritten.
+     */
+    suspend fun ensureHighwayZoomDefaultTightMigratedOnce(): HighwayZoomTightMigrationResult {
+        val current = context.radarSettingsDataStore.data.first()
+        if (current[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] == true) {
+            return resolveHighwayZoomDefaultTightMigration(
+                alreadyMigrated = true,
+                storedModeRaw = current[Keys.HIGHWAY_FOLLOW_ZOOM_MODE],
+                enthusiastProfileJson = current[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON],
+                standardProfileJson = current[Keys.STANDARD_PROFILE_SNAPSHOT_JSON]
+            )
+        }
+        var result = resolveHighwayZoomDefaultTightMigration(
+            alreadyMigrated = true,
+            storedModeRaw = null
+        )
+        context.radarSettingsDataStore.edit { prefs ->
+            val decision = resolveHighwayZoomDefaultTightMigration(
+                alreadyMigrated = prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] == true,
+                storedModeRaw = prefs[Keys.HIGHWAY_FOLLOW_ZOOM_MODE],
+                enthusiastProfileJson = prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON],
+                standardProfileJson = prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON]
+            )
+            if (decision.didMigrate) {
+                if (!hasOnlyMigrationKeys(prefs)) {
+                    prefs[Keys.HIGHWAY_FOLLOW_ZOOM_MODE] = decision.resolvedMode.name
+                    decision.migratedEnthusiastProfileJson?.let { migratedJson ->
+                        prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = migratedJson
+                    }
+                    decision.migratedStandardProfileJson?.let { migratedJson ->
+                        prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = migratedJson
+                    }
+                }
+                prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] = decision.markMigratedFlag
+            }
+            result = decision
+        }
+        return result
     }
 
-    val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data.map { prefs ->
-        val liveSettings = parseSettingsFromPreferences(prefs)
-        val modeState = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
-        RadarAppState.updateDriverModeState(modeState)
+    suspend fun saveUse24HourTime(enabled: Boolean): Boolean {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.USE_24_HOUR_TIME] = enabled
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            updatedSettings = currentLive
+            updatedModeState = currentModeState
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return enabled
+    }
+
+    val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data
+        .onStart {
+            runCatching { ensureHighwayZoomDefaultTightMigratedOnce() }
+        }
+        .map { prefs ->
+            val liveSettings = parseSettingsFromPreferences(prefs)
+            val state = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
+            RadarAppState.updateDriverModeState(state)
+            state
+        }
+
+    val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data
+        .onStart {
+            runCatching { ensureHighwayZoomDefaultTightMigratedOnce() }
+        }
+        .map { prefs ->
+            val liveSettings = parseSettingsFromPreferences(prefs)
+            val modeState = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
+            RadarAppState.updateDriverModeState(modeState)
         if (!RadarAppState.isAiModelOverridesHydrated()) {
             RadarAppState.updateAiModelOverrides(parseAiModelOverridesFromPreferences(prefs))
         }
@@ -910,6 +1002,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.WAZE_FILTER_TRAFFIC_JAMS] = settings.wazeAlertFilters.trafficJamsEnabled
         prefs[Keys.SHOW_ROAD_CONTROLS_ENABLED] = settings.showRoadControlsEnabled
         prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] = settings.roadControlLearningEnabled
+        prefs[Keys.USE_24_HOUR_TIME] = settings.use24HourTime
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -956,6 +1049,7 @@ class SettingsStore(private val context: Context) {
                 )
             }
             writeSettingsToPreferences(prefs, normalizedSettings)
+            prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] = true
             prefs[Keys.ACTIVE_DRIVER_MODE] = activeMode.name
             val nextModeState = DriverModeSilo.recordSettingsEdit(
                 currentState = currentModeState,
@@ -1030,7 +1124,7 @@ class SettingsStore(private val context: Context) {
         val currentPrefs = context.radarSettingsDataStore.data.first()
         val hadOtherUserData = if (
             currentPrefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] == null &&
-            currentPrefs.asMap().isEmpty()
+            hasOnlyMigrationKeys(currentPrefs)
         ) {
             hasExistingPersistedUserData()
         } else {
@@ -1068,7 +1162,7 @@ class SettingsStore(private val context: Context) {
             } else {
                 // Preserve first-install wizard detection when seeding on a brand-new empty store
                 if (prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] == null &&
-                    prefs.asMap().isEmpty() &&
+                    hasOnlyMigrationKeys(prefs) &&
                     !hadOtherUserData
                 ) {
                     prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] = false
@@ -2276,7 +2370,9 @@ class SettingsStore(private val context: Context) {
         // Any previously saved key in radar_hud_settings (including Garage vehicle profiles,
         // driver mode, preferences, or GPS fixes) indicates an existing/upgrading install.
         val priorKeys = prefs.asMap().keys.filterNot {
-            it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP || it == Keys.GARAGE_INITIALIZED
+            it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP ||
+                it == Keys.GARAGE_INITIALIZED ||
+                it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98
         }
         return priorKeys.isNotEmpty()
     }
@@ -2365,8 +2461,70 @@ class SettingsStore(private val context: Context) {
         return updatedPins
     }
 
+    data class HighwayZoomTightMigrationResult(
+        val didMigrate: Boolean,
+        val resolvedMode: HighwayFollowZoomMode,
+        val markMigratedFlag: Boolean,
+        val migratedEnthusiastProfileJson: String? = null,
+        val migratedStandardProfileJson: String? = null
+    )
+
     companion object {
         const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
+        const val HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98_KEY_NAME: String =
+            "highway_zoom_default_tight_migrated_v98"
         private const val EMPTY_SET_SENTINEL = "__NONE__"
+        private val HIGHWAY_ZOOM_JSON_FIELD_REGEX = Regex(
+            """"highwayFollowZoomMode"\s*:\s*"[^"]*""""
+        )
+
+        /**
+         * Pure-JVM helper rewriting `"highwayFollowZoomMode"` inside a persisted DriverMode
+         * profile JSON snapshot to `"TIGHT"` during the one-time v98 migration without requiring
+         * Android framework JSON APIs.
+         */
+        fun rewriteProfileSnapshotHighwayZoomToTight(rawJson: String?): String? {
+            if (rawJson.isNullOrBlank()) return rawJson
+            return if (HIGHWAY_ZOOM_JSON_FIELD_REGEX.containsMatchIn(rawJson)) {
+                HIGHWAY_ZOOM_JSON_FIELD_REGEX.replace(
+                    rawJson,
+                    """"highwayFollowZoomMode":"${HighwayFollowZoomMode.TIGHT.name}""""
+                )
+            } else {
+                rawJson
+            }
+        }
+
+        /**
+         * Pure-JVM decision logic for the one-time `highway_zoom_default_tight_migrated_v98`
+         * DataStore migration:
+         * - When [alreadyMigrated] is `false`, migrates the resolved mode and any stored profile
+         *   snapshots to [HighwayFollowZoomMode.TIGHT] and signals `markMigratedFlag = true`.
+         * - When [alreadyMigrated] is `true`, preserves the stored mode (including an explicit
+         *   user switch back to [HighwayFollowZoomMode.WIDE]) without mutating profile snapshots.
+         */
+        fun resolveHighwayZoomDefaultTightMigration(
+            alreadyMigrated: Boolean,
+            storedModeRaw: String?,
+            enthusiastProfileJson: String? = null,
+            standardProfileJson: String? = null
+        ): HighwayZoomTightMigrationResult {
+            if (alreadyMigrated) {
+                return HighwayZoomTightMigrationResult(
+                    didMigrate = false,
+                    resolvedMode = HighwayFollowZoomMode.fromStorageName(storedModeRaw),
+                    markMigratedFlag = true,
+                    migratedEnthusiastProfileJson = enthusiastProfileJson,
+                    migratedStandardProfileJson = standardProfileJson
+                )
+            }
+            return HighwayZoomTightMigrationResult(
+                didMigrate = true,
+                resolvedMode = HighwayFollowZoomMode.TIGHT,
+                markMigratedFlag = true,
+                migratedEnthusiastProfileJson = rewriteProfileSnapshotHighwayZoomToTight(enthusiastProfileJson),
+                migratedStandardProfileJson = rewriteProfileSnapshotHighwayZoomToTight(standardProfileJson)
+            )
+        }
     }
 }

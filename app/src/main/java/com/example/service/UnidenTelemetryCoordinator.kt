@@ -151,9 +151,79 @@ class UnidenTelemetryCoordinator(
         const val SESSION_HIT_CONTINUITY_GAP_MS: Long = AlertEncounterTracker.IN_MOTION_RELOCK_WINDOW_MS
         /** Continuity window while stationary (< 3 mph) to coalesce stopped re-locks within the same encounter. */
         const val SESSION_HIT_STATIONARY_GAP_MS: Long = 30_000L
+        /** Hysteresis dwell window before downgrading from a higher-priority active mute reason to a lower-priority one. */
+        const val MUTE_REASON_HYSTERESIS_MS: Long = 1_500L
         private const val SESSION_HIT_STATIONARY_SPEED_MPH: Double = 3.0
         private const val SESSION_HIT_FREQ_TOLERANCE_MHZ: Int = 15
         private const val ACTIVE_BOGEY_WATCHDOG_POLL_MS: Long = 400L
+
+        /**
+         * Strict priority rank for active mute reasons:
+         * `USER_TAP (MANUAL) > GARAGE/GPS_LOSS (GPS_LOSS) > LOCKOUT > <= LIMIT (UNDER_SPEED_LIMIT) > QUIET_RIDE (LOW_SPEED) > R8_MUTE (DETECTOR_MUTED)`.
+         * Secondary alert-scoped reasons sit strictly below `QUIET_RIDE` and above generic `DETECTOR_MUTED`.
+         */
+        fun muteReasonPriority(reason: RadarMuteReason?): Int = when (reason) {
+            RadarMuteReason.MANUAL -> 100
+            RadarMuteReason.GPS_LOSS -> 90
+            RadarMuteReason.LOCKOUT -> 80
+            RadarMuteReason.UNDER_SPEED_LIMIT -> 70
+            RadarMuteReason.LOW_SPEED -> 60
+            RadarMuteReason.BSM -> 55
+            RadarMuteReason.REAR_FILTER -> 50
+            RadarMuteReason.LOW_BAR -> 45
+            RadarMuteReason.BAND_SILENT -> 40
+            RadarMuteReason.AUTO_MUTE -> 30
+            RadarMuteReason.DETECTOR_MUTED -> 10
+            null -> 0
+        }
+
+        /**
+         * Pure, JVM-testable resolver returning the highest-priority [RadarMuteReason] from a collection
+         * of simultaneously active mute reasons according to the strict priority ladder.
+         */
+        fun resolveHighestPriorityMuteReason(
+            activeReasons: Collection<RadarMuteReason>
+        ): RadarMuteReason? = activeReasons.maxByOrNull { muteReasonPriority(it) }
+
+        /**
+         * Pure, JVM-testable resolver selecting the highest-priority labeled mute candidate across
+         * the strict ladder: `USER_TAP > GARAGE/GPS_LOSS > LOCKOUT > <= LIMIT > QUIET_RIDE > R8_MUTE`.
+         */
+        fun resolveHighestPriorityMuteReason(
+            userTapLabel: String? = null,
+            garageOrGpsLossLabel: String? = null,
+            lockoutLabel: String? = null,
+            underSpeedLimitLabel: String? = null,
+            quietRideLabel: String? = null,
+            r8HardwareMuteLabel: String? = null,
+            extraCandidates: List<ActiveMuteReasonCandidate> = emptyList()
+        ): ActiveMuteReasonCandidate? {
+            val candidates = ArrayList<ActiveMuteReasonCandidate>(6 + extraCandidates.size)
+            userTapLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates.add(ActiveMuteReasonCandidate(RadarMuteReason.MANUAL, it))
+            }
+            garageOrGpsLossLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates.add(ActiveMuteReasonCandidate(RadarMuteReason.GPS_LOSS, it))
+            }
+            lockoutLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates.add(ActiveMuteReasonCandidate(RadarMuteReason.LOCKOUT, it))
+            }
+            underSpeedLimitLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates.add(ActiveMuteReasonCandidate(RadarMuteReason.UNDER_SPEED_LIMIT, it))
+            }
+            quietRideLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates.add(ActiveMuteReasonCandidate(RadarMuteReason.LOW_SPEED, it))
+            }
+            for (extra in extraCandidates) {
+                if (extra.label.isNotBlank()) {
+                    candidates.add(extra)
+                }
+            }
+            r8HardwareMuteLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                candidates.add(ActiveMuteReasonCandidate(RadarMuteReason.DETECTOR_MUTED, it))
+            }
+            return candidates.maxByOrNull { muteReasonPriority(it.reason) }
+        }
 
         /**
          * Directly reconciles a live Uniden priority bogey/alert's `6EB675AB` `field[7]` mute code
@@ -232,6 +302,138 @@ class UnidenTelemetryCoordinator(
         var pendingSinceMs: Long = 0L
     )
 
+    data class ActiveMuteReasonCandidate(
+        val reason: RadarMuteReason,
+        val label: String
+    )
+
+    data class ResolvedMuteReason(
+        val reason: RadarMuteReason?,
+        val label: String?,
+        val wasHeldByHysteresis: Boolean = false
+    )
+
+    /**
+     * Pure, JVM-testable hysteresis latch enforcing the strict mute-reason priority ladder:
+     * - Strictly higher-priority reasons promote immediately (0 ms delay).
+     * - Downgrades to a lower-priority active reason require continuous dwell for [hysteresisMs]
+     *   (default `1,500 ms`) so transient detector or speed-limit fluctuations cannot flicker/override.
+     * - Unmuting (`candidate == null`) or calling [reset] clears the latch cleanly and immediately.
+     */
+    class MuteReasonPriorityLatch(
+        private val hysteresisMs: Long = MUTE_REASON_HYSTERESIS_MS
+    ) {
+        private var latchedReason: RadarMuteReason? = null
+        private var latchedLabel: String? = null
+        private var latchedAtMs: Long = 0L
+        private var pendingDowngradeReason: RadarMuteReason? = null
+        private var pendingDowngradeLabel: String? = null
+        private var pendingDowngradeSinceMs: Long = 0L
+
+        fun currentReason(): RadarMuteReason? = latchedReason
+
+        fun currentLabel(): String? = latchedLabel
+
+        fun reset() {
+            latchedReason = null
+            latchedLabel = null
+            latchedAtMs = 0L
+            clearPendingDowngrade()
+        }
+
+        private fun clearPendingDowngrade() {
+            pendingDowngradeReason = null
+            pendingDowngradeLabel = null
+            pendingDowngradeSinceMs = 0L
+        }
+
+        fun evaluateReason(candidate: RadarMuteReason?, nowMs: Long): RadarMuteReason? =
+            evaluate(candidate?.let { ActiveMuteReasonCandidate(it, it.badgeLabel) }, nowMs).reason
+
+        fun evaluate(candidate: ActiveMuteReasonCandidate?, nowMs: Long): ResolvedMuteReason {
+            if (candidate == null) {
+                reset()
+                return ResolvedMuteReason(reason = null, label = null, wasHeldByHysteresis = false)
+            }
+            val current = latchedReason
+            if (current == null) {
+                latchedReason = candidate.reason
+                latchedLabel = candidate.label
+                latchedAtMs = nowMs
+                clearPendingDowngrade()
+                return ResolvedMuteReason(
+                    reason = candidate.reason,
+                    label = candidate.label,
+                    wasHeldByHysteresis = false
+                )
+            }
+            val candidateRank = muteReasonPriority(candidate.reason)
+            val currentRank = muteReasonPriority(current)
+            if (candidate.reason == current) {
+                latchedLabel = candidate.label
+                clearPendingDowngrade()
+                return ResolvedMuteReason(
+                    reason = current,
+                    label = candidate.label,
+                    wasHeldByHysteresis = false
+                )
+            }
+            if (candidateRank > currentRank) {
+                latchedReason = candidate.reason
+                latchedLabel = candidate.label
+                latchedAtMs = nowMs
+                clearPendingDowngrade()
+                return ResolvedMuteReason(
+                    reason = candidate.reason,
+                    label = candidate.label,
+                    wasHeldByHysteresis = false
+                )
+            }
+
+            // Candidate is strictly lower priority than latched reason: require continuous dwell >= hysteresisMs
+            val effectiveHysteresisMs = hysteresisMs.coerceAtLeast(0L)
+            if (effectiveHysteresisMs == 0L) {
+                latchedReason = candidate.reason
+                latchedLabel = candidate.label
+                latchedAtMs = nowMs
+                clearPendingDowngrade()
+                return ResolvedMuteReason(
+                    reason = candidate.reason,
+                    label = candidate.label,
+                    wasHeldByHysteresis = false
+                )
+            }
+            if (pendingDowngradeReason != candidate.reason) {
+                pendingDowngradeReason = candidate.reason
+                pendingDowngradeLabel = candidate.label
+                pendingDowngradeSinceMs = nowMs
+                return ResolvedMuteReason(
+                    reason = current,
+                    label = latchedLabel ?: current.badgeLabel,
+                    wasHeldByHysteresis = true
+                )
+            }
+            pendingDowngradeLabel = candidate.label
+            val dwellMs = (nowMs - pendingDowngradeSinceMs).coerceAtLeast(0L)
+            if (dwellMs >= effectiveHysteresisMs) {
+                latchedReason = candidate.reason
+                latchedLabel = candidate.label
+                latchedAtMs = nowMs
+                clearPendingDowngrade()
+                return ResolvedMuteReason(
+                    reason = candidate.reason,
+                    label = candidate.label,
+                    wasHeldByHysteresis = false
+                )
+            }
+            return ResolvedMuteReason(
+                reason = current,
+                label = latchedLabel ?: current.badgeLabel,
+                wasHeldByHysteresis = true
+            )
+        }
+    }
+
     private data class SpeedLimitMuteDecision(
         val isMuted: Boolean,
         val reason: String?
@@ -261,6 +463,7 @@ class UnidenTelemetryCoordinator(
     private var lastSpeedQuietMuteAtMs: Long = 0L
     private var lastSpeedQuietMuteAlertId: String? = null
     private var speedLimitHysteresisState: SpeedLimitHysteresisState? = null
+    private val muteReasonPriorityLatch = MuteReasonPriorityLatch()
     private var lastAutoBleMuteSignatureKey: String? = null
     private var lastAutoBleMuteTxAtMs: Long = 0L
     private var hardwareMutedBySpeedSuppressionAlertId: String? = null
@@ -553,10 +756,17 @@ class UnidenTelemetryCoordinator(
         }
     }
 
+    internal fun currentLatchedMuteReason(): RadarMuteReason? = muteReasonPriorityLatch.currentReason()
+
+    internal fun resetMuteReasonLatch() {
+        muteReasonPriorityLatch.reset()
+    }
+
     private fun clearAlertHardwareMuteTracking() {
         lastAutoLockoutMuteAlertId = null
         lastSpeedQuietMuteAlertId = null
         speedLimitHysteresisState = null
+        muteReasonPriorityLatch.reset()
         lastAutoBleMuteSignatureKey = null
         hardwareMutedBySpeedSuppressionAlertId = null
         hardwareMutedBySpeedSuppressionBand = null
@@ -1932,6 +2142,33 @@ class UnidenTelemetryCoordinator(
                         "GPS Lockout (${rule.roadName.ifBlank { effectiveAlert.band.displayName }}$dirNote$mrcdNote)"
                     }
                 }
+                val earlyTapMuted = RadarAppState.isAlertMuted(effectiveAlert.id, nowMs)
+                val earlyManualMuted = RadarAppState.isManualMuteActive(nowMs) &&
+                    com.example.uniden.RadarAdapterCoordinator.isExplicitUserMuteActive(nowMs)
+                val earlyInstantMuted = RadarAppState.isInstantMuteActive(nowMs)
+                val earlyUserTapLabel = when {
+                    earlyTapMuted -> {
+                        val rem = RadarAppState.remainingAlertMuteSeconds(effectiveAlert.id, nowMs)
+                        if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
+                    }
+                    earlyManualMuted -> {
+                        val rem = RadarAppState.remainingManualMuteSeconds(nowMs)
+                        if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
+                    }
+                    earlyInstantMuted -> {
+                        val rem = RadarAppState.remainingInstantMuteSeconds(nowMs)
+                        if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
+                    }
+                    else -> null
+                }
+                val earlyResolvedMute = muteReasonPriorityLatch.evaluate(
+                    resolveHighestPriorityMuteReason(
+                        userTapLabel = earlyUserTapLabel,
+                        lockoutLabel = lockoutReason
+                    ),
+                    nowMs
+                )
+                val effectiveLockoutSuppression = earlyResolvedMute.label ?: lockoutReason
                 val lockoutFreqMhz = effectiveAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(effectiveAlert.frequencyGhz)
                 RadarAppState.upsertTrackedBogey(
                     bogey = TrackedBogey(
@@ -1951,7 +2188,7 @@ class UnidenTelemetryCoordinator(
                 RadarAppState.updateRfIntelligence(
                     bogeys = maxOf(RadarAppState.activeBogeyCount.value, frameBogeyCount, 1),
                     instantOn = false,
-                    suppressionReason = lockoutReason
+                    suppressionReason = effectiveLockoutSuppression
                 )
                 RadarAppState.updateActiveRadarAlert(
                     preserveLaserMetadata(effectiveAlert.copy(isMuted = true), effectiveAlert)
@@ -2205,12 +2442,9 @@ class UnidenTelemetryCoordinator(
         if (detectorHardwareMuted && resolvedHwMuteReason != null) {
             RadarAppState.updateDetectorHardwareMuteReason(resolvedHwMuteReason)
         }
-        // Precedence: LOCKOUT always beats <= LIMIT; every muted state carries a specific reason (never bare "Muted")
-        val effectiveSuppressionReason = when {
-            suppression.matchedLockout != null -> suppression.reason ?: "GPS Lockout"
-            matchedZone != null -> "GPS Lockout (${matchedZone.roadName.ifBlank { promotedAlert.band.displayName }})"
-            isHardwareLockout -> formatHardwareMuteReasonLabel(RadarMuteReason.LOCKOUT)
-            isHardwareAutoMute -> formatHardwareMuteReasonLabel(RadarMuteReason.AUTO_MUTE)
+        // Strict priority ladder with 1.5s downgrade hysteresis:
+        // USER_TAP > GARAGE/GPS_LOSS > LOCKOUT > <= LIMIT > QUIET_RIDE > R8_MUTE
+        val userTapLabel = when {
             tapMuted -> {
                 val rem = RadarAppState.remainingAlertMuteSeconds(promotedAlert.id, nowMs)
                 if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
@@ -2223,15 +2457,71 @@ class UnidenTelemetryCoordinator(
                 val rem = RadarAppState.remainingInstantMuteSeconds(nowMs)
                 if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
             }
-            isQuietRideHardwareMuted -> formatHardwareMuteReasonLabel(RadarMuteReason.LOW_SPEED)
-            speedQuietReason != null -> speedQuietReason
-            rearChatterMuted -> "Rear ${promotedAlert.band.displayName} Filtered"
-            speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(speedLimit, settings.speedThresholdMarginPercent)
-            lowLevelSilentReason != null -> lowLevelSilentReason
-            timedAutoMute.isMutedByTimer -> "Auto-Mute (${timedAutoMute.delaySec}s)"
-            detectorHardwareMuted -> formatHardwareMuteReasonLabel(resolvedHwMuteReason)
             else -> null
         }
+        val garageOrGpsLossLabel = if (gpsLossMuted) {
+            RadarAppState.gpsLossMuteState.value.matchedZoneLabel?.takeIf { it.isNotBlank() }
+                ?.let { "GPS Loss ($it)" }
+                ?: "GPS Dead Zone"
+        } else {
+            null
+        }
+        val lockoutLabel = when {
+            suppression.matchedLockout != null -> suppression.reason ?: "GPS Lockout"
+            matchedZone != null -> "GPS Lockout (${matchedZone.roadName.ifBlank { promotedAlert.band.displayName }})"
+            isHardwareLockout -> formatHardwareMuteReasonLabel(RadarMuteReason.LOCKOUT)
+            else -> null
+        }
+        val isLowSpeedQuietOnly = speedQuietReason != null &&
+            speedQuietReason.contains("Low-Speed", ignoreCase = true)
+        val underSpeedLimitLabel = when {
+            !isProtectedBand && speedQuietReason != null && !isLowSpeedQuietOnly -> speedQuietReason
+            !isProtectedBand && speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(
+                speedLimit,
+                settings.speedThresholdMarginPercent
+            )
+            else -> null
+        }
+        val quietRideLabel = when {
+            isQuietRideHardwareMuted -> formatHardwareMuteReasonLabel(RadarMuteReason.LOW_SPEED)
+            !isProtectedBand && isLowSpeedQuietOnly -> speedQuietReason
+            else -> null
+        }
+        val secondaryCandidates = buildList {
+            if (rearChatterMuted) {
+                add(ActiveMuteReasonCandidate(RadarMuteReason.REAR_FILTER, "Rear ${promotedAlert.band.displayName} Filtered"))
+            }
+            if (lowLevelSilentReason != null) {
+                val lowNorm = lowLevelSilentReason.uppercase(java.util.Locale.US)
+                val lowReason = if (lowNorm.contains("X-BAND") || lowNorm.contains("K-BAND") || lowNorm.contains("SILENT BAND")) {
+                    RadarMuteReason.BAND_SILENT
+                } else {
+                    RadarMuteReason.LOW_BAR
+                }
+                add(ActiveMuteReasonCandidate(lowReason, lowLevelSilentReason))
+            }
+            if (isHardwareAutoMute) {
+                add(ActiveMuteReasonCandidate(RadarMuteReason.AUTO_MUTE, formatHardwareMuteReasonLabel(RadarMuteReason.AUTO_MUTE)))
+            } else if (timedAutoMute.isMutedByTimer) {
+                add(ActiveMuteReasonCandidate(RadarMuteReason.AUTO_MUTE, "Auto-Mute (${timedAutoMute.delaySec}s)"))
+            }
+        }
+        val r8HardwareMuteLabel = if (detectorHardwareMuted) {
+            formatHardwareMuteReasonLabel(resolvedHwMuteReason)
+        } else {
+            null
+        }
+        val highestPriorityCandidate = resolveHighestPriorityMuteReason(
+            userTapLabel = userTapLabel,
+            garageOrGpsLossLabel = garageOrGpsLossLabel,
+            lockoutLabel = lockoutLabel,
+            underSpeedLimitLabel = underSpeedLimitLabel,
+            quietRideLabel = quietRideLabel,
+            r8HardwareMuteLabel = r8HardwareMuteLabel,
+            extraCandidates = secondaryCandidates
+        )
+        val resolvedMuteDecision = muteReasonPriorityLatch.evaluate(highestPriorityCandidate, nowMs)
+        val effectiveSuppressionReason = resolvedMuteDecision.label
         val isSilentLowLevel = lowLevelSilentReason != null &&
             !manualMuted &&
             !instantMuteActive &&
@@ -2601,7 +2891,29 @@ class UnidenTelemetryCoordinator(
                 isQuietRideHardwareMuted ||
                 RadarAppState.r8Muted.value)
 
-        val nextReason = when {
+        val userTapLabel = when {
+            tapMuted -> {
+                val rem = RadarAppState.remainingAlertMuteSeconds(activeAlert.id, nowMs)
+                if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
+            }
+            manualMuted -> {
+                val rem = RadarAppState.remainingManualMuteSeconds(nowMs)
+                if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
+            }
+            instantMuteActive -> {
+                val rem = RadarAppState.remainingInstantMuteSeconds(nowMs)
+                if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
+            }
+            else -> null
+        }
+        val garageOrGpsLossLabel = if (gpsLossMuted) {
+            RadarAppState.gpsLossMuteState.value.matchedZoneLabel?.takeIf { it.isNotBlank() }
+                ?.let { "GPS Loss ($it)" }
+                ?: "GPS Dead Zone"
+        } else {
+            null
+        }
+        val lockoutLabel = when {
             matchedZone != null -> {
                 val omniFallback = !capabilities.supportsArrows || activeAlert.direction == RadarDirection.UNKNOWN
                 val dirNote = when {
@@ -2622,31 +2934,58 @@ class UnidenTelemetryCoordinator(
                 }
             }
             isHardwareLockout -> formatHardwareMuteReasonLabel(RadarMuteReason.LOCKOUT)
-            isHardwareAutoMute -> formatHardwareMuteReasonLabel(RadarMuteReason.AUTO_MUTE)
-            tapMuted -> {
-                val rem = RadarAppState.remainingAlertMuteSeconds(activeAlert.id, nowMs)
-                if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
-            }
-            manualMuted -> {
-                val rem = RadarAppState.remainingManualMuteSeconds(nowMs)
-                if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
-            }
-            instantMuteActive -> {
-                val rem = RadarAppState.remainingInstantMuteSeconds(nowMs)
-                if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
-            }
-            isQuietRideHardwareMuted -> formatHardwareMuteReasonLabel(RadarMuteReason.LOW_SPEED)
-            !isProtectedBand && speedQuietReason != null -> speedQuietReason
-            !isLaserThreat && rearChatterMuted -> "Rear ${activeAlert.band.displayName} Filtered"
+            else -> null
+        }
+        val isLowSpeedQuietOnly = speedQuietReason != null &&
+            speedQuietReason.contains("Low-Speed", ignoreCase = true)
+        val underSpeedLimitLabel = when {
+            !isProtectedBand && speedQuietReason != null && !isLowSpeedQuietOnly -> speedQuietReason
             !isProtectedBand && speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(
                 speedLimitMph,
                 settings.speedThresholdMarginPercent
             )
-            !isLaserThreat && lowLevelSilentReason != null -> lowLevelSilentReason
-            timedAutoMuteHolding -> prevReason
-            detectorHardwareMuted -> formatHardwareMuteReasonLabel(resolvedHwMuteReason)
             else -> null
         }
+        val quietRideLabel = when {
+            isQuietRideHardwareMuted -> formatHardwareMuteReasonLabel(RadarMuteReason.LOW_SPEED)
+            !isProtectedBand && isLowSpeedQuietOnly -> speedQuietReason
+            else -> null
+        }
+        val secondaryCandidates = buildList {
+            if (!isLaserThreat && rearChatterMuted) {
+                add(ActiveMuteReasonCandidate(RadarMuteReason.REAR_FILTER, "Rear ${activeAlert.band.displayName} Filtered"))
+            }
+            if (!isLaserThreat && lowLevelSilentReason != null) {
+                val lowNorm = lowLevelSilentReason.uppercase(java.util.Locale.US)
+                val lowReason = if (lowNorm.contains("X-BAND") || lowNorm.contains("K-BAND") || lowNorm.contains("SILENT BAND")) {
+                    RadarMuteReason.BAND_SILENT
+                } else {
+                    RadarMuteReason.LOW_BAR
+                }
+                add(ActiveMuteReasonCandidate(lowReason, lowLevelSilentReason))
+            }
+            if (isHardwareAutoMute) {
+                add(ActiveMuteReasonCandidate(RadarMuteReason.AUTO_MUTE, formatHardwareMuteReasonLabel(RadarMuteReason.AUTO_MUTE)))
+            } else if (timedAutoMuteHolding && !prevReason.isNullOrBlank()) {
+                add(ActiveMuteReasonCandidate(RadarMuteReason.AUTO_MUTE, prevReason))
+            }
+        }
+        val r8HardwareMuteLabel = if (detectorHardwareMuted) {
+            formatHardwareMuteReasonLabel(resolvedHwMuteReason)
+        } else {
+            null
+        }
+        val highestPriorityCandidate = resolveHighestPriorityMuteReason(
+            userTapLabel = userTapLabel,
+            garageOrGpsLossLabel = garageOrGpsLossLabel,
+            lockoutLabel = lockoutLabel,
+            underSpeedLimitLabel = underSpeedLimitLabel,
+            quietRideLabel = quietRideLabel,
+            r8HardwareMuteLabel = r8HardwareMuteLabel,
+            extraCandidates = secondaryCandidates
+        )
+        val resolvedNextMute = muteReasonPriorityLatch.evaluate(highestPriorityCandidate, nowMs)
+        val nextReason = resolvedNextMute.label
 
         val didReleaseSpeedMute = nextReason == null && releasedFromSpeedSuppression
         val effectiveAlert = if (didReleaseSpeedMute && activeAlert.isMuted) {
@@ -2726,7 +3065,11 @@ class UnidenTelemetryCoordinator(
                     direction = effectiveAlert.direction,
                     signalBars = effectiveAlert.signalBars,
                     maxBars = effectiveAlert.maxBars,
-                    status = if (isLockoutSuppressed) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT,
+                    status = when {
+                        isLockoutSuppressed -> BogeyTelemetryStatus.LOCKED_OUT
+                        nextReason != null -> BogeyTelemetryStatus.MUTED
+                        else -> BogeyTelemetryStatus.LIVE_THREAT
+                    },
                     detailLabel = when {
                         isLockoutSuppressed -> nextReason ?: "GPS Lockout"
                         nextReason != null -> listOfNotNull(gunHint, nextReason).joinToString(" • ")
@@ -3165,6 +3508,7 @@ class UnidenTelemetryCoordinator(
         clearTrackedActiveBogeyMap()
         clearActiveSessionRadarEncounters()
         clearReturningLockoutCache()
+        muteReasonPriorityLatch.reset()
         cancelGhostTailTicker()
     }
 

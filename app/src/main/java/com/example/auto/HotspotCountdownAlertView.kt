@@ -50,13 +50,28 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         const val COMPACT_STRIP_MIN_CLEARANCE_DP: Float = 52f
         const val MAX_CARD_WIDTH_DP: Float = 224f
         const val COMPACT_MAX_CARD_WIDTH_DP: Float = 204f
+        const val HOTSPOT_COUNT_DISPLAY_CAP: Int = 20
 
         fun formatFeetCountdown(distanceFeet: Int): String =
             ThreatDistanceFormatter.formatDistanceFeet(distanceFeet)
 
         /**
-         * Formats the compact, non-clipping hotspot telemetry subtitle as `<BAND> <FREQ> GHz • <N>×`
-         * (e.g., `MRCD 24.119 GHz • 7×`, `Ka 35.074 GHz • 3×`, or `Laser • 4×` when frequency is absent)
+         * Pure-JVM formatter for the HUD hotspot encounter count badge:
+         * displays `"20+"` whenever [count] > 20 and `"${count}×"` otherwise (clamped to `>= 1`),
+         * leaving underlying Room and Heatmap raw encounter counts untouched.
+         */
+        fun formatHotspotCountBadge(count: Int): String {
+            val safeCount = count.coerceAtLeast(1)
+            return if (safeCount > HOTSPOT_COUNT_DISPLAY_CAP) {
+                "${HOTSPOT_COUNT_DISPLAY_CAP}+"
+            } else {
+                "${safeCount}×"
+            }
+        }
+
+        /**
+         * Formats the compact, non-clipping hotspot telemetry subtitle as `<BAND> <FREQ> GHz • <BADGE>`
+         * (e.g., `MRCD 24.119 GHz • 7×`, `Ka 35.074 GHz • 20+`, or `Laser • 4×` when frequency is absent)
          * matching the R8w and active radar alert card 3-decimal frequency precision.
          * Drops the redundant street name already displayed on the top-left HUD card so zero
          * mid-word clipping occurs on SYNC 4A and compact SYNC 3 displays.
@@ -68,8 +83,8 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         ): String {
             val validFreqGhz = sanitizeFrequencyGhzForBand(band, frequencyGhz)
             val freqPart = validFreqGhz?.let { String.format(Locale.US, " %.3f GHz", it) }.orEmpty()
-            val safeCount = encounterCount.coerceAtLeast(1)
-            return "${band.displayName}$freqPart • ${safeCount}×"
+            val countBadge = formatHotspotCountBadge(encounterCount)
+            return "${band.displayName}$freqPart • $countBadge"
         }
 
         /**

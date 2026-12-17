@@ -16,6 +16,7 @@ import android.hardware.display.DisplayManager
 import android.location.Location
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -140,6 +141,241 @@ object HeadingSmoother {
 }
 
 /**
+ * Immutable geographic pose (WGS84 latitude/longitude + compass heading in degrees `[0, 360)`)
+ * driven in lockstep across map center, map orientation, and vehicle avatar rendering.
+ */
+data class VehiclePose(
+    val lat: Double,
+    val lon: Double,
+    val headingDeg: Float
+)
+
+/**
+ * Pure JVM-testable continuous pose interpolator for Android Auto map rendering.
+ *
+ * - Retargets smoothly from the **current rendered visual pose** whenever a new location fix arrives.
+ * - Adapts duration to `(intervalMs * 1.15f).toLong().coerceIn(250L, 1_100L)` so 1 Hz–5 Hz fixes
+ *   glide continuously without stalling or stepping.
+ * - Interpolates heading along the shortest arc (`-180°..+180°`), ignoring micro-jitter `<= 0.15°`
+ *   and preserving the `< 3.0 mph` stationary stop-lock.
+ * - Snaps immediately only on initial fix, explicit `forceSnap`, or teleports `> 250 m`.
+ */
+class PoseInterpolator {
+    companion object {
+        const val MIN_DURATION_MS: Long = 250L
+        const val MAX_DURATION_MS: Long = 1_100L
+        const val DURATION_INTERVAL_MULTIPLIER: Float = 1.15f
+        const val TELEPORT_SNAP_METERS: Double = 250.0
+        const val HEADING_JITTER_DEADBAND_DEG: Float = 0.15f
+        const val STOP_LOCK_SPEED_MPH: Double = 3.0
+        const val FRAME_INTERVAL_MS: Long = 33L
+        private const val MIN_SIGNIFICANT_POSITION_DELTA_METERS: Double = 0.05
+
+        fun computeAdaptiveDurationMs(intervalMs: Long): Long {
+            if (intervalMs <= 0L) return MIN_DURATION_MS
+            return (intervalMs * DURATION_INTERVAL_MULTIPLIER)
+                .toLong()
+                .coerceIn(MIN_DURATION_MS, MAX_DURATION_MS)
+        }
+
+        fun normalizeHeadingDeg(deg: Float): Float {
+            if (!deg.isFinite()) return 0f
+            return ((deg % 360f) + 360f) % 360f
+        }
+
+        fun shortestArcDeltaDeg(fromDeg: Float, toDeg: Float): Float {
+            val from = normalizeHeadingDeg(fromDeg)
+            val to = normalizeHeadingDeg(toDeg)
+            return ((to - from + 540f) % 360f) - 180f
+        }
+    }
+
+    private var startPose: VehiclePose? = null
+    private var endPose: VehiclePose? = null
+    private var headingDeltaDeg: Float = 0f
+    private var startTimeMs: Long = 0L
+    private var lastTargetTimeMs: Long = 0L
+    private var durationMs: Long = 0L
+    private var positionDeltaMeters: Double = 0.0
+
+    var currentPose: VehiclePose? = null
+        private set
+
+    val targetPose: VehiclePose?
+        get() = endPose
+
+    val lastDurationMs: Long
+        get() = durationMs
+
+    var isSnappedLastUpdate: Boolean = false
+        private set
+
+    fun updateTarget(
+        target: VehiclePose,
+        nowMs: Long,
+        speedMph: Double = STOP_LOCK_SPEED_MPH,
+        headingLocked: Boolean = false,
+        forceSnap: Boolean = false
+    ): VehiclePose {
+        val safeLat = if (target.lat.isFinite()) target.lat else (currentPose?.lat ?: 0.0)
+        val safeLon = if (target.lon.isFinite()) target.lon else (currentPose?.lon ?: 0.0)
+        val existingVisual = sample(nowMs)
+
+        if (existingVisual == null) {
+            val initialHeading = if (target.headingDeg.isFinite()) {
+                normalizeHeadingDeg(target.headingDeg)
+            } else {
+                0f
+            }
+            val initial = VehiclePose(lat = safeLat, lon = safeLon, headingDeg = initialHeading)
+            startPose = initial
+            endPose = initial
+            currentPose = initial
+            headingDeltaDeg = 0f
+            startTimeMs = nowMs
+            lastTargetTimeMs = nowMs
+            durationMs = 0L
+            positionDeltaMeters = 0.0
+            isSnappedLastUpdate = true
+            return initial
+        }
+
+        val isStopLocked = headingLocked || !speedMph.isFinite() || speedMph < STOP_LOCK_SPEED_MPH
+        val rawHeadingDelta = if (isStopLocked || !target.headingDeg.isFinite()) {
+            0f
+        } else {
+            val delta = shortestArcDeltaDeg(existingVisual.headingDeg, target.headingDeg)
+            if (abs(delta) <= HEADING_JITTER_DEADBAND_DEG) 0f else delta
+        }
+        val resolvedTargetHeading = if (rawHeadingDelta == 0f) {
+            existingVisual.headingDeg
+        } else {
+            normalizeHeadingDeg(target.headingDeg)
+        }
+
+        val distMeters = AheadFilter.haversineMeters(
+            LatLngPoint(existingVisual.lat, existingVisual.lon),
+            LatLngPoint(safeLat, safeLon)
+        )
+        val isTeleport = !distMeters.isFinite() || distMeters > TELEPORT_SNAP_METERS
+        if (forceSnap || isTeleport) {
+            val snapped = VehiclePose(
+                lat = safeLat,
+                lon = safeLon,
+                headingDeg = if (forceSnap && !isStopLocked && target.headingDeg.isFinite()) {
+                    normalizeHeadingDeg(target.headingDeg)
+                } else {
+                    resolvedTargetHeading
+                }
+            )
+            startPose = snapped
+            endPose = snapped
+            currentPose = snapped
+            headingDeltaDeg = 0f
+            startTimeMs = nowMs
+            lastTargetTimeMs = nowMs
+            durationMs = 0L
+            positionDeltaMeters = 0.0
+            isSnappedLastUpdate = true
+            return snapped
+        }
+
+        val intervalMs = (nowMs - lastTargetTimeMs).coerceAtLeast(0L)
+        val nextDurationMs = if (distMeters < MIN_SIGNIFICANT_POSITION_DELTA_METERS && rawHeadingDelta == 0f) {
+            0L
+        } else {
+            computeAdaptiveDurationMs(intervalMs)
+        }
+
+        val nextTarget = VehiclePose(
+            lat = safeLat,
+            lon = safeLon,
+            headingDeg = resolvedTargetHeading
+        )
+        startPose = existingVisual
+        endPose = nextTarget
+        headingDeltaDeg = rawHeadingDelta
+        startTimeMs = nowMs
+        lastTargetTimeMs = nowMs
+        durationMs = nextDurationMs
+        positionDeltaMeters = distMeters
+        isSnappedLastUpdate = false
+
+        if (nextDurationMs <= 0L) {
+            currentPose = nextTarget
+            return nextTarget
+        }
+        currentPose = existingVisual
+        return existingVisual
+    }
+
+    fun sample(nowMs: Long): VehiclePose? {
+        val from = startPose ?: return null
+        val to = endPose ?: return from
+        val t = progressAt(nowMs)
+        val sampled = when {
+            t >= 1f -> to
+            t <= 0f -> from
+            else -> VehiclePose(
+                lat = from.lat + (to.lat - from.lat) * t.toDouble(),
+                lon = from.lon + (to.lon - from.lon) * t.toDouble(),
+                headingDeg = if (headingDeltaDeg == 0f) {
+                    from.headingDeg
+                } else {
+                    normalizeHeadingDeg(from.headingDeg + headingDeltaDeg * t)
+                }
+            )
+        }
+        currentPose = sampled
+        return sampled
+    }
+
+    fun progressAt(nowMs: Long): Float {
+        if (startPose == null || endPose == null) return 1f
+        if (durationMs <= 0L) return 1f
+        val elapsedMs = nowMs - startTimeMs
+        if (elapsedMs <= 0L) return 0f
+        if (elapsedMs >= durationMs) return 1f
+        return (elapsedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun isComplete(nowMs: Long): Boolean = progressAt(nowMs) >= 1f
+
+    fun hasSignificantPositionDelta(): Boolean =
+        positionDeltaMeters >= MIN_SIGNIFICANT_POSITION_DELTA_METERS
+
+    fun snapTo(pose: VehiclePose, nowMs: Long): VehiclePose {
+        val normalized = VehiclePose(
+            lat = if (pose.lat.isFinite()) pose.lat else (currentPose?.lat ?: 0.0),
+            lon = if (pose.lon.isFinite()) pose.lon else (currentPose?.lon ?: 0.0),
+            headingDeg = normalizeHeadingDeg(pose.headingDeg)
+        )
+        startPose = normalized
+        endPose = normalized
+        currentPose = normalized
+        headingDeltaDeg = 0f
+        startTimeMs = nowMs
+        lastTargetTimeMs = nowMs
+        durationMs = 0L
+        positionDeltaMeters = 0.0
+        isSnappedLastUpdate = true
+        return normalized
+    }
+
+    fun reset() {
+        startPose = null
+        endPose = null
+        currentPose = null
+        headingDeltaDeg = 0f
+        startTimeMs = 0L
+        lastTargetTimeMs = 0L
+        durationMs = 0L
+        positionDeltaMeters = 0.0
+        isSnappedLastUpdate = false
+    }
+}
+
+/**
  * Cohesive surface lifecycle, map tile/camera zoom & bearing smoothing, vehicle avatar
  * interpolation, arrival debrief camera framing, and [CarMapOverlayRenderer] delegation helper
  * extracted from [RadarNavScreen].
@@ -173,6 +409,43 @@ internal class RadarNavSurfaceController(
         private const val REROUTE_SWAP_HEADING_LOCK_MAX_SPEED_MPH = 5.0
         private const val CAR_LOC_BEARING_MAX_AGE_MS = 5_000L
         private const val CAR_LOC_BEARING_MAX_ACCURACY_METERS = 25.0f
+
+        internal const val POSE_FRAME_INTERVAL_MS: Long = PoseInterpolator.FRAME_INTERVAL_MS
+        internal const val OVERLAY_REBUILD_MIN_INTERVAL_MS: Long = 1_000L
+        internal const val OVERLAY_REBUILD_MIN_DISPLACEMENT_METERS: Double = 20.0
+
+        /**
+         * Pure JVM-testable overlay rebuild throttle gate decoupling heavy route, marker, camera,
+         * and heatmap refreshes from every ~220 ms location fix tick: rebuilds immediately on
+         * data/style/route change or initial render, otherwise at most once per `1,000 ms` or
+         * `>= 20.0 m` displacement.
+         */
+        internal fun shouldRebuildLocationOverlays(
+            nowMs: Long,
+            lastRebuildAtMs: Long,
+            currentLat: Double,
+            currentLon: Double,
+            lastRebuildLat: Double?,
+            lastRebuildLon: Double?,
+            dataOrStyleChanged: Boolean = false,
+            minIntervalMs: Long = OVERLAY_REBUILD_MIN_INTERVAL_MS,
+            minDisplacementMeters: Double = OVERLAY_REBUILD_MIN_DISPLACEMENT_METERS
+        ): Boolean {
+            if (dataOrStyleChanged) return true
+            if (lastRebuildAtMs <= 0L || lastRebuildLat == null || lastRebuildLon == null) return true
+            val elapsedMs = nowMs - lastRebuildAtMs
+            if (elapsedMs < 0L || elapsedMs >= minIntervalMs) return true
+            if (!currentLat.isFinite() || !currentLon.isFinite() ||
+                !lastRebuildLat.isFinite() || !lastRebuildLon.isFinite()
+            ) {
+                return true
+            }
+            val displacementMeters = AheadFilter.haversineMeters(
+                LatLngPoint(lastRebuildLat, lastRebuildLon),
+                LatLngPoint(currentLat, currentLon)
+            )
+            return !displacementMeters.isFinite() || displacementMeters >= minDisplacementMeters
+        }
 
         internal const val TIGHT_HIGHWAY_ZOOM_RAMP_START_MPH: Double = 45.0
         internal const val TIGHT_HIGHWAY_ZOOM_RAMP_END_MPH: Double = 50.0
@@ -427,6 +700,134 @@ internal class RadarNavSurfaceController(
     private var lastObservedRouteAltIndex: Int = -1
     private var autoZoomMirrorSmoothedSpeedMph: Double? = null
     private var lastAppliedHighwayFollowZoomMode: HighwayFollowZoomMode? = null
+    private val poseInterpolator = PoseInterpolator()
+    private var isPoseLoopRunning: Boolean = false
+    private var lastPoseFrameSpeedMph: Double = 0.0
+    private var lastOverlayRebuildAtMs: Long = 0L
+    private var lastOverlayRebuildPoint: LatLngPoint? = null
+    private var lastLocationOverlayDataSig: Long = 0L
+
+    private val poseFrameRunnable = object : Runnable {
+        override fun run() {
+            val map = screen.osmMapView
+            if (map == null ||
+                screen.isOsmMapPaused ||
+                screen.completedTripSummary != null ||
+                screen.isRouteOverviewMode
+            ) {
+                isPoseLoopRunning = false
+                return
+            }
+            val nowUptimeMs = SystemClock.uptimeMillis()
+            val pose = poseInterpolator.sample(nowUptimeMs)
+            if (pose == null) {
+                isPoseLoopRunning = false
+                return
+            }
+            applyRenderedPoseToMap(map = map, pose = pose, invalidateMap = true)
+            val finished = poseInterpolator.isComplete(nowUptimeMs)
+            val isStationary = lastPoseFrameSpeedMph < HEADING_LOCK_MIN_SPEED_MPH
+            if (finished || (isStationary && !poseInterpolator.hasSignificantPositionDelta())) {
+                isPoseLoopRunning = false
+            } else {
+                isPoseLoopRunning = true
+                surfaceHandler.postDelayed(this, POSE_FRAME_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopPoseFrameLoop() {
+        isPoseLoopRunning = false
+        surfaceHandler.removeCallbacks(poseFrameRunnable)
+    }
+
+    private fun startPoseFrameLoopIfNeeded(nowUptimeMs: Long) {
+        if (screen.osmMapView == null ||
+            screen.isOsmMapPaused ||
+            screen.completedTripSummary != null ||
+            screen.isRouteOverviewMode ||
+            poseInterpolator.isComplete(nowUptimeMs)
+        ) {
+            stopPoseFrameLoop()
+            return
+        }
+        val isStationary = lastPoseFrameSpeedMph < HEADING_LOCK_MIN_SPEED_MPH
+        if (isStationary && !poseInterpolator.hasSignificantPositionDelta()) {
+            stopPoseFrameLoop()
+            return
+        }
+        if (!isPoseLoopRunning) {
+            isPoseLoopRunning = true
+            surfaceHandler.removeCallbacks(poseFrameRunnable)
+            surfaceHandler.postDelayed(poseFrameRunnable, POSE_FRAME_INTERVAL_MS)
+        }
+    }
+
+    private fun applyRenderedPoseToMap(
+        map: MapView,
+        pose: VehiclePose,
+        invalidateMap: Boolean
+    ) {
+        val geo = GeoPoint(pose.lat, pose.lon)
+        screen.interpolatedAvatarPoint = LatLngPoint(pose.lat, pose.lon)
+        val marker = screen.vehicleMarker
+        marker?.position = geo
+
+        val headingUp = RadarAppState.settings.value.mapHeadingUp &&
+            !screen.isRouteOverviewMode &&
+            screen.completedTripSummary == null
+        val headingDeg = pose.headingDeg
+        if (headingUp) {
+            marker?.rotation = 0f
+            if (!screen.isMapPanned && !screen.isInPanMode) {
+                val prevOrient = screen.lastAppliedMapOrientationDeg
+                if (prevOrient == null ||
+                    abs(PoseInterpolator.shortestArcDeltaDeg(prevOrient, headingDeg)) > PoseInterpolator.HEADING_JITTER_DEADBAND_DEG
+                ) {
+                    screen.lastAppliedMapOrientationDeg = headingDeg
+                    map.setMapOrientation(-headingDeg)
+                }
+            }
+        } else {
+            if (screen.completedTripSummary == null && screen.lastAppliedMapOrientationDeg != 0f) {
+                screen.lastAppliedMapOrientationDeg = 0f
+                map.setMapOrientation(0f)
+            }
+            marker?.rotation = -headingDeg
+        }
+
+        if (!screen.isMapPanned &&
+            !screen.isInPanMode &&
+            !screen.isRouteOverviewMode &&
+            screen.completedTripSummary == null
+        ) {
+            screen.lastCameraCenterPoint = geo
+            map.controller.setCenter(geo)
+        }
+
+        if (invalidateMap && !screen.isOsmMapPaused) {
+            map.invalidate()
+        }
+    }
+
+    private fun computeLocationOverlayDataSignature(): Long {
+        val settings = RadarAppState.settings.value
+        var sig = lastRouteCorridorSignature
+        sig = 31L * sig + screen.selectedRouteIndex
+        sig = 31L * sig + (if (screen.isRouteOverviewMode) 1 else 0)
+        sig = 31L * sig + (screen.completedTripSummary?.id?.hashCode() ?: 0)
+        sig = 31L * sig + (if (screen.lastAppliedDarkTheme == true) 1 else 0)
+        sig = 31L * sig + (screen.lastAppliedViewTheme?.ordinal ?: -1)
+        sig = 31L * sig + screen.aheadAlerts.size
+        sig = 31L * sig + screen.rawAlerts.size
+        sig = 31L * sig + screen.trafficIncidents.size
+        sig = 31L * sig + screen.trafficCameras.size
+        sig = 31L * sig + screen.threatRouteSegments.size
+        sig = 31L * sig + RadarAppState.detectorGpsPois.value.size
+        sig = 31L * sig + (if (settings.showHeatmapLayer) 1 else 0)
+        sig = 31L * sig + (if (settings.showSabreHeatmapLayer) 1 else 0)
+        return sig
+    }
 
     private fun computeRoutePolylineSignature(points: List<LatLngPoint>): Long {
         if (points.isEmpty()) return 0L
@@ -493,11 +894,13 @@ internal class RadarNavSurfaceController(
         checkAndRecordPolylineSwap(nowMs)
         val speedMph = resolveLiveVehicleSpeedMph(location)
         val locked = isHeadingLockedForStopOrReroute(speedMph, nowMs)
+        val visualHeading = poseInterpolator.currentPose?.headingDeg
         if (locked) {
-            return lastValidTravelHeadingDeg ?: screen.smoothedHeadingDeg
+            return visualHeading ?: lastValidTravelHeadingDeg ?: screen.smoothedHeadingDeg
         }
-        return screen.smoothedHeadingDeg
+        return visualHeading
             ?: lastValidTravelHeadingDeg
+            ?: screen.smoothedHeadingDeg
             ?: resolveHealthyCarLocBearingDeg(nowMs)
             ?: fallbackBearingDeg?.takeIf { it.isFinite() }?.let { HeadingSmoother.normalizeDegrees(it) }
             ?: location?.takeIf { it.hasBearing() && it.bearing.isFinite() }?.let {
@@ -938,7 +1341,18 @@ internal class RadarNavSurfaceController(
             }
         }
         if (map != null && loc != null) {
-            map.controller.animateTo(GeoPoint(loc.latitude, loc.longitude))
+            map.controller.stopAnimation(false)
+            val nowUptimeMs = SystemClock.uptimeMillis()
+            val existingPose = poseInterpolator.sample(nowUptimeMs)
+            val heading = existingPose?.headingDeg
+                ?: resolveGuardedAvatarHeadingDeg(location = loc)
+                ?: 0f
+            val recentered = poseInterpolator.snapTo(
+                VehiclePose(lat = loc.latitude, lon = loc.longitude, headingDeg = heading),
+                nowMs = nowUptimeMs
+            )
+            stopPoseFrameLoop()
+            applyRenderedPoseToMap(map = map, pose = recentered, invalidateMap = false)
             applyMapOrientationForCurrentMode()
             scheduleHeatmapTransitionFlush(immediateFlush = true)
             map.invalidate()
@@ -1169,41 +1583,6 @@ internal class RadarNavSurfaceController(
         }
     }
 
-    private fun smoothAvatarCoordinate(
-        rawPoint: LatLngPoint,
-        speedMph: Double,
-        stepIndexTransitioned: Boolean = false
-    ): LatLngPoint {
-        val prev = screen.interpolatedAvatarPoint
-        if (prev == null || stepIndexTransitioned) {
-            screen.interpolatedAvatarPoint = rawPoint
-            return rawPoint
-        }
-        val jumpMeters = AheadFilter.haversineMeters(prev, rawPoint)
-        val next = when {
-            !jumpMeters.isFinite() || jumpMeters > 120.0 -> {
-                screen.lastLiveTrailAnchorPoint = null
-                screen.overlayRenderer.clearLiveTailHistory()
-                rawPoint
-            }
-            // Suppress parked/idle GPS wander (< 2.2 m below 3 mph) to eliminate avatar micro-shake
-            speedMph < SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH && jumpMeters < 2.2 -> prev
-            else -> {
-                val alpha = when {
-                    jumpMeters >= 20.0 -> 0.82
-                    speedMph >= 25.0 -> 0.78
-                    else -> 0.65
-                }
-                LatLngPoint(
-                    lat = prev.lat + (rawPoint.lat - prev.lat) * alpha,
-                    lng = prev.lng + (rawPoint.lng - prev.lng) * alpha
-                )
-            }
-        }
-        screen.interpolatedAvatarPoint = next
-        return next
-    }
-
     internal fun updateVehiclePosition(location: Location) {
         val isSimActive = RadarAppState.isSimulationLoopActive.value ||
             com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
@@ -1232,26 +1611,11 @@ internal class RadarNavSurfaceController(
         val stepIndexTransitioned = currentStepIdx != screen.lastObservedActiveStepIndex
         screen.lastObservedActiveStepIndex = currentStepIdx
 
-        val rawPoint = LatLngPoint(location.latitude, location.longitude)
-        val smoothPoint = if (isSimActive || stepIndexTransitioned) {
-            screen.interpolatedAvatarPoint = rawPoint
-            rawPoint
-        } else {
-            smoothAvatarCoordinate(rawPoint, effectiveMph, stepIndexTransitioned = false)
-        }
-        val geo = GeoPoint(smoothPoint.lat, smoothPoint.lng)
-        val marker = screen.vehicleMarker ?: PixelSnappedVehicleMarker(map).apply {
-            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-            val initialKey = buildVehicleAvatarRenderKey(location)
-            lastVehicleAvatarKey = initialKey
-            icon = createVehicleMarkerDrawable(initialKey)
-            screen.vehicleMarker = this
-        }
-        refreshVehicleMarkerHeadlights(location = location, invalidateMap = false)
-        marker.position = geo
-
         val nowMs = System.currentTimeMillis()
+        val nowUptimeMs = SystemClock.uptimeMillis()
         checkAndRecordPolylineSwap(nowMs)
+
+        val rawPoint = LatLngPoint(location.latitude, location.longitude)
         val speedMps = when {
             location.hasSpeed() && location.speed > 0f -> location.speed
             screen.speedMph > 0.0 -> (screen.speedMph / 2.23693629).toFloat()
@@ -1295,48 +1659,88 @@ internal class RadarNavSurfaceController(
             }
         } else if (!headingLocked) {
             if (preferredTravelBearing != null && effectiveMph >= HEADING_LOCK_MIN_SPEED_MPH) {
-                val smoothed = screen.headingSession.update(targetDeg = preferredTravelBearing, speedMps = speedMps)
-                lastValidTravelHeadingDeg = smoothed
+                screen.headingSession.update(targetDeg = preferredTravelBearing, speedMps = speedMps)
+                lastValidTravelHeadingDeg = preferredTravelBearing
             }
         } else {
             // Stationary (< 3.0 mph) or mid-reroute / post-polyline-swap (< 5.0 mph within 2.5s):
             // keep vehicle avatar and heading-up camera locked to lastValidTravelHeadingDeg.
-            val lockedHeading = lastValidTravelHeadingDeg ?: screen.smoothedHeadingDeg
+            val lockedHeading = poseInterpolator.currentPose?.headingDeg
+                ?: lastValidTravelHeadingDeg
+                ?: screen.smoothedHeadingDeg
             if (lockedHeading != null) {
                 screen.headingSession.update(targetDeg = lockedHeading, speedMps = 0f)
             }
         }
 
-        val effectiveHeadingDeg = if (headingLocked) {
-            lastValidTravelHeadingDeg ?: screen.smoothedHeadingDeg
+        val currentVisualPose = poseInterpolator.sample(nowUptimeMs)
+        val currentVisualPt = currentVisualPose?.let { LatLngPoint(it.lat, it.lon) } ?: screen.interpolatedAvatarPoint
+        val jumpFromVisualMeters = if (currentVisualPt != null) {
+            AheadFilter.haversineMeters(currentVisualPt, rawPoint)
         } else {
-            screen.smoothedHeadingDeg ?: lastValidTravelHeadingDeg
+            Double.POSITIVE_INFINITY
+        }
+        if (currentVisualPt != null &&
+            (!jumpFromVisualMeters.isFinite() || jumpFromVisualMeters > PoseInterpolator.TELEPORT_SNAP_METERS)
+        ) {
+            screen.lastLiveTrailAnchorPoint = null
+            screen.overlayRenderer.clearLiveTailHistory()
         }
 
-        val headingUp = RadarAppState.settings.value.mapHeadingUp &&
-            !screen.isRouteOverviewMode &&
-            screen.completedTripSummary == null
-        if (headingUp) {
-            marker.rotation = 0f
-            if (!screen.isMapPanned && !screen.isInPanMode) {
-                effectiveHeadingDeg?.let { heading ->
-                    val prevOrient = screen.lastAppliedMapOrientationDeg
-                    if (prevOrient == null ||
-                        (isSimActive && stepIndexTransitioned) ||
-                        kotlin.math.abs(HeadingSmoother.shortestArcDelta(prevOrient, heading)) >= 0.75f
-                    ) {
-                        screen.lastAppliedMapOrientationDeg = heading
-                        map.setMapOrientation(-heading)
-                    }
-                }
-            }
+        val isStationaryPoseSpeed = !isSimActive && effectiveMph < HEADING_LOCK_MIN_SPEED_MPH
+        val clampedTargetPt = if (
+            !isSimActive &&
+            !stepIndexTransitioned &&
+            currentVisualPt != null &&
+            isStationaryPoseSpeed &&
+            jumpFromVisualMeters.isFinite() &&
+            jumpFromVisualMeters < 2.2
+        ) {
+            currentVisualPt
         } else {
-            if (screen.completedTripSummary == null && screen.lastAppliedMapOrientationDeg != 0f) {
-                screen.lastAppliedMapOrientationDeg = 0f
-                map.setMapOrientation(0f)
-            }
-            marker.rotation = -(effectiveHeadingDeg ?: 0f)
+            rawPoint
         }
+
+        val targetHeadingDeg = when {
+            isSimActive -> preferredTravelBearing
+                ?: currentVisualPose?.headingDeg
+                ?: lastValidTravelHeadingDeg
+                ?: 0f
+            headingLocked -> currentVisualPose?.headingDeg
+                ?: lastValidTravelHeadingDeg
+                ?: screen.smoothedHeadingDeg
+                ?: 0f
+            preferredTravelBearing != null && effectiveMph >= HEADING_LOCK_MIN_SPEED_MPH -> preferredTravelBearing
+            else -> currentVisualPose?.headingDeg
+                ?: lastValidTravelHeadingDeg
+                ?: screen.smoothedHeadingDeg
+                ?: 0f
+        }
+
+        val marker = screen.vehicleMarker ?: PixelSnappedVehicleMarker(map).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            val initialKey = buildVehicleAvatarRenderKey(location)
+            lastVehicleAvatarKey = initialKey
+            icon = createVehicleMarkerDrawable(initialKey)
+            screen.vehicleMarker = this
+        }
+        refreshVehicleMarkerHeadlights(location = location, invalidateMap = false)
+
+        val renderedPose = poseInterpolator.updateTarget(
+            target = VehiclePose(
+                lat = clampedTargetPt.lat,
+                lon = clampedTargetPt.lng,
+                headingDeg = targetHeadingDeg
+            ),
+            nowMs = nowUptimeMs,
+            speedMph = if (isSimActive) maxOf(effectiveMph, PoseInterpolator.STOP_LOCK_SPEED_MPH) else effectiveMph,
+            headingLocked = headingLocked,
+            forceSnap = isSimActive && stepIndexTransitioned
+        )
+        lastPoseFrameSpeedMph = effectiveMph
+
+        val smoothPoint = LatLngPoint(renderedPose.lat, renderedPose.lon)
+        val effectiveHeadingDeg: Float = renderedPose.headingDeg
 
         val isDeadReckonedFix = !isSimActive && (screen.deadReckoningState.isActive ||
             location.provider == com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING)
@@ -1353,7 +1757,8 @@ internal class RadarNavSurfaceController(
             screen.hudBinder.updateHudOverlay()
         }
 
-        val liveTailHeadingDeg = screen.smoothedHeadingDeg
+        val liveTailHeadingDeg = effectiveHeadingDeg.takeIf { it.isFinite() }
+            ?: screen.smoothedHeadingDeg
             ?: derivedBearing
             ?: location.takeIf { it.hasBearing() }?.bearing
         if (isDeadReckonedFix) {
@@ -1452,25 +1857,24 @@ internal class RadarNavSurfaceController(
                     }
                 }
             }
-            val prevCenter = screen.lastCameraCenterPoint
-            val movedMeters = if (prevCenter != null) {
-                AheadFilter.haversineMeters(
-                    LatLngPoint(prevCenter.latitude, prevCenter.longitude),
-                    smoothPoint
-                )
-            } else {
-                Double.MAX_VALUE
-            }
-            if (movedMeters >= 2.5 || stepIndexTransitioned || isSimActive) {
-                screen.lastCameraCenterPoint = geo
-                map.controller.animateTo(geo)
-            }
         }
+
+        applyRenderedPoseToMap(map = map, pose = renderedPose, invalidateMap = false)
+        if (screen.isOsmMapPaused ||
+            screen.completedTripSummary != null ||
+            screen.isRouteOverviewMode ||
+            poseInterpolator.isComplete(nowUptimeMs) ||
+            (isStationaryPoseSpeed && !poseInterpolator.hasSignificantPositionDelta())
+        ) {
+            stopPoseFrameLoop()
+        } else {
+            startPoseFrameLoopIfNeeded(nowUptimeMs)
+        }
+
         screen.hudBinder.updateTurnManeuverOverlay()
         screen.hudBinder.updateDrivingSessionOverlay()
         val locPt = smoothPoint
-        val activeHeadingDeg = effectiveHeadingDeg?.toDouble()
-            ?: resolveGuardedAvatarHeadingDeg(location = location, fallbackBearingDeg = derivedBearing, nowMs = nowMs)?.toDouble()
+        val activeHeadingDeg = effectiveHeadingDeg.toDouble()
         screen.vectorLabelOverlay?.updateVehicleAvatarExclusion(
             location = locPt,
             radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
@@ -1481,18 +1885,38 @@ internal class RadarNavSurfaceController(
             routePoints = screen.routePoints,
             avatarExclusionRadiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
         )
-        if (screen.routePoints.size >= 2 && !screen.isRouteOverviewMode && screen.completedTripSummary == null) {
-            renderRouteCorridor()
+
+        val overlayDataSig = computeLocationOverlayDataSignature()
+        val overlayDataOrStyleChanged = stepIndexTransitioned || overlayDataSig != lastLocationOverlayDataSig
+        if (shouldRebuildLocationOverlays(
+                nowMs = nowMs,
+                lastRebuildAtMs = lastOverlayRebuildAtMs,
+                currentLat = locPt.lat,
+                currentLon = locPt.lng,
+                lastRebuildLat = lastOverlayRebuildPoint?.lat,
+                lastRebuildLon = lastOverlayRebuildPoint?.lng,
+                dataOrStyleChanged = overlayDataOrStyleChanged
+            )
+        ) {
+            lastOverlayRebuildAtMs = nowMs
+            lastOverlayRebuildPoint = locPt
+            lastLocationOverlayDataSig = overlayDataSig
+            if (screen.routePoints.size >= 2 && !screen.isRouteOverviewMode && screen.completedTripSummary == null) {
+                renderRouteCorridor()
+            }
+            renderSabreMarkers(forceRefresh = overlayDataOrStyleChanged)
+            renderIncidentMarkers(forceRefresh = overlayDataOrStyleChanged)
+            renderTrafficCameras()
+            screen.heatmapOverlay.notifyViewportOrLocationMoved(map)
+            screen.sabreHeatmapOverlay.notifyViewportOrLocationMoved(map)
         }
-        renderSabreMarkers(forceRefresh = true)
-        renderIncidentMarkers(forceRefresh = true)
-        renderTrafficCameras()
-        screen.heatmapOverlay.notifyViewportOrLocationMoved(map)
-        screen.sabreHeatmapOverlay.notifyViewportOrLocationMoved(map)
+
         screen.hudBinder.updateTopCornerBadges()
         screen.hudBinder.updateHudOverlay()
         screen.stateObserver.syncClusterNavigation(speedMpsOverride = speedMps.toDouble())
-        map.invalidate()
+        if (!screen.isOsmMapPaused) {
+            map.invalidate()
+        }
     }
 
     internal fun ensurePersistentHeatmapLayersAttached(
@@ -1583,6 +2007,7 @@ internal class RadarNavSurfaceController(
     }
 
     internal fun frameArrivalFullRouteCamera(animate: Boolean) {
+        stopPoseFrameLoop()
         val summary = screen.completedTripSummary ?: return
         val map = screen.osmMapView ?: return
         if (map.width <= 0 || map.height <= 0) return
@@ -1717,6 +2142,7 @@ internal class RadarNavSurfaceController(
     }
 
     internal fun renderRouteOverviewMapOverlays(map: MapView) {
+        stopPoseFrameLoop()
         clearRouteOverviewMapOverlays()
         screen.heatmapOverlay.setRouteOverviewDimmed(dimmed = true, mapView = map)
         screen.sabreHeatmapOverlay.setRouteOverviewDimmed(dimmed = true, mapView = map)
@@ -2034,6 +2460,12 @@ internal class RadarNavSurfaceController(
     }
 
     internal fun releaseSurfaceResources() {
+        stopPoseFrameLoop()
+        poseInterpolator.reset()
+        lastPoseFrameSpeedMph = 0.0
+        lastOverlayRebuildAtMs = 0L
+        lastOverlayRebuildPoint = null
+        lastLocationOverlayDataSig = 0L
         surfaceHandler.removeCallbacks(heatmapSettleFlushRunnable)
         lastRouteCorridorWasActive = false
         detectorGpsPoisObserverJob?.cancel()

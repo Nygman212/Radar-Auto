@@ -59,9 +59,110 @@ object AddressDisplayFormatter {
             ROUTE_OR_HIGHWAY_TRAILING_KEYWORD_REGEX.containsMatchIn(cleaned)
     }
 
+    private val US_STATE_AND_DC_NAMES: List<String> = listOf(
+        "Alabama",
+        "Alaska",
+        "Arizona",
+        "Arkansas",
+        "California",
+        "Colorado",
+        "Connecticut",
+        "Delaware",
+        "District of Columbia",
+        "Florida",
+        "Georgia",
+        "Hawaii",
+        "Idaho",
+        "Illinois",
+        "Indiana",
+        "Iowa",
+        "Kansas",
+        "Kentucky",
+        "Louisiana",
+        "Maine",
+        "Maryland",
+        "Massachusetts",
+        "Michigan",
+        "Minnesota",
+        "Mississippi",
+        "Missouri",
+        "Montana",
+        "Nebraska",
+        "Nevada",
+        "New Hampshire",
+        "New Jersey",
+        "New Mexico",
+        "New York",
+        "North Carolina",
+        "North Dakota",
+        "Ohio",
+        "Oklahoma",
+        "Oregon",
+        "Pennsylvania",
+        "Rhode Island",
+        "South Carolina",
+        "South Dakota",
+        "Tennessee",
+        "Texas",
+        "Utah",
+        "Vermont",
+        "Virginia",
+        "Washington",
+        "West Virginia",
+        "Wisconsin",
+        "Wyoming"
+    )
+
+    private val LEADING_BARE_STATE_PREFIX_REGEX = Regex(
+        """^(?:${
+            US_STATE_AND_DC_NAMES
+                .sortedByDescending { it.length }
+                .joinToString("|") { stateName -> stateName.split(' ').joinToString("""\s+""") }
+        })\s*([•·—–\-,])\s*(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val STATE_ABBREV_AND_OPTIONAL_ZIP_REGEX = Regex(
+        """^[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val DELIMITER_ONLY_CHARS = charArrayOf('•', '·', '—', '–', '-', ',')
+
     private fun normalizeWhitespace(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         return raw.trim().replace(Regex("""\s+"""), " ")
+    }
+
+    /**
+     * Strips a leading bare U.S. state name (all 50 states + `District of Columbia`,
+     * case-insensitive) when immediately followed by a delimiter (`•`, `·`, `—`, `-`, or `,`)
+     * before an actual street/road/city segment:
+     * - `"New York • I-95 S"` -> `"I-95 S"`
+     * - `"Connecticut • 377 North State St"` -> `"377 North State St"`
+     *
+     * Guards against over-stripping:
+     * - Never strips state names that are part of an actual street/highway/route name
+     *   (`"New York Ave"`, `"Connecticut Ave"`, `"New York State Thruway"`, `"NY-120"`, `"CT-15"`).
+     * - Never strips city-state locality strings like `"New York, NY 10001"` or `"Washington, DC"`.
+     * - Never strips when the state name is the only non-empty text available.
+     */
+    fun stripLeadingBareStatePrefix(raw: String?): String {
+        var current = normalizeWhitespace(raw)
+        if (current.isEmpty()) return ""
+        repeat(2) {
+            val match = LEADING_BARE_STATE_PREFIX_REGEX.matchEntire(current) ?: return current
+            val delimiter = match.groupValues[1]
+            val remainder = normalizeWhitespace(match.groupValues[2])
+            if (remainder.isEmpty()) return current
+            val meaningfulRemainder = remainder.trim { ch -> ch.isWhitespace() || ch in DELIMITER_ONLY_CHARS }
+            if (meaningfulRemainder.isEmpty()) return current
+            if (delimiter == "," && STATE_ABBREV_AND_OPTIONAL_ZIP_REGEX.matches(remainder)) {
+                return current
+            }
+            current = remainder
+        }
+        return current
     }
 
     /**
@@ -75,8 +176,8 @@ object AddressDisplayFormatter {
         streetNameAndNumber: String? = null
     ): String? {
         val num = normalizeWhitespace(streetNumber)
-        val street = normalizeWhitespace(streetName)
-        val combined = normalizeWhitespace(streetNameAndNumber)
+        val street = stripLeadingBareStatePrefix(streetName)
+        val combined = stripLeadingBareStatePrefix(streetNameAndNumber)
 
         if (num.isNotEmpty() && street.isNotEmpty()) {
             val lowerNumPrefix = "$num ".lowercase()
@@ -121,11 +222,11 @@ object AddressDisplayFormatter {
     fun formatFreeformAddressHouseNumberFirst(addr: JSONObject?): String {
         if (addr == null) return ""
         val streetNumber = normalizeWhitespace(addr.optString("streetNumber", ""))
-        val streetName = normalizeWhitespace(
+        val streetName = stripLeadingBareStatePrefix(
             addr.optString("streetName", "").ifBlank { addr.optString("street", "") }
         )
-        val streetNameAndNumber = normalizeWhitespace(addr.optString("streetNameAndNumber", ""))
-        val freeform = normalizeWhitespace(addr.optString("freeformAddress", ""))
+        val streetNameAndNumber = stripLeadingBareStatePrefix(addr.optString("streetNameAndNumber", ""))
+        val freeform = stripLeadingBareStatePrefix(addr.optString("freeformAddress", ""))
 
         val formattedStreet = formatStreetAddressHouseNumberFirst(
             streetNumber = streetNumber,
@@ -179,7 +280,7 @@ object AddressDisplayFormatter {
      * Normalizes a raw freeform address string when JSON component fields are absent.
      */
     fun normalizeFreeformString(freeform: String): String {
-        val cleaned = normalizeWhitespace(freeform)
+        val cleaned = stripLeadingBareStatePrefix(freeform)
         if (cleaned.isEmpty()) return ""
         if (cleaned.contains(",")) {
             val firstPart = cleaned.substringBefore(",").trim()
@@ -268,7 +369,7 @@ object AddressDisplayFormatter {
      * - Trailing `North/South/East/West` -> `N/S/E/W`
      */
     fun normalizeTriStateRoadName(raw: String?): String {
-        var result = normalizeWhitespace(raw)
+        var result = stripLeadingBareStatePrefix(raw)
         if (result.isEmpty()) return ""
 
         result = NEW_YORK_ROUTE_REGEX.replace(result) { m ->
@@ -445,7 +546,7 @@ object AddressDisplayFormatter {
      * while preserving distinct named highways (e.g., `"I-287 W • Cross Westchester Expy"`).
      */
     fun deduplicateHighwayShieldSegments(raw: String?): String {
-        val cleaned = normalizeWhitespace(raw)
+        val cleaned = stripLeadingBareStatePrefix(raw)
         if (cleaned.isEmpty() || !cleaned.contains('•')) return cleaned
 
         val rawSegments = cleaned.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
@@ -575,7 +676,7 @@ object AddressDisplayFormatter {
      * numbered route designations (e.g., `"I-95"`, `"NY-100"`, `"US-1"`, `"Route 18"`, `"County Hwy 153"`).
      */
     fun stripHouseNumber(raw: String?): String {
-        val cleaned = normalizeWhitespace(raw)
+        val cleaned = stripLeadingBareStatePrefix(raw)
         if (cleaned.isEmpty()) return ""
         val segments = cleaned.split('•')
         if (segments.size == 1) {
@@ -598,8 +699,8 @@ object AddressDisplayFormatter {
      * Formats a single street segment while preserving any house number in `[Number] [Street]`
      * form (e.g., `"14 Vermont Avenue, Rochester"` -> `"14 Vermont Ave"`).
      */
-    private fun formatStreetSegmentPreservingHouseNumber(segmentRaw: String): String {
-        val cleaned = normalizeWhitespace(segmentRaw)
+    internal fun formatStreetSegmentPreservingHouseNumber(segmentRaw: String): String {
+        val cleaned = stripLeadingBareStatePrefix(segmentRaw)
         if (cleaned.isEmpty()) return ""
         val streetSegment = cleaned.substringBefore(",").trim()
         if (streetSegment.isEmpty()) return ""
@@ -685,7 +786,7 @@ object AddressDisplayFormatter {
         currentRoadRaw: String?,
         activeNavState: com.example.state.ActiveNavigationState
     ): String {
-        val cleaned = normalizeWhitespace(currentRoadRaw)
+        val cleaned = stripLeadingBareStatePrefix(currentRoadRaw)
         if (cleaned.isEmpty()) return ""
         if (!isOnFinalApproachDestinationStreet(cleaned, activeNavState)) {
             return stripHouseNumber(cleaned)
@@ -772,7 +873,7 @@ object AddressDisplayFormatter {
         streetRaw: String?,
         bearingDeg: Double? = null
     ): String {
-        val cleaned = normalizeWhitespace(streetRaw)
+        val cleaned = stripLeadingBareStatePrefix(streetRaw)
         if (cleaned.isEmpty()) return ""
         val segments = cleaned.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
         if (segments.isEmpty()) return ""
@@ -827,7 +928,7 @@ object AddressDisplayFormatter {
      * `"I-95 S • Mamaroneck Ave"` and `"I-95 S"` map to the same continuous road).
      */
     fun primaryRoadKeyForSpeedLimit(raw: String?): String {
-        val cleaned = normalizeWhitespace(raw)
+        val cleaned = stripLeadingBareStatePrefix(raw)
         if (cleaned.isEmpty()) return ""
         val segments = cleaned.split('•')
             .map { stripHouseNumberSingleSegment(it) }
@@ -855,7 +956,7 @@ object AddressDisplayFormatter {
      * Returns true when [raw] contains a leading house number on any `•`-separated segment.
      */
     fun hasLeadingHouseNumber(raw: String?): Boolean {
-        val cleaned = normalizeWhitespace(raw)
+        val cleaned = stripLeadingBareStatePrefix(raw)
         if (cleaned.isEmpty()) return false
         return cleaned.split('•').any { seg ->
             val trimmed = normalizeWhitespace(seg).substringBefore(",").trim()
@@ -885,7 +986,7 @@ object AddressDisplayFormatter {
     }
 
     private fun extractNormalizedStreetKeys(raw: String?): Set<String> {
-        val cleaned = normalizeWhitespace(raw)
+        val cleaned = stripLeadingBareStatePrefix(raw)
         if (cleaned.isEmpty()) return emptySet()
         val keys = LinkedHashSet<String>()
         for (seg in cleaned.split('•')) {

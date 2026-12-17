@@ -65,6 +65,14 @@ sealed interface RadarCommand {
     data object DismissGpsLossPrompt : RadarCommand
     data class ToggleGpsLossZone(val zoneId: String, val enabled: Boolean) : RadarCommand
     data class DeleteGpsLossZone(val zoneId: String) : RadarCommand
+    data class ToggleFavoriteGarageMuteZone(
+        val favoriteId: String,
+        val label: String,
+        val lat: Double,
+        val lng: Double,
+        val enabled: Boolean,
+        val radiusMeters: Double = com.example.service.GpsSignalLossMonitor.DEFAULT_ZONE_RADIUS_METERS
+    ) : RadarCommand
 
     // Trip, Performance & Session Lifecycle
     data object SaveAndResetTrip : RadarCommand

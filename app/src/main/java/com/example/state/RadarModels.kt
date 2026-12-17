@@ -864,7 +864,7 @@ enum class HighwayFollowZoomMode(
 
     companion object {
         fun fromStorageName(raw: String?): HighwayFollowZoomMode {
-            return entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: WIDE
+            return entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: TIGHT
         }
     }
 }
@@ -915,7 +915,7 @@ data class RadarHudSettings(
     val riskScoreEnabled: Boolean = true,
     val averageSpeedZonesEnabled: Boolean = true,
     val speedAutoZoomEnabled: Boolean = true,
-    val highwayFollowZoomMode: HighwayFollowZoomMode = HighwayFollowZoomMode.WIDE,
+    val highwayFollowZoomMode: HighwayFollowZoomMode = HighwayFollowZoomMode.TIGHT,
     val speedThresholdSuppressionEnabled: Boolean = true,
     val speedThresholdMarginPercent: Int = 3,
     val xKAutoMuteDelaySec: Int = 4,
@@ -991,7 +991,8 @@ data class RadarHudSettings(
     val playCompliantAaLayoutEnabled: Boolean = com.example.BuildConfig.IS_PLAY_STORE,
     val wazeAlertFilters: WazeAlertFilterConfig = WazeAlertFilterConfig(),
     val showRoadControlsEnabled: Boolean = false,
-    val roadControlLearningEnabled: Boolean = false
+    val roadControlLearningEnabled: Boolean = false,
+    val use24HourTime: Boolean = false
 ) {
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)

@@ -615,6 +615,9 @@ object RadarAppState {
     private val _gpsLossMuteState = MutableStateFlow(GpsLossMuteState())
     val gpsLossMuteState: StateFlow<GpsLossMuteState> = _gpsLossMuteState.asStateFlow()
 
+    private val _latchedMuteReason = MutableStateFlow<RadarMuteReason?>(null)
+    val latchedMuteReason: StateFlow<RadarMuteReason?> = _latchedMuteReason.asStateFlow()
+
     private val _activeStandaloneLockoutCue = MutableStateFlow<StandaloneLockoutCue?>(null)
     val activeStandaloneLockoutCue: StateFlow<StandaloneLockoutCue?> = _activeStandaloneLockoutCue.asStateFlow()
 
@@ -2420,6 +2423,7 @@ object RadarAppState {
         _autoMuteHoldUntilMs.value = null
         _activeAlertSuppressionReason.value = null
         _detectorHardwareMuteReason.value = null
+        _latchedMuteReason.value = if (isGpsLossRadarMuteActive()) RadarMuteReason.GPS_LOSS else null
         _activeBogeyCount.value = 0
         _activeInstantOn.value = false
         clearMutedAlertDeadlines()
@@ -3251,7 +3255,21 @@ object RadarAppState {
                     location.accuracy > 0f &&
                     location.accuracy <= com.example.service.GpsSignalLossMonitor.RECOVERY_ACCURACY_METERS))
         val freshWheelMph = freshCarHardwareSpeedMph()
-        if ((currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
+        val geofenceSpeedMph = listOfNotNull(
+            freshWheelMph?.takeIf { it.isFinite() },
+            resolvedSpeedMph.takeIf { it.isFinite() }
+        ).maxOrNull()
+        val retainGeofenceGarageMute =
+            com.example.service.GpsSignalLossMonitor.isGeofenceGarageMuteState(currentLoss) &&
+                com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
+                    state = currentLoss,
+                    lat = location.latitude,
+                    lng = location.longitude,
+                    speedMph = geofenceSpeedMph,
+                    savedZones = _gpsLossZones.value
+                )
+        if (!retainGeofenceGarageMute &&
+            (currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
             (isLivePhoneRecoveryFix ||
                 com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
                     location = location,
@@ -4751,6 +4769,7 @@ object RadarAppState {
         _gpsLossZones.value = emptyList()
         _gpsLossMuteState.value = GpsLossMuteState()
         _gpsLossMuteStateLiveData.setOrPost(GpsLossMuteState())
+        _latchedMuteReason.value = null
         _activeStandaloneLockoutCue.value = null
         _activeStandaloneLockoutCueLiveData.setOrPost(null)
         _performanceSummary.value = PerformanceSummaryState()
@@ -5094,6 +5113,58 @@ object RadarAppState {
 
     fun isGpsLossRadarMuteActive(): Boolean = _gpsLossMuteState.value.isMutedForGpsLoss
 
+    fun updateLatchedMuteReason(reason: RadarMuteReason?) {
+        if (_latchedMuteReason.value == reason) return
+        _latchedMuteReason.value = reason
+    }
+
+    fun favoriteGarageMuteZoneId(favoriteId: String): String =
+        "fav_garage_${favoriteId.trim()}"
+
+    fun findGarageMuteZonesForFavorite(
+        favorite: FavoriteDestination,
+        zones: List<GpsLossZone> = _gpsLossZones.value
+    ): List<GpsLossZone> {
+        if (zones.isEmpty()) return emptyList()
+        val deterministicId = favoriteGarageMuteZoneId(favorite.id)
+        val anchor = favorite.toRoutingDestination()
+        val anchorPt = LatLngPoint(anchor.lat, anchor.lng)
+        val basePt = LatLngPoint(favorite.destination.lat, favorite.destination.lng)
+        val checkBase = basePt.lat.isFinite() && basePt.lng.isFinite()
+        val checkAnchor = anchorPt.lat.isFinite() && anchorPt.lng.isFinite()
+        return zones.filter { zone ->
+            if (zone.id == deterministicId) return@filter true
+            if (!zone.entryLat.isFinite() || !zone.entryLng.isFinite()) return@filter false
+            val radius = zone.radiusMeters.takeIf { it.isFinite() && it > 0.0 }
+                ?: com.example.service.GpsSignalLossMonitor.DEFAULT_ZONE_RADIUS_METERS
+            val zonePt = LatLngPoint(zone.entryLat, zone.entryLng)
+            (checkAnchor && com.example.sabre.AheadFilter.haversineMeters(anchorPt, zonePt) <= radius) ||
+                (checkBase && com.example.sabre.AheadFilter.haversineMeters(basePt, zonePt) <= radius)
+        }
+    }
+
+    fun hasEnabledGarageMuteZoneForFavorite(
+        favorite: FavoriteDestination,
+        zones: List<GpsLossZone> = _gpsLossZones.value
+    ): Boolean = findGarageMuteZonesForFavorite(favorite, zones).any { it.enabled }
+
+    fun hasEnabledGarageMuteZoneAt(
+        lat: Double,
+        lng: Double,
+        zones: List<GpsLossZone> = _gpsLossZones.value
+    ): Boolean {
+        if (!lat.isFinite() || !lng.isFinite()) return false
+        val pt = LatLngPoint(lat, lng)
+        return zones.any { zone ->
+            zone.enabled &&
+                zone.entryLat.isFinite() &&
+                zone.entryLng.isFinite() &&
+                zone.radiusMeters.isFinite() &&
+                zone.radiusMeters > 0.0 &&
+                com.example.sabre.AheadFilter.haversineMeters(pt, LatLngPoint(zone.entryLat, zone.entryLng)) <= zone.radiusMeters
+        }
+    }
+
     fun requestConfirmSaveGpsLossZone(label: String? = null) {
         dispatch(RadarCommand.ConfirmSaveGpsLossZone(label))
     }
@@ -5108,6 +5179,87 @@ object RadarAppState {
 
     fun requestDeleteGpsLossZone(zoneId: String) {
         dispatch(RadarCommand.DeleteGpsLossZone(zoneId))
+    }
+
+    fun requestToggleFavoriteGarageMuteZone(
+        favorite: FavoriteDestination,
+        enabled: Boolean,
+        radiusMeters: Double = com.example.service.GpsSignalLossMonitor.DEFAULT_ZONE_RADIUS_METERS
+    ) {
+        val anchor = favorite.toRoutingDestination()
+        requestToggleFavoriteGarageMuteZone(
+            favoriteId = favorite.id,
+            label = favorite.label.ifBlank { favorite.slotType.displayLabel },
+            lat = anchor.lat,
+            lng = anchor.lng,
+            enabled = enabled,
+            radiusMeters = radiusMeters
+        )
+    }
+
+    fun requestToggleFavoriteGarageMuteZone(
+        favoriteId: String,
+        label: String,
+        lat: Double,
+        lng: Double,
+        enabled: Boolean,
+        radiusMeters: Double = com.example.service.GpsSignalLossMonitor.DEFAULT_ZONE_RADIUS_METERS
+    ) {
+        if (!lat.isFinite() || !lng.isFinite()) return
+        val normalizedLabel = label.trim().ifEmpty { "Saved Favorite" }
+        val safeRadius = radiusMeters.takeIf { it.isFinite() && it > 0.0 }
+            ?: com.example.service.GpsSignalLossMonitor.DEFAULT_ZONE_RADIUS_METERS
+        dispatch(
+            RadarCommand.ToggleFavoriteGarageMuteZone(
+                favoriteId = favoriteId,
+                label = normalizedLabel,
+                lat = lat,
+                lng = lng,
+                enabled = enabled,
+                radiusMeters = safeRadius
+            )
+        )
+        // Optimistically mirror state if service collector is not yet attached so UI stays responsive
+        if (!_serviceRunning.value) {
+            val deterministicId = favoriteGarageMuteZoneId(favoriteId)
+            val anchorPt = LatLngPoint(lat, lng)
+            val currentZones = _gpsLossZones.value
+            val updatedZones = if (enabled) {
+                val existing = currentZones.firstOrNull { zone ->
+                    zone.id == deterministicId ||
+                        (zone.entryLat.isFinite() && zone.entryLng.isFinite() &&
+                            com.example.sabre.AheadFilter.haversineMeters(
+                                anchorPt,
+                                LatLngPoint(zone.entryLat, zone.entryLng)
+                            ) <= (zone.radiusMeters.takeIf { it.isFinite() && it > 0.0 } ?: safeRadius))
+                }
+                if (existing != null) {
+                    currentZones.map { z -> if (z.id == existing.id) z.copy(enabled = true) else z }
+                } else {
+                    currentZones + GpsLossZone(
+                        id = deterministicId,
+                        label = "$normalizedLabel Garage Mute",
+                        entryLat = lat,
+                        entryLng = lng,
+                        radiusMeters = safeRadius,
+                        hitCount = 0,
+                        enabled = true,
+                        createdAtMs = System.currentTimeMillis(),
+                        lastTriggeredAtMs = 0L
+                    )
+                }
+            } else {
+                currentZones.filterNot { zone ->
+                    zone.id == deterministicId ||
+                        (zone.entryLat.isFinite() && zone.entryLng.isFinite() &&
+                            com.example.sabre.AheadFilter.haversineMeters(
+                                anchorPt,
+                                LatLngPoint(zone.entryLat, zone.entryLng)
+                            ) <= (zone.radiusMeters.takeIf { it.isFinite() && it > 0.0 } ?: safeRadius))
+                }
+            }
+            updateGpsLossZones(updatedZones)
+        }
     }
 
     fun updatePerformanceSummary(summary: PerformanceSummaryState) {
@@ -5171,9 +5323,24 @@ object RadarAppState {
         updateSpeedSourceSnapshot(snapshot)
         val currentLoss = _gpsLossMuteState.value
         val freshWheelMph = freshCarHardwareSpeedMph()
-        if ((currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
+        val currentLoc = _currentLocation.value
+        val geofenceSpeedMph = listOfNotNull(
+            freshWheelMph?.takeIf { it.isFinite() },
+            speedMph.takeIf { it.isFinite() }
+        ).maxOrNull()
+        val retainGeofenceGarageMute =
+            com.example.service.GpsSignalLossMonitor.isGeofenceGarageMuteState(currentLoss) &&
+                com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
+                    state = currentLoss,
+                    lat = currentLoc?.latitude,
+                    lng = currentLoc?.longitude,
+                    speedMph = geofenceSpeedMph,
+                    savedZones = _gpsLossZones.value
+                )
+        if (!retainGeofenceGarageMute &&
+            (currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
             com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
-                location = _currentLocation.value,
+                location = currentLoc,
                 speedMph = speedMph,
                 carHardwareSpeedMph = freshWheelMph
             )
