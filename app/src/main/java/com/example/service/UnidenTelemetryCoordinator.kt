@@ -1479,7 +1479,7 @@ class UnidenTelemetryCoordinator(
                     (secondaryAlert.hardwareMuteCode == 3 || secondaryHwReason == RadarMuteReason.LOCKOUT)
                 val secondaryStatus = when {
                     matchedSecondaryLockout || isSecondaryHwLockout -> BogeyTelemetryStatus.LOCKED_OUT
-                    secondaryAlert.isMuted -> BogeyTelemetryStatus.LOCKED_OUT
+                    secondaryAlert.isMuted -> BogeyTelemetryStatus.MUTED
                     else -> BogeyTelemetryStatus.LIVE_THREAT
                 }
                 val secondaryDetail = when {
@@ -2240,10 +2240,10 @@ class UnidenTelemetryCoordinator(
             !matchedLockoutMuted
         val muteAudio = preTimerMuted || timedAutoMute.isMutedByTimer || detectorHardwareMuted
 
-        val bogeyStatus = if (matchedLockoutMuted || isHardwareLockout) {
-            BogeyTelemetryStatus.LOCKED_OUT
-        } else {
-            BogeyTelemetryStatus.LIVE_THREAT
+        val bogeyStatus = when {
+            matchedLockoutMuted || isHardwareLockout -> BogeyTelemetryStatus.LOCKED_OUT
+            muteAudio -> BogeyTelemetryStatus.MUTED
+            else -> BogeyTelemetryStatus.LIVE_THREAT
         }
         val promotedFreqMhz = promotedAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(promotedAlert.frequencyGhz)
         val promotedBand = resolveBandForFrequencyMhz(promotedAlert.band, promotedFreqMhz)

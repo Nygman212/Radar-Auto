@@ -269,6 +269,9 @@ class V1Gen2Adapter(
     private var receivedFirstAlertDataFrame: Boolean = false
 
     @Volatile
+    private var busyAlertDataRetryCount: Int = 0
+
+    @Volatile
     private var lastDisplayDataAtMs: Long = 0L
 
     @Volatile
@@ -326,6 +329,7 @@ class V1Gen2Adapter(
         context?.let { BlePacketLogger.init(it) }
         manualDisconnect = false
         receivedFirstAlertDataFrame = false
+        busyAlertDataRetryCount = 0
         alertDataStartRetryJob?.cancel()
         alertDataStartRetryJob = null
         reconnectJob?.cancel()
@@ -448,6 +452,7 @@ class V1Gen2Adapter(
         alertDataStartRetryJob?.cancel()
         alertDataStartRetryJob = null
         receivedFirstAlertDataFrame = false
+        busyAlertDataRetryCount = 0
         cancelWatchdogJobs()
         if (wasActiveOrConnected) {
             BlePacketLogger.logDiagnosticEvent(
@@ -555,6 +560,7 @@ class V1Gen2Adapter(
             alertDataStartRetryJob?.cancel()
             alertDataStartRetryJob = null
             receivedFirstAlertDataFrame = false
+            busyAlertDataRetryCount = 0
         }
         synchronized(txLock) {
             handshakeComplete = ready
@@ -642,6 +648,7 @@ class V1Gen2Adapter(
             V1EspPacketCodec.PACKET_INF_DISPLAY_DATA -> handleInfDisplayData(frame, characteristicUuid)
             V1EspPacketCodec.PACKET_INF_ALERT_DATA -> handleInfAlertData(frame, characteristicUuid)
             V1EspPacketCodec.PACKET_RESP_VERSION -> handleRespVersion(frame, characteristicUuid)
+            V1EspPacketCodec.PACKET_INF_V1_BUSY -> handleInfV1Busy(frame, characteristicUuid)
             else -> {
                 BlePacketLogger.logPacket(
                     direction = BlePacketDirection.RX_NOTIFY,
@@ -737,6 +744,7 @@ class V1Gen2Adapter(
     ): List<Bogey>? {
         if (!receivedFirstAlertDataFrame) {
             receivedFirstAlertDataFrame = true
+            busyAlertDataRetryCount = 0
             alertDataStartRetryJob?.cancel()
             alertDataStartRetryJob = null
         }
@@ -822,6 +830,42 @@ class V1Gen2Adapter(
             bytes = frame.rawBytes,
             parseSummary = "V1 respVersion: ${version ?: "<empty>"} (model=${currentCapabilities.modelName})",
             isParserMatch = version != null
+        )
+        RadarAppState.recordTelemetryPacket(isAlert = false)
+        return null
+    }
+
+    private fun handleInfV1Busy(
+        frame: V1EspFrame,
+        characteristicUuid: UUID?
+    ): List<Bogey>? {
+        val mentionsStartAlertData = frame.payload.isEmpty() ||
+            frame.payload.any { it == V1EspPacketCodec.PACKET_REQ_START_ALERT_DATA }
+        var retryAttempt = 0
+        if (mentionsStartAlertData &&
+            handshakeComplete &&
+            !receivedFirstAlertDataFrame &&
+            !manualDisconnect &&
+            busyAlertDataRetryCount < ALERT_DATA_START_MAX_RETRY_ATTEMPTS
+        ) {
+            busyAlertDataRetryCount += 1
+            retryAttempt = busyAlertDataRetryCount
+            enqueueEspTx(
+                frame = V1EspPacketCodec.encodeReqStartAlertData(),
+                label = "REQ_START_ALERT_DATA_BUSY_RETRY_$retryAttempt"
+            )
+        }
+        val retryNote = if (retryAttempt > 0) {
+            " • re-queued reqStartAlertData(0x41) ($retryAttempt/$ALERT_DATA_START_MAX_RETRY_ATTEMPTS)"
+        } else {
+            ""
+        }
+        BlePacketLogger.logPacket(
+            direction = BlePacketDirection.RX_NOTIFY,
+            characteristicUuid = characteristicUuid,
+            bytes = frame.rawBytes,
+            parseSummary = "V1 ESP infV1Busy(0x68) (${frame.payload.size}B payload)$retryNote",
+            isParserMatch = true
         )
         RadarAppState.recordTelemetryPacket(isAlert = false)
         return null
@@ -936,6 +980,7 @@ class V1Gen2Adapter(
         cccdSafetyJob = null
 
         if (newlyCompleted) {
+            busyAlertDataRetryCount = 0
             BlePacketLogger.logDiagnosticEvent(
                 eventType = "V1_HANDSHAKE_COMPLETE",
                 detail = "MTU=$negotiatedMtu + CCCD ready — enqueuing reqVersion(0x01) & reqStartAlertData(0x41)",
@@ -1224,6 +1269,7 @@ class V1Gen2Adapter(
         alertDataStartRetryJob?.cancel()
         alertDataStartRetryJob = null
         receivedFirstAlertDataFrame = false
+        busyAlertDataRetryCount = 0
 
         val gatt = bluetoothGatt
         bluetoothGatt = null

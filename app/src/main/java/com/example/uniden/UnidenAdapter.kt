@@ -893,8 +893,8 @@ class UnidenAdapter(
     private fun selectPriorityBogeyIndex(bogeys: List<Bogey>): Int {
         if (bogeys.size <= 1) return bogeys.indices.firstOrNull() ?: -1
         return bogeys.withIndex().maxWithOrNull(
-            compareBy<IndexedValue<Bogey>> { bandMutePriorityRank(it.value.band) }
-                .thenBy { !it.value.isMuted }
+            compareBy<IndexedValue<Bogey>> { !it.value.isMuted }
+                .thenBy { bandMutePriorityRank(it.value.band) }
                 .thenBy { it.value.signalStrength }
                 .thenBy { -it.index }
         )?.index ?: 0
