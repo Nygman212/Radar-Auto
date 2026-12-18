@@ -938,15 +938,18 @@ class CarMapOverlayRenderer {
         routePoints: List<LatLngPoint>,
         threatSegments: List<ThreatRouteSegment>,
         carPoint: LatLngPoint? = null,
-        carHeadingDeg: Double? = null
+        carHeadingDeg: Double? = null,
+        preservedTraversedPoints: List<LatLngPoint> = com.example.service.NavigatorHolder.getPreservedTraversedRouteTail()
     ): Boolean {
+        val effectivePreservedTail = if (routePoints.size >= 2) preservedTraversedPoints else emptyList()
         val activeRouteColorArgb = resolveActiveRouteColorArgb()
         val nextSig = computeRouteSignature(
             routePoints = routePoints,
             threatSegments = threatSegments,
             activeRouteColorArgb = activeRouteColorArgb,
             carPoint = carPoint,
-            carHeadingDeg = carHeadingDeg
+            carHeadingDeg = carHeadingDeg,
+            preservedTraversedPoints = effectivePreservedTail
         )
         if (lastRouteSig == nextSig) return false
         lastRouteSig = nextSig
@@ -974,7 +977,11 @@ class CarMapOverlayRenderer {
         }
 
         if (threatSegments.isNotEmpty()) {
-            val passedPts = splitRoute?.passedPoints.orEmpty()
+            val passedPts = mergeTraversedRouteTail(
+                preservedTail = effectivePreservedTail,
+                currentPassedPoints = splitRoute?.passedPoints.orEmpty(),
+                carPoint = carPoint
+            )
             val forwardPts = splitRoute?.forwardPoints ?: cleanedRoutePts
 
             // 1. Render passed (already-driven) route behind the vehicle in low-alpha muted slate
@@ -1056,7 +1063,11 @@ class CarMapOverlayRenderer {
                 }
             }
         } else if (cleanedRoutePts.size >= 2) {
-            val passedPts = splitRoute?.passedPoints.orEmpty()
+            val passedPts = mergeTraversedRouteTail(
+                preservedTail = effectivePreservedTail,
+                currentPassedPoints = splitRoute?.passedPoints.orEmpty(),
+                carPoint = carPoint
+            )
             val forwardPts = splitRoute?.forwardPoints ?: cleanedRoutePts
 
             if (passedPts.size >= 2) {
@@ -1984,8 +1995,8 @@ class CarMapOverlayRenderer {
         }
 
         /** High-contrast dark outer casing (#020617) behind breadcrumb trails for crisp tile separation. */
-        val BREADCRUMB_STANDARD_CASING_COLOR_ARGB: Int = Color.argb(216, 2, 6, 23)   // #020617 @ ~85%
-        val BREADCRUMB_SATELLITE_CASING_COLOR_ARGB: Int = Color.argb(235, 2, 6, 23)  // #020617 @ ~92%
+        val BREADCRUMB_STANDARD_CASING_COLOR_ARGB: Int = 0xD8020617.toInt()   // #020617 @ ~85%
+        val BREADCRUMB_SATELLITE_CASING_COLOR_ARGB: Int = 0xEB020617.toInt()  // #020617 @ ~92%
         const val BREADCRUMB_STANDARD_CASING_EXTRA_DP: Float = 1.8f
         const val BREADCRUMB_SATELLITE_CASING_EXTRA_DP: Float = 2.2f
         const val BREADCRUMB_SATELLITE_WIDTH_BOOST_DP: Float = 0.0f
@@ -1996,14 +2007,14 @@ class CarMapOverlayRenderer {
         val GEOFENCE_RING_FILL_ARGB: Int = ProximityRingStyle.RING_FILL_ARGB // Color.TRANSPARENT
 
         /** Full-opacity dark outer casing (#0F172A) and high-contrast cyan (#00E5FF) for the active route corridor. */
-        val ACTIVE_ROUTE_CASING_COLOR_ARGB: Int = Color.argb(255, 15, 23, 42)
-        val ACTIVE_ROUTE_PRIMARY_CYAN_ARGB: Int = Color.argb(255, 0, 229, 255)
+        val ACTIVE_ROUTE_CASING_COLOR_ARGB: Int = 0xFF0F172A.toInt()
+        val ACTIVE_ROUTE_PRIMARY_CYAN_ARGB: Int = 0xFF00E5FF.toInt()
         const val ACTIVE_ROUTE_CASING_WIDTH_PX: Float = 15.5f
         const val ACTIVE_ROUTE_INNER_WIDTH_PX: Float = 11f
 
         /** Low-alpha muted slate casing & fill for the already-driven portion of the active route behind the vehicle. */
-        val PASSED_ROUTE_CASING_COLOR_ARGB: Int = Color.argb(108, 15, 23, 42)
-        val PASSED_ROUTE_INNER_COLOR_ARGB: Int = Color.argb(112, 100, 116, 139)
+        val PASSED_ROUTE_CASING_COLOR_ARGB: Int = 0x6C0F172A
+        val PASSED_ROUTE_INNER_COLOR_ARGB: Int = 0x7064748B
         const val PASSED_ROUTE_CASING_WIDTH_PX: Float = 12.5f
         const val PASSED_ROUTE_INNER_WIDTH_PX: Float = 8.5f
         private const val ROUTE_SNAP_MAX_OFF_TRACK_METERS: Double = 140.0
@@ -2115,6 +2126,79 @@ class CarMapOverlayRenderer {
             )
         }
 
+        private const val MERGED_TAIL_MIN_POINT_SPACING_METERS: Double = 1.5
+        private const val MERGED_TAIL_OVERLAP_MATCH_METERS: Double = 18.0
+        private const val MERGED_TAIL_SEAM_BRIDGE_MAX_METERS: Double = 140.0
+
+        /**
+         * Merges an accumulated pre-reroute traversed route tail ([preservedTail]) with the active
+         * route's passed prefix ([currentPassedPoints]) in chronological order without duplicating
+         * seam junctions or shared-origin stems.
+         */
+        fun mergeTraversedRouteTail(
+            preservedTail: List<LatLngPoint>,
+            currentPassedPoints: List<LatLngPoint>,
+            carPoint: LatLngPoint? = null
+        ): List<LatLngPoint> {
+            if (preservedTail.size < 2) return currentPassedPoints
+            val merged = ArrayList<LatLngPoint>(preservedTail.size + currentPassedPoints.size + 1)
+            for (i in 0 until preservedTail.size) {
+                val pt = preservedTail[i]
+                if (!pt.lat.isFinite() || !pt.lng.isFinite()) continue
+                val prev = merged.lastOrNull()
+                if (prev == null ||
+                    haversineMeters(prev.lat, prev.lng, pt.lat, pt.lng) > MERGED_TAIL_MIN_POINT_SPACING_METERS
+                ) {
+                    merged.add(pt)
+                }
+            }
+            if (merged.size < 2) return currentPassedPoints
+
+            if (currentPassedPoints.size >= 2) {
+                var startIdx = 0
+                val tailStart = merged.first()
+                val tailEnd = merged.last()
+                val sharesOriginStem = haversineMeters(
+                    currentPassedPoints.first().lat,
+                    currentPassedPoints.first().lng,
+                    tailStart.lat,
+                    tailStart.lng
+                ) <= MERGED_TAIL_OVERLAP_MATCH_METERS
+                if (sharesOriginStem) {
+                    var bestMatchIdx = -1
+                    var bestMatchDist = Double.MAX_VALUE
+                    for (i in 0 until currentPassedPoints.size) {
+                        val p = currentPassedPoints[i]
+                        val d = haversineMeters(p.lat, p.lng, tailEnd.lat, tailEnd.lng)
+                        if (d < bestMatchDist) {
+                            bestMatchDist = d
+                            bestMatchIdx = i
+                        }
+                    }
+                    if (bestMatchIdx >= 0 && bestMatchDist <= MERGED_TAIL_OVERLAP_MATCH_METERS) {
+                        startIdx = bestMatchIdx + 1
+                    }
+                }
+                for (i in startIdx until currentPassedPoints.size) {
+                    val pt = currentPassedPoints[i]
+                    if (!pt.lat.isFinite() || !pt.lng.isFinite()) continue
+                    val prev = merged.last()
+                    if (haversineMeters(prev.lat, prev.lng, pt.lat, pt.lng) > MERGED_TAIL_MIN_POINT_SPACING_METERS) {
+                        merged.add(pt)
+                    }
+                }
+            } else if (carPoint != null && carPoint.lat.isFinite() && carPoint.lng.isFinite()) {
+                val tailEnd = merged.last()
+                val gapMeters = haversineMeters(tailEnd.lat, tailEnd.lng, carPoint.lat, carPoint.lng)
+                if (gapMeters > MERGED_TAIL_MIN_POINT_SPACING_METERS &&
+                    gapMeters <= MERGED_TAIL_SEAM_BRIDGE_MAX_METERS
+                ) {
+                    merged.add(carPoint)
+                }
+            }
+            return merged
+        }
+
         private fun trimThreatSegmentToForwardRoute(
             segmentPoints: List<LatLngPoint>,
             fullRoutePoints: List<LatLngPoint>,
@@ -2218,7 +2302,7 @@ class CarMapOverlayRenderer {
         }
 
         /** Ephemeral dashed tunnel dead-reckoning preview styling (rendered strictly in memory). */
-        val DEAD_RECKONING_PREVIEW_COLOR_ARGB: Int = Color.argb(175, 125, 211, 252)
+        val DEAD_RECKONING_PREVIEW_COLOR_ARGB: Int = 0xAF7DD3FC.toInt()
         const val DEAD_RECKONING_PREVIEW_WIDTH_DP: Float = 2.6f
 
         /** Heatmap opacity tiers: vivid in Free Drive, balanced in active nav, and dimmed (~28%) in route overview. */
@@ -3169,7 +3253,8 @@ class CarMapOverlayRenderer {
             threatSegments: List<ThreatRouteSegment>,
             activeRouteColorArgb: Int = ACTIVE_ROUTE_PRIMARY_CYAN_ARGB,
             carPoint: LatLngPoint? = null,
-            carHeadingDeg: Double? = null
+            carHeadingDeg: Double? = null,
+            preservedTraversedPoints: List<LatLngPoint> = emptyList()
         ): Int {
             var hash = routePoints.size
             hash = 31 * hash + activeRouteColorArgb
@@ -3180,6 +3265,15 @@ class CarMapOverlayRenderer {
                 hash = 31 * hash + (first.lng * 10000).toInt()
                 hash = 31 * hash + (last.lat * 10000).toInt()
                 hash = 31 * hash + (last.lng * 10000).toInt()
+            }
+            hash = 31 * hash + preservedTraversedPoints.size
+            if (preservedTraversedPoints.isNotEmpty()) {
+                val tailFirst = preservedTraversedPoints.first()
+                val tailLast = preservedTraversedPoints.last()
+                hash = 31 * hash + (tailFirst.lat * 10000).toInt()
+                hash = 31 * hash + (tailFirst.lng * 10000).toInt()
+                hash = 31 * hash + (tailLast.lat * 10000).toInt()
+                hash = 31 * hash + (tailLast.lng * 10000).toInt()
             }
             if (carPoint != null && routePoints.size >= 2) {
                 // ~5.5m quantization bucket so passed-route dimming updates smoothly as the vehicle advances

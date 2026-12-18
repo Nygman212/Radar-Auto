@@ -32,7 +32,7 @@ object ProximityRingStyle {
     const val RING_STROKE_WIDTH_DP: Float = 1f
 
     /** Neutral slate #94A3B8 at 25% opacity (alpha = 64 / 255). */
-    val RING_STROKE_ARGB: Int = Color.argb(64, 148, 163, 184)
+    val RING_STROKE_ARGB: Int = 0x4094A3B8
 
     /** Strictly hollow interior fill (0% alpha) so rings never compete with thermal heatmap clouds. */
     val RING_FILL_ARGB: Int = Color.TRANSPARENT

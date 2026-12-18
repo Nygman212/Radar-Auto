@@ -7,8 +7,10 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.Layout
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextPaint
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
@@ -74,12 +76,108 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         const val END_TRIP_PROGRESS_CLEARANCE_DP: Float = 8f
         const val ARRIVAL_BADGE_THRESHOLD_FEET: Int = 150
         const val SECONDARY_PILL_SUPPRESS_REMAINING_FEET: Int = 300
-        const val ETA_COLUMN_MIN_WIDTH_DP: Float = 96f
-        const val ETA_COLUMN_COMPACT_MIN_WIDTH_DP: Float = 84f
+        const val ETA_COLUMN_MIN_WIDTH_DP: Float = 116f
+        const val ETA_COLUMN_COMPACT_MIN_WIDTH_DP: Float = 100f
+        const val ETA_COLUMN_MAX_WIDTH_RATIO: Float = 0.56f
+        const val ETA_COLUMN_COMPACT_MAX_WIDTH_RATIO: Float = 0.52f
+        const val ETA_FIT_MIN_SP: Float = 7.0f
+        const val ETA_FIT_COMPACT_MIN_SP: Float = 6.5f
+        internal const val ETA_MONOSPACE_CHAR_WIDTH_RATIO: Float = 0.62f
         val NORMAL_TURN_CYAN_ARGB: Int = 0xFF00E5FF.toInt()      // #00E5FF
         val CLOSE_APPROACH_AMBER_ARGB: Int = 0xFFF59E0B.toInt() // #F59E0B
         private const val METERS_PER_MILE = 1609.344
         private const val FEET_PER_METER = 3.2808399
+
+        /**
+         * Pure-JVM helper computing the constrained `(outerBudgetPx, innerAvailPx)` pixel width
+         * budget for [etaContainer] from parent width, incoming [MeasureSpec] mode/size, minimum
+         * column width, and horizontal padding.
+         *
+         * Uses `minOf(specSizePx, maxEtaPx)` whenever [specMode] is constrained (`AT_MOST` or
+         * `EXACTLY`) so inner text fitting never over-estimates available width and causes
+         * right-aligned [etaView] text to clip on the left.
+         */
+        fun computeEtaColumnWidthBudgetPx(
+            parentWidthPx: Int,
+            specMode: Int,
+            specSizePx: Int,
+            minWidthPx: Int,
+            horizontalPaddingPx: Int,
+            isCompactLowDpi: Boolean = false
+        ): Pair<Int, Int> {
+            val maxRatio = if (isCompactLowDpi) {
+                ETA_COLUMN_COMPACT_MAX_WIDTH_RATIO
+            } else {
+                ETA_COLUMN_MAX_WIDTH_RATIO
+            }
+            val rawMaxEtaPx = if (parentWidthPx > 0) {
+                (parentWidthPx * maxRatio).roundToInt().coerceAtLeast(minWidthPx)
+            } else {
+                minWidthPx.coerceAtLeast(1)
+            }
+            val constrainedOuterPx = if (specMode != View.MeasureSpec.UNSPECIFIED && specSizePx > 0) {
+                minOf(specSizePx, rawMaxEtaPx)
+            } else {
+                rawMaxEtaPx
+            }.coerceAtLeast(1)
+            val innerAvailPx = (constrainedOuterPx - horizontalPaddingPx.coerceAtLeast(0)).coerceAtLeast(1)
+            return constrainedOuterPx to innerAvailPx
+        }
+
+        /**
+         * Pure-JVM helper estimating effective monospace character units for ETA / distance strings,
+         * accounting for the `0.85f` trailing `a`/`p` meridiem and wide EV `⚡` glyph.
+         */
+        fun estimateEtaMonospaceCharUnits(text: CharSequence): Float {
+            val raw = text.toString()
+            val len = raw.length
+            var total = 0f
+            for (i in 0 until len) {
+                val ch = raw[i]
+                val isTrailingMeridiem = (i == len - 1) && (ch == 'a' || ch == 'p') &&
+                    len >= 2 && raw[i - 1].isDigit()
+                total += when {
+                    isTrailingMeridiem -> TimeDisplayFormatter.MERIDIEM_RELATIVE_SIZE
+                    ch == '⚡' -> 1.15f
+                    else -> 1.0f
+                }
+            }
+            return total
+        }
+
+        /**
+         * Pure-JVM single-line ETA text-size fitter returning the largest text size (in `sp`)
+         * `<= baseSp * effectiveScale` (down to [minSp]) whose conservative monospace pixel width
+         * fits strictly inside [availWidthPx] with zero left-clipping and zero ellipsis.
+         */
+        fun resolveFittedEtaTextSizeSp(
+            text: CharSequence,
+            baseSp: Float,
+            availWidthPx: Int,
+            density: Float = 1f,
+            fontScale: Float = 1f,
+            topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE,
+            isCompactLowDpi: Boolean = false,
+            minSp: Float = if (isCompactLowDpi) ETA_FIT_COMPACT_MIN_SP else ETA_FIT_MIN_SP
+        ): Float {
+            val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
+                topHudFontScale = topHudFontScale,
+                isCompactLowDpi = isCompactLowDpi
+            )
+            val desiredSp = baseSp * effectiveScale
+            if (text.isEmpty() || availWidthPx <= 0 || density <= 0f) return desiredSp
+            val safeFontScale = fontScale.coerceAtLeast(0.5f)
+            val pxPerSp = density * safeFontScale
+            val safeMinSp = minSp.coerceAtLeast(1f).coerceAtMost(desiredSp)
+            val charUnits = estimateEtaMonospaceCharUnits(text)
+            if (charUnits <= 0f) return desiredSp
+            val desiredWidthPx = charUnits * (desiredSp * pxPerSp) * ETA_MONOSPACE_CHAR_WIDTH_RATIO
+            if (desiredWidthPx <= availWidthPx.toFloat()) {
+                return desiredSp
+            }
+            return (desiredSp * (availWidthPx.toFloat() / desiredWidthPx) * 0.96f)
+                .coerceIn(safeMinSp, desiredSp)
+        }
 
         /**
          * Returns true when the active turn card represents an arrival state (`ARRIVE` within
@@ -494,7 +592,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     private var lastRenderedEtaPrimaryKey: String = ""
     private var lastRenderedEtaRemainingKey: String = ""
     private var lastAppliedEtaArrivalColor: Int = 0
-    private val evFitMeasurePaint = Paint()
+    private val evFitMeasurePaint = TextPaint()
 
     val distanceText: String get() = distanceView.text.toString()
     val exitBadgeText: String get() = exitBadgeView.text.toString()
@@ -686,7 +784,16 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
-        etaView = TextView(context).apply {
+        etaView = object : TextView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0 && text.isNotEmpty()) {
+                    fitSingleLineEvTextView(this, lastEtaPrimaryBaseSp, availW)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             text = ""
             textSize = 19.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -765,17 +872,21 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                     if (measured > 0) measured else MeasureSpec.getSize(widthMeasureSpec)
                 } ?: MeasureSpec.getSize(widthMeasureSpec)
                 if (hasCompactEtaStack && parentWidth > 0) {
-                    val maxRatio = if (isCompactLowDpiMode) 0.46f else 0.50f
-                    val maxEtaPx = (parentWidth * maxRatio).roundToInt()
-                        .coerceAtLeast(minimumWidth)
                     val mode = MeasureSpec.getMode(widthMeasureSpec)
                     val specSize = MeasureSpec.getSize(widthMeasureSpec)
+                    val (constrainedOuterPx, innerAvailW) = computeEtaColumnWidthBudgetPx(
+                        parentWidthPx = parentWidth,
+                        specMode = mode,
+                        specSizePx = specSize,
+                        minWidthPx = minimumWidth,
+                        horizontalPaddingPx = paddingLeft + paddingRight,
+                        isCompactLowDpi = isCompactLowDpiMode
+                    )
                     val cappedSpec = when (mode) {
-                        MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(minOf(specSize, maxEtaPx), MeasureSpec.EXACTLY)
-                        MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(minOf(specSize, maxEtaPx), MeasureSpec.AT_MOST)
-                        else -> MeasureSpec.makeMeasureSpec(maxEtaPx, MeasureSpec.AT_MOST)
+                        MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(constrainedOuterPx, MeasureSpec.EXACTLY)
+                        MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(constrainedOuterPx, MeasureSpec.AT_MOST)
+                        else -> MeasureSpec.makeMeasureSpec(constrainedOuterPx, MeasureSpec.AT_MOST)
                     }
-                    val innerAvailW = (maxEtaPx - paddingLeft - paddingRight).coerceAtLeast(1)
                     if (etaView.visibility == View.VISIBLE && etaView.text.isNotEmpty()) {
                         fitSingleLineEvTextView(etaView, lastEtaPrimaryBaseSp, innerAvailW)
                     }
@@ -1128,13 +1239,23 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         applyEvHudTypography()
     }
 
+    private fun measureSingleLineCharSequenceWidthPx(
+        paint: TextPaint,
+        text: CharSequence
+    ): Float {
+        val desired = Layout.getDesiredWidth(text, paint)
+        if (desired.isFinite() && desired > 0f) return desired
+        val plain = paint.measureText(text, 0, text.length)
+        return if (plain.isFinite() && plain > 0f) plain else 0f
+    }
+
     private fun fitSingleLineEvTextView(
         textView: TextView,
         baseSp: Float,
         availWidthPx: Int
     ) {
-        val label = textView.text?.toString().orEmpty()
-        if (label.isEmpty() || availWidthPx <= 0) return
+        val seq = textView.text
+        if (seq.isNullOrEmpty() || availWidthPx <= 0) return
         val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
             topHudFontScale = topHudFontScale,
             isCompactLowDpi = isCompactLowDpiMode
@@ -1144,20 +1265,29 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             baseSp * effectiveScale,
             resources.displayMetrics
         )
-        val minSp = if (isCompactLowDpiMode) 7.5f else 8.0f
+        val minSp = if (isCompactLowDpiMode) ETA_FIT_COMPACT_MIN_SP else ETA_FIT_MIN_SP
         val minPx = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP,
             minSp,
             resources.displayMetrics
         ).coerceAtMost(desiredPx)
         evFitMeasurePaint.set(textView.paint)
-        val fittedPx = AutoHudTextFit.fitSingleLinePaintTextSize(
-            paint = evFitMeasurePaint,
-            text = label,
-            desiredSizePx = desiredPx,
-            minSizePx = minPx,
-            maxWidthPx = availWidthPx.toFloat()
-        )
+        evFitMeasurePaint.textSize = desiredPx
+        val maxWidthF = availWidthPx.toFloat()
+        val measured = measureSingleLineCharSequenceWidthPx(evFitMeasurePaint, seq)
+        val fittedPx = if (measured <= maxWidthF || measured <= 0f) {
+            desiredPx
+        } else {
+            var candidate = (desiredPx * (maxWidthF / measured) * 0.97f).coerceIn(minPx, desiredPx)
+            repeat(2) {
+                evFitMeasurePaint.textSize = candidate
+                val checkW = measureSingleLineCharSequenceWidthPx(evFitMeasurePaint, seq)
+                if (checkW > maxWidthF && candidate > minPx) {
+                    candidate = (candidate * (maxWidthF / checkW) * 0.96f).coerceIn(minPx, candidate)
+                }
+            }
+            candidate
+        }
         if (kotlin.math.abs(textView.textSize - fittedPx) > 0.4f) {
             textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, fittedPx)
         }

@@ -122,6 +122,7 @@ class RadarForegroundService : Service() {
         const val FAVORITE_STREET_LOCK_RELEASE_SPEED_MPH: Double = 8.0
         const val FAVORITE_STREET_LOCK_CROSS_STREET_DWELL_MS: Long = 2_500L
         const val GARAGE_MUTE_BLE_TX_COOLDOWN_MS: Long = 8_000L
+        internal const val FAVORITE_DRIVEWAY_CORRIDOR_MAX_METERS: Double = 250.0
         private const val GARAGE_ZONE_STREET_LOCK_ID: String = "__garage_mute_zone__"
         private const val FAVORITE_STREET_LOCK_BEARING_TOLERANCE_DEG: Double = 45.0
         private val GARAGE_ZONE_LABEL_SUFFIX_REGEX = Regex(
@@ -205,13 +206,107 @@ class RadarForegroundService : Service() {
             return false
         }
 
-        private fun looksLikeStreetOrAddress(text: String): Boolean {
+        internal fun looksLikeStreetOrAddress(text: String): Boolean {
             val cleaned = text.trim()
             if (cleaned.isEmpty()) return false
             if (cleaned.lowercase(Locale.US) in GENERIC_PLACE_OR_ZONE_LABELS) return false
             return AddressDisplayFormatter.hasLeadingHouseNumber(cleaned) ||
                 AddressDisplayFormatter.isHighwayOrRoutePrefix(cleaned.substringBefore(" ")) ||
                 STREET_KEYWORD_REGEX.containsMatchIn(cleaned)
+        }
+
+        /**
+         * Pure-JVM helper returning true when [candidate] is a bare city/locality label (e.g.,
+         * `"White Plains"` or `"White Plains, NY 10606"`) lacking a street suffix, route prefix,
+         * or house number, or directly matching [knownCity].
+         */
+        internal fun isBareLocalityOrCityName(
+            candidate: String?,
+            knownCity: String? = null
+        ): Boolean {
+            val raw = candidate?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            val strippedState = AddressDisplayFormatter.stripLeadingBareStatePrefix(raw)
+            val firstSegment = AddressDisplayFormatter.stripLeadingBareStatePrefix(
+                strippedState.substringBefore(",").trim()
+            )
+            if (firstSegment.isBlank()) return true
+            if (looksLikeStreetOrAddress(firstSegment)) return false
+            if (!knownCity.isNullOrBlank()) {
+                val cityClean = knownCity.trim()
+                if (firstSegment.equals(cityClean, ignoreCase = true) ||
+                    raw.equals(cityClean, ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            return true
+        }
+
+        /**
+         * Pure-JVM guard ensuring a bare city/locality candidate (e.g. `"White Plains"` or
+         * `"White Plains, NY 10606"`) never overrides an active Favorite/Garage street lock or
+         * substitutes into `lastKnownStreet`, `currentRoadName`, or `freeDriveLocationInfo.streetName`.
+         */
+        internal fun sanitizeStreetCandidateAgainstBareLocality(
+            candidateStreet: String?,
+            knownCity: String?,
+            lockedOrGarageStreet: String?
+        ): String? {
+            val cleaned = candidateStreet?.trim()?.takeIf { it.isNotEmpty() }
+            val fallbackLock = lockedOrGarageStreet?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleaned == null) return fallbackLock
+            if (isBareLocalityOrCityName(cleaned, knownCity)) {
+                return fallbackLock
+            }
+            return cleaned
+        }
+
+        /**
+         * Computes the shortest distance (in meters) from [point] to a Favorite's destination pin,
+         * its optional Entrance Pin, and — when an Entrance Pin sits within a realistic long
+         * driveway (`<= FAVORITE_DRIVEWAY_CORRIDOR_MAX_METERS`) — the connecting driveway segment.
+         */
+        internal fun distanceToFavoriteOrDrivewayMeters(
+            point: LatLngPoint,
+            fav: FavoriteDestination
+        ): Double {
+            val hasDest = fav.destination.lat.isFinite() && fav.destination.lng.isFinite()
+            val entLat = fav.entranceLat
+            val entLon = fav.entranceLon
+            val hasEntrance = entLat != null && entLon != null && entLat.isFinite() && entLon.isFinite()
+            var bestDist = Double.POSITIVE_INFINITY
+            val destPt = if (hasDest) LatLngPoint(fav.destination.lat, fav.destination.lng) else null
+            val entPt = if (hasEntrance) LatLngPoint(entLat!!, entLon!!) else null
+            if (destPt != null) {
+                bestDist = minOf(bestDist, AheadFilter.haversineMeters(point, destPt))
+            }
+            if (entPt != null) {
+                bestDist = minOf(bestDist, AheadFilter.haversineMeters(point, entPt))
+            }
+            if (destPt != null && entPt != null) {
+                val drivewayLen = AheadFilter.haversineMeters(destPt, entPt)
+                if (drivewayLen > 1.0 && drivewayLen <= FAVORITE_DRIVEWAY_CORRIDOR_MAX_METERS) {
+                    val refLatRad = Math.toRadians((destPt.lat + entPt.lat) * 0.5)
+                    val metersPerDegLat = 111_132.92
+                    val metersPerDegLon = 111_412.84 * kotlin.math.cos(refLatRad)
+                    val ax = 0.0
+                    val ay = 0.0
+                    val bx = (entPt.lng - destPt.lng) * metersPerDegLon
+                    val by = (entPt.lat - destPt.lat) * metersPerDegLat
+                    val px = (point.lng - destPt.lng) * metersPerDegLon
+                    val py = (point.lat - destPt.lat) * metersPerDegLat
+                    val dx = bx - ax
+                    val dy = by - ay
+                    val lenSq = dx * dx + dy * dy
+                    if (lenSq > 1e-6) {
+                        val t = ((px * dx + py * dy) / lenSq).coerceIn(0.0, 1.0)
+                        val projLat = destPt.lat + t * (entPt.lat - destPt.lat)
+                        val projLng = destPt.lng + t * (entPt.lng - destPt.lng)
+                        bestDist = minOf(bestDist, AheadFilter.haversineMeters(point, LatLngPoint(projLat, projLng)))
+                    }
+                }
+            }
+            return bestDist
         }
 
         /**
@@ -246,8 +341,10 @@ class RadarForegroundService : Service() {
         /**
          * Dynamically extracts and formats a saved [FavoriteDestination]'s street line through
          * [AddressDisplayFormatter] (with bare state-prefix stripping and house-number-first
-         * preservation). Falls back to `favorite.label` when address/name yield null and the label
-         * contains a street name/number (ignoring bare `"Home"` / `"Work"`).
+         * preservation). Requires [looksLikeStreetOrAddress] so bare city/locality entries such as
+         * `"White Plains, NY 10606"` return `null` instead of short-circuiting the Garage Mute Zone
+         * street fallback. Falls back to `favorite.label` when address/name yield null and the label
+         * contains a real street name/number (ignoring bare `"Home"` / `"Work"`).
          */
         internal fun extractFormattedFavoriteStreet(favorite: FavoriteDestination): String? {
             val rawCandidates = listOf(favorite.destination.address, favorite.destination.name)
@@ -256,7 +353,9 @@ class RadarForegroundService : Service() {
                 if (strippedState.isBlank()) continue
                 val firstSegment = strippedState.substringBefore(",").trim()
                 val cleanedSegment = AddressDisplayFormatter.stripLeadingBareStatePrefix(firstSegment)
-                if (cleanedSegment.isBlank()) continue
+                if (cleanedSegment.isBlank() || cleanedSegment.lowercase(Locale.US) in GENERIC_PLACE_OR_ZONE_LABELS) {
+                    continue
+                }
                 val formatted = AddressDisplayFormatter.formatStreetSegmentPreservingHouseNumber(cleanedSegment)
                     .ifBlank { cleanedSegment }
                 val finalStreet = AddressDisplayFormatter.stripLeadingBareStatePrefix(formatted)
@@ -268,7 +367,9 @@ class RadarForegroundService : Service() {
                 ) {
                     continue
                 }
-                if (finalStreet.isNotBlank()) return finalStreet
+                if (finalStreet.isNotBlank() && looksLikeStreetOrAddress(finalStreet)) {
+                    return finalStreet
+                }
             }
             val labelRaw = favorite.label.trim()
             if (labelRaw.isNotBlank() &&
@@ -342,23 +443,7 @@ class RadarForegroundService : Service() {
 
             for (fav in favorites) {
                 val formattedStreet = extractFormattedFavoriteStreet(fav) ?: continue
-                var bestFavDist = Double.POSITIVE_INFINITY
-                if (fav.destination.lat.isFinite() && fav.destination.lng.isFinite()) {
-                    bestFavDist = minOf(
-                        bestFavDist,
-                        AheadFilter.haversineMeters(currentPt, LatLngPoint(fav.destination.lat, fav.destination.lng))
-                    )
-                }
-                val entranceLat = fav.entranceLat
-                val entranceLon = fav.entranceLon
-                if (entranceLat != null && entranceLon != null &&
-                    entranceLat.isFinite() && entranceLon.isFinite()
-                ) {
-                    bestFavDist = minOf(
-                        bestFavDist,
-                        AheadFilter.haversineMeters(currentPt, LatLngPoint(entranceLat, entranceLon))
-                    )
-                }
+                val bestFavDist = distanceToFavoriteOrDrivewayMeters(currentPt, fav)
                 if (bestFavDist <= lockRadiusMeters && bestFavDist < nearestDistMeters) {
                     nearestDistMeters = bestFavDist
                     nearestFav = fav
@@ -366,8 +451,12 @@ class RadarForegroundService : Service() {
                 }
             }
 
-            // No Favorite within 60 m: fall back to active Garage Mute Zone street while <= 12.0 mph
-            // (immediately releasing if moving > releaseSpeedMph onto a confirmed different cross-street)
+            // No Favorite within 60 m (or nearby Favorite had only a bare city/locality):
+            // fall back to active Garage Mute Zone street while <= 12.0 mph (holding through long
+            // driveways and blocking bare city names like "White Plains" or adjacent cross-streets
+            // at <= 8.0 mph, while immediately releasing if moving > releaseSpeedMph onto a
+            // confirmed different cross-street).
+            val candidateIsConfirmedStreet = cleanedCandidate != null && looksLikeStreetOrAddress(cleanedCandidate)
             if (nearestFav == null || nearestStreet.isNullOrBlank()) {
                 if (isGarageMuteActive &&
                     speedMph.isFinite() &&
@@ -377,7 +466,8 @@ class RadarForegroundService : Service() {
                     if (!garageStreet.isNullOrBlank()) {
                         val candidateKey = AddressDisplayFormatter.normalizeStreetNameForComparison(cleanedCandidate)
                         val garageKey = AddressDisplayFormatter.normalizeStreetNameForComparison(garageStreet)
-                        val isDifferentFromGarage = candidateKey.isNotEmpty() &&
+                        val isDifferentFromGarage = candidateIsConfirmedStreet &&
+                            candidateKey.isNotEmpty() &&
                             garageKey.isNotEmpty() &&
                             candidateKey != garageKey
                         val departedBySpeed = speedMph > releaseSpeedMph
@@ -389,6 +479,7 @@ class RadarForegroundService : Service() {
                             )
                         }
                         val pinnedStreet = if (cleanedCandidate != null &&
+                            candidateIsConfirmedStreet &&
                             candidateKey.isNotEmpty() &&
                             candidateKey == garageKey &&
                             AddressDisplayFormatter.hasLeadingHouseNumber(cleanedCandidate) &&
@@ -421,7 +512,8 @@ class RadarForegroundService : Service() {
             val favoriteStreet = nearestStreet
             val candidateKey = AddressDisplayFormatter.normalizeStreetNameForComparison(cleanedCandidate)
             val favoriteKey = AddressDisplayFormatter.normalizeStreetNameForComparison(favoriteStreet)
-            val isDifferentStreet = candidateKey.isNotEmpty() &&
+            val isDifferentStreet = candidateIsConfirmedStreet &&
+                candidateKey.isNotEmpty() &&
                 favoriteKey.isNotEmpty() &&
                 candidateKey != favoriteKey
             val isMovingAboveReleaseSpeed = speedMph.isFinite() && speedMph > releaseSpeedMph
@@ -910,8 +1002,48 @@ class RadarForegroundService : Service() {
             }
             val candidate = candidateStreet?.takeIf { it.isNotBlank() }
             val isDifferentCrossStreet = candidate != null &&
+                looksLikeStreetOrAddress(candidate) &&
                 !AddressDisplayFormatter.doStreetNamesMatch(locked, candidate)
             return isDifferentCrossStreet && speedMph.isFinite() && speedMph > departureSpeedMph
+        }
+
+        /**
+         * Pure-JVM Cold-Start Solid-Lock Exit Gate decision helper.
+         *
+         * Preserves an active garage/favorite street lock when handing over from Cold-Start
+         * `PIN_HOLD` to live GPS while still stationary or creeping (`<= 8.0 mph` and within
+         * `<= 60.0 m` of the pin/Entrance Pin or inside an active Garage Mute Zone). Clears the
+         * lock only once the vehicle has actually departed (`departureDistanceFromPinMeters > 60.0 m`
+         * or `departureSpeedMph > 8.0 mph`).
+         */
+        internal fun shouldClearGarageLockOnColdStartExit(
+            previousLockedStreet: String?,
+            departureSpeedMph: Double,
+            departureDistanceFromPinMeters: Double?,
+            isGarageMuteActive: Boolean = false,
+            clearDistanceMeters: Double = FAVORITE_STREET_LOCK_RADIUS_METERS,
+            departureSpeedThresholdMph: Double = FAVORITE_STREET_LOCK_RELEASE_SPEED_MPH
+        ): Boolean {
+            val locked = previousLockedStreet?.takeIf { it.isNotBlank() } ?: return false
+            val departedByDistance = departureDistanceFromPinMeters != null &&
+                departureDistanceFromPinMeters.isFinite() &&
+                departureDistanceFromPinMeters > clearDistanceMeters
+            val departedBySpeed = departureSpeedMph.isFinite() &&
+                departureSpeedMph > departureSpeedThresholdMph
+            val stillWithinPinRadius = departureDistanceFromPinMeters != null &&
+                departureDistanceFromPinMeters.isFinite() &&
+                departureDistanceFromPinMeters <= clearDistanceMeters
+            val stillAnchored = (stillWithinPinRadius || isGarageMuteActive) &&
+                !departedByDistance &&
+                !departedBySpeed
+            return shouldClearStaleGarageStreetLock(
+                previousLockedStreet = locked,
+                nextIsLocked = stillAnchored,
+                speedMph = departureSpeedMph,
+                distanceFromAnchorMeters = departureDistanceFromPinMeters,
+                clearDistanceMeters = clearDistanceMeters,
+                departureSpeedMph = departureSpeedThresholdMph
+            )
         }
 
         /**
@@ -3017,12 +3149,19 @@ class RadarForegroundService : Service() {
                 if (isCarHardwareLoc) {
                     lastHealthyCarHardwareLocAtMs = nowMs
                 }
-                val departureDistFromPin = activeColdStartPinPt?.let { pinPt ->
+                val rawPinDist = activeColdStartPinPt?.let { pinPt ->
                     AheadFilter.haversineMeters(
                         pinPt,
                         LatLngPoint(enrichedLocation.latitude, enrichedLocation.longitude)
                     )
                 }
+                val lockedFavDist = computeDistanceFromLockedFavoriteMeters(
+                    enrichedLocation,
+                    favoriteStreetLockState.lockedFavoriteId
+                )
+                val departureDistFromPin = listOfNotNull(rawPinDist, lockedFavDist)
+                    .filter { it.isFinite() }
+                    .minOrNull()
                 val departureSpeedMph = maxOf(
                     arbitratedColdStart.speedMph,
                     if (enrichedLocation.hasSpeed() && enrichedLocation.speed.isFinite()) {
@@ -3031,11 +3170,12 @@ class RadarForegroundService : Service() {
                         0.0
                     }
                 )
-                if (shouldClearStaleGarageStreetLock(
+                val activeGarageMuteAtExit = RadarAppState.gpsLossMuteState.value.isMutedForGpsLoss
+                if (shouldClearGarageLockOnColdStartExit(
                         previousLockedStreet = favoriteStreetLockState.lockedStreet ?: garageLockedRoadName,
-                        nextIsLocked = false,
-                        speedMph = departureSpeedMph,
-                        distanceFromAnchorMeters = departureDistFromPin
+                        departureSpeedMph = departureSpeedMph,
+                        departureDistanceFromPinMeters = departureDistFromPin,
+                        isGarageMuteActive = activeGarageMuteAtExit
                     )
                 ) {
                     clearStaleGarageLockedStreet(
@@ -3746,6 +3886,13 @@ class RadarForegroundService : Service() {
                     "GPS lost in $zoneLabel — all radar alerts muted until GPS lock recovers"
                 )
             }
+            val garageStreetOnEntry = extractFormattedGarageZoneStreet(zoneLabel)
+            if (!garageStreetOnEntry.isNullOrBlank() &&
+                favoriteStreetLockState.lockedStreet.isNullOrBlank() &&
+                (effectiveSpeedMph == null || effectiveSpeedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH)
+            ) {
+                publishFreeDriveLocationInfo(nowMs)
+            }
         } else if (!effectiveState.isMutedForGpsLoss && prevState.isMutedForGpsLoss) {
             lastGpsLossMuteAnnouncedZoneId = null
             unidenCoordinator.resetMuteReasonLatch()
@@ -3864,14 +4011,28 @@ class RadarForegroundService : Service() {
         }
         val currentLoc = RadarAppState.currentLocation.value
         val routeStartLegStreet = resolveRouteStartLegStreet(currentLoc)
+        val activeLossForTomTom = RadarAppState.gpsLossMuteState.value
+        val activeGarageFallbackStreet = if (activeLossForTomTom.isMutedForGpsLoss &&
+            arbitrated.speedMph.isFinite() &&
+            arbitrated.speedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH
+        ) {
+            extractFormattedGarageZoneStreet(activeLossForTomTom.matchedZoneLabel)
+        } else {
+            null
+        }
         var activeLockedStreet = favoriteStreetLockState.lockedStreet?.takeIf { it.isNotBlank() }
+        val sanitizedPreferredStreet = sanitizeStreetCandidateAgainstBareLocality(
+            candidateStreet = preferredStreet,
+            knownCity = resolved.city ?: lastKnownCity,
+            lockedOrGarageStreet = activeLockedStreet ?: activeGarageFallbackStreet
+        )
         if (activeLockedStreet != null &&
             shouldClearStaleGarageStreetLock(
                 previousLockedStreet = activeLockedStreet,
                 nextIsLocked = true,
                 speedMph = arbitrated.speedMph,
                 distanceFromAnchorMeters = computeDistanceFromLockedFavoriteMeters(currentLoc, favoriteStreetLockState.lockedFavoriteId),
-                candidateStreet = preferredStreet
+                candidateStreet = sanitizedPreferredStreet
             )
         ) {
             clearStaleGarageLockedStreet(
@@ -3884,11 +4045,11 @@ class RadarForegroundService : Service() {
             ?: RadarAppState.activeNavigationState.value
                 .takeIf { it.isActive }
                 ?.currentRoad
-                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { it.isNotBlank() && !isBareLocalityOrCityName(it, resolved.city ?: lastKnownCity) }
         val crossCheckedStreet = AddressDisplayFormatter.crossCheckReverseGeocodedStreet(
-            candidateAddress = preferredStreet,
+            candidateAddress = sanitizedPreferredStreet,
             activeSnappedStreet = activeNavRoad
-        ) ?: activeLockedStreet ?: routeStartLegStreet
+        ) ?: activeLockedStreet ?: activeGarageFallbackStreet ?: routeStartLegStreet
         if (!crossCheckedStreet.isNullOrBlank()) {
             val debouncedStreet = applyStreetCandidateWithDrivewayDebounce(
                 candidateStreet = crossCheckedStreet,
@@ -3909,7 +4070,7 @@ class RadarForegroundService : Service() {
                     if (lockedKey.isNotEmpty()) {
                         lastActiveSnappedStreetKey = lockedKey
                     }
-                } else {
+                } else if (!isBareLocalityOrCityName(debouncedStreet, resolved.city ?: lastKnownCity)) {
                     val acceptedCandidate = AddressDisplayFormatter.doStreetNamesMatch(debouncedStreet, crossCheckedStreet)
                     val sameAsCurrent = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
                     val keepExistingNumberedStreet = sameAsCurrent &&
@@ -3949,18 +4110,7 @@ class RadarForegroundService : Service() {
         val fav = RadarAppState.favoriteDestinations.value.firstOrNull { it.id == lockedFavoriteId }
             ?: return null
         val currentPt = LatLngPoint(location.latitude, location.longitude)
-        var bestDist = Double.POSITIVE_INFINITY
-        if (fav.destination.lat.isFinite() && fav.destination.lng.isFinite()) {
-            bestDist = minOf(
-                bestDist,
-                AheadFilter.haversineMeters(currentPt, LatLngPoint(fav.destination.lat, fav.destination.lng))
-            )
-        }
-        val entLat = fav.entranceLat
-        val entLon = fav.entranceLon
-        if (entLat != null && entLon != null && entLat.isFinite() && entLon.isFinite()) {
-            bestDist = minOf(bestDist, AheadFilter.haversineMeters(currentPt, LatLngPoint(entLat, entLon)))
-        }
+        val bestDist = distanceToFavoriteOrDrivewayMeters(currentPt, fav)
         return bestDist.takeIf { it.isFinite() }
     }
 
@@ -4144,7 +4294,7 @@ class RadarForegroundService : Service() {
                     !AddressDisplayFormatter.doStreetNamesMatch(sanitizedSnappedStreet, routeStartLegStreet)) ->
                 routeStartLegStreet
             else -> sanitizedSnappedStreet
-        }
+        }?.takeUnless { isBareLocalityOrCityName(it, lastKnownCity) }
         val favorites = RadarAppState.favoriteDestinations.value
         val activeLossState = RadarAppState.gpsLossMuteState.value
         val favResolution = resolveFavoriteZoneStreetOverride(
@@ -4322,8 +4472,12 @@ class RadarForegroundService : Service() {
                     forceOnStreetChange = streetChanged
                 )
                 if (tomTomFallback != null) {
-                    val tomTomStreetRaw = tomTomFallback.formattedAddress?.takeIf { it.isNotBlank() }
-                        ?: tomTomFallback.roadName?.takeIf { it.isNotBlank() }
+                    val tomTomStreetRaw = sanitizeStreetCandidateAgainstBareLocality(
+                        candidateStreet = tomTomFallback.formattedAddress?.takeIf { it.isNotBlank() }
+                            ?: tomTomFallback.roadName?.takeIf { it.isNotBlank() },
+                        knownCity = tomTomFallback.city ?: lastKnownCity,
+                        lockedOrGarageStreet = null
+                    )
                     val crossCheckedTomTom = AddressDisplayFormatter.crossCheckReverseGeocodedStreet(
                         candidateAddress = tomTomStreetRaw,
                         activeSnappedStreet = expectedStreet
@@ -4370,7 +4524,11 @@ class RadarForegroundService : Service() {
                 nowMs = completionNowMs,
                 routeStartLegStreet = routeStartLegStreet
             )
-            if (debouncedStreet.isBlank()) return@launch
+            if (debouncedStreet.isBlank() ||
+                isBareLocalityOrCityName(debouncedStreet, resolvedCity ?: lastKnownCity)
+            ) {
+                return@launch
+            }
             val sameAsPinned = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
             val preserveExistingHouseNum = sameAsPinned &&
                 AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
@@ -4447,11 +4605,21 @@ class RadarForegroundService : Service() {
     }
 
     private fun publishFreeDriveLocationInfo(nowMs: Long) {
-        val rawStreet = favoriteStreetLockState.lockedStreet?.takeIf { it.isNotBlank() }
-            ?: lastKnownStreet.ifBlank {
-                RadarAppState.currentRoadName.value
-                    ?: RadarAppState.navStepPreview.value?.roadName.orEmpty()
-            }
+        val activeLossState = RadarAppState.gpsLossMuteState.value
+        val activeGarageStreet = if (activeLossState.isMutedForGpsLoss &&
+            RadarAppState.currentSpeedMph.value <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH
+        ) {
+            extractFormattedGarageZoneStreet(activeLossState.matchedZoneLabel)
+        } else {
+            null
+        }
+        val lockedStreet = favoriteStreetLockState.lockedStreet?.takeIf { it.isNotBlank() }
+            ?: activeGarageStreet
+        val rawStreet = lockedStreet
+            ?: lastKnownStreet.takeIf { it.isNotBlank() && !isBareLocalityOrCityName(it, lastKnownCity) }
+            ?: RadarAppState.currentRoadName.value?.takeIf { it.isNotBlank() && !isBareLocalityOrCityName(it, lastKnownCity) }
+            ?: RadarAppState.navStepPreview.value?.roadName?.takeIf { it.isNotBlank() && !isBareLocalityOrCityName(it, lastKnownCity) }
+            ?: ""
         val street = AddressDisplayFormatter.stripLeadingBareStatePrefix(rawStreet).ifBlank { rawStreet }
         val visibleAltitudeFeet = if (deadReckoningEngine.isColdStartParkedPinActive() || !hasAltitudeAccuracyLock) {
             null

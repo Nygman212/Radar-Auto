@@ -68,6 +68,11 @@ object NavigatorHolder {
     internal const val ARRIVAL_RADIUS_MAX_FEET = 150.0
     internal const val ARRIVAL_RADIUS_METERS = 45.72 // 150.0 ft strict maximum arrival radius
     internal const val ARRIVAL_PASS_BY_MIN_RADIUS_METERS = 22.86 // 75.0 ft tight pass-by radius at higher speeds
+    private const val TRAVERSED_TAIL_MIN_POINT_SPACING_METERS = 1.5
+    private const val TRAVERSED_TAIL_OVERLAP_MATCH_METERS = 18.0
+    private const val TRAVERSED_TAIL_MAX_PROJECTION_METERS = 160.0
+    private const val TRAVERSED_TAIL_BRIDGE_MAX_METERS = 250.0
+    private const val TRAVERSED_TAIL_MAX_POINTS = 4_000
     internal const val ARRIVAL_MAX_VALID_ACCURACY_METERS = 25.0f // < 25m valid GNSS accuracy required
     internal const val ZERO_MIN_ETA_MAX_REMAINING_SECONDS = 30
     internal const val ZERO_MIN_ETA_MAX_REMAINING_METERS = 152.4 // 500.0 ft
@@ -189,6 +194,9 @@ object NavigatorHolder {
 
     @Volatile
     private var passedPolylineIndex: Int = 0
+
+    private val traversedRouteTailLock = Any()
+    private val preservedTraversedRouteTail = ArrayList<LatLngPoint>()
 
     private data class HeadingSample(
         val timestampMs: Long,
@@ -383,16 +391,158 @@ object NavigatorHolder {
         registeredNetworkCallback != null
     }
 
+    fun getPreservedTraversedRouteTail(): List<LatLngPoint> = synchronized(traversedRouteTailLock) {
+        if (preservedTraversedRouteTail.isEmpty()) emptyList() else preservedTraversedRouteTail.toList()
+    }
+
+    internal fun clearPreservedTraversedRouteTail() {
+        synchronized(traversedRouteTailLock) {
+            preservedTraversedRouteTail.clear()
+        }
+    }
+
+    /**
+     * Extracts the already-driven prefix of [routePoints] up to the vehicle's live projection
+     * ([carPoint]) or, when off-corridor beyond [TRAVERSED_TAIL_MAX_PROJECTION_METERS], up to
+     * [fallbackPassedIndex] bridged toward [carPoint].
+     */
+    internal fun extractTraversedPrefix(
+        routePoints: List<LatLngPoint>,
+        carPoint: LatLngPoint?,
+        fallbackPassedIndex: Int
+    ): List<LatLngPoint> {
+        if (routePoints.size < 2) return emptyList()
+        if (carPoint != null && isValidCoordinate(carPoint.lat, carPoint.lng)) {
+            val cosLat = cos(Math.toRadians(carPoint.lat)).coerceAtLeast(0.1)
+            val mPerDegLat = 111_132.0
+            val mPerDegLng = 111_320.0 * cosLat
+            var bestSegIdx = -1
+            var bestT = 0.0
+            var bestDistMeters = Double.MAX_VALUE
+            var bestProjLat = routePoints[0].lat
+            var bestProjLng = routePoints[0].lng
+
+            for (i in 0 until routePoints.lastIndex) {
+                val a = routePoints[i]
+                val b = routePoints[i + 1]
+                val ax = (a.lng - carPoint.lng) * mPerDegLng
+                val ay = (a.lat - carPoint.lat) * mPerDegLat
+                val bx = (b.lng - carPoint.lng) * mPerDegLng
+                val by = (b.lat - carPoint.lat) * mPerDegLat
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                val t = if (lenSq <= 1e-6) {
+                    0.0
+                } else {
+                    ((-ax * dx - ay * dy) / lenSq).coerceIn(0.0, 1.0)
+                }
+                val px = ax + dx * t
+                val py = ay + dy * t
+                val distMeters = kotlin.math.sqrt(px * px + py * py)
+                if (distMeters < bestDistMeters) {
+                    bestDistMeters = distMeters
+                    bestSegIdx = i
+                    bestT = t
+                    bestProjLat = a.lat + (b.lat - a.lat) * t
+                    bestProjLng = a.lng + (b.lng - a.lng) * t
+                }
+            }
+            if (bestSegIdx >= 0 && bestDistMeters <= TRAVERSED_TAIL_MAX_PROJECTION_METERS) {
+                if (bestSegIdx == 0 && bestT <= 0.02) {
+                    return emptyList()
+                }
+                val splitPt = LatLngPoint(bestProjLat, bestProjLng)
+                val prefix = ArrayList<LatLngPoint>(bestSegIdx + 2)
+                for (i in 0..bestSegIdx) {
+                    prefix.add(routePoints[i])
+                }
+                if (AheadFilter.haversineMeters(prefix.last(), splitPt) > TRAVERSED_TAIL_MIN_POINT_SPACING_METERS) {
+                    prefix.add(splitPt)
+                }
+                return if (prefix.size >= 2) prefix else emptyList()
+            }
+        }
+
+        val clampedIdx = fallbackPassedIndex.coerceIn(0, routePoints.lastIndex)
+        if (clampedIdx < 1) return emptyList()
+        val prefix = ArrayList<LatLngPoint>(clampedIdx + 2)
+        for (i in 0..clampedIdx) {
+            prefix.add(routePoints[i])
+        }
+        if (carPoint != null && isValidCoordinate(carPoint.lat, carPoint.lng)) {
+            val bridgeMeters = AheadFilter.haversineMeters(prefix.last(), carPoint)
+            if (bridgeMeters > TRAVERSED_TAIL_MIN_POINT_SPACING_METERS &&
+                bridgeMeters <= TRAVERSED_TAIL_BRIDGE_MAX_METERS
+            ) {
+                prefix.add(carPoint)
+            }
+        }
+        return if (prefix.size >= 2) prefix else emptyList()
+    }
+
+    /**
+     * Appends a traversed route segment onto [preservedTraversedRouteTail] in strict chronological
+     * order while deduplicating seam vertices and shared-origin overlapping stems across multiple
+     * reroutes in the same trip.
+     */
+    internal fun appendTraversedRouteSegment(segment: List<LatLngPoint>): List<LatLngPoint> {
+        if (segment.size < 2) return getPreservedTraversedRouteTail()
+        return synchronized(traversedRouteTailLock) {
+            var startIdx = 0
+            if (preservedTraversedRouteTail.isNotEmpty()) {
+                val existingStart = preservedTraversedRouteTail.first()
+                val existingEnd = preservedTraversedRouteTail.last()
+                val sharesOriginStem = AheadFilter.haversineMeters(segment.first(), existingStart) <=
+                    TRAVERSED_TAIL_OVERLAP_MATCH_METERS
+                if (sharesOriginStem) {
+                    var bestMatchIdx = -1
+                    var bestMatchDist = Double.MAX_VALUE
+                    for (i in segment.indices) {
+                        val d = AheadFilter.haversineMeters(segment[i], existingEnd)
+                        if (d < bestMatchDist) {
+                            bestMatchDist = d
+                            bestMatchIdx = i
+                        }
+                    }
+                    if (bestMatchIdx >= 0 && bestMatchDist <= TRAVERSED_TAIL_OVERLAP_MATCH_METERS) {
+                        startIdx = bestMatchIdx + 1
+                    }
+                }
+            }
+            for (i in startIdx until segment.size) {
+                val pt = segment[i]
+                if (!isValidCoordinate(pt.lat, pt.lng)) continue
+                val prev = preservedTraversedRouteTail.lastOrNull()
+                if (prev == null ||
+                    AheadFilter.haversineMeters(prev, pt) > TRAVERSED_TAIL_MIN_POINT_SPACING_METERS
+                ) {
+                    preservedTraversedRouteTail.add(pt)
+                }
+            }
+            if (preservedTraversedRouteTail.size > TRAVERSED_TAIL_MAX_POINTS) {
+                val compacted = downsamplePoints(preservedTraversedRouteTail, maxPoints = TRAVERSED_TAIL_MAX_POINTS)
+                preservedTraversedRouteTail.clear()
+                preservedTraversedRouteTail.addAll(compacted)
+            }
+            preservedTraversedRouteTail.toList()
+        }
+    }
+
     internal fun applyPlanForTest(
         plan: OpenRoutePlan,
-        isCachedOfflinePlan: Boolean = false
+        isCachedOfflinePlan: Boolean = false,
+        previousOriginOverride: LatLngPoint? = null,
+        previousPassedIndexOverride: Int? = null
     ) {
         applyPlan(
             plan = plan,
             alternatives = listOf(plan),
             selectedIndex = 0,
             updateFallbackNotice = !isCachedOfflinePlan,
-            isCachedOfflinePlan = isCachedOfflinePlan
+            isCachedOfflinePlan = isCachedOfflinePlan,
+            previousOriginOverride = previousOriginOverride,
+            previousPassedIndexOverride = previousPassedIndexOverride
         )
         if (isCachedOfflinePlan) {
             cachedOfflineNoticeActive = true
@@ -2159,6 +2309,7 @@ object NavigatorHolder {
         resetDestinationEntranceGuard()
         clearRejectedCorridors()
         clearAlternativeCycleTracking()
+        clearPreservedTraversedRouteTail()
         rerouteInFlight = false
         isTrafficReevaluating = false
         pendingTimeoutRetryReroute = false
@@ -2679,6 +2830,7 @@ object NavigatorHolder {
         fastOffCourseConsecutiveTicks = 0
         previousAutoRerouteCrossTrackMeters = null
         resetDestinationEntranceGuard()
+        val preReroutePassedIndex = maxOf(passedPolylineIndex, lastMatchedRoutePointIndex)
         passedPolylineIndex = 0
         lastMatchedRoutePointIndex = 0
         RadarAppState.updatePassedPolylineIndex(0)
@@ -2864,7 +3016,9 @@ object NavigatorHolder {
                         selectedIndex = 0,
                         usedOsrmFallback = usedOsrm,
                         fallbackReason = fallbackReason,
-                        preserveCycleState = false
+                        preserveCycleState = false,
+                        previousOriginOverride = origin,
+                        previousPassedIndexOverride = preReroutePassedIndex
                     )
                     resetAlternativeCycleTracking(
                         fetchedAtMs = System.currentTimeMillis(),
@@ -3010,7 +3164,9 @@ object NavigatorHolder {
         updateFallbackNotice: Boolean = true,
         emitNewFallbackEventId: Boolean = true,
         preserveCycleState: Boolean = false,
-        isCachedOfflinePlan: Boolean = false
+        isCachedOfflinePlan: Boolean = false,
+        previousOriginOverride: LatLngPoint? = null,
+        previousPassedIndexOverride: Int? = null
     ) {
         if (isCachedOfflinePlan) {
             _isUsingCachedOfflineRoute.value = true
@@ -3026,7 +3182,29 @@ object NavigatorHolder {
         } else {
             plan.copy(steps = normalizedSteps)
         }
-        val destinationChanged = activePlan?.destination?.placeId != plan.destination.placeId
+        val previousPlan = activePlan
+        val previousPassedIdx = previousPassedIndexOverride
+            ?: maxOf(passedPolylineIndex, lastMatchedRoutePointIndex)
+        val destinationChanged = previousPlan?.destination?.placeId != plan.destination.placeId
+        if (destinationChanged) {
+            clearPreservedTraversedRouteTail()
+        } else if (previousPlan != null &&
+            !isDirectCorridorPreviewPlan(previousPlan) &&
+            previousPlan.points.size >= 2
+        ) {
+            val captureAnchor = previousOriginOverride
+                ?: resolveStrictLiveOrigin()
+                ?: lastValidRoadSnappedPoint
+                ?: RadarAppState.currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
+            val traversedPrefix = extractTraversedPrefix(
+                routePoints = previousPlan.points,
+                carPoint = captureAnchor,
+                fallbackPassedIndex = previousPassedIdx
+            )
+            if (traversedPrefix.size >= 2) {
+                appendTraversedRouteSegment(traversedPrefix)
+            }
+        }
         activePlan = cleanedPlan
         alternativePlans = alternatives
         activeAlternativeIndex = selectedIndex.coerceIn(0, (alternatives.size - 1).coerceAtLeast(0))
@@ -3331,7 +3509,8 @@ object NavigatorHolder {
                         alternatives = resolved,
                         selectedIndex = 0,
                         usedOsrmFallback = result.usedOsrmFallback,
-                        fallbackReason = result.fallbackReason
+                        fallbackReason = result.fallbackReason,
+                        previousOriginOverride = effectiveOrigin
                     )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated -> ${destination.name}")
@@ -4335,6 +4514,7 @@ object NavigatorHolder {
         activeRouteFallbackReason = null
         clearRejectedCorridors()
         clearAlternativeCycleTracking()
+        clearPreservedTraversedRouteTail()
         lastValidForwardHeadingDeg = null
         rerouteInFlight = false
         offRouteStrikeCount = 0
@@ -4378,6 +4558,7 @@ object NavigatorHolder {
         lastMonotonicRemainingMeters = null
         lastMatchedRoutePointIndex = 0
         passedPolylineIndex = 0
+        clearPreservedTraversedRouteTail()
         clearHeadingSamples()
         etaStabilizer.reset()
         stepWatchdog.reset()
