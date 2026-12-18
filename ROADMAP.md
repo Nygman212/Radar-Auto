@@ -2,7 +2,8 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 98 (`98.11.19.3`)
+## Current Baseline: Build 99 (`99.11.19.4`)
+* **Build 99 (`99.11.19.4`):** Garage departure & map-entry stability update featuring zero-accuracy `CAR_LOC` normalization, `15 mph` Garage Mute exit hysteresis, `8 s` BLE mute TX cooldown, and Cold-Start Parked-Pin departure escape (`> 60 m` or `> 8 mph`); automatic Android Auto follow-camera recovery on garage exit, clean Favorite/Garage street-lock release on departure, and Entrance Pin trip-start origin snapping (`<= 12 mph` / Garage Mute); unobstructed `Street | Satellite / Hybrid` toggle (moved to bottom-start), adaptive Emerald/Cyan teardrop Parked Car Pin with tap-to-focus, 1 Hz compact live car icon, `28 dp` dark-halo road-control markers, persistent floating Breadcrumbs toggle pill, and touch-locked pan-to-aim Entrance Pin picker with `"lat, lon"` paste; ~1.5x (`28 dp`) dark-halo AA Stop Sign / Traffic Light markers locked upright, restored `am`/`pm` 12-hour suffixes (`0.85x`), and full 12h/24h clock parity across AA and Saved Trips; Telemetry CSV/JSON exports default to `Last 24h` newest-first, continuous hysteresis climb/descent tracking across Live/Trip 1/Trip 2 with restart-safe peak preservation, accurate parked/fallback accelerometer status, and automatic routine BLE heartbeat pruning.
 * **Build 98 (`98.11.19.3`):** Smooth Android Auto motion and mute-priority logic update featuring single-source `CAR_LOC` arbitration (2-second freshness window suppressing Phone GNSS ping-pong), ~30 fps lockstep pose interpolation, and throttled map overlay rebuilds; mute-reason priority ladder (`User Tap > Garage/GPS Loss > Lockout > Under Speed Limit > Quiet Ride > Detector Mute`) with a 1.5-second hysteresis latch; Geofence Garage Mute triggering at `<= 12 mph` inside saved zones (retaining mute on crisp GPS fixes with `15 m` exit hysteresis), 1-tap `150 m` Garage Mute Zone toggle in saved Favorites (gated above `5 mph`), `60 m` Favorite street-name lock, and bare state-name prefix stripping; global 12h/24h Time Format toggle below Imperial/Metric, compact 3-line Android Auto active-trip nav card (`15m • 6:54a` / `06:54`, title-case `Avg` / `Ins`), `Tight` highway follow-zoom default (one-time migration preserving user overrides), and `20+` HUD hotspot count badge cap.
 * **Build 97 (`97.11.19.2`):** BLE scan recovery (`SCAN_FAILED_ALREADY_STARTED`), preferred detector MAC persistence, and strict Uniden vs. Valentine One adapter isolation; unified live and disconnected detector status labels (`V1 LIVE`, `R8W LIVE`, `NO R8`, `NO V1`, `NO DETECTOR`); compact Android Auto viewport support with single-row `SESSION` bar on shorter displays, auto-hiding `SESSION` during active radar alerts with a 6-second restore cushion, and progressive `MUTED` badge fit; Global Phone Alert Card Size (`Standard`, `Large`, `XL`), muted-gray alert styling, laser timed auto-mute exclusion, and cleaner Cockpit laser display; Uniden R4/R8/R8W/R9W laser jammer & protocol parity, movement-gated auto-lockout learning (`>= 5 mph` and `>= 50 m`), and Valentine One Gen1/Gen2 bar calibration, mute detection, and reconnect hardening.
 * **Build 95 (`95.11.19`):** Uniden R4/R8/R9W laser protocol refinement with LIDAR Gun IDs, Pulse auto-disarm/Receive-Only support, 4s post-mute silence holdover, and silent R8 front-panel mute sync.
@@ -22,8 +23,14 @@ This document outlines the current baseline, upcoming release phases, future fea
 
 ---
 
+## Phase 11.20: Phone Heatmap Revamp & Settings Split (Build 100 — Upcoming)
+* **Phone Heatmap Revamp:** Major UI/UX overhaul of the phone-side alert heatmap with improved clustering and filtering.
+* **75 m Traffic-Light Queue Snap:** Enhanced road-control snapping for traffic light queues within 75 meters.
+* **Settings 3-Dropdown Split & Share Intel Mode:** Reorganized settings menu with a three-dropdown split for better navigation and a new "Share Intel" mode for community reporting.
+
+---
+
 ## Future Ideas & Explorations
-* **Expanded Multi-Detector & Hardware Support:** Additional detector adapters, deeper Valentine 1 Gen2 / ESP parity, and broader vehicle telemetry integration.
 * **Reverse Lockout Sync:** Optional two-way lockout syncing once `0x03` User Mark pins are fully road-verified.
 * **Community Themes & Quality-of-Life:** Additional cockpit themes, layout refinements across diverse Android Auto head units, and expanded backup/sharing workflows.
 * **Map & Road-Control Intelligence:** Continued refinement of offline camera caches, map view selectors, and local traffic-light/stop-sign learning.
