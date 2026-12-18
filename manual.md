@@ -91,11 +91,9 @@ RadarHUD works immediately on first launch with **zero API keys, zero accounts, 
 RadarHUD is compiled in two Gradle build flavors:
 - **Enthusiast Edition (Default / Open-Source Build):**
   - Renders the custom edge-to-edge Android Auto tactical HUD overlay by default.
-  - Includes an optional **Play-Compliant AA Layout (Preview)** toggle inside Diagnostics.
-  - Includes **Channel 19 / Bandit Mode**, the **SYNC 4A Self-Mode Drive Replay / Open Headunit Simulation Loop**, and **AI Runtime Model Overrides** inside Diagnostics.
+  - Includes an optional Play-Compliant AA Layout option.
 - **Play Store Edition (`playStore` flavor):**
   - Locks Android Auto to the Google Play-compliant `NavigationTemplate` layout.
-  - Strips internal replay harnesses, synthetic bogey injection tools, Bandit Mode, and AI model override controls.
 
 ### 1.4 Local-First Privacy Architecture
 
@@ -311,7 +309,7 @@ On vehicles supporting Android Auto's Navigation Cluster API (e.g., Ford SYNC 4A
 ### 4.1 Adaptive Phone, Foldable & Tablet Navigation
 
 RadarHUD automatically adapts its layout to your screen width:
-- **Compact Phones (`< 600dp`):** Displays a 4-tab bottom navigation bar (**Cockpit**, **Map**, **Heatmap**, **Settings**) plus a **`More`** button that opens a clean bottom sheet for **Performance** *(Enthusiast Mode only)*, **Garage**, **Devices**, **Co-Pilot**, **About**, and **Diagnostics** *(once unlocked)*.
+- **Compact Phones (`< 600dp`):** Displays a 4-tab bottom navigation bar (**Cockpit**, **Map**, **Heatmap**, **Settings**) plus a **`More`** button that opens a clean bottom sheet for **Performance** *(Enthusiast Mode only)*, **Garage**, **Devices**, **Co-Pilot**, and **About**.
 - **Unfolded Foldables & Tablets (`>= 600dp`):** Displays a persistent left-side **`NavigationRail`** with direct one-tap access to all primary and secondary screens, and switches Cockpit, Heatmap, Garage, Settings, and About into rich **2-column layouts**.
 
 ### 4.2 Global Quick-Mute Controls
@@ -457,15 +455,9 @@ Settings are organized into seven clear sections:
    - Live permission checklist (Location, Bluetooth, Notifications, Microphone, Battery Optimization) with one-tap deep links to Android Settings.
    - Storage monitors and export buttons for the **25 MB FIFO Telemetry Log**, **20 MB Session Exports**, and **Offline Map Tile Cache**.
 
-### 4.11 About Screen & Unlocking Diagnostics
+### 4.11 About Screen
 
-Open `More → About` to view the app version (`65.11.3`), GPL-3.0 license details, open-source attributions (OSM, OSRM, Open-Meteo, RainViewer, Overpass, adsb.fi), and privacy summary.
-
-#### How to Unlock the Hidden Diagnostics Screen
-1. Navigate to **More → About**.
-2. Tap the **Version** row **7 times rapidly** (within 2 seconds between taps).
-3. Countdown prompts appear starting on tap 4 (*"Three to go"*, *"Two to go"*, *"One to go"*, *"Congratulations"*).
-4. Once unlocked, **Diagnostics** appears in the `More` menu (or tablet NavigationRail). You can hide it again anytime using the **"Diagnostics Menu Active"** switch at the top of the Diagnostics screen.
+Open `More → About` to view the app version, GPL-3.0 license details, open-source attributions (OSM, OSRM, Open-Meteo, RainViewer, Overpass, adsb.fi), and privacy summary.
 
 ---
 
@@ -580,22 +572,9 @@ Trigger voice recognition from the Phone Map screen, Android Auto Destination Se
 
 ---
 
-## 9. Diagnostics & Developer Tools
+## 9. System Diagnostics & Support
 
-Once unlocked via **7 rapid taps on the Version row in About**, the **Diagnostics** screen provides deep inspection and testing tools:
-
-- **Diagnostics Menu Active Toggle:** Turn this off to re-hide Diagnostics from the `More` menu on exit.
-- **Channel 19 / Bandit Mode *(Enthusiast builds only)*:** Hidden retro CB-radio Easter egg mode featuring gloss-black & metallic gold HUD accents, classic Bandit vehicle avatar override, alert flashes, CB radio voice prompts, a synthesized **CB Roger Beep**, and a **Test CB Audio** button. Takes highest visual precedence while enabled and cleanly restores your prior theme when turned off.
-- **Play-Compliant AA Layout (Preview) *(Enthusiast builds only)*:** Preview the Play Store `NavigationTemplate` Android Auto layout directly on your Enthusiast build.
-- **Copy Full System Snapshot:** Copies a comprehensive, automatically secret-redacted diagnostic report (permissions, vehicle profile, AA session, sensor health, API health, tile cache, BLE stats, SABRE IPC) to the clipboard for bug reports.
-- **SYNC 4A Self-Mode Drive Replay & Open Headunit Simulation Loop *(Enthusiast builds only)*:** Replay realistic drives on your desk or Android Auto Desktop Head Unit (DHU) with selectable detector profiles (`Uniden R8`, `Uniden R4 Omni`, `Standalone GPS`), synthetic bogey presets (`Multi-3 R8`, `Single R8`, `R4 Omni`, `Clear`, `Disconnected`), and one-tap stress triggers (**Rapid Compound Turns**, **Brief Reroute**, **Transverse GPS Dropout**).
-- **Live Cluster TBT Packet Mirror:** Displays the exact real-time maneuver payload currently being sent to the vehicle's instrument cluster.
-- **3-Slot Crash & Boundary Exception Ring Buffer:** Retains the last 3 fatal or boundary exceptions locally with one-tap secret-redacted copy and clear.
-- **Read-Only System Health Cards:** Four dedicated live telemetry snapshots covering (1) Permissions & Power Health, (2) Android Auto & Cluster Snapshot, (3) Sensors & 25 MB FIFO Buffer Health, and (4) API & Tile Cache Health.
-- **AI Runtime Model Overrides *(Enthusiast builds only)*:** Select custom Gemini model IDs for Co-Pilot Q&A and encounter tagging, or reset to defaults.
-- **BLE GATT Link, TX Command Probe & Hex Packet Console:** Live filterable packet stream (`All`, `RX Only`, `TX Cmds`, `Unmapped / Missed`, `GATT Events`) with Pause, Verbose Raw Debug toggle, manual Mute/User Mark TX probes, and 5 MB ring-buffer log share.
-- **WzSabre IPC Tracer:** Test local broadcast IPC connectivity, inspect incoming payloads, and export a sanitized IPC trace report.
-- **Session Geospatial & Telemetry Exports:** Build and share 24-hour **GPX 1.1** or **GeoJSON** route/event exports, export downsampled CSV telemetry logs, or clear stored exports and breadcrumbs.
+RadarHUD provides robust system health monitoring, permission checklists, telemetry storage monitors, and troubleshooting support tools. Access system status and logs under **Settings → System Health**.
 
 ---
 
