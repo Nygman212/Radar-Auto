@@ -413,6 +413,31 @@ internal class RadarNavSurfaceController(
         internal const val POSE_FRAME_INTERVAL_MS: Long = PoseInterpolator.FRAME_INTERVAL_MS
         internal const val OVERLAY_REBUILD_MIN_INTERVAL_MS: Long = 1_000L
         internal const val OVERLAY_REBUILD_MIN_DISPLACEMENT_METERS: Double = 20.0
+        internal const val GARAGE_EXIT_FOLLOW_RESUME_SPEED_MPH: Double = 8.0
+
+        /**
+         * Pure-JVM helper determining whether the Android Auto follow-camera must auto-resume
+         * and snap/reset [PoseInterpolator] onto the first live moving pose when exiting
+         * Cold-Start `PIN_HOLD` / Garage Mute or departing from parked state, without overriding
+         * deliberate user panning during normal mid-drive operation.
+         */
+        internal fun shouldAutoResumeFollowCameraOnGarageExit(
+            wasInPinHoldOrGarageMute: Boolean,
+            isNowInPinHoldOrGarageMute: Boolean,
+            hasReceivedLiveMovingPose: Boolean,
+            isDeadReckonedFix: Boolean,
+            effectiveSpeedMph: Double,
+            isRouteOverviewMode: Boolean,
+            hasCompletedTripSummary: Boolean
+        ): Boolean {
+            if (isRouteOverviewMode || hasCompletedTripSummary || isDeadReckonedFix) return false
+            val exitedPinHoldOrGarageMute = wasInPinHoldOrGarageMute && !isNowInPinHoldOrGarageMute
+            val firstLiveMovingPoseAfterPark = !hasReceivedLiveMovingPose &&
+                !isNowInPinHoldOrGarageMute &&
+                effectiveSpeedMph.isFinite() &&
+                effectiveSpeedMph > GARAGE_EXIT_FOLLOW_RESUME_SPEED_MPH
+            return exitedPinHoldOrGarageMute || firstLiveMovingPoseAfterPark
+        }
 
         /**
          * Pure JVM-testable overlay rebuild throttle gate decoupling heavy route, marker, camera,
@@ -706,6 +731,8 @@ internal class RadarNavSurfaceController(
     private var lastOverlayRebuildAtMs: Long = 0L
     private var lastOverlayRebuildPoint: LatLngPoint? = null
     private var lastLocationOverlayDataSig: Long = 0L
+    private var wasInPinHoldOrGarageMute: Boolean = false
+    private var hasReceivedLiveMovingPose: Boolean = false
 
     private val poseFrameRunnable = object : Runnable {
         override fun run() {
@@ -863,9 +890,12 @@ internal class RadarNavSurfaceController(
         if (ageMs < 0L || ageMs > CAR_LOC_BEARING_MAX_AGE_MS) return null
         val loc = sample.location
         if (!loc.hasBearing() || !loc.bearing.isFinite()) return null
-        if (loc.hasAccuracy() &&
-            (!loc.accuracy.isFinite() || loc.accuracy <= 0f || loc.accuracy > CAR_LOC_BEARING_MAX_ACCURACY_METERS)
-        ) {
+        if (loc.hasAccuracy() && !loc.accuracy.isFinite()) return null
+        val normalizedAcc = com.example.service.TunnelDeadReckoningEngine.normalizeCarLocAccuracyMeters(
+            hasAccuracy = loc.hasAccuracy(),
+            accuracyMeters = if (loc.hasAccuracy()) loc.accuracy else null
+        )
+        if (normalizedAcc > CAR_LOC_BEARING_MAX_ACCURACY_METERS) {
             return null
         }
         return HeadingSmoother.normalizeDegrees(loc.bearing)
@@ -1591,20 +1621,99 @@ internal class RadarNavSurfaceController(
             return
         }
         val map = screen.osmMapView ?: return
-        val effectiveMph = if (location.hasSpeed()) {
+        val locationSpeedMph = if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) {
             location.speed * 2.23693629
-        } else if (isSimActive) {
-            RadarAppState.currentSpeedMph.value
         } else {
-            screen.speedMph
+            null
         }
-        if (isSimActive || location.hasSpeed()) {
+        val arbitratedAppSpeedMph = RadarAppState.currentSpeedMph.value
+            .takeIf { it.isFinite() && it >= 0.0 }
+            ?: 0.0
+        val effectiveMph = when {
+            isSimActive -> locationSpeedMph ?: arbitratedAppSpeedMph
+            locationSpeedMph != null && locationSpeedMph > 0.0 -> maxOf(locationSpeedMph, arbitratedAppSpeedMph)
+            arbitratedAppSpeedMph > 0.0 -> arbitratedAppSpeedMph
+            locationSpeedMph != null -> locationSpeedMph
+            else -> screen.speedMph
+        }
+        if (isSimActive || locationSpeedMph != null || arbitratedAppSpeedMph > 0.0) {
             screen.speedMph = effectiveMph
         }
         if (isSimActive && screen.completedTripSummary == null && !screen.isRouteOverviewMode) {
             screen.isMapPanned = false
             screen.isInPanMode = false
         }
+
+        val isDeadReckonedFix = !isSimActive && (screen.deadReckoningState.isActive ||
+            location.provider == com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING)
+
+        val currentLossState = screen.gpsLossMuteState
+        if (!isDeadReckonedFix &&
+            (currentLossState.isGpsLost ||
+                currentLossState.shouldPromptSaveZone ||
+                currentLossState.isMutedForGpsLoss) &&
+            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(location, effectiveMph)
+        ) {
+            val retainGeofenceGarageMute =
+                com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
+                    state = currentLossState,
+                    lat = location.latitude,
+                    lng = location.longitude,
+                    speedMph = effectiveMph,
+                    savedZones = RadarAppState.gpsLossZones.value
+                )
+            if (retainGeofenceGarageMute) {
+                if (currentLossState.isGpsLost && !currentLossState.matchedZoneId.isNullOrBlank()) {
+                    val retained = currentLossState.copy(isGpsLost = false)
+                    screen.gpsLossMuteState = retained
+                    RadarAppState.updateGpsLossMuteState(retained)
+                    screen.hudBinder.updateDrivingSessionOverlay()
+                    screen.hudBinder.updateHudOverlay()
+                }
+            } else {
+                screen.gpsLossMuteState = GpsLossMuteState()
+                RadarAppState.updateGpsLossMuteState(GpsLossMuteState())
+                screen.hudBinder.updateDrivingSessionOverlay()
+                screen.hudBinder.updateHudOverlay()
+            }
+        }
+
+        val drSpeedSource = screen.deadReckoningState.speedSource
+        val isNowInPinHoldOrGarageMute = !isSimActive && (
+            isDeadReckonedFix ||
+                drSpeedSource == "Parked Pin Hold" ||
+                drSpeedSource == "Backed-In Cap Hold" ||
+                drSpeedSource == "Garage Hold" ||
+                screen.gpsLossMuteState.isMutedForGpsLoss ||
+                screen.gpsLossMuteState.matchedZoneId != null
+            )
+        val shouldAutoResumeGarageExit = !isSimActive && shouldAutoResumeFollowCameraOnGarageExit(
+            wasInPinHoldOrGarageMute = wasInPinHoldOrGarageMute,
+            isNowInPinHoldOrGarageMute = isNowInPinHoldOrGarageMute,
+            hasReceivedLiveMovingPose = hasReceivedLiveMovingPose,
+            isDeadReckonedFix = isDeadReckonedFix,
+            effectiveSpeedMph = effectiveMph,
+            isRouteOverviewMode = screen.isRouteOverviewMode,
+            hasCompletedTripSummary = screen.completedTripSummary != null
+        )
+        if (shouldAutoResumeGarageExit) {
+            screen.isMapPanned = false
+            screen.isInPanMode = false
+            panScrollResidualX = 0f
+            panScrollResidualY = 0f
+            lastPanOrientationDeg = Float.NaN
+            screen.speedAutoZoomController.resumeAutoZoom()
+            map.controller.stopAnimation(false)
+        }
+        wasInPinHoldOrGarageMute = isNowInPinHoldOrGarageMute
+        if (!isSimActive &&
+            !isDeadReckonedFix &&
+            !isNowInPinHoldOrGarageMute &&
+            effectiveMph > GARAGE_EXIT_FOLLOW_RESUME_SPEED_MPH
+        ) {
+            hasReceivedLiveMovingPose = true
+        }
+
         val currentStepIdx = RadarAppState.activeNavigationState.value.activeStepIndex
             .takeIf { RadarAppState.activeNavigationState.value.isActive }
             ?: RadarAppState.activeRouteStepIndex.value
@@ -1618,6 +1727,7 @@ internal class RadarNavSurfaceController(
         val rawPoint = LatLngPoint(location.latitude, location.longitude)
         val speedMps = when {
             location.hasSpeed() && location.speed > 0f -> location.speed
+            effectiveMph > 0.0 -> (effectiveMph / 2.23693629).toFloat()
             screen.speedMph > 0.0 -> (screen.speedMph / 2.23693629).toFloat()
             else -> 0f
         }
@@ -1690,6 +1800,7 @@ internal class RadarNavSurfaceController(
         val isStationaryPoseSpeed = !isSimActive && effectiveMph < HEADING_LOCK_MIN_SPEED_MPH
         val clampedTargetPt = if (
             !isSimActive &&
+            !shouldAutoResumeGarageExit &&
             !stepIndexTransitioned &&
             currentVisualPt != null &&
             isStationaryPoseSpeed &&
@@ -1735,27 +1846,12 @@ internal class RadarNavSurfaceController(
             nowMs = nowUptimeMs,
             speedMph = if (isSimActive) maxOf(effectiveMph, PoseInterpolator.STOP_LOCK_SPEED_MPH) else effectiveMph,
             headingLocked = headingLocked,
-            forceSnap = isSimActive && stepIndexTransitioned
+            forceSnap = (isSimActive && stepIndexTransitioned) || shouldAutoResumeGarageExit
         )
         lastPoseFrameSpeedMph = effectiveMph
 
         val smoothPoint = LatLngPoint(renderedPose.lat, renderedPose.lon)
         val effectiveHeadingDeg: Float = renderedPose.headingDeg
-
-        val isDeadReckonedFix = !isSimActive && (screen.deadReckoningState.isActive ||
-            location.provider == com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING)
-
-        if (!isDeadReckonedFix &&
-            (screen.gpsLossMuteState.isGpsLost ||
-                screen.gpsLossMuteState.shouldPromptSaveZone ||
-                screen.gpsLossMuteState.isMutedForGpsLoss) &&
-            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(location, effectiveMph)
-        ) {
-            screen.gpsLossMuteState = GpsLossMuteState()
-            RadarAppState.updateGpsLossMuteState(GpsLossMuteState())
-            screen.hudBinder.updateDrivingSessionOverlay()
-            screen.hudBinder.updateHudOverlay()
-        }
 
         val liveTailHeadingDeg = effectiveHeadingDeg.takeIf { it.isFinite() }
             ?: screen.smoothedHeadingDeg
@@ -2466,6 +2562,8 @@ internal class RadarNavSurfaceController(
         lastOverlayRebuildAtMs = 0L
         lastOverlayRebuildPoint = null
         lastLocationOverlayDataSig = 0L
+        wasInPinHoldOrGarageMute = false
+        hasReceivedLiveMovingPose = false
         surfaceHandler.removeCallbacks(heatmapSettleFlushRunnable)
         lastRouteCorridorWasActive = false
         detectorGpsPoisObserverJob?.cancel()

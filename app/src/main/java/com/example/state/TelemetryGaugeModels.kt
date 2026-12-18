@@ -1,5 +1,6 @@
 package com.example.state
 
+import com.example.service.LinearAccelHealthSnapshot
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -275,7 +276,8 @@ data class TelemetryGaugeState(
     val liveAutoClearDeadlineMs: Long? = null,
     val liveAutoClearReason: TelemetryTripEndReason? = null,
     val lastResetFeedback: String? = null,
-    val lastResetFeedbackMs: Long = 0L
+    val lastResetFeedbackMs: Long = 0L,
+    val linearAccelHealth: LinearAccelHealthSnapshot? = null
 ) {
     val visibleGauge: ActiveTelemetryGauge?
         get() = activeGauge.resolveForMode(slotMode)

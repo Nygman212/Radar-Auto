@@ -26,8 +26,10 @@ class GpsSignalLossMonitor {
         const val AUTO_DISMISS_MIN_SPEED_MPH: Double = 3.0
         const val MOVING_FALSE_GARAGE_GUARD_MPH: Double = 5.0
         const val DEFAULT_ZONE_RADIUS_METERS: Double = 150.0
-        /** Maximum vehicle/GNSS speed (mph) at which direct geofence Garage Mute may activate or remain active. */
+        /** Maximum vehicle/GNSS speed (mph) at which direct geofence Garage Mute may activate. */
         const val GARAGE_GEOFENCE_MAX_SPEED_MPH: Double = 12.0
+        /** Speed exit hysteresis ceiling (mph) for retaining an already-active geofence Garage Mute inside a zone. */
+        const val GARAGE_GEOFENCE_EXIT_SPEED_MPH: Double = 15.0
         /** Spatial exit buffer beyond `zone.radiusMeters` to prevent driveway-edge GPS jitter chattering. */
         const val GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS: Double = 15.0
         private const val MPS_TO_MPH: Double = 2.23693629
@@ -52,9 +54,10 @@ class GpsSignalLossMonitor {
          * - Activates immediately when inside an enabled zone (`distance <= zone.radiusMeters`)
          *   and vehicle/GNSS speed is `<= [maxSpeedMph]` (`12.0 mph`), without waiting for GNSS
          *   accuracy degradation (`> 35 m` / `> 85 m`) or signal-loss timeout.
-         * - Holds active geofence mute across driveway-edge jitter up to
-         *   `zone.radiusMeters + [exitHysteresisMeters]` (`+15 m`) while speed stays `<= [maxSpeedMph]`.
-         * - Never enters or remains stuck above `[maxSpeedMph]` (`> 12.0 mph`) or outside enabled zones.
+         * - When already active in [activeZoneId], holds active geofence mute across driveway-edge
+         *   jitter up to `zone.radiusMeters + [exitHysteresisMeters]` (`+15 m`) and up to
+         *   `[exitSpeedMph]` (`15.0 mph`), exiting cleanly above `[exitSpeedMph]` or outside
+         *   `zone.radiusMeters + [exitHysteresisMeters]`.
          */
         fun evaluateGeofenceGarageZone(
             lat: Double,
@@ -63,13 +66,24 @@ class GpsSignalLossMonitor {
             savedZones: List<GpsLossZone>,
             activeZoneId: String? = null,
             maxSpeedMph: Double = GARAGE_GEOFENCE_MAX_SPEED_MPH,
-            exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS
+            exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS,
+            exitSpeedMph: Double = GARAGE_GEOFENCE_EXIT_SPEED_MPH
         ): GeofenceGarageEvaluation {
             if (!lat.isFinite() || !lng.isFinite()) {
                 return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
             }
-            if (speedMph != null && (!speedMph.isFinite() || speedMph > maxSpeedMph)) {
+            if (speedMph != null && !speedMph.isFinite()) {
                 return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
+            }
+            val effectiveExitSpeedMph = maxOf(maxSpeedMph, exitSpeedMph)
+            val hasActiveZone = !activeZoneId.isNullOrBlank()
+            if (speedMph != null) {
+                if (!hasActiveZone && speedMph > maxSpeedMph) {
+                    return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
+                }
+                if (hasActiveZone && speedMph > effectiveExitSpeedMph) {
+                    return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
+                }
             }
             val enabledZones = savedZones.filter { zone ->
                 zone.enabled &&
@@ -83,25 +97,28 @@ class GpsSignalLossMonitor {
             }
 
             val point = LatLngPoint(lat, lng)
-            var bestInsideZone: GpsLossZone? = null
-            var bestInsideDist = Double.POSITIVE_INFINITY
-            for (zone in enabledZones) {
-                val distMeters = AheadFilter.haversineMeters(point, LatLngPoint(zone.entryLat, zone.entryLng))
-                if (distMeters <= zone.radiusMeters && distMeters < bestInsideDist) {
-                    bestInsideZone = zone
-                    bestInsideDist = distMeters
+            val canEnterNewZone = speedMph == null || speedMph <= maxSpeedMph
+            if (canEnterNewZone) {
+                var bestInsideZone: GpsLossZone? = null
+                var bestInsideDist = Double.POSITIVE_INFINITY
+                for (zone in enabledZones) {
+                    val distMeters = AheadFilter.haversineMeters(point, LatLngPoint(zone.entryLat, zone.entryLng))
+                    if (distMeters <= zone.radiusMeters && distMeters < bestInsideDist) {
+                        bestInsideZone = zone
+                        bestInsideDist = distMeters
+                    }
+                }
+                if (bestInsideZone != null) {
+                    return GeofenceGarageEvaluation(
+                        isGeofenceGarageMuteActive = true,
+                        matchedZone = bestInsideZone,
+                        distanceMeters = bestInsideDist,
+                        retainedByExitHysteresis = false
+                    )
                 }
             }
-            if (bestInsideZone != null) {
-                return GeofenceGarageEvaluation(
-                    isGeofenceGarageMuteActive = true,
-                    matchedZone = bestInsideZone,
-                    distanceMeters = bestInsideDist,
-                    retainedByExitHysteresis = false
-                )
-            }
 
-            if (!activeZoneId.isNullOrBlank()) {
+            if (hasActiveZone) {
                 val activeZone = enabledZones.firstOrNull { it.id == activeZoneId }
                 if (activeZone != null) {
                     val distMeters = AheadFilter.haversineMeters(point, LatLngPoint(activeZone.entryLat, activeZone.entryLng))
@@ -111,7 +128,7 @@ class GpsSignalLossMonitor {
                             isGeofenceGarageMuteActive = true,
                             matchedZone = activeZone,
                             distanceMeters = distMeters,
-                            retainedByExitHysteresis = true
+                            retainedByExitHysteresis = distMeters > activeZone.radiusMeters || !canEnterNewZone
                         )
                     }
                 }
@@ -122,7 +139,8 @@ class GpsSignalLossMonitor {
 
         /**
          * Hook for state/service callers (e.g. `RadarAppState` / `RadarForegroundService`) to check
-         * whether an active geofence-triggered Garage Mute should be retained despite a crisp GNSS lock.
+         * whether an active saved-zone Garage Mute (with `isGpsLost` either `false` or `true`)
+         * should be retained inside the zone within exit hysteresis and `<= [exitSpeedMph]`.
          */
         fun shouldRetainGeofenceGarageMute(
             state: GpsLossMuteState,
@@ -131,11 +149,13 @@ class GpsSignalLossMonitor {
             speedMph: Double?,
             savedZones: List<GpsLossZone>,
             maxSpeedMph: Double = GARAGE_GEOFENCE_MAX_SPEED_MPH,
-            exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS
+            exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS,
+            exitSpeedMph: Double = GARAGE_GEOFENCE_EXIT_SPEED_MPH
         ): Boolean {
-            if (!isGeofenceGarageMuteState(state)) return false
+            if (!state.isMutedForGpsLoss || state.matchedZoneId.isNullOrBlank()) return false
+            val effectiveExitSpeedMph = maxOf(maxSpeedMph, exitSpeedMph)
             if (lat == null || lng == null) {
-                return speedMph == null || (speedMph.isFinite() && speedMph <= maxSpeedMph)
+                return speedMph == null || (speedMph.isFinite() && speedMph <= effectiveExitSpeedMph)
             }
             return evaluateGeofenceGarageZone(
                 lat = lat,
@@ -144,7 +164,8 @@ class GpsSignalLossMonitor {
                 savedZones = savedZones,
                 activeZoneId = state.matchedZoneId,
                 maxSpeedMph = maxSpeedMph,
-                exitHysteresisMeters = exitHysteresisMeters
+                exitHysteresisMeters = exitHysteresisMeters,
+                exitSpeedMph = effectiveExitSpeedMph
             ).isGeofenceGarageMuteActive
         }
 
@@ -247,8 +268,12 @@ class GpsSignalLossMonitor {
         if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
             return state to null
         }
-        val accuracy = if (location.hasAccuracy()) location.accuracy else 12f
-        val isDegraded = !accuracy.isFinite() || accuracy <= 0f || accuracy > DEGRADED_ACCURACY_METERS
+        val accuracy = if (location.hasAccuracy() && location.accuracy.isFinite() && location.accuracy > 0f) {
+            location.accuracy
+        } else {
+            12f
+        }
+        val isDegraded = accuracy > DEGRADED_ACCURACY_METERS
         if (!isDegraded) {
             lastGoodLocation = Location(location)
         }
@@ -316,13 +341,13 @@ class GpsSignalLossMonitor {
             if (roadName.isNotBlank()) lastGoodRoadName = roadName
             lastGoodFixAtMs = nowMs
 
-            // Direct geofence Garage / Mute Zone containment at <= 12.0 mph (no need to wait for GPS degradation)
+            // Direct geofence Garage / Mute Zone containment (enter <= 12.0 mph, retain <= 15.0 mph)
             val geofenceEval = evaluateGeofenceGarageZone(
                 lat = lat,
                 lng = lng,
                 speedMph = effectiveVehicleSpeedMph,
                 savedZones = savedZones,
-                activeZoneId = activeGeofenceZoneId ?: state.matchedZoneId.takeIf { isGeofenceGarageMuteState(state) }
+                activeZoneId = activeGeofenceZoneId ?: state.matchedZoneId.takeIf { state.isMutedForGpsLoss }
             )
             if (geofenceEval.isGeofenceGarageMuteActive && geofenceEval.matchedZone != null) {
                 val zone = geofenceEval.matchedZone
@@ -368,8 +393,8 @@ class GpsSignalLossMonitor {
             return state to null
         }
 
-        // If moving above 12.0 mph during degraded fix, never remain stuck in geofence-only Garage Mute
-        if (effectiveVehicleSpeedMph != null && effectiveVehicleSpeedMph > GARAGE_GEOFENCE_MAX_SPEED_MPH) {
+        // If moving above 15.0 mph exit hysteresis during degraded fix, never remain stuck in geofence-only Garage Mute
+        if (effectiveVehicleSpeedMph != null && effectiveVehicleSpeedMph > GARAGE_GEOFENCE_EXIT_SPEED_MPH) {
             activeGeofenceZoneId = null
             if (isGeofenceGarageMuteState(state)) {
                 dismissedPromptForCurrentOutage = false
@@ -401,10 +426,12 @@ class GpsSignalLossMonitor {
             liveGnssSpeedMph?.takeIf { it.isFinite() },
             carHardwareSpeedMph?.takeIf { it.isFinite() }
         ).maxOrNull()
-        if (maxKnownSpeedMph != null && maxKnownSpeedMph > GARAGE_GEOFENCE_MAX_SPEED_MPH && isGeofenceGarageMuteState(state)) {
-            activeGeofenceZoneId = null
-            dismissedPromptForCurrentOutage = false
-            state = GpsLossMuteState()
+        if (isGeofenceGarageMuteState(state)) {
+            if (maxKnownSpeedMph != null && maxKnownSpeedMph > GARAGE_GEOFENCE_EXIT_SPEED_MPH) {
+                activeGeofenceZoneId = null
+                dismissedPromptForCurrentOutage = false
+                state = GpsLossMuteState()
+            }
             return state to null
         }
         if (!inExplicitTunnel && isMovingFalseGarageGuarded(liveGnssSpeedMph, carHardwareSpeedMph)) {
@@ -429,7 +456,7 @@ class GpsSignalLossMonitor {
             liveGnssSpeedMph?.takeIf { it.isFinite() },
             carHardwareSpeedMph?.takeIf { it.isFinite() }
         ).maxOrNull()
-        if (maxKnownSpeedMph != null && maxKnownSpeedMph > GARAGE_GEOFENCE_MAX_SPEED_MPH && isGeofenceGarageMuteState(state)) {
+        if (maxKnownSpeedMph != null && maxKnownSpeedMph > GARAGE_GEOFENCE_EXIT_SPEED_MPH && isGeofenceGarageMuteState(state)) {
             activeGeofenceZoneId = null
             dismissedPromptForCurrentOutage = false
             state = GpsLossMuteState()

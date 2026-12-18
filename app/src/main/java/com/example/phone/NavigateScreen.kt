@@ -1,5 +1,6 @@
 package com.example.phone
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -49,6 +51,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -101,6 +105,7 @@ fun NavigateScreen(
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
+    val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
 
     val query by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -191,6 +196,7 @@ fun NavigateScreen(
     var editingPinFavorite by remember { mutableStateOf<FavoriteDestination?>(null) }
     var pendingPinFavoriteAfterPassengerConfirm by remember { mutableStateOf<FavoriteDestination?>(null) }
     var showPassengerConfirmForPin by remember { mutableStateOf(false) }
+    var focusParkedPinTrigger by remember { mutableIntStateOf(0) }
 
     val useDarkMap = when (settings.mapStyleMode) {
         MapStyleMode.DARK -> true
@@ -207,6 +213,24 @@ fun NavigateScreen(
     LaunchedEffect(showSearchSheet, favorites.size) {
         if (showSearchSheet && favorites.isNotEmpty()) {
             viewModel.refreshFavoriteEtas(force = false)
+        }
+    }
+
+    val hasRouteStripVisible = isRouteInProgress && routeAlternatives.isNotEmpty() && !isSimulationLoopActive
+    val hasGaragePromptVisible = !isSimulationLoopActive && homeGaragePromptVehicle != null
+    val floatingBottomClearance = when {
+        hasRouteStripVisible && hasGaragePromptVisible -> 266.dp
+        hasGaragePromptVisible -> 168.dp
+        hasRouteStripVisible -> 116.dp
+        else -> 18.dp
+    }
+    val handleSetParkedPinHere: () -> Unit = {
+        val saved = viewModel.setManualParkedPinHere()
+        if (saved != null) {
+            focusParkedPinTrigger++
+            Toast.makeText(context, "Parked pin saved", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Waiting for GPS fix", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -231,6 +255,9 @@ fun NavigateScreen(
             deadReckoningState = deadReckoningState,
             sabreAlerts = mapSabreAlerts,
             tripCompleted = tripCompleted,
+            parkedVehiclePin = activeVehicleParkedPin,
+            focusParkedPinTrigger = focusParkedPinTrigger,
+            recenterBottomPadding = floatingBottomClearance,
             onMapViewThemeChange = { theme ->
                 if (!isSimulationLoopActive) {
                     viewModel.saveSettings(settings.copy(mapViewTheme = theme))
@@ -270,7 +297,7 @@ fun NavigateScreen(
                 .fillMaxWidth()
         )
 
-        // 2a) Compact top-start Parked Pin action chip + subtle saved-pin indicator
+        // 2a) Non-overlapping bottom-start Parked Pin control (leaves top = 74.dp 100% clear for Street | Satellite / Hybrid)
         if (!isSimulationLoopActive) {
             val parkedPinDistanceMeters = remember(activeVehicleParkedPin, currentLocation) {
                 val pin = activeVehicleParkedPin ?: return@remember null
@@ -286,13 +313,28 @@ fun NavigateScreen(
                 vehicleName = activeVehicleProfile.displayName,
                 distanceMeters = parkedPinDistanceMeters,
                 useMetricUnits = settings.useMetricUnits,
-                onSetPinHere = { viewModel.setManualParkedPinHere() },
+                onSetPinHere = handleSetParkedPinHere,
+                onFocusPin = { focusParkedPinTrigger++ },
                 onClearPin = { viewModel.clearParkedPin(activeVehicleProfile.id) },
                 modifier = Modifier
-                    .align(Alignment.TopStart)
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
                     .padding(
-                        top = 74.dp,
-                        start = if (isExpandedWidth) 24.dp else 14.dp
+                        start = if (isExpandedWidth) 24.dp else 14.dp,
+                        bottom = floatingBottomClearance
+                    )
+            )
+
+            // Persistent bottom-end 7-day Breadcrumbs ON/OFF toggle stacked cleanly above Recenter button
+            BreadcrumbsTogglePill(
+                enabled = settings.showBreadcrumbs7Day,
+                onToggle = { viewModel.setShowBreadcrumbs7Day(!settings.showBreadcrumbs7Day) },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(
+                        end = if (isExpandedWidth) 24.dp else 16.dp,
+                        bottom = floatingBottomClearance + 58.dp
                     )
             )
         }
@@ -1031,12 +1073,14 @@ private fun ParkedPinTopStartControl(
     distanceMeters: Double?,
     useMetricUnits: Boolean,
     onSetPinHere: () -> Unit,
+    onFocusPin: () -> Unit,
     onClearPin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
     val hasSavedPin = savedPin != null
-    val pinAccent = if (savedPin?.isAtHomeGarage == true) tc.successAccent else tc.accent
+    val isHomeGaragePin = savedPin?.isAtHomeGarage == true
+    val pinAccent = if (isHomeGaragePin) tc.successAccent else tc.accent
     val distanceSuffix = remember(distanceMeters, useMetricUnits) {
         val meters = distanceMeters ?: return@remember null
         if (useMetricUnits) {
@@ -1053,12 +1097,12 @@ private fun ParkedPinTopStartControl(
         Surface(
             onClick = onSetPinHere,
             shape = RoundedCornerShape(18.dp),
-            color = tc.cardElevated.copy(alpha = 0.92f),
+            color = tc.cardElevated.copy(alpha = 0.94f),
             border = BorderStroke(1.dp, tc.outline),
             shadowElevation = 4.dp,
             modifier = modifier
                 .heightIn(min = 48.dp)
-                .semantics { contentDescription = "Set parked pin here for $vehicleName" }
+                .semantics { contentDescription = "Pin car location for $vehicleName" }
                 .testTag("parked_pin_set_button")
         ) {
             Row(
@@ -1073,7 +1117,7 @@ private fun ParkedPinTopStartControl(
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = "Set Pin Here",
+                    text = "Pin Car",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = tc.textPrimary,
@@ -1085,30 +1129,30 @@ private fun ParkedPinTopStartControl(
         return
     }
 
-    val statusTitle = if (savedPin?.isAtHomeGarage == true) "Home Pin" else "Parked Pin"
+    val statusTitle = if (isHomeGaragePin) "Home Pin" else "Parked Pin"
     val statusLine = if (distanceSuffix != null) "$statusTitle · $distanceSuffix" else statusTitle
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = tc.cardElevated.copy(alpha = 0.94f),
+        color = tc.cardElevated.copy(alpha = 0.95f),
         border = BorderStroke(1.dp, pinAccent.copy(alpha = 0.65f)),
         shadowElevation = 4.dp,
-        modifier = modifier.testTag("parked_pin_saved_badge")
+        modifier = modifier.widthIn(max = 264.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Subtle parked-car pin marker badge + tap to update pin to current position
+            // Tapping the saved badge pans/zooms the map directly onto the saved parked pin
             Row(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp))
-                    .clickable(role = Role.Button, onClick = onSetPinHere)
+                    .clickable(role = Role.Button, onClick = onFocusPin)
                     .semantics {
-                        contentDescription = "$statusLine saved for $vehicleName. Tap to update parked pin here"
+                        contentDescription = "$statusLine saved for $vehicleName. Tap to locate on map"
                     }
                     .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
-                    .testTag("parked_pin_set_button"),
+                    .testTag("parked_pin_saved_badge"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
@@ -1120,13 +1164,16 @@ private fun ParkedPinTopStartControl(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.DirectionsCar,
+                        imageVector = if (isHomeGaragePin) Icons.Default.Garage else Icons.Default.DirectionsCar,
                         contentDescription = null,
                         tint = pinAccent,
                         modifier = Modifier.size(14.dp)
                     )
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Column(
+                    modifier = Modifier.widthIn(max = 112.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
                     Text(
                         text = statusLine,
                         style = MaterialTheme.typography.labelMedium,
@@ -1137,13 +1184,35 @@ private fun ParkedPinTopStartControl(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Tap to re-pin",
+                        text = "Tap to locate",
                         style = MaterialTheme.typography.labelSmall,
                         color = tc.textSecondary,
                         maxLines = 1,
                         softWrap = false
                     )
                 }
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(24.dp)
+                    .background(tc.outline.copy(alpha = 0.65f))
+            )
+
+            IconButton(
+                onClick = onSetPinHere,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Re-pin parked car here for $vehicleName" }
+                    .testTag("parked_pin_set_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PushPin,
+                    contentDescription = "Re-pin Car",
+                    tint = pinAccent,
+                    modifier = Modifier.size(18.dp)
+                )
             }
 
             Box(
@@ -1167,6 +1236,54 @@ private fun ParkedPinTopStartControl(
                     modifier = Modifier.size(18.dp)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun BreadcrumbsTogglePill(
+    enabled: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val tint = if (enabled) tc.accent else tc.textSecondary
+    val label = if (enabled) "Breadcrumbs ON" else "Breadcrumbs OFF"
+    Surface(
+        onClick = onToggle,
+        shape = RoundedCornerShape(18.dp),
+        color = tc.cardElevated.copy(alpha = if (enabled) 0.95f else 0.90f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (enabled) tc.accent.copy(alpha = 0.72f) else tc.outline
+        ),
+        shadowElevation = 4.dp,
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .semantics {
+                contentDescription = if (enabled) "7-day breadcrumbs on. Tap to turn off" else "7-day breadcrumbs off. Tap to turn on"
+            }
+            .testTag("map_breadcrumbs_toggle_button")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Timeline,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (enabled) FontWeight.Bold else FontWeight.Medium,
+                color = tint,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }

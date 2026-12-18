@@ -28,6 +28,7 @@ import com.example.state.RenderedBreadcrumbSegment
 import com.example.state.RiskTier
 import com.example.state.RoadAlert
 import com.example.state.RoadControlSource
+import com.example.state.RoadControlType
 import com.example.state.SabreAlertType
 import com.example.state.ThreatRouteSegment
 import com.example.state.TrafficCamera
@@ -146,6 +147,7 @@ class CarMapOverlayRenderer {
 
     private var lastRoadControlMapRef: WeakReference<MapView>? = null
     private val roadControlMarkerPool = HashMap<String, Marker>(48)
+    private val roadControlBitmapCache = HashMap<String, Bitmap>(16)
 
     fun routeOverlayList(): List<Overlay> = readOnlyRouteOverlays
 
@@ -1629,9 +1631,15 @@ class CarMapOverlayRenderer {
         activeRoutePoints: List<LatLngPoint> = emptyList()
     ): Boolean {
         val normalizedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale)
+        val density = map.context?.resources?.displayMetrics?.density?.coerceAtLeast(1f) ?: 1.5f
+        val targetSizePx = resolveAaRoadControlSizePx(
+            hazardIconScale = normalizedScale,
+            density = density
+        )
         var sig = if (showRoadControls) 1 else 0
         if (showRoadControls) {
             sig = 31 * sig + (normalizedScale * 100f).roundToInt()
+            sig = 31 * sig + targetSizePx
             val limit = minOf(controls.size, 32)
             for (i in 0 until limit) {
                 val rc = controls[i]
@@ -1682,13 +1690,14 @@ class CarMapOverlayRenderer {
                 val existing = roadControlMarkerPool[rc.id]
                 val marker = existing ?: Marker(map).also { created ->
                     created.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    // Upright viewport lock regardless of heading-up map rotation (iconRotate = 0f)
                     created.isFlat = false
-                    created.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                    created.rotation = AA_ROAD_CONTROL_ICON_ROTATE_DEG
                     created.subDescription = ROAD_CONTROL_MARKER_TAG
                     roadControlMarkerPool[rc.id] = created
                 }
                 marker.isFlat = false
-                marker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                marker.rotation = AA_ROAD_CONTROL_ICON_ROTATE_DEG
                 val pos = marker.position
                 if (pos == null) {
                     marker.position = GeoPoint(rc.latitude, rc.longitude)
@@ -1697,10 +1706,10 @@ class CarMapOverlayRenderer {
                 }
                 marker.alpha = fadeAlpha
                 val isLearned = rc.source == RoadControlSource.LEARNED || rc.source == RoadControlSource.USER_LOCKED
-                val styleTag = "${rc.controlType.name}_${isLearned}_${(normalizedScale * 100f).roundToInt()}"
+                val styleTag = "${rc.controlType.name}_${isLearned}_${targetSizePx}"
                 if (existing == null || marker.relatedObject != styleTag) {
                     if (ctx != null) {
-                        marker.icon = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                        marker.icon = createAaRoadControlDrawable(
                             context = ctx,
                             controlType = rc.controlType,
                             hazardIconScale = normalizedScale,
@@ -1720,6 +1729,59 @@ class CarMapOverlayRenderer {
         return true
     }
 
+    private fun createAaRoadControlDrawable(
+        context: android.content.Context,
+        controlType: RoadControlType,
+        hazardIconScale: Float,
+        isLearned: Boolean
+    ): Drawable {
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val totalSizePx = resolveAaRoadControlSizePx(
+            hazardIconScale = hazardIconScale,
+            density = density
+        )
+        val cacheKey = "${controlType.ordinal}|$totalSizePx|$isLearned"
+        val cached = roadControlBitmapCache[cacheKey]
+        if (cached != null && !cached.isRecycled) {
+            return BitmapDrawable(context.resources, cached)
+        }
+
+        val bmp = Bitmap.createBitmap(totalSizePx, totalSizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val s = totalSizePx.toFloat()
+        val cx = s * 0.5f
+        val cy = s * 0.5f
+
+        // Crisp dark contrast halo (#CC0F172A) with subtle light rim for Satellite/Hybrid & Street pop
+        scratchPaint.reset()
+        scratchPaint.isAntiAlias = true
+        scratchPaint.style = Paint.Style.FILL
+        scratchPaint.color = AA_ROAD_CONTROL_HALO_COLOR_ARGB
+        val haloRadius = s * 0.485f
+        canvas.drawCircle(cx, cy, haloRadius, scratchPaint)
+
+        scratchPaint.style = Paint.Style.STROKE
+        scratchPaint.strokeWidth = (s * 0.04f).coerceAtLeast(1.2f)
+        scratchPaint.color = Color.argb(185, 226, 232, 240)
+        canvas.drawCircle(cx, cy, haloRadius - scratchPaint.strokeWidth * 0.5f, scratchPaint)
+
+        // Centered Traffic Light / Stop Sign vector glyph inside the dark contrast halo
+        val innerSizePx = (s * 0.78f).roundToInt().coerceIn(16, totalSizePx)
+        val innerBmp = WzSabreMarkerDrawables.createRoadControlBitmap(
+            controlType = controlType,
+            sizePx = innerSizePx,
+            isLearned = isLearned
+        )
+        val inset = ((totalSizePx - innerSizePx) * 0.5f).roundToInt()
+        canvas.drawBitmap(innerBmp, inset.toFloat(), inset.toFloat(), null)
+
+        if (roadControlBitmapCache.size >= 32) {
+            roadControlBitmapCache.clear()
+        }
+        roadControlBitmapCache[cacheKey] = bmp
+        return BitmapDrawable(context.resources, bmp)
+    }
+
     fun reset() {
         breadcrumbPolylines.clear()
         liveBreadcrumbTailCasingPolyline = null
@@ -1737,6 +1799,7 @@ class CarMapOverlayRenderer {
         userMarkBitmapCache.clear()
         aircraftMarkerPool.clear()
         roadControlMarkerPool.clear()
+        roadControlBitmapCache.clear()
         lastCameraMapRef = null
         lastUserMarkMapRef = null
         lastAircraftMapRef = null
@@ -1800,9 +1863,37 @@ class CarMapOverlayRenderer {
         const val LIVE_TAIL_TURN_HEADING_DELTA_DEG: Float = 15.0f
         private const val LIVE_TAIL_TRIM_SNAP_METERS: Double = 30.0
         const val ROAD_CONTROL_MARKER_TAG: String = "ROAD_CONTROL_MARKER"
+        const val AA_ROAD_CONTROL_TARGET_SIZE_DP: Float = 28f
+        const val AA_ROAD_CONTROL_HALO_COLOR_ARGB: Int = 0xCC0F172A.toInt()
+        const val AA_ROAD_CONTROL_ICON_ROTATE_DEG: Float = ProximityRingStyle.ICON_ROTATE_DEG
         const val USER_MARK_MARKER_TAG: String = "USER_MARK_MARKER"
         private const val DIRECTION_TICK_STEP_DEG: Float = 15f
         private const val DETECTOR_GPS_LEARNED_SOURCE: String = "DETECTOR_GPS_LEARNED"
+
+        /**
+         * Enlarged ~1.5x Android Auto road-control marker footprint (`28.dp` at default
+         * [VehicleProfile.DEFAULT_HAZARD_ICON_SCALE] = `2.0x`) so Traffic Lights and Stop Signs
+         * remain clearly legible over Satellite/Hybrid and Street tiles.
+         */
+        fun resolveAaRoadControlSizeDp(
+            hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE
+        ): Float {
+            val clampedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale).coerceIn(1.0f, 2.5f)
+            return (AA_ROAD_CONTROL_TARGET_SIZE_DP * (0.75f + 0.125f * clampedScale)).coerceIn(24f, 38f)
+        }
+
+        /**
+         * Density-scaled pixel size for enlarged Android Auto road-control markers (`28.dp * density`
+         * at default scale).
+         */
+        fun resolveAaRoadControlSizePx(
+            hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE,
+            density: Float = 1.5f
+        ): Int {
+            val safeDensity = density.coerceAtLeast(1f)
+            val sizeDp = resolveAaRoadControlSizeDp(hazardIconScale)
+            return (sizeDp * safeDensity).roundToInt().coerceIn(24, 160)
+        }
 
         /**
          * Canonical vehicle avatar target canvas pixel size shared across Android Auto and Phone Map,

@@ -50,6 +50,7 @@ import com.example.state.StandaloneLockoutCue
 import com.example.state.TelemetrySlotMode
 import com.example.state.ThreatBanner
 import com.example.state.ThreatDistanceFormatter
+import com.example.state.TimeDisplayFormatter
 import com.example.state.TrackedBogey
 import com.example.state.TrafficIncident
 import com.example.state.UnidenConnectionState
@@ -63,6 +64,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.osmdroid.views.MapView
+import java.time.ZoneId
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -82,6 +84,56 @@ internal class RadarNavHudBinder(
         internal const val POST_SURFACE_REANCHOR_DELAY_MS = 400L
         const val SESSION_ALERT_HIDE_CUSHION_MS: Long = 6_000L
         private const val MAX_CUSTOM_FULLSCREEN_TOP_SYSTEM_BAR_DP = 32f
+
+        /**
+         * Pure-JVM AA arrival clock formatter routed through [TimeDisplayFormatter] using
+         * [RadarAppState.settings] `use24HourTime` by default (matching [TurnManeuverHudView]).
+         */
+        internal fun formatAaArrivalClockPlain(
+            arrivalEpochMillis: Long,
+            use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime,
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): String = TimeDisplayFormatter.formatClockTimePlain(
+            epochMillis = arrivalEpochMillis,
+            use24HourTime = use24HourTime,
+            zoneId = zoneId
+        )
+
+        /**
+         * Pure-JVM AA combined ETA duration and arrival clock formatter routed through
+         * [TimeDisplayFormatter] using [RadarAppState.settings] `use24HourTime` by default.
+         */
+        internal fun formatAaEtaDurationAndArrivalPlain(
+            durationSeconds: Long,
+            nowEpochMillis: Long = System.currentTimeMillis(),
+            use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime,
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): String {
+            val arrivalEpochMs = TimeDisplayFormatter.resolveArrivalEpochMillis(
+                durationSeconds = durationSeconds,
+                nowEpochMillis = nowEpochMillis
+            )
+            return TimeDisplayFormatter.formatEtaDurationAndClockPlain(
+                durationSeconds = durationSeconds,
+                arrivalEpochMillis = arrivalEpochMs,
+                use24HourTime = use24HourTime,
+                zoneId = zoneId
+            )
+        }
+
+        /**
+         * Pure-JVM AA trip timestamp formatter routed through [TimeDisplayFormatter] using
+         * [RadarAppState.settings] `use24HourTime` by default.
+         */
+        internal fun formatAaTripTimestampPlain(
+            epochMillis: Long,
+            use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime,
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): String = TimeDisplayFormatter.formatClockTimePlain(
+            epochMillis = epochMillis,
+            use24HourTime = use24HourTime,
+            zoneId = zoneId
+        )
 
         internal fun formatAvgZoneTopLeftText(
             avgZone: AverageSpeedZoneState,
@@ -2930,7 +2982,8 @@ internal class RadarNavHudBinder(
                 useMetricUnits = currentSettings.useMetricUnits,
                 highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
                 surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet,
-                evTelemetry = evTelemetry
+                evTelemetry = evTelemetry,
+                use24HourTime = currentSettings.use24HourTime
             )
             card.visibility = View.VISIBLE
             if (effectiveNavState.nextStep == null || screen.secondaryTurnPreviewView?.visibility != View.VISIBLE) {

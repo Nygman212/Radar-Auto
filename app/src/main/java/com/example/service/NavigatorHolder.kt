@@ -133,7 +133,8 @@ object NavigatorHolder {
     internal const val CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS = 10_000L
     internal const val CACHED_OFFLINE_MIN_UPGRADE_GAP_MS = 5_000L
     private const val MAX_PENDING_PREFETCH_BATCHES = 3
-    private const val FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS = 350.0
+    private const val CACHED_LOOKUP_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS = 350.0
+    const val FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS: Double = 120.0
 
     private val HIGHWAY_ROAD_TAGS = setOf(
         "limitedaccess",
@@ -1538,8 +1539,8 @@ object NavigatorHolder {
             val entrancePt = LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)
             val favDestPt = LatLngPoint(fav.destination.lat, fav.destination.lng)
             val isNearAnchor = refAnchors.any { anchor ->
-                AheadFilter.haversineMeters(anchor, entrancePt) <= FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS ||
-                    AheadFilter.haversineMeters(anchor, favDestPt) <= FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS
+                AheadFilter.haversineMeters(anchor, entrancePt) <= CACHED_LOOKUP_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS ||
+                    AheadFilter.haversineMeters(anchor, favDestPt) <= CACHED_LOOKUP_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS
             }
             if (isNearAnchor) {
                 addUnique(entrancePt)
@@ -2087,6 +2088,58 @@ object NavigatorHolder {
         return destination.copy(lat = pinLat, lng = pinLon)
     }
 
+    /**
+     * Pure, JVM-testable trip-start origin snap for saved Favorites with an active Entrance Pin.
+     *
+     * ONLY when parked/creeping (`speedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH`,
+     * `<= 12.0 mph`) OR while Garage Mute is active (`isGarageMuteActive == true`), finds the
+     * nearest saved Favorite with `fav.hasEntrancePin` whose `entrancePt` OR `fav.destination` is
+     * within [matchRadiusMeters] (`120.0 m`) of [rawOrigin] and returns
+     * `LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)` so TomTom/OSRM snaps the trip origin
+     * cleanly to the driveway entrance street. Outside low-speed / garage conditions (active
+     * driving & normal off-route recalculations), returns [rawOrigin] unchanged.
+     */
+    fun resolveOriginWithFavoriteEntrancePin(
+        rawOrigin: LatLngPoint,
+        speedMph: Double,
+        isGarageMuteActive: Boolean,
+        favorites: List<com.example.state.FavoriteDestination> = RadarAppState.favoriteDestinations.value,
+        matchRadiusMeters: Double = FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS
+    ): LatLngPoint {
+        if (!isValidCoordinate(rawOrigin.lat, rawOrigin.lng)) return rawOrigin
+        val eligibleLowSpeed = speedMph.isFinite() &&
+            speedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH
+        if (!eligibleLowSpeed && !isGarageMuteActive) return rawOrigin
+        if (favorites.isEmpty() || !matchRadiusMeters.isFinite() || matchRadiusMeters <= 0.0) {
+            return rawOrigin
+        }
+
+        var nearestPin: LatLngPoint? = null
+        var nearestDistMeters = Double.POSITIVE_INFINITY
+        for (fav in favorites) {
+            if (!fav.hasEntrancePin) continue
+            val pinLat = fav.entranceLat ?: continue
+            val pinLon = fav.entranceLon ?: continue
+            if (!isValidCoordinate(pinLat, pinLon)) continue
+            val entrancePt = LatLngPoint(pinLat, pinLon)
+            var bestFavDist = AheadFilter.haversineMeters(rawOrigin, entrancePt)
+            if (isValidCoordinate(fav.destination.lat, fav.destination.lng)) {
+                val destDist = AheadFilter.haversineMeters(
+                    rawOrigin,
+                    LatLngPoint(fav.destination.lat, fav.destination.lng)
+                )
+                if (destDist < bestFavDist) {
+                    bestFavDist = destDist
+                }
+            }
+            if (bestFavDist <= matchRadiusMeters && bestFavDist < nearestDistMeters) {
+                nearestDistMeters = bestFavDist
+                nearestPin = entrancePt
+            }
+        }
+        return nearestPin ?: rawOrigin
+    }
+
     fun startRoute(destination: RouteDestination, autoSimulate: Boolean = false) {
         if (isSimulationActive()) return
         val effectiveDestination = resolveDestinationWithFavoriteEntrancePin(destination)
@@ -2127,6 +2180,18 @@ object NavigatorHolder {
         } else {
             resolveOriginForRouting(nowMs = nowMs)
         }
+        val currentSpeedMph = RadarAppState.currentSpeedMph.value
+        val garageMuteActive = RadarAppState.isGpsLossRadarMuteActive()
+        val snappedOriginPoint = resolvedOriginInfo?.point?.let { rawOrigin ->
+            resolveOriginWithFavoriteEntrancePin(
+                rawOrigin = rawOrigin,
+                speedMph = currentSpeedMph,
+                isGarageMuteActive = garageMuteActive
+            )
+        }
+        val usedEntrancePinOriginSnap = resolvedOriginInfo != null &&
+            snappedOriginPoint != null &&
+            snappedOriginPoint !== resolvedOriginInfo.point
         val liveLoc = RadarAppState.currentLocation.value
         val usedFallbackOrigin = resolvedOriginInfo == null || resolvedOriginInfo.usedDeadZoneFallback
         pendingFirstFixReroute = usedFallbackOrigin
@@ -2135,9 +2200,13 @@ object NavigatorHolder {
             lastValidLiveLocation = Location(liveLoc)
         }
 
-        val initialOrigin = resolvedOriginInfo?.point
+        val initialOrigin = snappedOriginPoint
             ?: LatLngPoint(effectiveDestination.lat - 0.04, effectiveDestination.lng - 0.04)
-        val sanitizedHeading = if (usedFallbackOrigin) null else resolveSanitizedVehicleHeadingDeg(liveLoc, nowMs = nowMs)
+        val sanitizedHeading = if (usedFallbackOrigin || usedEntrancePinOriginSnap) {
+            null
+        } else {
+            resolveSanitizedVehicleHeadingDeg(liveLoc, nowMs = nowMs)
+        }
 
         val directPreview = buildDirectCorridorPreview(initialOrigin, effectiveDestination)
         applyPlan(
@@ -2149,6 +2218,12 @@ object NavigatorHolder {
 
         val providerLabel = MapProviderRegistry.activeRoutingProviderLabel()
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Routing to ${effectiveDestination.name}...")
+        if (usedEntrancePinOriginSnap) {
+            RadarAppState.appendLog(
+                "NAV",
+                "Favorite Entrance Pin origin snap active — starting route from (${String.format(java.util.Locale.US, "%.5f, %.5f", initialOrigin.lat, initialOrigin.lng)}) with heading omitted"
+            )
+        }
         if (usedEntrancePinOverride) {
             RadarAppState.appendLog(
                 "NAV",

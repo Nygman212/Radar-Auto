@@ -1,5 +1,14 @@
 package com.example.phone
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint as AndroidPaint
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.view.MotionEvent
+import android.view.ViewGroup
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
@@ -9,17 +18,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -31,6 +43,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Work
@@ -52,39 +65,55 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auto.MapThemeResolver
+import com.example.service.MapTileCacheManager
+import com.example.service.MapsConfig
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteEtaSummary
 import com.example.state.FavoriteSlotType
 import com.example.state.LatLngPoint
+import com.example.state.MapStyleMode
+import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RouteDestination
 import com.example.state.UnidenAlert
-import java.util.Locale
 import com.example.ui.theme.CockpitCardElevated
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
@@ -93,9 +122,45 @@ import com.example.ui.theme.ElectricCyanDim
 import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.TextSecondary
 import com.example.uniden.RadarSignalIntelligence
+import org.osmdroid.events.MapListener
+import org.osmdroid.events.ScrollEvent
+import org.osmdroid.events.ZoomEvent
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Overlay
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private val COORDINATE_PAIR_DELIMITER_REGEX = Regex("[,;\\s]+")
+private const val ENTRANCE_PIN_PICKER_INITIAL_ZOOM = 18.0
+private const val REFERENCE_DOT_DARK_HALO_ARGB = 0xCC0F172A.toInt()
+
+/**
+ * Pure-JVM parser for pasted coordinate pairs in comma- or whitespace-separated forms
+ * (e.g., `"41.01694, -73.77447"`, `"41.01694,-73.77447"`, `"(41.01694, -73.77447)"`),
+ * validated via [FavoriteDestinationsStore.isValidEntrancePin].
+ */
+internal fun parseCoordinatePairInput(raw: String): Pair<Double, Double>? {
+    val cleaned = raw.trim()
+        .trimStart('(', '[')
+        .trimEnd(')', ']')
+        .trim()
+    if (cleaned.isEmpty()) return null
+    val tokens = cleaned.split(COORDINATE_PAIR_DELIMITER_REGEX).filter { it.isNotEmpty() }
+    if (tokens.size != 2) return null
+    val lat = tokens[0].toDoubleOrNull() ?: return null
+    val lon = tokens[1].toDoubleOrNull() ?: return null
+    if (!FavoriteDestinationsStore.isValidEntrancePin(lat, lon)) return null
+    return lat to lon
+}
 
 internal sealed interface FavoriteCandidate {
     val displayName: String
@@ -552,15 +617,51 @@ internal fun EntrancePinEditorDialog(
         RadarAppState.requestToggleFavoriteGarageMuteZone(favorite, enabled)
     }
 ) {
+    val tc = RadarTheme.colors
     val gpsLossZones by RadarAppState.gpsLossZones.collectAsStateWithLifecycle()
     val currentSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by RadarAppState.passengerOverrideConfirmed.collectAsStateWithLifecycle()
+    val settings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
+    val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
+    val useDarkMap = when (settings.mapStyleMode) {
+        MapStyleMode.DARK -> true
+        MapStyleMode.LIGHT -> false
+        MapStyleMode.AUTO -> tc.isDark
+    }
 
     val isGarageMuteZoneEnabled = remember(favorite, gpsLossZones) {
         RadarAppState.hasEnabledGarageMuteZoneForFavorite(favorite, gpsLossZones)
     }
     val isMotionLocked = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH &&
         !passengerOverrideConfirmed
+
+    val initialMapCenter = remember(
+        favorite.id,
+        favorite.entranceLat,
+        favorite.entranceLon,
+        favorite.destination.lat,
+        favorite.destination.lng,
+        pinHereCoordinates
+    ) {
+        when {
+            FavoriteDestinationsStore.isValidEntrancePin(favorite.entranceLat, favorite.entranceLon) ->
+                LatLngPoint(favorite.entranceLat!!, favorite.entranceLon!!)
+            FavoriteDestinationsStore.isValidEntrancePin(favorite.destination.lat, favorite.destination.lng) ->
+                LatLngPoint(favorite.destination.lat, favorite.destination.lng)
+            pinHereCoordinates != null &&
+                FavoriteDestinationsStore.isValidEntrancePin(pinHereCoordinates.lat, pinHereCoordinates.lng) ->
+                pinHereCoordinates
+            else -> LatLngPoint(34.0522, -118.2437)
+        }
+    }
+    val favoriteReferencePoint = remember(favorite.destination.lat, favorite.destination.lng) {
+        if (FavoriteDestinationsStore.isValidEntrancePin(favorite.destination.lat, favorite.destination.lng)) {
+            LatLngPoint(favorite.destination.lat, favorite.destination.lng)
+        } else {
+            null
+        }
+    }
 
     var latInput by remember(favorite.id, favorite.entranceLat) {
         mutableStateOf(
@@ -572,6 +673,20 @@ internal fun EntrancePinEditorDialog(
             favorite.entranceLon?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
         )
     }
+    var readoutCoords by remember(favorite.id, initialMapCenter) {
+        mutableStateOf(initialMapCenter)
+    }
+    var recenterPoint by remember(favorite.id) { mutableStateOf<LatLngPoint?>(null) }
+    var recenterTrigger by remember(favorite.id) { mutableIntStateOf(0) }
+
+    fun requestSmoothMapRecenter(lat: Double, lon: Double) {
+        if (FavoriteDestinationsStore.isValidEntrancePin(lat, lon)) {
+            val target = LatLngPoint(lat, lon)
+            readoutCoords = target
+            recenterPoint = target
+            recenterTrigger++
+        }
+    }
 
     val parsedLat = latInput.trim().toDoubleOrNull()
     val parsedLon = lonInput.trim().toDoubleOrNull()
@@ -582,6 +697,11 @@ internal fun EntrancePinEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .widthIn(max = 520.dp),
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
@@ -674,8 +794,54 @@ internal fun EntrancePinEditorDialog(
                     }
                 }
 
+                EntrancePinMapPicker(
+                    initialCenter = initialMapCenter,
+                    referencePoint = favoriteReferencePoint,
+                    isHomeFavorite = favorite.slotType == FavoriteSlotType.HOME,
+                    useDarkMap = useDarkMap,
+                    hasTomTomKey = hasTomTomKey,
+                    tomTomKeyRevision = tomTomKeyRevision,
+                    recenterPoint = recenterPoint,
+                    recenterTrigger = recenterTrigger,
+                    onCenterScrolled = { lat, lon ->
+                        readoutCoords = LatLngPoint(lat, lon)
+                        latInput = String.format(Locale.US, "%.6f", lat)
+                        lonInput = String.format(Locale.US, "%.6f", lon)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Clean monospace coordinate readout below the map frame (never covering buttons)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "%.6f, %.6f",
+                            readoutCoords.lat,
+                            readoutCoords.lng
+                        ),
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ElectricCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("entrance_pin_map_readout")
+                    )
+                    Text(
+                        text = if (favorite.slotType == FavoriteSlotType.HOME) "Green dot = Home" else "Amber dot = Address",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        maxLines = 1
+                    )
+                }
+
                 Text(
-                    text = "Route directly to exact driveway or garage entrance coordinates while keeping \"${favorite.label}\" as the display name.",
+                    text = "Pan map so the crosshair sits on the street at your driveway entrance.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -685,6 +851,7 @@ internal fun EntrancePinEditorDialog(
                         pinHereCoordinates?.let { pt ->
                             latInput = String.format(Locale.US, "%.6f", pt.lat)
                             lonInput = String.format(Locale.US, "%.6f", pt.lng)
+                            requestSmoothMapRecenter(pt.lat, pt.lng)
                         }
                     },
                     enabled = pinHereCoordinates != null,
@@ -703,40 +870,73 @@ internal fun EntrancePinEditorDialog(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = if (pinHereCoordinates != null) {
-                            "Pin Here (${String.format(Locale.US, "%.5f, %.5f", pinHereCoordinates.lat, pinHereCoordinates.lng)})"
+                            "Use Current GPS (${String.format(Locale.US, "%.5f, %.5f", pinHereCoordinates.lat, pinHereCoordinates.lng)})"
                         } else {
-                            "Pin Here (Waiting for GPS fix)"
+                            "Use Current GPS (Waiting for fix)"
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                OutlinedTextField(
-                    value = latInput,
-                    onValueChange = { latInput = it },
-                    label = { Text("Latitude (-90 to 90)") },
-                    placeholder = { Text("e.g. 37.334606") },
-                    singleLine = true,
-                    isError = isLatError,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("entrance_pin_lat_input")
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = latInput,
+                        onValueChange = { raw ->
+                            val parsedPair = parseCoordinatePairInput(raw)
+                            if (parsedPair != null) {
+                                latInput = String.format(Locale.US, "%.6f", parsedPair.first)
+                                lonInput = String.format(Locale.US, "%.6f", parsedPair.second)
+                                requestSmoothMapRecenter(parsedPair.first, parsedPair.second)
+                            } else {
+                                latInput = raw
+                                val nextLat = raw.trim().toDoubleOrNull()
+                                val currentLon = lonInput.trim().toDoubleOrNull()
+                                if (FavoriteDestinationsStore.isValidEntrancePin(nextLat, currentLon)) {
+                                    requestSmoothMapRecenter(nextLat!!, currentLon!!)
+                                }
+                            }
+                        },
+                        label = { Text("Latitude") },
+                        placeholder = { Text("41.016940") },
+                        singleLine = true,
+                        isError = isLatError,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("entrance_pin_lat_input")
+                    )
 
-                OutlinedTextField(
-                    value = lonInput,
-                    onValueChange = { lonInput = it },
-                    label = { Text("Longitude (-180 to 180)") },
-                    placeholder = { Text("e.g. -122.009102") },
-                    singleLine = true,
-                    isError = isLonError,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("entrance_pin_lon_input")
-                )
+                    OutlinedTextField(
+                        value = lonInput,
+                        onValueChange = { raw ->
+                            val parsedPair = parseCoordinatePairInput(raw)
+                            if (parsedPair != null) {
+                                latInput = String.format(Locale.US, "%.6f", parsedPair.first)
+                                lonInput = String.format(Locale.US, "%.6f", parsedPair.second)
+                                requestSmoothMapRecenter(parsedPair.first, parsedPair.second)
+                            } else {
+                                lonInput = raw
+                                val currentLat = latInput.trim().toDoubleOrNull()
+                                val nextLon = raw.trim().toDoubleOrNull()
+                                if (FavoriteDestinationsStore.isValidEntrancePin(currentLat, nextLon)) {
+                                    requestSmoothMapRecenter(currentLat!!, nextLon!!)
+                                }
+                            }
+                        },
+                        label = { Text("Longitude") },
+                        placeholder = { Text("-73.774470") },
+                        singleLine = true,
+                        isError = isLonError,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("entrance_pin_lon_input")
+                    )
+                }
 
                 if (hasAnyInput && !isValid) {
                     Text(
@@ -786,6 +986,472 @@ internal fun EntrancePinEditorDialog(
             }
         }
     )
+}
+
+@Composable
+private fun EntrancePinMapPicker(
+    initialCenter: LatLngPoint,
+    referencePoint: LatLngPoint?,
+    isHomeFavorite: Boolean,
+    useDarkMap: Boolean,
+    hasTomTomKey: Boolean,
+    tomTomKeyRevision: Long,
+    recenterPoint: LatLngPoint?,
+    recenterTrigger: Int,
+    onCenterScrolled: (Double, Double) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val latestOnCenterScrolled by rememberUpdatedState(onCenterScrolled)
+    val isProgrammaticMove = remember { AtomicBoolean(true) }
+    var selectedTheme by remember(hasTomTomKey) {
+        mutableStateOf(if (hasTomTomKey) MapViewTheme.SATELLITE else MapViewTheme.AUTO_ADAPTIVE)
+    }
+    var labelsTileOverlay by remember { mutableStateOf<Overlay?>(null) }
+    var referenceMarker by remember { mutableStateOf<Marker?>(null) }
+
+    val mapView = remember {
+        val initialStack = MapThemeResolver.resolveTileStack(
+            isDark = useDarkMap,
+            viewTheme = selectedTheme,
+            preferCachedTilesWhenKeyMissing = true
+        )
+        val cachedProvider = MapTileCacheManager.createTileProvider(
+            context,
+            initialStack.baseTileSource
+        )
+        MapView(context, cachedProvider, null, null).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
+            setUseDataConnection(true)
+            isHorizontalMapRepetitionEnabled = true
+            isVerticalMapRepetitionEnabled = false
+            setMultiTouchControls(true)
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+            isTilesScaledToDpi = true
+            minZoomLevel = 3.0
+            maxZoomLevel = 19.5
+            controller.setZoom(ENTRANCE_PIN_PICKER_INITIAL_ZOOM)
+            controller.setCenter(GeoPoint(initialCenter.lat, initialCenter.lng))
+            // Touch-lock so parent verticalScroll in AlertDialog never steals map drags or pinches
+            setOnTouchListener { view, event ->
+                when (event?.actionMasked) {
+                    MotionEvent.ACTION_DOWN,
+                    MotionEvent.ACTION_POINTER_DOWN,
+                    MotionEvent.ACTION_MOVE -> {
+                        view.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL -> {
+                        view.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                false
+            }
+            runCatching { onResume() }
+            post { isProgrammaticMove.set(false) }
+        }
+    }
+
+    // Apply MapThemeResolver tile stack (Satellite/Hybrid or Street) cleanly
+    LaunchedEffect(mapView, useDarkMap, selectedTheme, tomTomKeyRevision) {
+        applyTileStackToMapView(
+            mapView = mapView,
+            context = context,
+            useDarkMap = useDarkMap,
+            viewTheme = selectedTheme,
+            existingLabelsOverlay = labelsTileOverlay,
+            clearCache = false,
+            forceTileSourceRefresh = false,
+            onLabelsOverlayUpdated = { labelsTileOverlay = it }
+        )
+    }
+
+    // Place adaptive Emerald (Home) / Amber (other) reference dot at Favorite's original destination
+    LaunchedEffect(mapView, referencePoint, isHomeFavorite) {
+        referenceMarker?.let { existing ->
+            runCatching { existing.closeInfoWindow() }
+            existing.setOnMarkerClickListener(null)
+            existing.setInfoWindow(null)
+            existing.relatedObject = null
+            mapView.overlays.remove(existing)
+            runCatching { existing.onDetach(mapView) }
+            referenceMarker = null
+        }
+        val refPt = referencePoint ?: run {
+            mapView.invalidate()
+            return@LaunchedEffect
+        }
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val dotMarker = Marker(mapView).apply {
+            position = GeoPoint(refPt.lat, refPt.lng)
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            isFlat = false
+            setInfoWindow(null)
+            icon = createFavoriteReferenceDotDrawable(
+                context = context,
+                isHomeFavorite = isHomeFavorite,
+                density = density
+            )
+        }
+        mapView.overlays.add(dotMarker)
+        referenceMarker = dotMarker
+        mapView.invalidate()
+    }
+
+    // Smoothly recenter keeping current zoom when coordinates are pasted, typed, or set via GPS
+    LaunchedEffect(mapView, recenterTrigger) {
+        if (recenterTrigger <= 0) return@LaunchedEffect
+        val target = recenterPoint ?: return@LaunchedEffect
+        val cur = mapView.mapCenter
+        if (abs(cur.latitude - target.lat) < 1e-6 && abs(cur.longitude - target.lng) < 1e-6) {
+            return@LaunchedEffect
+        }
+        isProgrammaticMove.set(true)
+        val currentZoom = mapView.zoomLevelDouble.takeIf { it.isFinite() && it >= 3.0 }
+            ?: ENTRANCE_PIN_PICKER_INITIAL_ZOOM
+        mapView.controller.animateTo(
+            GeoPoint(target.lat, target.lng),
+            currentZoom,
+            280L
+        )
+        mapView.postDelayed({ isProgrammaticMove.set(false) }, 380L)
+    }
+
+    // Attach MapListener for live pan-to-aim updates and ensure safe osmdroid teardown
+    DisposableEffect(mapView) {
+        val listener = object : MapListener {
+            override fun onScroll(event: ScrollEvent?): Boolean {
+                if (!isProgrammaticMove.get()) {
+                    val center = mapView.mapCenter
+                    if (FavoriteDestinationsStore.isValidEntrancePin(center.latitude, center.longitude)) {
+                        latestOnCenterScrolled(center.latitude, center.longitude)
+                    }
+                }
+                return false
+            }
+
+            override fun onZoom(event: ZoomEvent?): Boolean = false
+        }
+        mapView.addMapListener(listener)
+        onDispose {
+            mapView.removeMapListener(listener)
+            mapView.setOnTouchListener(null)
+            referenceMarker?.let { marker ->
+                runCatching { marker.closeInfoWindow() }
+                marker.setOnMarkerClickListener(null)
+                marker.setInfoWindow(null)
+                marker.relatedObject = null
+                mapView.overlays.remove(marker)
+                runCatching { marker.onDetach(mapView) }
+            }
+            referenceMarker = null
+            labelsTileOverlay?.let { overlay ->
+                mapView.overlays.remove(overlay)
+                runCatching { overlay.onDetach(mapView) }
+            }
+            labelsTileOverlay = null
+            runCatching { mapView.setUseDataConnection(false) }
+            runCatching { mapView.onPause() }
+            runCatching { mapView.onDetach() }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = CockpitObsidian,
+        border = BorderStroke(1.dp, CockpitOutline),
+        modifier = modifier
+            .height(220.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .testTag("entrance_pin_map_picker")
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+        ) {
+            AndroidView(
+                factory = { mapView },
+                update = { view ->
+                    view.clipChildren = true
+                    view.clipToPadding = true
+                    view.clipToOutline = true
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+            )
+
+            // Fixed non-interactive center crosshair + Electric Cyan pin tip overlay
+            Canvas(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(56.dp)
+            ) {
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.5f
+                val haloColor = Color(0xCC0F172A)
+                val armOuter = 16.dp.toPx()
+                val armInner = 6.dp.toPx()
+
+                // Subtle dark contrast halo behind crosshair arms
+                drawLine(
+                    color = haloColor,
+                    start = Offset(cx - armOuter, cy),
+                    end = Offset(cx - armInner, cy),
+                    strokeWidth = 4.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = haloColor,
+                    start = Offset(cx + armInner, cy),
+                    end = Offset(cx + armOuter, cy),
+                    strokeWidth = 4.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = haloColor,
+                    start = Offset(cx, cy - armOuter),
+                    end = Offset(cx, cy - armInner),
+                    strokeWidth = 4.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = haloColor,
+                    start = Offset(cx, cy + armInner),
+                    end = Offset(cx, cy + armOuter),
+                    strokeWidth = 4.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+
+                // Crisp Electric Cyan crosshair lines
+                drawLine(
+                    color = ElectricCyan,
+                    start = Offset(cx - armOuter, cy),
+                    end = Offset(cx - armInner, cy),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = ElectricCyan,
+                    start = Offset(cx + armInner, cy),
+                    end = Offset(cx + armOuter, cy),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = ElectricCyan,
+                    start = Offset(cx, cy - armOuter),
+                    end = Offset(cx, cy - armInner),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = ElectricCyan,
+                    start = Offset(cx, cy + armInner),
+                    end = Offset(cx, cy + armOuter),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+
+                // Center bullseye target ring
+                drawCircle(
+                    color = haloColor,
+                    radius = 4.5.dp.toPx(),
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 2.8.dp.toPx())
+                )
+                drawCircle(
+                    color = ElectricCyan,
+                    radius = 3.2.dp.toPx(),
+                    center = Offset(cx, cy)
+                )
+
+                // Cyan pin tip pointing down directly to the exact center pixel (cx, cy)
+                val pinTipY = cy - 2.dp.toPx()
+                val pinHeadCy = cy - 16.dp.toPx()
+                val pinR = 7.dp.toPx()
+                val pinPath = Path().apply {
+                    moveTo(cx, pinTipY)
+                    lineTo(cx - pinR * 0.78f, pinHeadCy + pinR * 0.35f)
+                    lineTo(cx + pinR * 0.78f, pinHeadCy + pinR * 0.35f)
+                    close()
+                }
+                drawPath(path = pinPath, color = haloColor, style = Stroke(width = 3.dp.toPx()))
+                drawCircle(color = haloColor, radius = pinR + 1.8.dp.toPx(), center = Offset(cx, pinHeadCy))
+                drawPath(path = pinPath, color = ElectricCyan)
+                drawCircle(color = ElectricCyan, radius = pinR, center = Offset(cx, pinHeadCy))
+                drawCircle(color = Color.White, radius = pinR, center = Offset(cx, pinHeadCy), style = Stroke(width = 1.2.dp.toPx()))
+                drawCircle(color = CockpitObsidian, radius = 2.6.dp.toPx(), center = Offset(cx, pinHeadCy))
+            }
+
+            // Top-end compact Street / Sat toggle pill
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = CockpitObsidian.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, CockpitOutline),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val isSatSelected = selectedTheme == MapViewTheme.SATELLITE && hasTomTomKey
+                    Surface(
+                        onClick = { selectedTheme = MapViewTheme.AUTO_ADAPTIVE },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (!isSatSelected) ElectricCyan.copy(alpha = 0.22f) else Color.Transparent,
+                        border = if (!isSatSelected) BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.65f)) else null,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("entrance_pin_map_style_street")
+                    ) {
+                        Text(
+                            text = "Street",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (!isSatSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (!isSatSelected) ElectricCyan else TextSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            if (hasTomTomKey) {
+                                selectedTheme = MapViewTheme.SATELLITE
+                            }
+                        },
+                        enabled = hasTomTomKey,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSatSelected) ElectricCyan.copy(alpha = 0.22f) else Color.Transparent,
+                        border = if (isSatSelected) BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.65f)) else null,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("entrance_pin_map_style_sat")
+                    ) {
+                        Text(
+                            text = "Sat",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isSatSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = when {
+                                isSatSelected -> ElectricCyan
+                                hasTomTomKey -> TextSecondary
+                                else -> TextSecondary.copy(alpha = 0.45f)
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            // Bottom-end compact + / - zoom buttons (>= 48 dp touch targets)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                IconButton(
+                    onClick = {
+                        runCatching { mapView.controller.zoomIn() }
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("entrance_pin_zoom_in_button")
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CockpitObsidian.copy(alpha = 0.90f),
+                        border = BorderStroke(1.dp, CockpitOutline),
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Zoom in map",
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        runCatching { mapView.controller.zoomOut() }
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("entrance_pin_zoom_out_button")
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CockpitObsidian.copy(alpha = 0.90f),
+                        border = BorderStroke(1.dp, CockpitOutline),
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Remove,
+                                contentDescription = "Zoom out map",
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Renders a crisp reference dot for the Favorite's original geocoded address:
+ * Signal Emerald (`#10B981`) for Home and Radar Amber (`#FFB300`) for other favorites,
+ * framed by a `#CC0F172A` dark halo ring for Satellite and Street legibility.
+ */
+private fun createFavoriteReferenceDotDrawable(
+    context: Context,
+    isHomeFavorite: Boolean,
+    density: Float
+): Drawable {
+    val sizePx = (18f * density.coerceAtLeast(1f)).roundToInt().coerceIn(18, 96)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    val s = sizePx.toFloat()
+    val cx = s * 0.5f
+    val cy = s * 0.5f
+
+    val haloPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = REFERENCE_DOT_DARK_HALO_ARGB
+        style = AndroidPaint.Style.FILL
+    }
+    canvas.drawCircle(cx, cy, s * 0.48f, haloPaint)
+
+    val whiteRimPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.argb(248, 248, 250, 252)
+        style = AndroidPaint.Style.FILL
+    }
+    canvas.drawCircle(cx, cy, s * 0.35f, whiteRimPaint)
+
+    val dotFillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = if (isHomeFavorite) {
+            AndroidColor.rgb(16, 185, 129)  // Signal Emerald #10B981
+        } else {
+            AndroidColor.rgb(255, 179, 0)   // Radar Amber #FFB300
+        }
+        style = AndroidPaint.Style.FILL
+    }
+    canvas.drawCircle(cx, cy, s * 0.26f, dotFillPaint)
+
+    return BitmapDrawable(context.resources, bmp)
 }
 
 @Composable

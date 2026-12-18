@@ -99,6 +99,8 @@ import com.example.service.ClusterPacketMirrorGateState
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
+import com.example.service.LinearAccelHealthSnapshot
+import com.example.service.LinearAccelHealthState
 import com.example.service.LoopBeatAction
 import com.example.service.LoopDetectorProfile
 import com.example.service.LoopParseOutcome
@@ -108,6 +110,7 @@ import com.example.service.ReplayBogeyPreset
 import com.example.service.ReplayFaultMode
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
+import com.example.service.TelemetryGaugeTracker
 import com.example.service.TelemetryLogStorageStats
 import com.example.state.ActiveTripTelemetry
 import com.example.state.AiModelOverrides
@@ -119,6 +122,7 @@ import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.RouteDestination
 import com.example.state.TelemetryGaugeState
+import com.example.state.TelemetrySlotMode
 import com.example.state.TelemetryStats
 import com.example.state.TomTomApiHealthState
 import com.example.state.TomTomHealthStatus
@@ -154,6 +158,53 @@ data class DiagnosticsHealthItem(
     val isOk: Boolean,
     val badgeText: String = if (isOk) "[OK]" else "[WARN]"
 )
+
+/**
+ * Pure-JVM presentation model mapping [LinearAccelHealthSnapshot] to its Diagnostics status label,
+ * calm informational badge, and [DiagnosticsRollupSeverity].
+ * - `ACTIVE_STREAMING` -> `[OK]` / `OK`
+ * - `ACCELEROMETER_FALLBACK` -> `[FALLBACK]` / `OK`
+ * - `IDLE_PAUSED` -> `[IDLE]` / `OK`
+ * - `HARDWARE_UNAVAILABLE` -> `[WARN]` / `WARN`
+ */
+data class LinearAccelDiagnosticsDisplay(
+    val statusLabel: String,
+    val badgeText: String,
+    val severity: DiagnosticsRollupSeverity
+) {
+    val isOk: Boolean
+        get() = severity == DiagnosticsRollupSeverity.OK
+}
+
+fun resolveLinearAccelDiagnosticsDisplay(
+    snapshot: LinearAccelHealthSnapshot,
+    slotMode: TelemetrySlotMode = TelemetrySlotMode.BOTH
+): LinearAccelDiagnosticsDisplay = when (snapshot.state) {
+    LinearAccelHealthState.ACTIVE_STREAMING -> LinearAccelDiagnosticsDisplay(
+        statusLabel = "50 Hz Streaming",
+        badgeText = "[OK]",
+        severity = DiagnosticsRollupSeverity.OK
+    )
+    LinearAccelHealthState.ACCELEROMETER_FALLBACK -> LinearAccelDiagnosticsDisplay(
+        statusLabel = "Active (Accelerometer Fallback)",
+        badgeText = "[FALLBACK]",
+        severity = DiagnosticsRollupSeverity.OK
+    )
+    LinearAccelHealthState.IDLE_PAUSED -> LinearAccelDiagnosticsDisplay(
+        statusLabel = when {
+            !slotMode.isEnabled -> "Paused (Gauge Off)"
+            snapshot.reason.contains("replay", ignoreCase = true) -> "Paused (Synthetic Replay)"
+            else -> "Ready (Idle while parked)"
+        },
+        badgeText = "[IDLE]",
+        severity = DiagnosticsRollupSeverity.OK
+    )
+    LinearAccelHealthState.HARDWARE_UNAVAILABLE -> LinearAccelDiagnosticsDisplay(
+        statusLabel = "Hardware Unavailable (No IMU)",
+        badgeText = "[WARN]",
+        severity = DiagnosticsRollupSeverity.WARN
+    )
+}
 
 /**
  * Immutable, zero-polling diagnostic snapshot assembled from existing in-memory/persisted
@@ -308,7 +359,8 @@ fun buildDiagnosticsSystemSnapshot(
     sabreIpc: RadarAppState.SabreIpcDiagnostics = RadarAppState.SabreIpcDiagnostics(),
     aiCopilotModelId: String = RadarAppState.aiCopilotModelId.value,
     aiTaggingModelId: String = RadarAppState.aiTaggingModelId.value,
-    nowMs: Long = System.currentTimeMillis()
+    nowMs: Long = System.currentTimeMillis(),
+    linearAccelHealth: LinearAccelHealthSnapshot? = telemetryGaugeState.linearAccelHealth
 ): DiagnosticsSystemSnapshot {
     val timeOnlyFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -575,23 +627,44 @@ fun buildDiagnosticsSystemSnapshot(
     } else {
         "Default Zero"
     }
-    val sensorStatePart = when {
-        telemetryGaugeState.sensorsActive -> "50 Hz Active"
-        telemetryGaugeState.isSessionIdle -> "Session Idle (Unregistered)"
-        !telemetryGaugeState.slotMode.isEnabled -> "Slot Mode None (Off)"
-        else -> "Standby"
+    val resolvedLinearAccelHealth = linearAccelHealth ?: telemetryGaugeState.linearAccelHealth ?: run {
+        val sm = context?.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val hasLinHw = runCatching {
+            sm?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) != null
+        }.getOrDefault(false)
+        val hasAccHw = runCatching {
+            sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null
+        }.getOrDefault(false)
+        val isActiveSession = carSessionActive || telemetryGaugeState.sensorsActive
+        TelemetryGaugeTracker.evaluateLinearAccelHealth(
+            hardwareProbed = sm != null && (hasLinHw || hasAccHw || isActiveSession),
+            hasLinearAccelHardware = hasLinHw,
+            hasFallbackAccelHardware = hasAccHw,
+            isLinearAccelRegistered = telemetryGaugeState.sensorsActive && hasLinHw,
+            isFallbackAccelRegistered = telemetryGaugeState.sensorsActive && !hasLinHw && hasAccHw,
+            slotMode = telemetryGaugeState.slotMode,
+            isSessionIdle = telemetryGaugeState.isSessionIdle,
+            isSyntheticReplayActive = RadarAppState.isSimulationLoopActive.value ||
+                SelfModeDriveReplayEngine.isSyntheticReplayActive(),
+            nowMs = nowMs
+        )
     }
+    val linearAccelDisplay = resolveLinearAccelDiagnosticsDisplay(
+        snapshot = resolvedLinearAccelHealth,
+        slotMode = telemetryGaugeState.slotMode
+    )
     val linearAccelCalibItem = DiagnosticsHealthItem(
         label = "Linear Accel & Zero Offset",
         value = String.format(
             Locale.US,
             "%s • Zero Lat %+.3fg / Long %+.3fg (%s)",
-            sensorStatePart,
+            linearAccelDisplay.statusLabel,
             telemetryGaugeState.calibrationLatOffsetG,
             telemetryGaugeState.calibrationLongOffsetG,
             calibTimePart
         ),
-        isOk = telemetryGaugeState.sensorsActive || !telemetryGaugeState.slotMode.isEnabled || telemetryGaugeState.isSessionIdle
+        isOk = linearAccelDisplay.isOk,
+        badgeText = linearAccelDisplay.badgeText
     )
 
     val fifoPct = String.format(Locale.US, "%.1f%%", telemetryLogStorageStats.usageFraction * 100f)

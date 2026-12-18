@@ -182,6 +182,49 @@ object MslAltitudeConverter {
     }
 }
 
+/**
+ * Diagnostic health classification for the `TYPE_LINEAR_ACCELERATION` sensor lifecycle.
+ * Distinguishes confirmed hardware unavailability from intentional idle/paused states
+ * (parked vehicle, gauge hidden, or synthetic replay) and active accelerometer fallback streaming
+ * so Diagnostics cards never emit false persistent standby warnings.
+ */
+enum class LinearAccelHealthState(
+    val displayLabel: String,
+    val isHealthy: Boolean,
+    val shouldWarnInDiagnostics: Boolean
+) {
+    ACTIVE_STREAMING(
+        displayLabel = "Streaming",
+        isHealthy = true,
+        shouldWarnInDiagnostics = false
+    ),
+    ACCELEROMETER_FALLBACK(
+        displayLabel = "Accelerometer fallback",
+        isHealthy = true,
+        shouldWarnInDiagnostics = false
+    ),
+    IDLE_PAUSED(
+        displayLabel = "Idle / paused",
+        isHealthy = true,
+        shouldWarnInDiagnostics = false
+    ),
+    HARDWARE_UNAVAILABLE(
+        displayLabel = "Hardware unavailable",
+        isHealthy = false,
+        shouldWarnInDiagnostics = true
+    )
+}
+
+data class LinearAccelHealthSnapshot(
+    val state: LinearAccelHealthState,
+    val reason: String,
+    val hardwareProbed: Boolean,
+    val hasLinearAccelHardware: Boolean,
+    val hasFallbackAccelHardware: Boolean,
+    val isListenerRegistered: Boolean,
+    val lastSampleMs: Long
+)
+
 class TelemetryGaugeTracker(
     private val onStateChanged: ((TelemetryGaugeState) -> Unit)? = null,
     private val onDownsampledSample: ((TelemetryLogSample) -> Unit)? = null,
@@ -196,6 +239,13 @@ class TelemetryGaugeTracker(
     private var pressureSensor: Sensor? = null
     private var isRegistered: Boolean = false
     private var hasBarometerHardware: Boolean = false
+    private var linearAccelHardwareProbed: Boolean = false
+    private var hasLinearAccelHardware: Boolean = false
+    private var hasFallbackAccelHardware: Boolean = false
+    private var isLinearAccelRegistered: Boolean = false
+    private var isFallbackAccelRegistered: Boolean = false
+    private var lastLinearAccelSampleMs: Long = 0L
+    private var lastFallbackAccelSampleMs: Long = 0L
 
     private var state: TelemetryGaugeState = TelemetryGaugeState()
 
@@ -219,6 +269,7 @@ class TelemetryGaugeTracker(
     // Complementary filter altimeter + cold-start (<15m) & garage-exit spike gate state
     private var isAltitudeLocked: Boolean = false
     private var fusedAltitudeMeters: Double? = null
+    private var climbAnchorAltitudeMeters: Double? = null
     private var lastBaroIsaAltitudeMeters: Double? = null
     private var lastBaroTimestampMs: Long = 0L
     private var lastValidatedGpsAltMeters: Double? = null
@@ -259,20 +310,88 @@ class TelemetryGaugeTracker(
     fun isSensorRegistered(): Boolean = isRegistered
 
     @Synchronized
+    fun linearAccelHealthSnapshot(nowMs: Long = System.currentTimeMillis()): LinearAccelHealthSnapshot =
+        buildLinearAccelHealthLocked(nowMs = nowMs)
+
+    private fun buildLinearAccelHealthLocked(
+        slotMode: TelemetrySlotMode = state.slotMode,
+        sessionIdle: Boolean = isSessionIdle,
+        nowMs: Long = System.currentTimeMillis()
+    ): LinearAccelHealthSnapshot {
+        val isSynthetic = com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        return evaluateLinearAccelHealth(
+            hardwareProbed = linearAccelHardwareProbed,
+            hasLinearAccelHardware = hasLinearAccelHardware,
+            hasFallbackAccelHardware = hasFallbackAccelHardware,
+            isLinearAccelRegistered = isLinearAccelRegistered,
+            isFallbackAccelRegistered = isFallbackAccelRegistered,
+            slotMode = slotMode,
+            isSessionIdle = sessionIdle,
+            isSyntheticReplayActive = isSynthetic,
+            lastLinearAccelSampleMs = lastLinearAccelSampleMs,
+            lastFallbackAccelSampleMs = lastFallbackAccelSampleMs,
+            nowMs = nowMs
+        )
+    }
+
+    private fun probeAccelHardwareLocked(context: Context) {
+        val mgr = sensorManager
+            ?: (context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)
+            ?: return
+        sensorManager = mgr
+        val lin = runCatching { mgr.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) }.getOrNull()
+        val acc = runCatching { mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }.getOrNull()
+        linearAccelHardwareProbed = true
+        hasLinearAccelHardware = lin != null
+        hasFallbackAccelHardware = acc != null
+    }
+
+    @Synchronized
+    private fun recordHardwareAccelSampleTimestamp(isLinear: Boolean, nowMs: Long) {
+        if (isLinear) {
+            lastLinearAccelSampleMs = nowMs
+        } else {
+            lastFallbackAccelSampleMs = nowMs
+        }
+    }
+
+    @Synchronized
     fun startSensors(context: Context) {
         appContext = context.applicationContext
-        if (isRegistered || !state.slotMode.isEnabled || isSessionIdle) return
+        probeAccelHardwareLocked(context)
+        if (isRegistered || !state.slotMode.isEnabled || isSessionIdle) {
+            val health = buildLinearAccelHealthLocked()
+            if (state.linearAccelHealth != health) {
+                val next = state.copy(linearAccelHealth = health)
+                state = next
+                notifyListener(next)
+            }
+            return
+        }
         if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
         ) {
+            val health = buildLinearAccelHealthLocked()
+            if (state.linearAccelHealth != health) {
+                val next = state.copy(linearAccelHealth = health)
+                state = next
+                notifyListener(next)
+            }
             return
         }
-        val mgr = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        val mgr = sensorManager
+            ?: (context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)
+            ?: return
         sensorManager = mgr
         linearAccelSensor = mgr.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         gravitySensor = mgr.getDefaultSensor(Sensor.TYPE_GRAVITY)
+        val rawAccelSensor = mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        linearAccelHardwareProbed = true
+        hasLinearAccelHardware = linearAccelSensor != null
+        hasFallbackAccelHardware = rawAccelSensor != null
         fallbackAccelSensor = if (gravitySensor == null || linearAccelSensor == null) {
-            mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            rawAccelSensor
         } else {
             null
         }
@@ -280,9 +399,12 @@ class TelemetryGaugeTracker(
         hasBarometerHardware = pressureSensor != null
 
         var anyRegistered = false
+        var linearReg = false
+        var fallbackReg = false
         linearAccelSensor?.let {
             if (runCatching { mgr.registerListener(this, it, SENSOR_RATE) }.getOrDefault(false)) {
                 anyRegistered = true
+                linearReg = true
             }
         }
         gravitySensor?.let {
@@ -293,6 +415,7 @@ class TelemetryGaugeTracker(
         fallbackAccelSensor?.let {
             if (runCatching { mgr.registerListener(this, it, SENSOR_RATE) }.getOrDefault(false)) {
                 anyRegistered = true
+                fallbackReg = true
             }
         }
         pressureSensor?.let {
@@ -302,10 +425,13 @@ class TelemetryGaugeTracker(
         }
 
         isRegistered = anyRegistered
+        isLinearAccelRegistered = linearReg
+        isFallbackAccelRegistered = fallbackReg
         val next = state.copy(
             sensorsActive = isRegistered,
             hasBarometerHardware = hasBarometerHardware,
-            isSessionIdle = isSessionIdle
+            isSessionIdle = isSessionIdle,
+            linearAccelHealth = buildLinearAccelHealthLocked()
         )
         if (next != state) {
             state = next
@@ -320,6 +446,8 @@ class TelemetryGaugeTracker(
             runCatching { sensorManager?.unregisterListener(this) }
             isRegistered = false
         }
+        isLinearAccelRegistered = false
+        isFallbackAccelRegistered = false
         hasGravityFix = false
         gravX = 0.0
         gravY = 0.0
@@ -336,7 +464,8 @@ class TelemetryGaugeTracker(
             currentLongitudinalG = 0.0,
             currentCombinedG = 0.0,
             hasGForceSignal = false,
-            isSessionIdle = isSessionIdle
+            isSessionIdle = isSessionIdle,
+            linearAccelHealth = buildLinearAccelHealthLocked()
         )
         if (next != state) {
             state = next
@@ -382,6 +511,9 @@ class TelemetryGaugeTracker(
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         appContext = context.applicationContext
+        if (!linearAccelHardwareProbed) {
+            probeAccelHardwareLocked(context)
+        }
         if (!state.slotMode.isEnabled) {
             isSessionIdle = false
             stationarySinceMs = null
@@ -394,10 +526,17 @@ class TelemetryGaugeTracker(
             isSessionIdle = false
             if (!isRegistered) {
                 startSensors(context)
-            } else if (state.isSessionIdle) {
-                val next = state.copy(isSessionIdle = false, sensorsActive = isRegistered)
-                state = next
-                notifyListener(next)
+            } else {
+                val health = buildLinearAccelHealthLocked(nowMs = nowMs)
+                if (state.isSessionIdle || state.linearAccelHealth != health) {
+                    val next = state.copy(
+                        isSessionIdle = false,
+                        sensorsActive = isRegistered,
+                        linearAccelHealth = health
+                    )
+                    state = next
+                    notifyListener(next)
+                }
             }
             return isRegistered
         }
@@ -406,6 +545,12 @@ class TelemetryGaugeTracker(
         val since = stationarySinceMs
         if (since == null) {
             stationarySinceMs = nowMs
+            val health = buildLinearAccelHealthLocked(nowMs = nowMs)
+            if (state.linearAccelHealth != health) {
+                val next = state.copy(linearAccelHealth = health)
+                state = next
+                notifyListener(next)
+            }
             return isRegistered
         }
         if (nowMs - since >= IDLE_UNREGISTER_DELAY_MS) {
@@ -439,7 +584,8 @@ class TelemetryGaugeTracker(
             showOnAndroidAuto = showOnAndroidAuto,
             cometTailSeconds = clampedTail,
             calibrationLatOffsetG = cleanLatOff,
-            calibrationLongOffsetG = cleanLongOff
+            calibrationLongOffsetG = cleanLongOff,
+            linearAccelHealth = buildLinearAccelHealthLocked(slotMode = slotMode)
         )
         if (next != state) {
             state = next
@@ -543,6 +689,7 @@ class TelemetryGaugeTracker(
         trip2EndMs = oldTrip1End
         trip1StartMs = nowMs
         pendingTripRollover = false
+        climbAnchorAltitudeMeters = fusedAltitudeMeters ?: state.currentAltitudeMeters
 
         val freshTrip1 = TelemetryGaugeBucket()
         val next = state.copy(
@@ -788,14 +935,20 @@ class TelemetryGaugeTracker(
         }
 
         val nextLive = updateBucketWithGForce(state.liveBucket, effLatG, effLongG, combinedG, nowMs)
-        // Update ONLY Trip 1 for active driving; keep Trip 2 frozen as the previous completed trip
+        // Accumulate continuously into Live, Trip 1, and Trip 2 regardless of active display tab (L / 1 / 2)
         val nextTrip1 = if (isEphemeralSim) state.trip1Bucket else updateBucketWithGForce(state.trip1Bucket, effLatG, effLongG, combinedG, nowMs)
-        val nextTrip2 = state.trip2Bucket
+        val nextTrip2 = if (isEphemeralSim) state.trip2Bucket else updateBucketWithGForce(state.trip2Bucket, effLatG, effLongG, combinedG, nowMs)
 
-        if (!isEphemeralSim && nextTrip1 != state.trip1Bucket) {
+        if (!isEphemeralSim && (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket)) {
             bucketsDirty = true
         }
 
+        val shouldPublish = nowMs - lastStatePublishMs >= STATE_PUBLISH_INTERVAL_MS
+        val nextHealth = if (shouldPublish || state.linearAccelHealth == null) {
+            buildLinearAccelHealthLocked(nowMs = nowMs)
+        } else {
+            state.linearAccelHealth
+        }
         val next = state.copy(
             currentLateralG = effLatG,
             currentLongitudinalG = effLongG,
@@ -803,10 +956,11 @@ class TelemetryGaugeTracker(
             hasGForceSignal = true,
             liveBucket = nextLive,
             trip1Bucket = nextTrip1,
-            trip2Bucket = nextTrip2
+            trip2Bucket = nextTrip2,
+            linearAccelHealth = nextHealth
         )
         state = next
-        if (nowMs - lastStatePublishMs >= STATE_PUBLISH_INTERVAL_MS) {
+        if (shouldPublish) {
             lastStatePublishMs = nowMs
             notifyListener(next)
         }
@@ -939,6 +1093,7 @@ class TelemetryGaugeTracker(
             pendingColdStartNegAltTimeMs = 0L
             isAltitudeLocked = true
             fusedAltitudeMeters = altitudeMeters
+            climbAnchorAltitudeMeters = altitudeMeters
             lastValidatedGpsAltMeters = altitudeMeters
             lastValidatedGpsTimestampMs = nowMs
             altJumpWindowAnchorMeters = altitudeMeters
@@ -1003,6 +1158,7 @@ class TelemetryGaugeTracker(
             if (altitudeMeters < -150.0) return state
             isAltitudeLocked = true
             fusedAltitudeMeters = altitudeMeters
+            climbAnchorAltitudeMeters = altitudeMeters
             lastValidatedGpsAltMeters = altitudeMeters
             lastValidatedGpsTimestampMs = nowMs
             return commitFusedAltitudeMeters(
@@ -1175,10 +1331,18 @@ class TelemetryGaugeTracker(
             return state
         }
 
-        val delta = if (prevAlt != null && state.isAltitudeLocked) altitudeMeters - prevAlt else 0.0
-        val effectiveDelta = if (abs(delta) >= ALTITUDE_DELTA_DEADBAND_METERS && abs(delta) <= MAX_STEP_ALT_DELTA_METERS) {
-            delta
+        // Hysteresis elevation delta: hold anchor across smooth 50 Hz barometric / 1 Hz GPS
+        // micro-steps until net displacement reaches >= 1.2 m so smooth climbs/descents never
+        // drop to 0.0 m while small stationary jitter remains suppressed.
+        val effectiveDelta = if (state.isAltitudeLocked) {
+            val (creditedDelta, nextAnchor) = accumulateHysteresisAltitudeDelta(
+                anchorAltitudeMeters = climbAnchorAltitudeMeters ?: prevAlt,
+                currentAltitudeMeters = altitudeMeters
+            )
+            climbAnchorAltitudeMeters = nextAnchor
+            creditedDelta
         } else {
+            climbAnchorAltitudeMeters = altitudeMeters
             0.0
         }
 
@@ -1211,6 +1375,7 @@ class TelemetryGaugeTracker(
                 TelemetryRenderDataHub.notifyListeners()
             } else {
                 TelemetryRenderDataHub.recordAltitudeForActiveTrip(altitudeMeters.toFloat())
+                TelemetryRenderDataHub.elevationBufferFor(TelemetryTripMode.TRIP_2).append(altitudeMeters.toFloat())
             }
         }
 
@@ -1219,12 +1384,13 @@ class TelemetryGaugeTracker(
             accumulateDownsampleAltitudeLocked(altitudeMeters = altitudeMeters, nowMs = nowMs)
         }
 
+        // Accumulate climb/descent and altitude bounds continuously across Live, Trip 1, and Trip 2
+        // regardless of which display tab (L / 1 / 2) is currently selected.
         val nextLive = updateBucketWithAltitude(state.liveBucket, altitudeMeters, effectiveDelta, nowMs)
-        // Update ONLY Trip 1 for active driving; keep Trip 2 frozen as the previous completed trip
         val nextTrip1 = if (isEphemeralSim) state.trip1Bucket else updateBucketWithAltitude(state.trip1Bucket, altitudeMeters, effectiveDelta, nowMs)
-        val nextTrip2 = state.trip2Bucket
+        val nextTrip2 = if (isEphemeralSim) state.trip2Bucket else updateBucketWithAltitude(state.trip2Bucket, altitudeMeters, effectiveDelta, nowMs)
 
-        if (!isEphemeralSim && nextTrip1 != state.trip1Bucket) {
+        if (!isEphemeralSim && (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket)) {
             bucketsDirty = true
         }
 
@@ -1323,6 +1489,7 @@ class TelemetryGaugeTracker(
         nowMs: Long = System.currentTimeMillis()
     ): TelemetryGaugeState {
         TelemetryRenderDataHub.clearElevationBucket(mode)
+        climbAnchorAltitudeMeters = fusedAltitudeMeters ?: state.currentAltitudeMeters
         val cleared = TelemetryGaugeBucket()
         val next = when (mode) {
             TelemetryTripMode.LIVE -> state.copy(
@@ -1409,6 +1576,7 @@ class TelemetryGaugeTracker(
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
                 if (event.values.size >= 3) {
+                    recordHardwareAccelSampleTimestamp(isLinear = true, nowMs = nowMs)
                     val ax = event.values[0].toDouble()
                     val ay = event.values[1].toDouble()
                     val az = event.values[2].toDouble()
@@ -1431,6 +1599,7 @@ class TelemetryGaugeTracker(
                     val az = event.values[2].toDouble()
                     onGravityVectorSample(ax, ay, az)
                     if (linearAccelSensor == null) {
+                        recordHardwareAccelSampleTimestamp(isLinear = false, nowMs = nowMs)
                         onLinearAccelerationSample(
                             axMps2 = ax - gravX,
                             ayMps2 = ay - gravY,
@@ -1662,54 +1831,229 @@ class TelemetryGaugeTracker(
         const val PLOT_SAMPLE_INTERVAL_MS: Long = 2_000L
         const val STATE_PUBLISH_INTERVAL_MS: Long = 100L
         const val PERSIST_THROTTLE_MS: Long = 10_000L
+        const val LINEAR_ACCEL_STALE_STREAM_MS: Long = 10_000L
+
+        /**
+         * Pure-JVM hysteresis elevation accumulator: keeps [anchorAltitudeMeters] fixed across
+         * sub-deadband barometric (50 Hz) or smoothed GPS (1 Hz) micro-steps until cumulative
+         * vertical displacement reaches at least [deadbandMeters] (1.2 m), then credits the full
+         * bounded delta (`<= maxStepMeters`) and advances the anchor.
+         *
+         * Returns `(creditedDeltaMeters, nextAnchorAltitudeMeters)`.
+         */
+        fun accumulateHysteresisAltitudeDelta(
+            anchorAltitudeMeters: Double?,
+            currentAltitudeMeters: Double,
+            deadbandMeters: Double = ALTITUDE_DELTA_DEADBAND_METERS,
+            maxStepMeters: Double = MAX_STEP_ALT_DELTA_METERS
+        ): Pair<Double, Double?> {
+            if (!currentAltitudeMeters.isFinite()) return 0.0 to anchorAltitudeMeters
+            if (anchorAltitudeMeters == null || !anchorAltitudeMeters.isFinite()) {
+                return 0.0 to currentAltitudeMeters
+            }
+            val netDelta = currentAltitudeMeters - anchorAltitudeMeters
+            val absDelta = abs(netDelta)
+            if (absDelta < deadbandMeters) {
+                return 0.0 to anchorAltitudeMeters
+            }
+            if (absDelta > maxStepMeters) {
+                return 0.0 to currentAltitudeMeters
+            }
+            return netDelta to currentAltitudeMeters
+        }
+
+        /**
+         * Pure-JVM evaluator classifying `TYPE_LINEAR_ACCELERATION` sensor health into four
+         * unambiguous states: [LinearAccelHealthState.HARDWARE_UNAVAILABLE],
+         * [LinearAccelHealthState.IDLE_PAUSED], [LinearAccelHealthState.ACCELEROMETER_FALLBACK],
+         * and [LinearAccelHealthState.ACTIVE_STREAMING].
+         */
+        fun evaluateLinearAccelHealth(
+            hardwareProbed: Boolean,
+            hasLinearAccelHardware: Boolean,
+            hasFallbackAccelHardware: Boolean,
+            isLinearAccelRegistered: Boolean,
+            isFallbackAccelRegistered: Boolean,
+            slotMode: TelemetrySlotMode,
+            isSessionIdle: Boolean,
+            isSyntheticReplayActive: Boolean = false,
+            lastLinearAccelSampleMs: Long = 0L,
+            lastFallbackAccelSampleMs: Long = 0L,
+            nowMs: Long = 0L,
+            staleStreamWindowMs: Long = LINEAR_ACCEL_STALE_STREAM_MS
+        ): LinearAccelHealthSnapshot {
+            val anyRegistered = isLinearAccelRegistered || isFallbackAccelRegistered
+            val latestSampleMs = max(lastLinearAccelSampleMs, lastFallbackAccelSampleMs)
+
+            if (hardwareProbed && !hasLinearAccelHardware && !hasFallbackAccelHardware) {
+                return LinearAccelHealthSnapshot(
+                    state = LinearAccelHealthState.HARDWARE_UNAVAILABLE,
+                    reason = "No linear acceleration or accelerometer sensor present",
+                    hardwareProbed = true,
+                    hasLinearAccelHardware = false,
+                    hasFallbackAccelHardware = false,
+                    isListenerRegistered = false,
+                    lastSampleMs = latestSampleMs
+                )
+            }
+
+            if (!slotMode.isEnabled) {
+                return LinearAccelHealthSnapshot(
+                    state = LinearAccelHealthState.IDLE_PAUSED,
+                    reason = "Telemetry gauge hidden (${slotMode.shortLabel})",
+                    hardwareProbed = hardwareProbed,
+                    hasLinearAccelHardware = hasLinearAccelHardware,
+                    hasFallbackAccelHardware = hasFallbackAccelHardware,
+                    isListenerRegistered = anyRegistered,
+                    lastSampleMs = latestSampleMs
+                )
+            }
+
+            if (isSyntheticReplayActive) {
+                return LinearAccelHealthSnapshot(
+                    state = LinearAccelHealthState.IDLE_PAUSED,
+                    reason = "Paused during synthetic drive replay",
+                    hardwareProbed = hardwareProbed,
+                    hasLinearAccelHardware = hasLinearAccelHardware,
+                    hasFallbackAccelHardware = hasFallbackAccelHardware,
+                    isListenerRegistered = anyRegistered,
+                    lastSampleMs = latestSampleMs
+                )
+            }
+
+            if (isSessionIdle) {
+                return LinearAccelHealthSnapshot(
+                    state = LinearAccelHealthState.IDLE_PAUSED,
+                    reason = "Paused while parked/idle",
+                    hardwareProbed = hardwareProbed,
+                    hasLinearAccelHardware = hasLinearAccelHardware,
+                    hasFallbackAccelHardware = hasFallbackAccelHardware,
+                    isListenerRegistered = anyRegistered,
+                    lastSampleMs = latestSampleMs
+                )
+            }
+
+            if (!anyRegistered) {
+                return LinearAccelHealthSnapshot(
+                    state = LinearAccelHealthState.IDLE_PAUSED,
+                    reason = if (!hardwareProbed) {
+                        "Standby until driving session starts"
+                    } else {
+                        "Sensor listener paused while inactive"
+                    },
+                    hardwareProbed = hardwareProbed,
+                    hasLinearAccelHardware = hasLinearAccelHardware,
+                    hasFallbackAccelHardware = hasFallbackAccelHardware,
+                    isListenerRegistered = false,
+                    lastSampleMs = latestSampleMs
+                )
+            }
+
+            if (hasLinearAccelHardware && isLinearAccelRegistered) {
+                val isStale = lastLinearAccelSampleMs > 0L &&
+                    nowMs > 0L &&
+                    (nowMs - lastLinearAccelSampleMs) > staleStreamWindowMs
+                return if (isStale) {
+                    LinearAccelHealthSnapshot(
+                        state = LinearAccelHealthState.IDLE_PAUSED,
+                        reason = "TYPE_LINEAR_ACCELERATION idle between frames",
+                        hardwareProbed = hardwareProbed,
+                        hasLinearAccelHardware = true,
+                        hasFallbackAccelHardware = hasFallbackAccelHardware,
+                        isListenerRegistered = true,
+                        lastSampleMs = lastLinearAccelSampleMs
+                    )
+                } else {
+                    LinearAccelHealthSnapshot(
+                        state = LinearAccelHealthState.ACTIVE_STREAMING,
+                        reason = if (lastLinearAccelSampleMs > 0L) {
+                            "TYPE_LINEAR_ACCELERATION streaming"
+                        } else {
+                            "TYPE_LINEAR_ACCELERATION active"
+                        },
+                        hardwareProbed = hardwareProbed,
+                        hasLinearAccelHardware = true,
+                        hasFallbackAccelHardware = hasFallbackAccelHardware,
+                        isListenerRegistered = true,
+                        lastSampleMs = lastLinearAccelSampleMs
+                    )
+                }
+            }
+
+            if (!hasLinearAccelHardware && hasFallbackAccelHardware && isFallbackAccelRegistered) {
+                return LinearAccelHealthSnapshot(
+                    state = LinearAccelHealthState.ACCELEROMETER_FALLBACK,
+                    reason = "Streaming via TYPE_ACCELEROMETER gravity-separated fallback",
+                    hardwareProbed = hardwareProbed,
+                    hasLinearAccelHardware = false,
+                    hasFallbackAccelHardware = true,
+                    isListenerRegistered = true,
+                    lastSampleMs = lastFallbackAccelSampleMs
+                )
+            }
+
+            return LinearAccelHealthSnapshot(
+                state = LinearAccelHealthState.IDLE_PAUSED,
+                reason = "Sensor standby",
+                hardwareProbed = hardwareProbed,
+                hasLinearAccelHardware = hasLinearAccelHardware,
+                hasFallbackAccelHardware = hasFallbackAccelHardware,
+                isListenerRegistered = anyRegistered,
+                lastSampleMs = latestSampleMs
+            )
+        }
+
+        private fun bucketHasAnyData(bucket: TelemetryGaugeBucket): Boolean =
+            !bucket.isEmpty() ||
+                bucket.peakAccelG > 0.0 ||
+                bucket.peakBrakeG > 0.0 ||
+                bucket.peakLeftG > 0.0 ||
+                bucket.peakRightG > 0.0 ||
+                bucket.peakLateralG > 0.0 ||
+                bucket.peakCombinedG > 0.0 ||
+                bucket.totalClimbMeters > 0.0 ||
+                bucket.totalDescentMeters > 0.0
+
+        private fun cleanNonNegative(value: Double): Double =
+            value.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
 
         /**
          * Merges DataStore-persisted bucket with sidecar `trip_peaks_meta.json` so restarts never
          * flatten exact 4-way peak holds (`peakAccelG`, `peakBrakeG`, `peakLeftG`, `peakRightG`)
-         * while strictly honoring trip rollovers and explicit resets (`tripStartMs` / newer reset).
+         * or accumulated `totalClimbMeters` / `totalDescentMeters`, while strictly honoring trip
+         * rollovers and explicit resets (`tripStartMs` strictly newer than DataStore `lastUpdatedMs`).
          */
         fun mergePersistedBucketWithMetadata(
             dataStoreBucket: TelemetryGaugeBucket,
             sidecarMeta: TelemetryTripPeakMetadata
         ): TelemetryGaugeBucket {
+            val dsHasData = bucketHasAnyData(dataStoreBucket)
             if (sidecarMeta.tripStartMs > 0L &&
                 dataStoreBucket.lastUpdatedMs in 1L until sidecarMeta.tripStartMs
             ) {
                 return if (sidecarMeta.hasData) sidecarMeta.toBucket() else TelemetryGaugeBucket()
             }
-            if (dataStoreBucket.isEmpty() && !sidecarMeta.hasData) return dataStoreBucket
-            if (dataStoreBucket.isEmpty() && sidecarMeta.hasData) {
+            if (!dsHasData && !sidecarMeta.hasData) return dataStoreBucket
+            if (!dsHasData && sidecarMeta.hasData) {
                 return sidecarMeta.toBucket()
             }
             if (!sidecarMeta.hasData) {
-                return if (sidecarMeta.tripStartMs > 0L &&
-                    dataStoreBucket.lastUpdatedMs in 1L..sidecarMeta.tripStartMs
-                ) {
-                    TelemetryGaugeBucket()
-                } else {
-                    dataStoreBucket
-                }
-            }
-            // If one source reflects a freshly rolled-over / reset trip (strictly newer timestamp
-            // with fewer samples than the stale prior trip), prefer the newer trip instead of
-            // ratcheting peaks back up to the old drive.
-            if (dataStoreBucket.lastUpdatedMs > sidecarMeta.lastUpdatedMs + 5_000L &&
-                dataStoreBucket.gSampleCount < sidecarMeta.gSampleCount
-            ) {
                 return dataStoreBucket
             }
-            if (sidecarMeta.lastUpdatedMs > dataStoreBucket.lastUpdatedMs + 5_000L &&
-                sidecarMeta.gSampleCount < dataStoreBucket.gSampleCount
-            ) {
-                return sidecarMeta.toBucket()
-            }
+
+            val mergedLeft = max(cleanNonNegative(dataStoreBucket.peakLeftG), cleanNonNegative(sidecarMeta.peakLeftG))
+            val mergedRight = max(cleanNonNegative(dataStoreBucket.peakRightG), cleanNonNegative(sidecarMeta.peakRightG))
+            val mergedLateral = max(
+                max(cleanNonNegative(dataStoreBucket.peakLateralG), cleanNonNegative(sidecarMeta.peakLateralG)),
+                max(mergedLeft, mergedRight)
+            )
             return dataStoreBucket.copy(
-                peakCombinedG = max(dataStoreBucket.peakCombinedG, sidecarMeta.peakCombinedG),
-                peakLateralG = max(dataStoreBucket.peakLateralG, sidecarMeta.peakLateralG),
-                peakLeftG = max(dataStoreBucket.peakLeftG, sidecarMeta.peakLeftG),
-                peakRightG = max(dataStoreBucket.peakRightG, sidecarMeta.peakRightG),
-                peakAccelG = max(dataStoreBucket.peakAccelG, sidecarMeta.peakAccelG),
-                peakBrakeG = max(dataStoreBucket.peakBrakeG, sidecarMeta.peakBrakeG),
+                peakCombinedG = max(cleanNonNegative(dataStoreBucket.peakCombinedG), cleanNonNegative(sidecarMeta.peakCombinedG)),
+                peakLateralG = mergedLateral,
+                peakLeftG = mergedLeft,
+                peakRightG = mergedRight,
+                peakAccelG = max(cleanNonNegative(dataStoreBucket.peakAccelG), cleanNonNegative(sidecarMeta.peakAccelG)),
+                peakBrakeG = max(cleanNonNegative(dataStoreBucket.peakBrakeG), cleanNonNegative(sidecarMeta.peakBrakeG)),
                 startAltitudeMeters = dataStoreBucket.startAltitudeMeters ?: sidecarMeta.startAltitudeMeters,
                 latestAltitudeMeters = if (sidecarMeta.lastUpdatedMs > dataStoreBucket.lastUpdatedMs) {
                     sidecarMeta.latestAltitudeMeters ?: dataStoreBucket.latestAltitudeMeters
@@ -1718,8 +2062,8 @@ class TelemetryGaugeTracker(
                 },
                 minAltitudeMeters = listOfNotNull(dataStoreBucket.minAltitudeMeters, sidecarMeta.minAltitudeMeters).minOrNull(),
                 maxAltitudeMeters = listOfNotNull(dataStoreBucket.maxAltitudeMeters, sidecarMeta.maxAltitudeMeters).maxOrNull(),
-                totalClimbMeters = max(dataStoreBucket.totalClimbMeters, sidecarMeta.totalClimbMeters),
-                totalDescentMeters = max(dataStoreBucket.totalDescentMeters, sidecarMeta.totalDescentMeters),
+                totalClimbMeters = max(cleanNonNegative(dataStoreBucket.totalClimbMeters), cleanNonNegative(sidecarMeta.totalClimbMeters)),
+                totalDescentMeters = max(cleanNonNegative(dataStoreBucket.totalDescentMeters), cleanNonNegative(sidecarMeta.totalDescentMeters)),
                 gSampleCount = max(dataStoreBucket.gSampleCount, sidecarMeta.gSampleCount),
                 altSampleCount = max(dataStoreBucket.altSampleCount, sidecarMeta.altSampleCount),
                 lastUpdatedMs = max(dataStoreBucket.lastUpdatedMs, sidecarMeta.lastUpdatedMs)

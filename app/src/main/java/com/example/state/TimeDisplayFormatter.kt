@@ -17,15 +17,16 @@ import java.util.Locale
  * Jetpack Compose phone UI (`AnnotatedString`), and pure-JVM plain-text callers.
  *
  * Formatting rules:
- * - **12-hour (`use24HourTime == false`)**: no leading zero on hour, lowercase `a`/`p`,
- *   no space before `a`/`p` (e.g. `6:54a`, `15m • 6:54a`). In `Spannable` and `Annotated`
- *   variants, the trailing `a`/`p` is rendered at half-size (`0.5f` / `0.5.em`).
+ * - **12-hour (`use24HourTime == false`)**: no leading zero on hour, lowercase `am`/`pm`,
+ *   no space before `am`/`pm` (e.g. `8:39am`, `13m • 8:39am`, `22m • 9:45pm`). In `Spannable`
+ *   and `Annotated` variants, the trailing `am`/`pm` is rendered at `0.85f` / `0.85.em` so it
+ *   remains clearly legible on SYNC 4A while staying strictly smaller than the `m` in minutes.
  * - **24-hour (`use24HourTime == true`)**: zero-padded 2-digit hour `HH:mm` with no
- *   meridiem suffix (e.g. `06:54`, `15m • 06:54`).
+ *   meridiem suffix (e.g. `08:39`, `13m • 08:39`).
  */
 object TimeDisplayFormatter {
 
-    const val MERIDIEM_RELATIVE_SIZE: Float = 0.5f
+    const val MERIDIEM_RELATIVE_SIZE: Float = 0.85f
     const val ETA_SEPARATOR: String = " • "
 
     private data class ClockParts(
@@ -54,7 +55,7 @@ object TimeDisplayFormatter {
                 0 -> 12
                 else -> mod
             }
-            val meridiem = if (hour24 < 12) "a" else "p"
+            val meridiem = if (hour24 < 12) "am" else "pm"
             ClockParts(
                 base = String.format(Locale.US, "%d:%02d", hour12, minute),
                 meridiem = meridiem
@@ -71,7 +72,7 @@ object TimeDisplayFormatter {
     ): Long = nowEpochMillis + durationSeconds.coerceAtLeast(0L) * 1_000L
 
     /**
-     * Pure-JVM clock time formatter returning plain text (`6:54a` in 12-hour or `06:54` in 24-hour).
+     * Pure-JVM clock time formatter returning plain text (`8:39am` in 12-hour or `08:39` in 24-hour).
      */
     fun formatClockTimePlain(
         epochMillis: Long,
@@ -80,8 +81,8 @@ object TimeDisplayFormatter {
     ): String = resolveClockParts(epochMillis, use24HourTime, zoneId).plainText
 
     /**
-     * Android Auto View clock time formatter applying [RelativeSizeSpan]`(0.5f)` to the
-     * trailing lowercase `a`/`p` in 12-hour mode.
+     * Android Auto View clock time formatter applying [RelativeSizeSpan]`(0.85f)` to the
+     * trailing lowercase `am`/`pm` in 12-hour mode.
      */
     fun formatClockTimeSpannable(
         epochMillis: Long,
@@ -103,8 +104,8 @@ object TimeDisplayFormatter {
     }
 
     /**
-     * Compose phone UI clock time formatter applying `SpanStyle(fontSize = 0.5.em)` to the
-     * trailing lowercase `a`/`p` in 12-hour mode. Pure-JVM safe (no Android framework calls).
+     * Compose phone UI clock time formatter applying `SpanStyle(fontSize = 0.85.em)` to the
+     * trailing lowercase `am`/`pm` in 12-hour mode. Pure-JVM safe (no Android framework calls).
      */
     fun formatClockTimeAnnotated(
         epochMillis: Long,
@@ -152,7 +153,7 @@ object TimeDisplayFormatter {
 
     /**
      * Pure-JVM combined ETA duration and arrival clock formatter
-     * (e.g. `15m • 6:54a` in 12-hour or `15m • 06:54` in 24-hour).
+     * (e.g. `13m • 8:39am` in 12-hour or `13m • 08:39` in 24-hour).
      */
     fun formatEtaDurationAndClockPlain(
         durationSeconds: Long,
@@ -168,7 +169,7 @@ object TimeDisplayFormatter {
 
     /**
      * Android Auto View combined ETA duration and arrival clock formatter applying
-     * [RelativeSizeSpan]`(0.5f)` to the trailing `a`/`p` in 12-hour mode.
+     * [RelativeSizeSpan]`(0.85f)` to the trailing `am`/`pm` in 12-hour mode.
      */
     fun formatEtaDurationAndClockSpannable(
         durationSeconds: Long,
@@ -194,7 +195,7 @@ object TimeDisplayFormatter {
 
     /**
      * Compose phone UI combined ETA duration and arrival clock formatter applying
-     * `SpanStyle(fontSize = 0.5.em)` to the trailing `a`/`p` in 12-hour mode.
+     * `SpanStyle(fontSize = 0.85.em)` to the trailing `am`/`pm` in 12-hour mode.
      * Pure-JVM safe (no Android framework calls).
      */
     fun formatEtaDurationAndClockAnnotated(

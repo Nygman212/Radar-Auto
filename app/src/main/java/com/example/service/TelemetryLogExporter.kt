@@ -44,8 +44,24 @@ object TelemetryLogExporter {
     }
 
     /**
+     * Pure-JVM export preparation helper: filters [samples] for [scope] (applying the exact
+     * `[nowMs - 86_400_000L, nowMs]` window for [TelemetryExportScope.LAST_24H]) and orders
+     * samples **newest-first** (descending by `timestamp`).
+     */
+    fun prepareSamplesForExport(
+        samples: List<TelemetryLogSample>,
+        scope: TelemetryExportScope = TelemetryExportScope.ALL,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<TelemetryLogSample> =
+        TelemetryLogRepository.filterAndSortSamplesForExport(
+            samples = samples,
+            scope = scope,
+            nowMs = nowMs
+        )
+
+    /**
      * Builds a timestamped CSV telemetry export preserving exact Trip 1 and Trip 2 peak-hold
-     * metadata in comment headers plus 2-second downsampled rows.
+     * metadata in comment headers plus 2-second downsampled rows ordered **newest-first**.
      */
     fun buildCsv(
         samples: List<TelemetryLogSample>,
@@ -54,20 +70,25 @@ object TelemetryLogExporter {
         scope: TelemetryExportScope = TelemetryExportScope.ALL,
         generatedAtMs: Long = System.currentTimeMillis()
     ): String {
-        val sb = StringBuilder(samples.size * 84 + 512)
+        val orderedSamples = prepareSamplesForExport(
+            samples = samples,
+            scope = scope,
+            nowMs = generatedAtMs
+        )
+        val sb = StringBuilder(orderedSamples.size * 84 + 512)
         sb.append("# RadarHUD Telemetry Export\n")
         sb.append(
             "# generatedAtUtc=${formatIsoUtc(generatedAtMs)},scope=${scope.name}," +
                 "downsampleIntervalMs=${TelemetryLogRepository.DOWNSAMPLE_INTERVAL_MS}," +
-                "sampleCount=${samples.size},altitudeUnit=meters\n"
+                "sampleCount=${orderedSamples.size},altitudeUnit=meters\n"
         )
-        val effectiveTrip1Meta = reconcileTripPeakMetadata(trip1Meta, samples, TelemetryTripMode.TRIP_1)
-        val effectiveTrip2Meta = reconcileTripPeakMetadata(trip2Meta, samples, TelemetryTripMode.TRIP_2)
+        val effectiveTrip1Meta = reconcileTripPeakMetadata(trip1Meta, orderedSamples, TelemetryTripMode.TRIP_1)
+        val effectiveTrip2Meta = reconcileTripPeakMetadata(trip2Meta, orderedSamples, TelemetryTripMode.TRIP_2)
         sb.append(formatMetaCsvComment("trip1_peaks", effectiveTrip1Meta))
         sb.append(formatMetaCsvComment("trip2_peaks", effectiveTrip2Meta))
         sb.append("timestamp,timestampIsoUtc,avgLongitudinalG,peakLongitudinalG,avgLateralG,peakLateralG,altitude,tripSlot\n")
 
-        for (sample in samples) {
+        for (sample in orderedSamples) {
             sb.append(sample.timestamp).append(',')
             sb.append(formatIsoUtc(sample.timestamp)).append(',')
             sb.append(String.format(Locale.US, "%.4f", sample.avgLongitudinalG)).append(',')
@@ -85,18 +106,19 @@ object TelemetryLogExporter {
     }
 
     /**
-     * Preserves exact 50 Hz persisted [meta] when present; if [meta] is empty (e.g. legacy or
-     * uninitialized sidecar) while [samples] contain rows for [slot], synthesizes bounded per-slot
-     * fallback peak metadata from those rows so exported `trip1_peaks` / `trip2_peaks` headers
-     * never stall at zero.
+     * Preserves exact 50 Hz persisted [meta] peaks while reconciling missing or zeroed climb,
+     * descent, altitude bounds, or flattened directional peaks from chronological [samples] for
+     * [slot] using hysteresis elevation accumulation. Always sorts [slot] samples ascending before
+     * computing elevation deltas so newest-first export ordering never reverses climb/descent.
      */
-    internal fun reconcileTripPeakMetadata(
+    fun reconcileTripPeakMetadata(
         meta: TelemetryTripPeakMetadata,
         samples: List<TelemetryLogSample>,
         slot: TelemetryTripMode
     ): TelemetryTripPeakMetadata {
-        if (meta.hasData) return meta
-        val slotSamples = samples.filter { it.tripSlot == slot }
+        val slotSamples = samples
+            .filter { it.tripSlot == slot }
+            .sortedBy { it.timestamp }
         if (slotSamples.isEmpty()) return meta
 
         var peakAccel = 0.0
@@ -109,6 +131,7 @@ object TelemetryLogExporter {
         var startAlt: Double? = null
         var prevAlt: Double? = null
         var prevAltTs = 0L
+        var climbAnchorAlt: Double? = null
         var minAlt: Double? = null
         var maxAlt: Double? = null
         var altCount = 0
@@ -130,24 +153,30 @@ object TelemetryLogExporter {
                 minAlt = minAlt?.let { kotlin.math.min(it, alt) } ?: alt
                 maxAlt = maxAlt?.let { kotlin.math.max(it, alt) } ?: alt
                 val pAlt = prevAlt
-                if (pAlt != null) {
-                    val dtMs = (sample.timestamp - prevAltTs).coerceAtLeast(0L)
-                    val delta = alt - pAlt
-                    val isImpossibleShortJump = dtMs <= TelemetryGaugeTracker.GARAGE_EXIT_WINDOW_MS &&
-                        kotlin.math.abs(delta) > TelemetryGaugeTracker.GARAGE_EXIT_MAX_JUMP_METERS
-                    if (!isImpossibleShortJump &&
-                        kotlin.math.abs(delta) >= TelemetryGaugeTracker.ALTITUDE_DELTA_DEADBAND_METERS &&
-                        kotlin.math.abs(delta) <= TelemetryGaugeTracker.MAX_STEP_ALT_DELTA_METERS
-                    ) {
-                        if (delta > 0.0) totalClimb += delta else totalDescent += -delta
+                val dtMs = if (pAlt != null) (sample.timestamp - prevAltTs).coerceAtLeast(0L) else Long.MAX_VALUE
+                val isImpossibleShortJump = pAlt != null &&
+                    dtMs <= TelemetryGaugeTracker.GARAGE_EXIT_WINDOW_MS &&
+                    kotlin.math.abs(alt - pAlt) > TelemetryGaugeTracker.GARAGE_EXIT_MAX_JUMP_METERS
+                if (isImpossibleShortJump) {
+                    climbAnchorAlt = alt
+                } else {
+                    val (creditedDelta, nextAnchor) = TelemetryGaugeTracker.accumulateHysteresisAltitudeDelta(
+                        anchorAltitudeMeters = climbAnchorAlt,
+                        currentAltitudeMeters = alt
+                    )
+                    if (creditedDelta > 0.0) {
+                        totalClimb += creditedDelta
+                    } else if (creditedDelta < 0.0) {
+                        totalDescent += -creditedDelta
                     }
+                    climbAnchorAlt = nextAnchor
                 }
                 prevAlt = alt
                 prevAltTs = sample.timestamp
                 altCount++
             }
         }
-        return TelemetryTripPeakMetadata(
+        val derived = TelemetryTripPeakMetadata(
             tripSlot = slot,
             peakAccelG = peakAccel,
             peakBrakeG = peakBrake,
@@ -165,6 +194,10 @@ object TelemetryLogExporter {
             altSampleCount = altCount,
             lastUpdatedMs = slotSamples.last().timestamp,
             tripStartMs = slotSamples.first().timestamp
+        )
+        return TelemetryLogRepository.mergeTripPeakMetadata(
+            primary = meta,
+            secondary = derived
         )
     }
 
@@ -186,7 +219,7 @@ object TelemetryLogExporter {
 
     /**
      * Builds a timestamped JSON telemetry export embedding exact Trip 1 and Trip 2 peak-hold
-     * metadata alongside all downsampled 2-second records.
+     * metadata alongside all downsampled 2-second records ordered **newest-first**.
      */
     fun buildJson(
         samples: List<TelemetryLogSample>,
@@ -195,10 +228,15 @@ object TelemetryLogExporter {
         scope: TelemetryExportScope = TelemetryExportScope.ALL,
         generatedAtMs: Long = System.currentTimeMillis()
     ): String {
-        val effectiveTrip1Meta = reconcileTripPeakMetadata(trip1Meta, samples, TelemetryTripMode.TRIP_1)
-        val effectiveTrip2Meta = reconcileTripPeakMetadata(trip2Meta, samples, TelemetryTripMode.TRIP_2)
+        val orderedSamples = prepareSamplesForExport(
+            samples = samples,
+            scope = scope,
+            nowMs = generatedAtMs
+        )
+        val effectiveTrip1Meta = reconcileTripPeakMetadata(trip1Meta, orderedSamples, TelemetryTripMode.TRIP_1)
+        val effectiveTrip2Meta = reconcileTripPeakMetadata(trip2Meta, orderedSamples, TelemetryTripMode.TRIP_2)
         val sampleArray = JSONArray()
-        for (sample in samples) {
+        for (sample in orderedSamples) {
             sampleArray.put(
                 JSONObject().apply {
                     put("timestamp", sample.timestamp)
@@ -231,7 +269,7 @@ object TelemetryLogExporter {
             put("scope", scope.name)
             put("downsampleIntervalMs", TelemetryLogRepository.DOWNSAMPLE_INTERVAL_MS)
             put("altitudeUnit", "meters")
-            put("sampleCount", samples.size)
+            put("sampleCount", orderedSamples.size)
             put("tripPeakMetadata", tripMetadataObj)
             put("samples", sampleArray)
         }.toString(2)

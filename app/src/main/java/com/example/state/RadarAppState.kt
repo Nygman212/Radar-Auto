@@ -3260,22 +3260,30 @@ object RadarAppState {
             resolvedSpeedMph.takeIf { it.isFinite() }
         ).maxOrNull()
         val retainGeofenceGarageMute =
-            com.example.service.GpsSignalLossMonitor.isGeofenceGarageMuteState(currentLoss) &&
-                com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
-                    state = currentLoss,
-                    lat = location.latitude,
-                    lng = location.longitude,
-                    speedMph = geofenceSpeedMph,
-                    savedZones = _gpsLossZones.value
-                )
-        if (!retainGeofenceGarageMute &&
+            com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
+                state = currentLoss,
+                lat = location.latitude,
+                lng = location.longitude,
+                speedMph = geofenceSpeedMph,
+                savedZones = _gpsLossZones.value
+            )
+        val hasRecoveryTrigger = isLivePhoneRecoveryFix ||
+            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
+                location = location,
+                speedMph = resolvedSpeedMph,
+                carHardwareSpeedMph = freshWheelMph
+            )
+        if (retainGeofenceGarageMute) {
+            if (currentLoss.isMutedForGpsLoss &&
+                !currentLoss.matchedZoneId.isNullOrBlank() &&
+                currentLoss.isGpsLost &&
+                hasRecoveryTrigger
+            ) {
+                updateGpsLossMuteState(currentLoss.copy(isGpsLost = false))
+            }
+        } else if (
             (currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
-            (isLivePhoneRecoveryFix ||
-                com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
-                    location = location,
-                    speedMph = resolvedSpeedMph,
-                    carHardwareSpeedMph = freshWheelMph
-                ))
+            hasRecoveryTrigger
         ) {
             updateGpsLossMuteState(GpsLossMuteState())
         }
@@ -5329,21 +5337,29 @@ object RadarAppState {
             speedMph.takeIf { it.isFinite() }
         ).maxOrNull()
         val retainGeofenceGarageMute =
-            com.example.service.GpsSignalLossMonitor.isGeofenceGarageMuteState(currentLoss) &&
-                com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
-                    state = currentLoss,
-                    lat = currentLoc?.latitude,
-                    lng = currentLoc?.longitude,
-                    speedMph = geofenceSpeedMph,
-                    savedZones = _gpsLossZones.value
-                )
-        if (!retainGeofenceGarageMute &&
-            (currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
-            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
-                location = currentLoc,
-                speedMph = speedMph,
-                carHardwareSpeedMph = freshWheelMph
+            com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
+                state = currentLoss,
+                lat = currentLoc?.latitude,
+                lng = currentLoc?.longitude,
+                speedMph = geofenceSpeedMph,
+                savedZones = _gpsLossZones.value
             )
+        val hasRecoveryTrigger = com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
+            location = currentLoc,
+            speedMph = speedMph,
+            carHardwareSpeedMph = freshWheelMph
+        )
+        if (retainGeofenceGarageMute) {
+            if (currentLoss.isMutedForGpsLoss &&
+                !currentLoss.matchedZoneId.isNullOrBlank() &&
+                currentLoss.isGpsLost &&
+                hasRecoveryTrigger
+            ) {
+                updateGpsLossMuteState(currentLoss.copy(isGpsLost = false))
+            }
+        } else if (
+            (currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
+            hasRecoveryTrigger
         ) {
             updateGpsLossMuteState(GpsLossMuteState())
         }

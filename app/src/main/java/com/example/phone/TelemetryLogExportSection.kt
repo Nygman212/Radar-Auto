@@ -85,6 +85,24 @@ private class CreateTelemetryDocumentContract : ActivityResultContract<SafCreate
 }
 
 /**
+ * Default scope for 1-tap CSV/JSON telemetry exports so recent drives appear at the top
+ * newest-first while keeping `All`, `Trip 1`, `Trip 2`, and `Live` chips selectable.
+ */
+val DEFAULT_TELEMETRY_EXPORT_SCOPE: TelemetryExportScope = TelemetryExportScope.LAST_24H
+
+/**
+ * Pure-JVM scope helper caption clarifying newest-first row ordering and active export window
+ * cleanly without clipping on narrow (`< 600dp`) screens.
+ */
+fun formatTelemetryExportScopeCaption(scope: TelemetryExportScope): String = when (scope) {
+    TelemetryExportScope.LAST_24H -> "Last 24h • Newest-first rows (recent drives on top)"
+    TelemetryExportScope.ALL -> "All retained logs • Newest-first rows"
+    TelemetryExportScope.LIVE -> "Current live session • Newest-first rows"
+    TelemetryExportScope.TRIP_1 -> "Trip 1 log window • Newest-first rows"
+    TelemetryExportScope.TRIP_2 -> "Trip 2 log window • Newest-first rows"
+}
+
+/**
  * Reusable phone-only Telemetry Log Storage (25 MB FIFO) & Play-Compliant Export panel
  * rendered in both Phone Telemetry Settings and the Diagnostics screen.
  */
@@ -102,7 +120,7 @@ internal fun TelemetryLogExportPanel(
         viewModel.refreshTelemetryLogStorageStats()
     }
 
-    var selectedScope by rememberSaveable { mutableStateOf(TelemetryExportScope.ALL) }
+    var selectedScope by rememberSaveable { mutableStateOf(DEFAULT_TELEMETRY_EXPORT_SCOPE) }
     var selectedFormat by rememberSaveable { mutableStateOf(TelemetryExportFormat.CSV) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isErrorStatus by remember { mutableStateOf(false) }
@@ -351,7 +369,7 @@ private fun TelemetryLogExportContent(
             }
         }
 
-        // Trip Slot Scope Picker: All / Live / Trip 1 / Trip 2
+        // Trip Slot Scope Picker: All / Last 24h / Live / Trip 1 / Trip 2
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 text = stringResource(R.string.telemetry_log_scope_label),
@@ -380,6 +398,14 @@ private fun TelemetryLogExportContent(
                     )
                 }
             }
+            Text(
+                text = formatTelemetryExportScopeCaption(selectedScope),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("${testTagPrefix}_scope_hint")
+            )
         }
 
         // Format Picker: CSV / JSON

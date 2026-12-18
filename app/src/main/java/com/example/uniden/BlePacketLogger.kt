@@ -73,6 +73,37 @@ object BlePacketLogger {
     private const val PERIODIC_FLUSH_LINE_THRESHOLD = 32
     private const val PERIODIC_FLUSH_INTERVAL_MS = 10_000L
 
+    const val POI_STATUS_DEDUP_INTERVAL_MS: Long = 30_000L
+    const val TELEMETRY_HEARTBEAT_THROTTLE_MS: Long = 10_000L
+    const val TELEMETRY_SPEED_SHIFT_THRESHOLD_MPH: Double = 10.0
+
+    private const val UUID_POI_STATUS: String = "15005991"
+    private const val UUID_TELEMETRY_HEARTBEAT: String = "6C290D2E"
+    private val NEVER_SUPPRESS_SHORT_UUIDS: Set<String> = setOf(
+        "6EB675AB",
+        "2C86686A",
+        "5987B4EF",
+        "2D86686A"
+    )
+
+    data class BleHeartbeatPruningState(
+        var lastPoiStatusHex: String? = null,
+        var lastPoiStatusPersistedMs: Long = Long.MIN_VALUE,
+        var lastTelemetryPersistedMs: Long = Long.MIN_VALUE,
+        var lastTelemetryGpsLocked: Boolean? = null,
+        var lastTelemetryGpsLockCode: String? = null,
+        var lastTelemetrySpeedMph: Double? = null
+    ) {
+        fun reset() {
+            lastPoiStatusHex = null
+            lastPoiStatusPersistedMs = Long.MIN_VALUE
+            lastTelemetryPersistedMs = Long.MIN_VALUE
+            lastTelemetryGpsLocked = null
+            lastTelemetryGpsLockCode = null
+            lastTelemetrySpeedMph = null
+        }
+    }
+
     private val FILE_TS_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.US).withZone(ZoneOffset.UTC)
 
@@ -81,6 +112,8 @@ object BlePacketLogger {
 
     private val idGenerator = AtomicLong(0L)
     private val diskLock = Any()
+    private val pruningLock = Any()
+    private val heartbeatPruningState = BleHeartbeatPruningState()
     private val pendingDiskLines = ArrayDeque<String>()
     private val diskExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "RadarHudBleLogDisk").apply { isDaemon = true }
@@ -162,11 +195,106 @@ object BlePacketLogger {
     fun isVerboseRawBleDebugEnabled(): Boolean = _verboseRawBleDebugLogging.value
 
     fun setVerboseRawBleDebugLogging(enabled: Boolean) {
+        val changed = _verboseRawBleDebugLogging.value != enabled
         _verboseRawBleDebugLogging.value = enabled
+        if (changed && !enabled) {
+            synchronized(pruningLock) {
+                heartbeatPruningState.reset()
+            }
+        }
     }
 
     fun toggleVerboseRawBleDebugLogging() {
-        _verboseRawBleDebugLogging.update { !it }
+        val next = !_verboseRawBleDebugLogging.value
+        setVerboseRawBleDebugLogging(next)
+    }
+
+    private fun normalizeShortCharLabel(characteristicLabel: String): String {
+        val trimmed = characteristicLabel.trim()
+        if (trimmed.isEmpty()) return ""
+        return trimmed.substringBefore('-').uppercase(Locale.US)
+    }
+
+    /**
+     * Pure-JVM-testable persistence gate for BLE hex logging:
+     * - When [verboseRaw] is `true`, preserves 100% of raw frames.
+     * - Never suppresses [BlePacketDirection.GATT_EVENT] (`EVT`) or critical alert/command/ACK
+     *   characteristics (`6EB675AB`, `2C86686A`, `5987B4EF`, `2D86686A`).
+     * - When [verboseRaw] is `false`:
+     *   - `15005991`: deduplicates consecutive identical payloads unless the payload changes or
+     *     `>= 30_000L` ms elapsed since the last persisted `15005991` frame.
+     *   - `6C290D2E`: throttles routine heartbeats to at most once per `10_000L` ms unless GPS
+     *     lock (`C`/`D`) changes or speed shifts `>= 10.0 mph` vs. the last persisted frame.
+     */
+    fun shouldPersistBleFrame(
+        direction: BlePacketDirection,
+        characteristicLabel: String,
+        payloadBytes: ByteArray,
+        timestampMs: Long,
+        verboseRaw: Boolean,
+        state: BleHeartbeatPruningState = heartbeatPruningState
+    ): Boolean {
+        if (verboseRaw) return true
+        if (direction == BlePacketDirection.GATT_EVENT) return true
+
+        val normalizedChar = normalizeShortCharLabel(characteristicLabel)
+        if (normalizedChar in NEVER_SUPPRESS_SHORT_UUIDS) return true
+
+        return when (normalizedChar) {
+            UUID_POI_STATUS -> {
+                val hex = formatHex(payloadBytes)
+                val isFirst = state.lastPoiStatusPersistedMs == Long.MIN_VALUE
+                val elapsedMs = if (isFirst) {
+                    Long.MAX_VALUE
+                } else {
+                    timestampMs - state.lastPoiStatusPersistedMs
+                }
+                val payloadChanged = state.lastPoiStatusHex == null || state.lastPoiStatusHex != hex
+                val intervalElapsed = elapsedMs < 0L || elapsedMs >= POI_STATUS_DEDUP_INTERVAL_MS
+                if (payloadChanged || intervalElapsed) {
+                    state.lastPoiStatusHex = hex
+                    state.lastPoiStatusPersistedMs = timestampMs
+                    true
+                } else {
+                    false
+                }
+            }
+            UUID_TELEMETRY_HEARTBEAT -> {
+                val parsed = UnidenPacketParser.parseR8wTelemetryHeartbeat(payloadBytes)
+                val gpsLocked = parsed?.isGpsLocked
+                val gpsLockCode = parsed?.gpsLockCode
+                val speedMph = parsed?.speedMph
+                val isFirst = state.lastTelemetryPersistedMs == Long.MIN_VALUE
+                val elapsedMs = if (isFirst) {
+                    Long.MAX_VALUE
+                } else {
+                    timestampMs - state.lastTelemetryPersistedMs
+                }
+                val intervalElapsed = elapsedMs < 0L || elapsedMs >= TELEMETRY_HEARTBEAT_THROTTLE_MS
+                val gpsLockChanged = !isFirst && (
+                    gpsLocked != state.lastTelemetryGpsLocked ||
+                        gpsLockCode != state.lastTelemetryGpsLockCode
+                    )
+                val speedShifted = !isFirst &&
+                    speedMph != null &&
+                    state.lastTelemetrySpeedMph != null &&
+                    kotlin.math.abs(speedMph - state.lastTelemetrySpeedMph!!) >= TELEMETRY_SPEED_SHIFT_THRESHOLD_MPH
+                val speedAvailabilityChanged = !isFirst && (
+                    (speedMph != null && state.lastTelemetrySpeedMph == null && speedMph >= TELEMETRY_SPEED_SHIFT_THRESHOLD_MPH) ||
+                        (speedMph == null && state.lastTelemetrySpeedMph != null && state.lastTelemetrySpeedMph!! >= TELEMETRY_SPEED_SHIFT_THRESHOLD_MPH)
+                    )
+                if (isFirst || intervalElapsed || gpsLockChanged || speedShifted || speedAvailabilityChanged) {
+                    state.lastTelemetryPersistedMs = timestampMs
+                    state.lastTelemetryGpsLocked = gpsLocked
+                    state.lastTelemetryGpsLockCode = gpsLockCode
+                    state.lastTelemetrySpeedMph = speedMph
+                    true
+                } else {
+                    false
+                }
+            }
+            else -> true
+        }
     }
 
     fun estimateEntryBytes(entry: BleHexPacketEntry): Long {
@@ -502,6 +630,18 @@ object BlePacketLogger {
         _totalPacketsCaptured.update { it + 1L }
         if (_isPaused.value) return
 
+        val shouldPersist = synchronized(pruningLock) {
+            shouldPersistBleFrame(
+                direction = direction,
+                characteristicLabel = characteristicLabel,
+                payloadBytes = bytes,
+                timestampMs = timestampMs,
+                verboseRaw = _verboseRawBleDebugLogging.value,
+                state = heartbeatPruningState
+            )
+        }
+        if (!shouldPersist) return
+
         val entry = BleHexPacketEntry(
             id = idGenerator.incrementAndGet(),
             timestampMs = timestampMs,
@@ -583,6 +723,9 @@ object BlePacketLogger {
         _entries.value = emptyList()
         _bufferUsedBytes.value = 0L
         _totalPacketsCaptured.value = 0L
+        synchronized(pruningLock) {
+            heartbeatPruningState.reset()
+        }
         synchronized(diskLock) {
             pendingDiskLines.clear()
             rollingLogFile?.let { file ->

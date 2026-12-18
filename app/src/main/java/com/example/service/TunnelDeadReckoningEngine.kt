@@ -299,6 +299,10 @@ class TunnelDeadReckoningEngine(
     fun currentColdStartBranch(): ColdStartParkedPinBranch? = if (coldStartActive) coldStartBranch else null
 
     @Synchronized
+    fun activeColdStartPinPoint(): LatLngPoint? =
+        if (coldStartActive) LatLngPoint(coldStartPinLat, coldStartPinLng) else null
+
+    @Synchronized
     fun currentColdStartAnchorLocation(nowMs: Long = System.currentTimeMillis()): Location? {
         if (!coldStartActive) return null
         val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
@@ -328,7 +332,8 @@ class TunnelDeadReckoningEngine(
         speedMps: Double? = null,
         bearingDeg: Double? = null,
         arbitratedSpeedMph: Double? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        isCarHardwareLoc: Boolean = false
     ): ColdStartPureStep {
         if (!coldStartActive) {
             return ColdStartPureStep(
@@ -363,10 +368,78 @@ class TunnelDeadReckoningEngine(
             return suppressedPure()
         }
 
-        val accuracyOk = accuracyMeters != null &&
-            accuracyMeters.isFinite() &&
-            accuracyMeters > 0f &&
-            accuracyMeters <= COLD_START_SOLID_LOCK_MAX_ACCURACY_METERS
+        val effectiveAccuracyMeters: Float? = if (isCarHardwareLoc) {
+            normalizeCarLocAccuracyMeters(
+                hasAccuracy = accuracyMeters != null,
+                accuracyMeters = accuracyMeters
+            )
+        } else {
+            accuracyMeters
+        }
+
+        val locSpeedMph = if (speedMps != null && speedMps.isFinite() && speedMps >= 0.0) {
+            speedMps * MPS_TO_MPH
+        } else {
+            0.0
+        }
+        val effectiveSpeedMph = maxOf(
+            locSpeedMph,
+            arbitratedSpeedMph?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            liveCarSpeedMps * MPS_TO_MPH
+        )
+
+        // Unconditional garage-exit release: once a fresh GNSS / CAR_LOC fix clears > 60.0 m
+        // from the parked pin OR speed exceeds > 8.0 mph, exit PIN_HOLD immediately without
+        // waiting on the 3-fix anti-ping-pong window.
+        val unconditionalDepartureRelease = shouldForceExitColdStartParkedPin(
+            pinLat = coldStartPinLat,
+            pinLng = coldStartPinLng,
+            fixLat = lat,
+            fixLng = lng,
+            effectiveSpeedMph = effectiveSpeedMph,
+            accuracyMeters = effectiveAccuracyMeters
+        )
+        if (unconditionalDepartureRelease) {
+            val exitBearing = bearingDeg?.takeIf { it.isFinite() }?.let { normalizeBearing(it) }
+                ?: coldStartBearingDeg
+            coldStartActive = false
+            coldStartVehicleId = null
+            coldStartBranch = ColdStartParkedPinBranch.PIN_HOLD
+            coldStartDrStartedAtMs = 0L
+            coldStartLastTickMs = 0L
+            coldStartImputedMeters = 0.0
+            coldStartDrCapped = false
+            coldStartHasMoved = false
+            solidLockCandidates.clear()
+            if (ephemeralPreviewPath.isNotEmpty()) {
+                ephemeralPreviewPath.clear()
+                RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+            }
+            return ColdStartPureStep(
+                lat = lat,
+                lng = lng,
+                bearingDeg = exitBearing,
+                branch = ColdStartParkedPinBranch.PIN_HOLD,
+                isColdStartActive = false,
+                solidLockPassed = true,
+                suppressedFix = false,
+                state = DeadReckoningState(
+                    isActive = false,
+                    isReconciling = false,
+                    isRouteSnapped = false,
+                    elapsedMs = 0L,
+                    imputedDistanceMeters = 0.0,
+                    speedMps = speedMps?.takeIf { it.isFinite() && it >= 0.0 } ?: liveCarSpeedMps,
+                    speedSource = "GNSS Recovery",
+                    isCapped = false
+                )
+            )
+        }
+
+        val accuracyOk = effectiveAccuracyMeters != null &&
+            effectiveAccuracyMeters.isFinite() &&
+            effectiveAccuracyMeters > 0f &&
+            effectiveAccuracyMeters <= COLD_START_SOLID_LOCK_MAX_ACCURACY_METERS
         if (!accuracyOk) {
             solidLockCandidates.clear()
             return suppressedPure()
@@ -392,17 +465,6 @@ class TunnelDeadReckoningEngine(
             }
         }
 
-        val locSpeedMph = if (speedMps != null && speedMps.isFinite() && speedMps >= 0.0) {
-            speedMps * MPS_TO_MPH
-        } else {
-            0.0
-        }
-        val effectiveSpeedMph = maxOf(
-            locSpeedMph,
-            arbitratedSpeedMph?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
-            liveCarSpeedMps * MPS_TO_MPH
-        )
-
         val resolvedHeadingDeg: Double? = when {
             bearingDeg != null && bearingDeg.isFinite() &&
                 (effectiveSpeedMph >= COLD_START_MIN_HEADING_SPEED_MPH || stepMetersFromPrev >= 2.0) ->
@@ -420,7 +482,7 @@ class TunnelDeadReckoningEngine(
                 lat = lat,
                 lng = lng,
                 timestampMs = nowMs,
-                accuracyMeters = accuracyMeters!!,
+                accuracyMeters = effectiveAccuracyMeters!!,
                 speedMph = effectiveSpeedMph,
                 headingDeg = resolvedHeadingDeg
             )
@@ -515,14 +577,27 @@ class TunnelDeadReckoningEngine(
         val fromBearing = coldStartBearingDeg
         val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
 
+        val isCarHardwareLoc = location.provider == RadarForegroundService.CAR_HARDWARE_LOCATION_PROVIDER
+        val normalizedAccuracyMeters = if (isCarHardwareLoc) {
+            normalizeCarLocAccuracyMeters(
+                hasAccuracy = location.hasAccuracy(),
+                accuracyMeters = if (location.hasAccuracy()) location.accuracy else null
+            )
+        } else if (location.hasAccuracy()) {
+            location.accuracy
+        } else {
+            null
+        }
+
         val pure = evaluateColdStartSolidLockPure(
             lat = location.latitude,
             lng = location.longitude,
-            accuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
+            accuracyMeters = normalizedAccuracyMeters,
             speedMps = if (location.hasSpeed()) location.speed.toDouble() else null,
             bearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null,
             arbitratedSpeedMph = arbitratedSpeedMph,
-            nowMs = nowMs
+            nowMs = nowMs,
+            isCarHardwareLoc = isCarHardwareLoc
         )
         if (!pure.solidLockPassed) {
             return ColdStartParkedPinGateResult(
@@ -550,7 +625,11 @@ class TunnelDeadReckoningEngine(
             RadarAppState.updateDeadReckoningPreviewPath(emptyList())
         }
 
-        val copy = Location(location)
+        val copy = Location(location).apply {
+            if (isCarHardwareLoc && (!hasAccuracy() || !accuracy.isFinite() || accuracy <= 0f)) {
+                accuracy = CAR_LOC_DEFAULT_NORMALIZED_ACCURACY_METERS
+            }
+        }
         lastKnownBearingDeg = if (copy.hasBearing() && copy.bearing.isFinite()) {
             normalizeBearing(copy.bearing.toDouble())
         } else {
@@ -1664,6 +1743,9 @@ class TunnelDeadReckoningEngine(
         const val TICK_INTERVAL_MS: Long = 1_000L
         const val CAR_SPEED_STALE_MS: Long = 5_000L
         const val PARKED_PIN_FRESHNESS_MAX_AGE_MS: Long = 14L * 24L * 60L * 60L * 1000L
+        const val CAR_LOC_DEFAULT_NORMALIZED_ACCURACY_METERS: Float = 12f
+        const val COLD_START_UNCONDITIONAL_EXIT_DISTANCE_METERS: Double = 60.0
+        const val COLD_START_UNCONDITIONAL_EXIT_SPEED_MPH: Double = 8.0
         const val COLD_START_SOLID_LOCK_MAX_ACCURACY_METERS: Float = 20f
         const val COLD_START_SOLID_LOCK_REQUIRED_FIXES: Int = 3
         const val COLD_START_SOLID_LOCK_MIN_DURATION_MS: Long = 3_000L
@@ -1685,6 +1767,55 @@ class TunnelDeadReckoningEngine(
         private const val MIN_STEADY_SPEED_MPS: Float = 0.5f
         private const val TUNNEL_MATCH_RADIUS_METERS: Double = 65.0
         private const val EARTH_RADIUS_METERS: Double = 6_371_000.0
+
+        /**
+         * Pure-JVM helper normalizing missing or non-positive `CAR_LOC` horizontal accuracy
+         * (`!hasAccuracy || accuracy <= 0f`) to [CAR_LOC_DEFAULT_NORMALIZED_ACCURACY_METERS] (`12f`).
+         */
+        fun normalizeCarLocAccuracyMeters(
+            hasAccuracy: Boolean,
+            accuracyMeters: Float?
+        ): Float {
+            if (!hasAccuracy || accuracyMeters == null || !accuracyMeters.isFinite() || accuracyMeters <= 0f) {
+                return CAR_LOC_DEFAULT_NORMALIZED_ACCURACY_METERS
+            }
+            return accuracyMeters
+        }
+
+        /**
+         * Pure-JVM helper determining whether Cold-Start Parked-Pin (`PIN_HOLD`) must release
+         * unconditionally on departure: distance from parked pin `> 60.0 m` OR effective speed
+         * `> 8.0 mph` with a fresh, valid GNSS / `CAR_LOC` fix (`accuracy in (0f, 85f]`).
+         */
+        fun shouldForceExitColdStartParkedPin(
+            pinLat: Double,
+            pinLng: Double,
+            fixLat: Double,
+            fixLng: Double,
+            effectiveSpeedMph: Double,
+            accuracyMeters: Float?,
+            maxDistanceMeters: Double = COLD_START_UNCONDITIONAL_EXIT_DISTANCE_METERS,
+            minSpeedMph: Double = COLD_START_UNCONDITIONAL_EXIT_SPEED_MPH
+        ): Boolean {
+            if (!pinLat.isFinite() || !pinLng.isFinite() || !fixLat.isFinite() || !fixLng.isFinite()) {
+                return false
+            }
+            if (fixLat !in -90.0..90.0 || fixLng !in -180.0..180.0 || (fixLat == 0.0 && fixLng == 0.0)) {
+                return false
+            }
+            val accValid = accuracyMeters != null &&
+                accuracyMeters.isFinite() &&
+                accuracyMeters > 0f &&
+                accuracyMeters <= POCKET_GNSS_MAX_ACCURACY_METERS
+            if (!accValid) return false
+            val distFromPinMeters = AheadFilter.haversineMeters(
+                LatLngPoint(pinLat, pinLng),
+                LatLngPoint(fixLat, fixLng)
+            )
+            val clearedPinDistance = distFromPinMeters.isFinite() && distFromPinMeters > maxDistanceMeters
+            val exceededDepartureSpeed = effectiveSpeedMph.isFinite() && effectiveSpeedMph > minSpeedMph
+            return clearedPinDistance || exceededDepartureSpeed
+        }
 
         fun isParkedPinFresh(
             pin: ParkedVehiclePin?,

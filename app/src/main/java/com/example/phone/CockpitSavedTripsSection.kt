@@ -68,14 +68,70 @@ import com.example.R
 import com.example.service.TelemetryExportFormat
 import com.example.service.TelemetryLogExporter
 import com.example.state.RadarAppState
+import com.example.state.TimeDisplayFormatter
 import com.example.state.TripSummary
 import com.example.trip.TripSummaryStore
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private val SAVED_TRIP_COMPACT_DATE_FMT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d", Locale.US)
+
+private val SAVED_TRIP_DETAIL_DATE_FMT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
+
+/**
+ * Pure-JVM compact Saved Trip timestamp formatter honoring [use24HourTime] via
+ * [TimeDisplayFormatter] (e.g. `Dec 18, 6:54p` in 12h or `Dec 18, 18:54` in 24h).
+ */
+internal fun formatSavedTripCompactTimestamp(
+    epochMillis: Long,
+    use24HourTime: Boolean,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.US
+): String {
+    val dateFormatter = if (locale == Locale.US) {
+        SAVED_TRIP_COMPACT_DATE_FMT
+    } else {
+        DateTimeFormatter.ofPattern("MMM d", locale)
+    }
+    val datePart = Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(dateFormatter)
+    val clockPart = TimeDisplayFormatter.formatClockTimePlain(
+        epochMillis = epochMillis,
+        use24HourTime = use24HourTime,
+        zoneId = zoneId
+    )
+    return "$datePart, $clockPart"
+}
+
+/**
+ * Pure-JVM detailed Saved Trip timestamp formatter honoring [use24HourTime] via
+ * [TimeDisplayFormatter] (e.g. `Dec 18, 2026 • 6:54p` in 12h or `Dec 18, 2026 • 18:54` in 24h).
+ */
+internal fun formatSavedTripDetailTimestamp(
+    epochMillis: Long,
+    use24HourTime: Boolean,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.US
+): String {
+    val dateFormatter = if (locale == Locale.US) {
+        SAVED_TRIP_DETAIL_DATE_FMT
+    } else {
+        DateTimeFormatter.ofPattern("MMM d, yyyy", locale)
+    }
+    val datePart = Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(dateFormatter)
+    val clockPart = TimeDisplayFormatter.formatClockTimePlain(
+        epochMillis = epochMillis,
+        use24HourTime = use24HourTime,
+        zoneId = zoneId
+    )
+    return "$datePart • $clockPart"
+}
 
 private data class TripSafExportRequest(
     val fileName: String,
@@ -121,6 +177,8 @@ internal fun CockpitSavedTripsSection(
     val rawTrips by viewModel.tripHistory.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
     val carHardwareIsElectric by RadarAppState.carHardwareIsElectric.collectAsStateWithLifecycle()
+    val appSettings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val use24HourTime = appSettings.use24HourTime
     val isActiveVehicleEv = remember(activeVehicleProfile, carHardwareIsElectric) {
         activeVehicleProfile.isResolvedElectricVehicle(carHardwareIsElectric)
     }
@@ -138,9 +196,6 @@ internal fun CockpitSavedTripsSection(
     var pendingSafExport by remember { mutableStateOf<PendingTripExport?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isErrorStatus by remember { mutableStateOf(false) }
-
-    val compactDateFmt = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
-    val detailDateFmt = remember { SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault()) }
 
     val safLauncher = rememberLauncherForActivityResult(
         contract = CreateTripDocumentContract()
@@ -285,9 +340,21 @@ internal fun CockpitSavedTripsSection(
                         isExpanded = isExpanded,
                         useMetricUnits = useMetricUnits,
                         isActiveVehicleEv = isActiveVehicleEv,
-                        compactDateText = compactDateFmt.format(Date(trip.endedAtMs)),
-                        startDateText = detailDateFmt.format(Date(trip.startedAtMs)),
-                        endDateText = detailDateFmt.format(Date(trip.endedAtMs)),
+                        compactDateText = formatSavedTripCompactTimestamp(
+                            epochMillis = trip.endedAtMs,
+                            use24HourTime = use24HourTime,
+                            locale = Locale.getDefault()
+                        ),
+                        startDateText = formatSavedTripDetailTimestamp(
+                            epochMillis = trip.startedAtMs,
+                            use24HourTime = use24HourTime,
+                            locale = Locale.getDefault()
+                        ),
+                        endDateText = formatSavedTripDetailTimestamp(
+                            epochMillis = trip.endedAtMs,
+                            use24HourTime = use24HourTime,
+                            locale = Locale.getDefault()
+                        ),
                         onToggleExpand = {
                             expandedTripId = if (isExpanded) null else trip.id
                         },

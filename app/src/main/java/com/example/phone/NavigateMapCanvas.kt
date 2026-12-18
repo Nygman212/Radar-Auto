@@ -1,8 +1,13 @@
 package com.example.phone
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.location.Location
 import android.view.View
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -78,6 +85,7 @@ import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
 import com.example.state.MysteryAnimationFrame
 import com.example.state.OpenRoutePlan
+import com.example.state.ParkedVehiclePin
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.ReactiveAvatarEffectsState
@@ -111,7 +119,9 @@ import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Returns true when the phone MapView should pause tile downloads and invalidations
@@ -227,6 +237,12 @@ internal const val MAX_ROAD_CONTROL_MARKER_POOL_SIZE = 32
 internal const val MAX_ROAD_CONTROL_DRAWABLE_CACHE_SIZE = 32
 internal const val MAX_SABRE_MARKER_POOL_SIZE = 64
 internal const val MAX_SABRE_DRAWABLE_CACHE_SIZE = 64
+internal const val PHONE_ROAD_CONTROL_BASE_DP = 28f
+internal const val PHONE_COMPACT_CAR_MIN_DP = 24f
+internal const val PHONE_COMPACT_CAR_MAX_DP = 28f
+internal const val PHONE_LIVE_CAR_INTERVAL_MS = 1_000L
+internal const val PHONE_DARK_HALO_ARGB = 0xCC0F172A.toInt()
+internal const val PARKED_PIN_FOCUS_MIN_ZOOM = 17.5
 
 internal data class RoadControlDrawableCacheKey(
     val controlType: RoadControlType,
@@ -461,7 +477,10 @@ internal fun RouteOverviewMapCanvas(
     deadReckoningState: DeadReckoningState = DeadReckoningState(),
     sabreAlerts: List<RoadAlert> = emptyList(),
     tripCompleted: Boolean = false,
-    onMapViewThemeChange: ((MapViewTheme) -> Unit)? = null
+    onMapViewThemeChange: ((MapViewTheme) -> Unit)? = null,
+    parkedVehiclePin: ParkedVehiclePin? = null,
+    focusParkedPinTrigger: Int = 0,
+    recenterBottomPadding: Dp = 18.dp
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -532,6 +551,10 @@ internal fun RouteOverviewMapCanvas(
     val sabrePoolState = remember { PooledSabreLayerState() }
     val roadControlPoolState = remember { PooledRoadControlLayerState() }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
+    var parkedPinMarker by remember { mutableStateOf<Marker?>(null) }
+    var parkedPinDrawableCache by remember { mutableStateOf<Triple<Boolean, Int, Drawable>?>(null) }
+    var lastHandledParkedFocusTrigger by remember { mutableIntStateOf(0) }
+    var liveCarTickSec by remember { mutableIntStateOf(0) }
     var previousLocation by remember { mutableStateOf<Location?>(null) }
     val headingSession = remember { HeadingSmoother.Session() }
 
@@ -603,6 +626,24 @@ internal fun RouteOverviewMapCanvas(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            parkedPinMarker?.let { marker ->
+                runCatching { marker.closeInfoWindow() }
+                marker.setOnMarkerClickListener(null)
+                marker.setInfoWindow(null)
+                marker.relatedObject = null
+                mapView.overlays.remove(marker)
+                runCatching { marker.onDetach(mapView) }
+            }
+            parkedPinMarker = null
+            carMarker?.let { marker ->
+                runCatching { marker.closeInfoWindow() }
+                marker.setOnMarkerClickListener(null)
+                marker.setInfoWindow(null)
+                marker.relatedObject = null
+                mapView.overlays.remove(marker)
+                runCatching { marker.onDetach(mapView) }
+            }
+            carMarker = null
             roadControlPoolState.dispose(mapView)
             sabrePoolState.dispose(mapView)
             runCatching { mapView.setUseDataConnection(false) }
@@ -1001,45 +1042,45 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
+    // Foreground-only 1 Hz ticker for compact live car marker updates (pauses cleanly when backgrounded or AA projects)
+    LaunchedEffect(shouldKeepMapActive) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
+        liveCarTickSec++
+        while (true) {
+            delay(PHONE_LIVE_CAR_INTERVAL_MS)
+            liveCarTickSec++
+        }
+    }
+
+    val hasCurrentLocationFix = currentLocation != null
     LaunchedEffect(
         mapView,
         labelsTileOverlay,
-        currentLocation?.latitude,
-        currentLocation?.longitude,
-        currentLocation?.bearing,
+        liveCarTickSec,
+        hasCurrentLocationFix,
         avatarAppearance,
         activeMapIconScale,
         convertibleTopDown,
         vehicleHeadlightsOn,
-        liveMysteryFrame,
-        liveBanditRenderState,
-        liveReactiveEffects,
         deadReckoningState.isActive,
         runtimeTheme,
         themeAlertFlashOn,
-        pitWallRainLightState,
-        ambientWeather,
-        hasLiveBogeyOrPoliceAlert,
         shouldKeepMapActive
     ) {
         if (!shouldKeepMapActive) return@LaunchedEffect
-        val loc = currentLocation ?: return@LaunchedEffect
+        val loc = latestCurrentLocation ?: return@LaunchedEffect
         val geo = GeoPoint(loc.latitude, loc.longitude)
         val avatarPoint = LatLngPoint(loc.latitude, loc.longitude)
         (labelsTileOverlay as? TomTomVectorLabelOverlay)?.updateVehicleAvatarExclusion(
             location = avatarPoint,
             radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
         )
-        val phoneBaseAvatarDp =
-            MachEVehicleDrawable.PHONE_MAP_SIZE_DP / com.example.state.VehicleProfile.MAP_ICON_SCALE_LARGE
+        // Compact ~0.65x (24-28 dp) live car icon so it never obscures the route corridor or nearby markers
         val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val scaledPhoneAvatarPx = com.example.auto.CarMapOverlayRenderer.resolveVehicleAvatarTargetSizePx(
-            baseSizeDp = phoneBaseAvatarDp,
-            density = phoneDensity,
-            mapIconScale = activeMapIconScale,
-            minDp = 44f,
-            maxDp = 140f
-        )
+        val normalizedCarScale = activeMapIconScale.coerceIn(0.8f, 1.3f)
+        val compactCarDp = (26f * (0.85f + 0.15f * normalizedCarScale))
+            .coerceIn(PHONE_COMPACT_CAR_MIN_DP, PHONE_COMPACT_CAR_MAX_DP)
+        val scaledPhoneAvatarPx = (compactCarDp * phoneDensity).roundToInt().coerceAtLeast(24)
         val customThemeDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
             context = context,
             runtimeTheme = runtimeTheme,
@@ -1108,9 +1149,15 @@ internal fun RouteOverviewMapCanvas(
         previousLocation = Location(loc)
         marker.rotation = -smoothedHeading
 
-        // Ensure vehicle marker stays above route polylines
+        // Ensure vehicle marker stays above route polylines and parked pin (beneath alternative callout pills)
         mapView.overlays.remove(marker)
-        mapView.overlays.add(marker)
+        val firstPillOverlay = routeOverlays.firstOrNull { it is Marker && !it.title.isNullOrBlank() }
+        val pillOverlayIdx = firstPillOverlay?.let { mapView.overlays.indexOf(it) } ?: -1
+        if (pillOverlayIdx >= 0) {
+            mapView.overlays.add(pillOverlayIdx, marker)
+        } else {
+            mapView.overlays.add(marker)
+        }
 
         if (!hasActiveRoute && !initialIdleCentered) {
             initialIdleCentered = true
@@ -1122,8 +1169,84 @@ internal fun RouteOverviewMapCanvas(
         mapView.invalidate()
     }
 
+    // Render adaptive Canvas-drawn Parked Car Pin marker (Emerald home/garage vs Electric Cyan car)
+    LaunchedEffect(mapView, parkedVehiclePin, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
+        val validPin = parkedVehiclePin?.takeIf { it.isValid() }
+        if (validPin == null) {
+            parkedPinMarker?.let { existing ->
+                runCatching { existing.closeInfoWindow() }
+                existing.setOnMarkerClickListener(null)
+                existing.setInfoWindow(null)
+                existing.relatedObject = null
+                mapView.overlays.remove(existing)
+                runCatching { existing.onDetach(mapView) }
+                parkedPinMarker = null
+                mapView.invalidate()
+            }
+            return@LaunchedEffect
+        }
+
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val densityBucket = (density * 100f).roundToInt()
+        val cached = parkedPinDrawableCache
+        val pinDrawable = if (cached != null && cached.first == validPin.isAtHomeGarage && cached.second == densityBucket) {
+            cached.third
+        } else {
+            createParkedCarPinDrawable(
+                context = context,
+                isAtHomeGarage = validPin.isAtHomeGarage,
+                density = density
+            ).also { created ->
+                parkedPinDrawableCache = Triple(validPin.isAtHomeGarage, densityBucket, created)
+            }
+        }
+
+        val marker = parkedPinMarker ?: Marker(mapView).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+            isFlat = false
+            rotation = ProximityRingStyle.ICON_ROTATE_DEG
+            setInfoWindow(null)
+            parkedPinMarker = this
+        }
+        marker.position = GeoPoint(validPin.lat, validPin.lon)
+        marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+        marker.isFlat = false
+        marker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+        marker.icon = pinDrawable
+        marker.title = if (validPin.isAtHomeGarage) "Home Garage Pin" else "Parked Car"
+
+        mapView.overlays.remove(marker)
+        val carIdx = carMarker?.let { mapView.overlays.indexOf(it) } ?: -1
+        if (carIdx >= 0) {
+            mapView.overlays.add(carIdx, marker)
+        } else {
+            mapView.overlays.add(marker)
+        }
+        mapView.invalidate()
+    }
+
+    // Pan & zoom smoothly onto the saved Parked Car Pin when triggered (zoom >= 17.5)
+    LaunchedEffect(mapView, focusParkedPinTrigger, parkedVehiclePin, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
+        if (focusParkedPinTrigger <= 0 || focusParkedPinTrigger == lastHandledParkedFocusTrigger) {
+            return@LaunchedEffect
+        }
+        val pin = parkedVehiclePin?.takeIf { it.isValid() } ?: return@LaunchedEffect
+        lastHandledParkedFocusTrigger = focusParkedPinTrigger
+        isUserPanned = true
+        isProgrammaticCameraMove.set(true)
+        val targetZoom = maxOf(mapView.zoomLevelDouble, PARKED_PIN_FOCUS_MIN_ZOOM)
+        mapView.controller.animateTo(
+            GeoPoint(pin.lat, pin.lon),
+            targetZoom,
+            420L
+        )
+        mapView.postDelayed({ isProgrammaticCameraMove.set(false) }, 500L)
+    }
+
     // Render opt-in 0.5-mile upcoming traffic light & stop sign pins ONLY while a route is actively in progress
-    // using a bounded reusable Marker pool (<= 32) and keyed Drawable cache with signature gating.
+    // using a bounded reusable Marker pool (<= 32) and keyed Drawable cache (~28 dp with #CC0F172A dark halo).
     LaunchedEffect(
         mapView,
         isRouteInProgress,
@@ -1142,10 +1265,8 @@ internal fun RouteOverviewMapCanvas(
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val densityBucket = (density * 100f).roundToInt()
         val normalizedScale = WzSabreMarkerDrawables.normalizeHazardIconScale(activeHazardIconScale)
-        val sizePx = WzSabreMarkerDrawables.recommendedRoadControlSizePx(
-            hazardIconScale = normalizedScale,
-            density = density
-        )
+        val roadControlDp = PHONE_ROAD_CONTROL_BASE_DP * (0.92f + 0.08f * normalizedScale).coerceIn(0.95f, 1.12f)
+        val sizePx = (roadControlDp * density).roundToInt().coerceIn(28, 168)
         val visibleControls = roadControlPoolState.visibleControlsScratch
         val visibleAlphas = roadControlPoolState.visibleAlphasScratch
         visibleControls.clear()
@@ -1257,10 +1378,10 @@ internal fun RouteOverviewMapCanvas(
             )
             if (marker.relatedObject != drawableKey || marker.icon == null) {
                 marker.icon = roadControlPoolState.getOrCreateDrawable(drawableKey) {
-                    WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                    createPhoneRoadControlDrawable(
                         context = context,
                         controlType = rc.controlType,
-                        hazardIconScale = normalizedScale,
+                        sizePx = sizePx,
                         isLearned = isLearned
                     )
                 }
@@ -1673,17 +1794,30 @@ internal fun RouteOverviewMapCanvas(
 
         routeOverlays.forEach { mapView.overlays.add(it) }
 
-        // Keep live vehicle arrow above route lines but beneath callout pills
+        // Keep parked pin & live vehicle arrow above route lines (beneath callout pills)
+        val firstPillIdx = routeOverlays.indexOfFirst { it is Marker && !it.title.isNullOrBlank() }
+        val pillTargetOverlayIndex = if (firstPillIdx >= 0) {
+            mapView.overlays.indexOf(routeOverlays[firstPillIdx])
+        } else {
+            -1
+        }
+        parkedPinMarker?.let { marker ->
+            mapView.overlays.remove(marker)
+            if (pillTargetOverlayIndex in 0..mapView.overlays.size) {
+                mapView.overlays.add(pillTargetOverlayIndex, marker)
+            } else {
+                mapView.overlays.add(marker)
+            }
+        }
         carMarker?.let { marker ->
             mapView.overlays.remove(marker)
-            val firstPillIdx = routeOverlays.indexOfFirst { it is Marker && !it.title.isNullOrBlank() }
-            if (firstPillIdx >= 0) {
-                val targetOverlayIndex = mapView.overlays.indexOf(routeOverlays[firstPillIdx])
-                if (targetOverlayIndex >= 0) {
-                    mapView.overlays.add(targetOverlayIndex, marker)
-                } else {
-                    mapView.overlays.add(marker)
-                }
+            val refreshedPillIdx = if (firstPillIdx >= 0) {
+                mapView.overlays.indexOf(routeOverlays[firstPillIdx])
+            } else {
+                -1
+            }
+            if (refreshedPillIdx >= 0) {
+                mapView.overlays.add(refreshedPillIdx, marker)
             } else {
                 mapView.overlays.add(marker)
             }
@@ -1888,7 +2022,8 @@ internal fun RouteOverviewMapCanvas(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 18.dp)
+                .navigationBarsPadding()
+                .padding(end = 16.dp, bottom = recenterBottomPadding)
         ) {
             Button(
                 onClick = { recenterTrigger++ },
@@ -2078,4 +2213,275 @@ fun HeatmapDensityLegendPill(
             }
         }
     }
+}
+
+/**
+ * Renders a high-contrast bottom-tip teardrop Parked Car Pin marker framed by a `#CC0F172A`
+ * dark halo that adapts to [isAtHomeGarage]:
+ * - `true`: Signal Emerald (`#10B981`) with a crisp white house/garage glyph.
+ * - `false`: Electric Cyan (`#00E5FF`) with a crisp obsidian car glyph.
+ */
+private fun createParkedCarPinDrawable(
+    context: Context,
+    isAtHomeGarage: Boolean,
+    density: Float
+): Drawable {
+    val safeDensity = density.coerceAtLeast(1f)
+    val widthPx = (38f * safeDensity).roundToInt().coerceIn(38, 220)
+    val heightPx = (48f * safeDensity).roundToInt().coerceIn(48, 280)
+    val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val w = widthPx.toFloat()
+    val h = heightPx.toFloat()
+    val cx = w * 0.5f
+    val headCy = h * 0.37f
+    val haloHeadR = w * 0.44f
+    val pinHeadR = w * 0.365f
+    val tipY = h * 0.96f
+
+    fun buildTeardropPath(radius: Float, bottomTipY: Float): Path {
+        val oval = RectF(cx - radius, headCy - radius, cx + radius, headCy + radius)
+        return Path().apply {
+            arcTo(oval, 148f, 244f, true)
+            quadTo(cx + radius * 0.48f, headCy + radius * 1.18f, cx, bottomTipY)
+            quadTo(cx - radius * 0.48f, headCy + radius * 1.18f, cx - radius * 0.848f, headCy + radius * 0.53f)
+            close()
+        }
+    }
+
+    // Crisp #CC0F172A outer dark contrast halo
+    val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = PHONE_DARK_HALO_ARGB
+        style = Paint.Style.FILL
+    }
+    canvas.drawPath(buildTeardropPath(haloHeadR, h * 0.99f), haloPaint)
+
+    // Adaptive pin body (Emerald for Home Garage, Electric Cyan for Parked Away)
+    val pinPath = buildTeardropPath(pinHeadR, tipY)
+    val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = if (isAtHomeGarage) {
+            AndroidColor.rgb(16, 185, 129) // Signal Emerald #10B981
+        } else {
+            AndroidColor.rgb(0, 229, 255)  // Electric Cyan #00E5FF
+        }
+        style = Paint.Style.FILL
+    }
+    canvas.drawPath(pinPath, bodyPaint)
+
+    // Crisp white inner rim stroke for contrast over Street & Satellite tiles
+    val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.argb(245, 248, 250, 252)
+        style = Paint.Style.STROKE
+        strokeWidth = (1.6f * safeDensity).coerceAtLeast(1.6f)
+    }
+    canvas.drawPath(pinPath, rimPaint)
+
+    if (isAtHomeGarage) {
+        // Crisp white house/garage glyph inside Emerald teardrop head
+        val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.WHITE
+            style = Paint.Style.FILL
+        }
+        val roofSpan = pinHeadR * 0.64f
+        val roofPeakY = headCy - pinHeadR * 0.52f
+        val roofBaseY = headCy - pinHeadR * 0.04f
+        val houseBottomY = headCy + pinHeadR * 0.48f
+        val wallHalfW = pinHeadR * 0.48f
+
+        val roofPath = Path().apply {
+            moveTo(cx, roofPeakY)
+            lineTo(cx + roofSpan, roofBaseY)
+            lineTo(cx - roofSpan, roofBaseY)
+            close()
+        }
+        canvas.drawPath(roofPath, glyphPaint)
+
+        val wallRect = RectF(cx - wallHalfW, roofBaseY - 1f, cx + wallHalfW, houseBottomY)
+        canvas.drawRoundRect(wallRect, 1.5f * safeDensity, 1.5f * safeDensity, glyphPaint)
+
+        // Garage door bay cutout in deep obsidian
+        val doorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(15, 23, 42)
+            style = Paint.Style.FILL
+        }
+        val doorRect = RectF(
+            cx - wallHalfW * 0.56f,
+            headCy + pinHeadR * 0.06f,
+            cx + wallHalfW * 0.56f,
+            houseBottomY
+        )
+        canvas.drawRoundRect(doorRect, 1.0f * safeDensity, 1.0f * safeDensity, doorPaint)
+
+        // Subtle horizontal garage door slat line
+        val slatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.argb(210, 248, 250, 252)
+            style = Paint.Style.STROKE
+            strokeWidth = (1.0f * safeDensity).coerceAtLeast(1f)
+        }
+        val slatY = (doorRect.top + doorRect.bottom) * 0.5f
+        canvas.drawLine(doorRect.left + 1.2f * safeDensity, slatY, doorRect.right - 1.2f * safeDensity, slatY, slatPaint)
+    } else {
+        // Crisp obsidian front-profile car glyph inside Electric Cyan teardrop head
+        val carPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(9, 14, 24) // Cockpit Obsidian #090E18
+            style = Paint.Style.FILL
+        }
+        val bodyHalfW = pinHeadR * 0.58f
+        val cabinTopHalfW = pinHeadR * 0.36f
+        val cabinBottomHalfW = pinHeadR * 0.48f
+        val cabinTopY = headCy - pinHeadR * 0.42f
+        val beltY = headCy - pinHeadR * 0.04f
+        val bumperY = headCy + pinHeadR * 0.30f
+
+        val cabinPath = Path().apply {
+            moveTo(cx - cabinTopHalfW, cabinTopY)
+            lineTo(cx + cabinTopHalfW, cabinTopY)
+            lineTo(cx + cabinBottomHalfW, beltY + 1f)
+            lineTo(cx - cabinBottomHalfW, beltY + 1f)
+            close()
+        }
+        canvas.drawPath(cabinPath, carPaint)
+
+        // Windshield cutout
+        val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(0, 229, 255)
+            style = Paint.Style.FILL
+        }
+        val glassPath = Path().apply {
+            moveTo(cx - cabinTopHalfW * 0.72f, cabinTopY + pinHeadR * 0.10f)
+            lineTo(cx + cabinTopHalfW * 0.72f, cabinTopY + pinHeadR * 0.10f)
+            lineTo(cx + cabinBottomHalfW * 0.76f, beltY - pinHeadR * 0.03f)
+            lineTo(cx - cabinBottomHalfW * 0.76f, beltY - pinHeadR * 0.03f)
+            close()
+        }
+        canvas.drawPath(glassPath, glassPaint)
+
+        // Lower car body
+        val bodyRect = RectF(cx - bodyHalfW, beltY, cx + bodyHalfW, bumperY)
+        canvas.drawRoundRect(bodyRect, 2.2f * safeDensity, 2.2f * safeDensity, carPaint)
+
+        // Twin tires
+        val tireW = pinHeadR * 0.22f
+        val tireH = pinHeadR * 0.20f
+        val leftTire = RectF(cx - bodyHalfW + pinHeadR * 0.06f, bumperY - 1f, cx - bodyHalfW + pinHeadR * 0.06f + tireW, bumperY + tireH)
+        val rightTire = RectF(cx + bodyHalfW - pinHeadR * 0.06f - tireW, bumperY - 1f, cx + bodyHalfW - pinHeadR * 0.06f, bumperY + tireH)
+        canvas.drawRoundRect(leftTire, 1.2f * safeDensity, 1.2f * safeDensity, carPaint)
+        canvas.drawRoundRect(rightTire, 1.2f * safeDensity, 1.2f * safeDensity, carPaint)
+
+        // Crisp white headlights
+        val lampPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.WHITE
+            style = Paint.Style.FILL
+        }
+        val lampR = (pinHeadR * 0.095f).coerceAtLeast(1.4f)
+        val lampY = (beltY + bumperY) * 0.52f
+        canvas.drawCircle(cx - bodyHalfW * 0.62f, lampY, lampR, lampPaint)
+        canvas.drawCircle(cx + bodyHalfW * 0.62f, lampY, lampR, lampPaint)
+    }
+
+    return BitmapDrawable(context.resources, bmp)
+}
+
+/**
+ * Renders ~28 dp Stop Sign and Traffic Light drawables for the phone map with a crisp
+ * `#CC0F172A` dark contrast halo for high legibility on both Street and Satellite tiles.
+ */
+private fun createPhoneRoadControlDrawable(
+    context: Context,
+    controlType: RoadControlType,
+    sizePx: Int,
+    isLearned: Boolean
+): Drawable {
+    val safeSize = sizePx.coerceIn(28, 168)
+    val bmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val s = safeSize.toFloat()
+    val cx = s * 0.5f
+    val cy = s * 0.5f
+
+    when (controlType) {
+        RoadControlType.STOP_SIGN -> {
+            val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = PHONE_DARK_HALO_ARGB
+                style = Paint.Style.FILL
+            }
+            canvas.drawPath(buildPhoneOctagonPath(cx, cy, s * 0.485f), haloPaint)
+
+            val whiteBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.argb(252, 248, 250, 252)
+                style = Paint.Style.FILL
+            }
+            canvas.drawPath(buildPhoneOctagonPath(cx, cy, s * 0.405f), whiteBorderPaint)
+
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (isLearned) AndroidColor.rgb(220, 38, 38) else AndroidColor.rgb(198, 32, 32)
+                style = Paint.Style.FILL
+            }
+            canvas.drawPath(buildPhoneOctagonPath(cx, cy, s * 0.34f), fillPaint)
+        }
+
+        RoadControlType.TRAFFIC_LIGHT -> {
+            val haloRect = RectF(s * 0.18f, s * 0.04f, s * 0.82f, s * 0.96f)
+            val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = PHONE_DARK_HALO_ARGB
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(haloRect, s * 0.21f, s * 0.21f, haloPaint)
+
+            val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (isLearned) AndroidColor.argb(242, 241, 245, 249) else AndroidColor.argb(225, 203, 213, 225)
+                style = Paint.Style.STROKE
+                strokeWidth = (s * 0.048f).coerceAtLeast(1.4f)
+            }
+            val rimRect = RectF(s * 0.24f, s * 0.10f, s * 0.76f, s * 0.90f)
+            canvas.drawRoundRect(rimRect, s * 0.15f, s * 0.15f, rimPaint)
+
+            val housingRect = RectF(s * 0.275f, s * 0.135f, s * 0.725f, s * 0.865f)
+            val housingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.rgb(24, 33, 47)
+                style = Paint.Style.FILL
+            }
+            canvas.drawRoundRect(housingRect, s * 0.12f, s * 0.12f, housingPaint)
+
+            val lensR = (s * 0.095f).coerceAtLeast(2.0f)
+            val bezelR = lensR * 1.18f
+            val bezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.rgb(9, 13, 22)
+                style = Paint.Style.FILL
+            }
+            val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.argb(135, 255, 255, 255)
+                style = Paint.Style.FILL
+            }
+
+            val lampYs = floatArrayOf(s * 0.275f, s * 0.50f, s * 0.725f)
+            val lampColors = intArrayOf(
+                AndroidColor.rgb(239, 68, 68),   // Red
+                AndroidColor.rgb(245, 158, 11),  // Amber
+                AndroidColor.rgb(16, 185, 129)   // Green
+            )
+            for (idx in lampYs.indices) {
+                val ly = lampYs[idx]
+                canvas.drawCircle(cx, ly, bezelR, bezelPaint)
+                lensPaint.color = lampColors[idx]
+                canvas.drawCircle(cx, ly, lensR, lensPaint)
+                canvas.drawCircle(cx - lensR * 0.28f, ly - lensR * 0.28f, lensR * 0.26f, highlightPaint)
+            }
+        }
+    }
+
+    return BitmapDrawable(context.resources, bmp)
+}
+
+private fun buildPhoneOctagonPath(cx: Float, cy: Float, radius: Float): Path {
+    val path = Path()
+    for (i in 0 until 8) {
+        val angleRad = Math.toRadians(22.5 + i * 45.0)
+        val x = cx + (radius * cos(angleRad)).toFloat()
+        val y = cy + (radius * sin(angleRad)).toFloat()
+        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+    }
+    path.close()
+    return path
 }

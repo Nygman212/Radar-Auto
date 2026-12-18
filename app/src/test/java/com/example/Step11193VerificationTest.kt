@@ -162,7 +162,7 @@ class Step11193VerificationTest {
         assertTrue(hysteresisState.isMutedForGpsLoss)
         assertEquals("fav_garage_home", hysteresisState.matchedZoneId)
 
-        // Speed > 12.0 mph releases geofence mute even inside zone
+        // Speed > 15.0 mph exit hysteresis releases geofence mute even inside zone
         val (fastState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0505,
             lng = -73.8500,
@@ -170,7 +170,7 @@ class Step11193VerificationTest {
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
             nowMs = 12_000L,
-            speedMph = 13.0
+            speedMph = 16.0
         )
         assertFalse(fastState.isMutedForGpsLoss)
 
@@ -287,10 +287,10 @@ class Step11193VerificationTest {
             .toInstant(ZoneOffset.UTC)
             .toEpochMilli()
         val morningArrivalMs = TimeDisplayFormatter.resolveArrivalEpochMillis(900L, morningNowMs)
-        assertEquals("6:54a", TimeDisplayFormatter.formatClockTimePlain(morningArrivalMs, use24HourTime = false, ZoneOffset.UTC))
+        assertEquals("6:54am", TimeDisplayFormatter.formatClockTimePlain(morningArrivalMs, use24HourTime = false, ZoneOffset.UTC))
         assertEquals("06:54", TimeDisplayFormatter.formatClockTimePlain(morningArrivalMs, use24HourTime = true, ZoneOffset.UTC))
         assertEquals(
-            "15m • 6:54a",
+            "15m • 6:54am",
             TimeDisplayFormatter.formatEtaDurationAndClockPlain(900L, morningArrivalMs, use24HourTime = false, ZoneOffset.UTC)
         )
         assertEquals(
@@ -299,7 +299,7 @@ class Step11193VerificationTest {
         )
 
         assertEquals(
-            "15m • 6:54a",
+            "15m • 6:54am",
             TurnManeuverHudView.formatActiveTripEtaLine1Plain(
                 remainingSeconds = 900,
                 remainingMeters = 10_000,

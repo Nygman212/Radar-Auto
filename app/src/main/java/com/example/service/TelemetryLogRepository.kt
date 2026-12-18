@@ -107,7 +107,9 @@ data class TelemetryTripPeakMetadata(
 ) {
     val hasData: Boolean
         get() = gSampleCount > 0 || altSampleCount > 0 || peakCombinedG > 0.0 ||
-            peakAccelG > 0.0 || peakBrakeG > 0.0 || peakLeftG > 0.0 || peakRightG > 0.0
+            peakAccelG > 0.0 || peakBrakeG > 0.0 || peakLeftG > 0.0 || peakRightG > 0.0 ||
+            totalClimbMeters > 0.0 || totalDescentMeters > 0.0 ||
+            minAltitudeMeters != null || maxAltitudeMeters != null
 
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("tripSlot", tripSlot.name)
@@ -276,15 +278,36 @@ enum class TelemetryExportScope(
     val fileSlug: String
 ) {
     ALL("All", "all"),
+    LAST_24H("Last 24h", "last24h"),
     LIVE("Live", "live"),
     TRIP_1("Trip 1", "trip1"),
     TRIP_2("Trip 2", "trip2");
 
     fun matches(slot: TelemetryTripMode): Boolean = when (this) {
-        ALL -> true
+        ALL, LAST_24H -> true
         LIVE -> slot == TelemetryTripMode.LIVE
         TRIP_1 -> slot == TelemetryTripMode.TRIP_1
         TRIP_2 -> slot == TelemetryTripMode.TRIP_2
+    }
+
+    fun matchesSample(
+        sample: TelemetryLogSample,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = when (this) {
+        ALL -> true
+        LAST_24H -> isWithinLast24Hours(sample.timestamp, nowMs)
+        LIVE -> sample.tripSlot == TelemetryTripMode.LIVE
+        TRIP_1 -> sample.tripSlot == TelemetryTripMode.TRIP_1
+        TRIP_2 -> sample.tripSlot == TelemetryTripMode.TRIP_2
+    }
+
+    companion object {
+        const val LAST_24H_WINDOW_MS: Long = 86_400_000L
+
+        fun isWithinLast24Hours(sampleTimestampMs: Long, nowMs: Long): Boolean {
+            val windowStartMs = (nowMs - LAST_24H_WINDOW_MS).coerceAtLeast(0L)
+            return sampleTimestampMs in windowStartMs..nowMs
+        }
     }
 }
 
@@ -554,7 +577,10 @@ class TelemetryLogRepository(
      * remapping sample `tripSlot` values cleanly against persisted `TRIP_1` / `TRIP_2` rollover
      * windows when active.
      */
-    fun readSamplesSync(scope: TelemetryExportScope = TelemetryExportScope.ALL): List<TelemetryLogSample> {
+    fun readSamplesSync(
+        scope: TelemetryExportScope = TelemetryExportScope.ALL,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<TelemetryLogSample> {
         flushPendingWrites()
         return synchronized(ioLock) {
             val segments = listSegmentsOldestFirstLocked()
@@ -575,6 +601,8 @@ class TelemetryLogRepository(
                                     parsed
                                 }
                                 val include = when {
+                                    scope == TelemetryExportScope.LAST_24H ->
+                                        TelemetryExportScope.isWithinLast24Hours(normalizedSample.timestamp, nowMs)
                                     scope == TelemetryExportScope.LIVE &&
                                         windows.hasActiveWindows &&
                                         windows.trip1StartMs > 0L -> {
@@ -796,8 +824,85 @@ class TelemetryLogRepository(
         const val MAX_STORAGE_BYTES: Long = 25L * 1024L * 1024L // 25 MB strict FIFO cap
         const val DEFAULT_SEGMENT_BYTES: Long = 256L * 1024L    // 256 KB per rotating segment
         const val DOWNSAMPLE_INTERVAL_MS: Long = 2_000L
+        const val LAST_24H_WINDOW_MS: Long = TelemetryExportScope.LAST_24H_WINDOW_MS
         private const val SEGMENT_PREFIX = "seg_"
         private const val SEGMENT_SUFFIX = ".jsonl"
         private const val META_FILE_NAME = "trip_peaks_meta.json"
+
+        /**
+         * Pure-JVM scope filter preserving input chronological order.
+         * For [TelemetryExportScope.LAST_24H], retains samples within `[nowMs - 86_400_000L, nowMs]`.
+         */
+        fun filterSamplesByScope(
+            samples: List<TelemetryLogSample>,
+            scope: TelemetryExportScope,
+            nowMs: Long = System.currentTimeMillis()
+        ): List<TelemetryLogSample> = samples.filter { scope.matchesSample(it, nowMs) }
+
+        /**
+         * Pure-JVM export filter + sort helper: filters [samples] for [scope] (including the exact
+         * `[nowMs - 86_400_000L, nowMs]` window for [TelemetryExportScope.LAST_24H]) and returns
+         * samples ordered **newest-first** (descending by `timestamp`).
+         */
+        fun filterAndSortSamplesForExport(
+            samples: List<TelemetryLogSample>,
+            scope: TelemetryExportScope = TelemetryExportScope.ALL,
+            nowMs: Long = System.currentTimeMillis()
+        ): List<TelemetryLogSample> =
+            samples.filter { scope.matchesSample(it, nowMs) }
+                .sortedByDescending { it.timestamp }
+
+        /**
+         * Pure-JVM max-preserving merge for two [TelemetryTripPeakMetadata] records of the same
+         * trip slot so an empty or partial restart snapshot never flattens persisted climb/descent
+         * or 4-way G-force peaks, while honoring strictly newer explicit resets (`tripStartMs`).
+         */
+        fun mergeTripPeakMetadata(
+            primary: TelemetryTripPeakMetadata,
+            secondary: TelemetryTripPeakMetadata
+        ): TelemetryTripPeakMetadata {
+            if (secondary.tripStartMs > 0L && primary.lastUpdatedMs in 1L until secondary.tripStartMs) {
+                return secondary
+            }
+            if (primary.tripStartMs > 0L && secondary.lastUpdatedMs in 1L until primary.tripStartMs) {
+                return primary
+            }
+            if (!primary.hasData && !secondary.hasData) {
+                return if (secondary.tripStartMs > primary.tripStartMs) secondary else primary
+            }
+            if (!primary.hasData) return secondary
+            if (!secondary.hasData) return primary
+
+            val mergedLeft = max(primary.peakLeftG, secondary.peakLeftG)
+            val mergedRight = max(primary.peakRightG, secondary.peakRightG)
+            val mergedLateral = max(max(primary.peakLateralG, secondary.peakLateralG), max(mergedLeft, mergedRight))
+            return primary.copy(
+                peakAccelG = max(primary.peakAccelG, secondary.peakAccelG),
+                peakBrakeG = max(primary.peakBrakeG, secondary.peakBrakeG),
+                peakLeftG = mergedLeft,
+                peakRightG = mergedRight,
+                peakCombinedG = max(primary.peakCombinedG, secondary.peakCombinedG),
+                peakLateralG = mergedLateral,
+                startAltitudeMeters = primary.startAltitudeMeters ?: secondary.startAltitudeMeters,
+                latestAltitudeMeters = if (secondary.lastUpdatedMs > primary.lastUpdatedMs) {
+                    secondary.latestAltitudeMeters ?: primary.latestAltitudeMeters
+                } else {
+                    primary.latestAltitudeMeters ?: secondary.latestAltitudeMeters
+                },
+                minAltitudeMeters = listOfNotNull(primary.minAltitudeMeters, secondary.minAltitudeMeters).minOrNull(),
+                maxAltitudeMeters = listOfNotNull(primary.maxAltitudeMeters, secondary.maxAltitudeMeters).maxOrNull(),
+                totalClimbMeters = max(primary.totalClimbMeters, secondary.totalClimbMeters),
+                totalDescentMeters = max(primary.totalDescentMeters, secondary.totalDescentMeters),
+                gSampleCount = max(primary.gSampleCount, secondary.gSampleCount),
+                altSampleCount = max(primary.altSampleCount, secondary.altSampleCount),
+                lastUpdatedMs = max(primary.lastUpdatedMs, secondary.lastUpdatedMs),
+                tripStartMs = when {
+                    primary.tripStartMs > 0L && secondary.tripStartMs > 0L ->
+                        max(primary.tripStartMs, secondary.tripStartMs)
+                    primary.tripStartMs > 0L -> primary.tripStartMs
+                    else -> secondary.tripStartMs
+                }
+            )
+        }
     }
 }
