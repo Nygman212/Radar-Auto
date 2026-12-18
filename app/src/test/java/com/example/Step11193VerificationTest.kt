@@ -287,10 +287,10 @@ class Step11193VerificationTest {
             .toInstant(ZoneOffset.UTC)
             .toEpochMilli()
         val morningArrivalMs = TimeDisplayFormatter.resolveArrivalEpochMillis(900L, morningNowMs)
-        assertEquals("6:54am", TimeDisplayFormatter.formatClockTimePlain(morningArrivalMs, use24HourTime = false, ZoneOffset.UTC))
+        assertEquals("6:54a", TimeDisplayFormatter.formatClockTimePlain(morningArrivalMs, use24HourTime = false, ZoneOffset.UTC))
         assertEquals("06:54", TimeDisplayFormatter.formatClockTimePlain(morningArrivalMs, use24HourTime = true, ZoneOffset.UTC))
         assertEquals(
-            "15m • 6:54am",
+            "15m • 6:54a",
             TimeDisplayFormatter.formatEtaDurationAndClockPlain(900L, morningArrivalMs, use24HourTime = false, ZoneOffset.UTC)
         )
         assertEquals(
@@ -299,7 +299,7 @@ class Step11193VerificationTest {
         )
 
         assertEquals(
-            "15m • 6:54am",
+            "15m • 6:54a",
             TurnManeuverHudView.formatActiveTripEtaLine1Plain(
                 remainingSeconds = 900,
                 remainingMeters = 10_000,

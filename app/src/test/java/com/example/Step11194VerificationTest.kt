@@ -505,20 +505,20 @@ class Step11194VerificationTest {
         val morningMs = LocalDateTime.of(2026, 6, 15, 6, 54, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
         val eveningMs = LocalDateTime.of(2026, 6, 15, 18, 54, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
 
-        assertEquals("6:54am", TimeDisplayFormatter.formatClockTimePlain(morningMs, use24HourTime = false, ZoneOffset.UTC))
-        assertEquals("6:54pm", TimeDisplayFormatter.formatClockTimePlain(eveningMs, use24HourTime = false, ZoneOffset.UTC))
+        assertEquals("6:54a", TimeDisplayFormatter.formatClockTimePlain(morningMs, use24HourTime = false, ZoneOffset.UTC))
+        assertEquals("6:54p", TimeDisplayFormatter.formatClockTimePlain(eveningMs, use24HourTime = false, ZoneOffset.UTC))
         assertEquals("06:54", TimeDisplayFormatter.formatClockTimePlain(morningMs, use24HourTime = true, ZoneOffset.UTC))
         assertEquals("18:54", TimeDisplayFormatter.formatClockTimePlain(eveningMs, use24HourTime = true, ZoneOffset.UTC))
 
         val annotated12h = TimeDisplayFormatter.formatClockTimeAnnotated(eveningMs, use24HourTime = false, ZoneOffset.UTC)
-        assertEquals("6:54pm", annotated12h.text)
+        assertEquals("6:54p", annotated12h.text)
         assertEquals(1, annotated12h.spanStyles.size)
         assertEquals(0.85.em, annotated12h.spanStyles.first().item.fontSize)
         assertEquals(4, annotated12h.spanStyles.first().start)
-        assertEquals(6, annotated12h.spanStyles.first().end)
+        assertEquals(5, annotated12h.spanStyles.first().end)
 
         assertEquals(
-            "6:54pm",
+            "6:54p",
             RadarNavHudBinder.formatAaArrivalClockPlain(eveningMs, use24HourTime = false, zoneId = ZoneOffset.UTC)
         )
         assertEquals(
@@ -526,11 +526,11 @@ class Step11194VerificationTest {
             RadarNavHudBinder.formatAaArrivalClockPlain(eveningMs, use24HourTime = true, zoneId = ZoneOffset.UTC)
         )
         assertEquals(
-            "15m • 6:54pm",
+            "15m • 6:54p",
             RadarNavHudBinder.formatAaEtaDurationAndArrivalPlain(900L, nowEpochMillis = eveningMs - 900_000L, use24HourTime = false, zoneId = ZoneOffset.UTC)
         )
         assertEquals(
-            "Jun 15, 6:54pm",
+            "Jun 15, 6:54p",
             formatSavedTripCompactTimestamp(eveningMs, use24HourTime = false, zoneId = ZoneOffset.UTC, locale = Locale.US)
         )
         assertEquals(
@@ -548,7 +548,7 @@ class Step11194VerificationTest {
             use24HourTime = false,
             zoneId = ZoneOffset.UTC
         )
-        assertEquals("15m • 6:54pm", etaAnnotated12h.text)
+        assertEquals("15m • 6:54p", etaAnnotated12h.text)
         assertEquals(0.85.em, etaAnnotated12h.spanStyles.single().item.fontSize)
     }
 
