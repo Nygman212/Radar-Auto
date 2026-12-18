@@ -85,7 +85,7 @@ internal const val PAYPAL_DONATE_URL: String =
 internal const val RDFORUM_URL: String = "https://www.rdforum.org/"
 
 /**
- * Deterministic 7-tap version row state machine (Phase 6, Step 2):
+ * Deterministic version-row state machine:
  * - Resets the tap counter if more than [TAP_RESET_TIMEOUT_MS] (2,000 ms) elapses between taps.
  * - If [isDiagnosticsAlreadyUnlocked] is true, further taps are a no-op (no countdown restart).
  * - Taps 1..3: Silent (null message).
