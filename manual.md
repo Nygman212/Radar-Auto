@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 65.11.3 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 101.11.20 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---
@@ -80,7 +80,7 @@ RadarHUD works immediately on first launch with **zero API keys, zero accounts, 
 | **Routing & Alternatives** | OSRM turn-by-turn routing with alternate paths | **TomTom API Key:** Unlocks traffic-aware TomTom Routing, Matrix v2 live traffic ETAs on Favorites, and Silent Faster Route offers |
 | **Live Traffic** | Static road network | **TomTom API Key:** Unlocks Orbis real-time traffic flow lines and live traffic incident badges |
 | **Weather & Solar Headlights** | Open-Meteo (ambient temp, precipitation, sunrise/sunset) & RainViewer precipitation radar | Included in Zero-Key |
-| **Cameras & Road Controls** | Overpass API offline regional camera cache (`25 / 50 / 100 mi` radius, weekly Wi-Fi sync in **Diagnostics → OSM Traffic Camera Cache**) + 0.5-mi stop signs & traffic signals | Optional custom Overpass URL & Keystore-encrypted Bearer API key in Diagnostics |
+| **Cameras & Road Controls** | OpenStreetMap/Overpass-backed Road Controls (pluggable source provider, dedicated `10 / 15 / 25 mi` radius, 7-day Wi-Fi refresh, passive GPS learning retired, RLC/MRCD sync retained) + 0.5-mi stop signs & traffic signals | Optional custom Overpass URL & Keystore-encrypted Bearer API key |
 | **Aerial Patrol Tracking** | adsb.fi & Airplanes.live ADS-B aircraft orbit detection | Included in Zero-Key |
 | **AI Co-Pilot & Smart Tagging** | Disabled when no key is set | **Gemini API Key:** Unlocks interactive AI Co-Pilot Q&A, spoken drive briefs, and automated encounter tagging |
 
@@ -333,13 +333,16 @@ The **Map** tab delivers full interactive phone navigation with the exact same r
 - **Search Sheet (`NavigateSearchSheet`):** Search addresses, businesses, or POIs; filter by quick categories; access **Recents** and **Favorites**; or start hands-free **Voice Search**.
 - **Favorite Entrance Pins:** When saving or editing a Favorite (such as a large shopping center, office park, or home driveway), you can fine-tune the exact **entrance pin** on the map so routing ends at the actual driveway rather than the building centroid.
 - **Interactive Route Overview:** Compare multiple routes side-by-side before tapping **Go**.
-- **Live Map Overlays:** Renders your customized top-down Garage vehicle avatar (with dynamic headlights, brake lights, reactive halo, and weather-actuated convertible/sunroof), 7-day breadcrumbs, speed/red-light cameras, WzSabre alert pins, RainViewer precipitation radar, Orbis traffic flow, ADS-B aircraft orbits, and RF/SABRE heatmaps.
+- **Live Map Overlays:** Renders your customized top-down Garage vehicle avatar (with dynamic headlights, brake lights, reactive halo, and weather-actuated convertible/sunroof), 7-day `#22D3EE` breadcrumbs, speed/red-light cameras, WzSabre alert pins, RainViewer precipitation radar, Orbis traffic flow, ADS-B aircraft orbits, and RF/SABRE heatmaps.
+- **Parked-Pin & Compact Layout Polish:** Automatically suppresses the parked-pin UI within `120 ft` (`36.6 m`) of Home, keeps a zero-overlap bottom control row, and adapts cleanly to `< 400 dp` slab screens.
 - **HUD Speed Gauge Overlay:** Compact floating speed, limit, and radar status pod overlaid cleanly on the phone map.
 
 ### 4.5 Heatmap & Auto-Mute Intelligence
 
 The **Heatmap** tab visualizes every historical radar hit and crowd-sourced speed trap so you can identify true enforcement corridors versus recurring false alarms:
-- **Interactive Heatmap Map Card:** Toggle between **RF Radar Encounters** (color-coded by band), **WzSabre Police/Trap Hotspots**, and **Active GPS Lockout Rings**.
+- **Interactive Heatmap Map Card:** Toggle between **RF Radar Encounters** (color-coded by band), **WzSabre Police/Trap Hotspots** (with tappable SABRE corridor circles), and **Active GPS Lockout Rings**.
+- **Collapsed Accordions & List-to-Map Focus:** Organized into collapsed **Verified/Manual Road Controls**, **Auto-Mute Suggestions**, and **Mute Zones** accordions with direct list-to-map focus when tapping an entry.
+- **Zoom-Gated Road Control Overrides:** At zoom `>= 16.5`, long-press the map to **Add** or **Hide** Road Control overrides (with a `25 m` resolver and a guarded **Delete & Ignore** confirmation dialog).
 - **Cluster Inspector Sheet:** Tap any cluster on the map to view encounter count, frequency histogram (`RadarFrequencyChartCard`), directional spread, and time-of-day distribution.
 - **Review & Lockout Management:**
   - Promote a recurring false K/X cluster directly into a permanent **GPS Lockout**.
@@ -434,13 +437,10 @@ Settings are organized into seven clear sections:
    - **Auto-Lockout Engine:** Enable/disable automatic GPS lockouts for repeated false K/X alerts and set the required pass count (**2–8 passes** in Enthusiast Mode).
    - **BSM Manufacturer Filter Drawer (`SettingsBsmFilterDrawer`):** Fine-tune Blind Spot Monitor K-band rejection profiles (Honda/Acura, Mazda, GM, Toyota/Lexus, Audi/VW, etc.) and **K-Band Verifier** sensitivity.
    - **City / Highway Hysteresis & Corridor Sliders** *(Enthusiast Mode)*: Tune lookahead distance, alert trigger distance, corridor width, and adaptive polling intervals.
-3. **Navigation & Overlays (`SettingsNavigationSection`):**
-   - **Map Theme:** `Auto`, `Night`, `Day`, `Satellite`, or `Satellite Hybrid` *(Satellite requires TomTom key)*.
-   - **Map Orientation:** `Heading-Up` or `North-Up`; **Speed Auto-Zoom** toggle; **Route Avoidances** (Tolls, Highways, Ferries).
-   - **Overlays:** Orbis Live Traffic, RainViewer Precipitation Radar, 7-Day Breadcrumbs, RF Heatmap, SABRE Trap Heatmap, Enforcement Risk Score toggle, ADS-B Aerial Patrol Aircraft Layer.
-   - **Cameras & Road Controls:** Enable/disable Speed Camera Alerts, Red-Light Camera Alerts, Stop Signs, and Traffic Signals; manage regional OSM Overpass camera downloads (`25 / 50 / 100 mi` radius, Weekly Wi-Fi sync, manual Sync Now, and optional Overpass Endpoint URL / API key overrides) inside **Diagnostics → OSM Traffic Camera Cache**.
-   - **WzSabre Category Filters:** Toggle each of the 7 Waze alert categories individually (`Police`, `Speed Trap`, `Crash`, `Hazard`, `Roadwork`, `Weather`, `Traffic Jam`) and configure dismissed pin retention.
-   - **Offline Map Tile Cache (`SettingsMapTileCacheCard`):** View current disk usage of the 21-day tile cache and clear cached tiles on demand.
+3. **Navigation, Cameras & Road Controls (3-Accordion Split — balanced 4/4 unfolded layout with Standard/Enthusiast parity):**
+   - **Navigation & Map:** **Map Theme** (`Auto`, `Night`, `Day`, `Satellite`, or `Satellite Hybrid` — *Satellite requires TomTom key*), **Map Orientation** (`Heading-Up` / `North-Up`), **Speed Auto-Zoom**, **Route Avoidances** (Tolls, Highways, Ferries), **Orbis Live Traffic**, **RainViewer Precipitation Radar**, **7-Day `#22D3EE` Breadcrumbs**, **RF / SABRE Heatmaps**, **Enforcement Risk Score**, **ADS-B Aerial Patrol**, and **Offline Map Tile Cache** (`SettingsMapTileCacheCard`).
+   - **Cameras & WzSabre:** Speed Camera and Red-Light Camera alerts (RLC/MRCD sync retained), plus a collapsed **Waze Filters** sub-dropdown for toggling the 7 Waze alert categories individually (`Police`, `Speed Trap`, `Crash`, `Hazard`, `Roadwork`, `Weather`, `Traffic Jam`) and dismissed pin retention.
+   - **Road Controls:** OpenStreetMap/Overpass-backed Stop Signs & Traffic Signals with a pluggable source provider, dedicated `10 / 15 / 25 mi` refresh radius, and 7-day Wi-Fi refresh (passive GPS learning retired).
 4. **Audio & Voice (`SettingsAudioVoiceSection`):**
    - **Spoken TTS Announcements:** Master toggle, audio focus/ducking behavior, speech rate, and voice selection.
    - **Alert Tones:** Synthesized audio tone frequencies, volume/ducking, and Instant-On (IO) Ka priority chime.
