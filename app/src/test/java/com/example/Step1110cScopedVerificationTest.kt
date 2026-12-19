@@ -414,8 +414,7 @@ class Step1110cScopedVerificationTest {
         val farLat = offsetLatNorthMeters(baseLat, -30.0) // 90 m away from rlcLat
         assertNull(RoadControlLearningEngine.findCorroboratingRlcCamera(farLat, baseLng, mergedCameras))
 
-        // Pass-1 short stop (3.0 s, normally a 1-trip pending Stop Sign) at baseLat (60 m from RLC)
-        // Must immediately promote to CONFIRMED TRAFFIC_LIGHT!
+        // Clean cut (11.20A): passive processLocationTick no longer creates or promotes road controls
         val stopStartLoc = makeGpsLocation(baseLat, baseLng, bearingDeg = 0f, speedMph = 1.0)
         val resumeLoc = makeGpsLocation(offsetLatNorthMeters(baseLat, 10.0), baseLng, bearingDeg = 0f, speedMph = 18.0)
         engine.processLocationTick(
@@ -448,14 +447,24 @@ class Step1110cScopedVerificationTest {
             nowMs = fakeNowMs + 3_000L,
             trafficCameras = mergedCameras
         )
+        assertTrue(repository.getLearnedRoadControlsSnapshot().isEmpty())
 
-        val learnedAfterPass1 = repository.getLearnedRoadControlsSnapshot()
-        assertEquals(1, learnedAfterPass1.size)
-        val promoted = learnedAfterPass1.first()
-        assertEquals(LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT, promoted.controlType)
-        assertEquals(LearnedRoadControlEntity.STATUS_CONFIRMED, promoted.status)
-        assertFalse(promoted.userLocked)
-        assertFalse(promoted.userDeleted)
+        // Seed confirmed TRAFFIC_LIGHT row (e.g. from prior manual/confirmed record) to verify userLocked & tombstone flows
+        val promoted = LearnedRoadControlEntity(
+            id = "seeded_tl_rlc_1",
+            controlType = LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT,
+            latitude = baseLat,
+            longitude = baseLng,
+            roadName = "Main St",
+            stopCount = 0,
+            passThroughCount = 0,
+            status = LearnedRoadControlEntity.STATUS_CONFIRMED,
+            createdAtMs = fakeNowMs,
+            lastSeenAtMs = fakeNowMs,
+            userLocked = false,
+            userDeleted = false
+        )
+        repository.upsertLearnedRoadControl(promoted)
 
         // User switches it to STOP_SIGN -> sets userLocked = true at locked coordinates
         repository.switchRoadControlTypeAndLock(

@@ -912,22 +912,28 @@ private fun destinationPoint(
     return GeoPoint(Math.toDegrees(lat2), Math.toDegrees(lng2))
 }
 
-private val clusterBadgeBoldTypeface: Typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-private val clusterHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-private val clusterFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-private val clusterStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    color = android.graphics.Color.WHITE
-    style = Paint.Style.STROKE
+private val clusterBadgeBoldTypeface: Typeface by lazy { Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
+private val clusterHaloPaint: Paint by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL } }
+private val clusterFillPaint: Paint by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL } }
+private val clusterStrokePaint: Paint by lazy {
+    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        style = Paint.Style.STROKE
+    }
 }
-private val clusterMutedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    color = android.graphics.Color.rgb(255, 193, 7)
-    style = Paint.Style.STROKE
-    pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
+private val clusterMutedStrokePaint: Paint by lazy {
+    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.rgb(255, 193, 7)
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
+    }
 }
-private val clusterTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    color = android.graphics.Color.WHITE
-    typeface = clusterBadgeBoldTypeface
-    textAlign = Paint.Align.CENTER
+private val clusterTextPaint: Paint by lazy {
+    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        typeface = clusterBadgeBoldTypeface
+        textAlign = Paint.Align.CENTER
+    }
 }
 
 private fun createClusterCountBadgeDrawable(

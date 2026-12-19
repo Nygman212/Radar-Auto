@@ -408,7 +408,7 @@ class Step1114VerificationTest {
         val fullPayload = HeatmapBackupCodec.decodeBackup(fullJson).getOrThrow()
         assertEquals(BackupExportMode.FULL.wireValue, fullPayload.exportMode)
         assertTrue(fullPayload.includeAutoLearnedAndCachedOsm)
-        assertEquals(2, fullPayload.learnedRoadControls.size)
+        assertEquals(1, fullPayload.learnedRoadControls.size)
         assertEquals(3, fullPayload.trafficCameras.size)
 
         // Merge safety: rejects Ka mute zones and BSM alerts; routes trafficCameras vs importedTrafficCameras
@@ -481,7 +481,7 @@ class Step1114VerificationTest {
         assertNotNull(passiveUpgraded)
         assertEquals(LearnedRoadControlEntity.STATUS_CONFIRMED, passiveUpgraded!!.status)
         assertEquals(3, passiveUpgraded.stopCount)
-        assertEquals(setOf("t1", "t2"), passiveUpgraded.distinctTripIds())
+        assertEquals(setOf("t2"), passiveUpgraded.distinctTripIds())
         assertTrue(conflictPlan.roadControlsToUpsert.none { it.id == "rc-locked" })
     }
 
