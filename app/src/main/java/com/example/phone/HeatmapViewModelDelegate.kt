@@ -4,6 +4,7 @@ import com.example.db.AlertDatabaseRepository
 import com.example.db.AutoMuteOrigin
 import com.example.db.AutoMuteZoneEntity
 import com.example.db.LearnedRoadControlEntity
+import com.example.db.ManualRoadControlAction
 import com.example.db.RejectedSuggestionEntity
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.AutoMuteSuggestion
@@ -45,10 +46,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 
 private data class DelegateHeatmapFilterConfig(
     val bandFilter: HeatmapBandQuickFilter,
@@ -152,9 +157,11 @@ internal class HeatmapViewModelDelegate(
     val showRoadControlsOverlay: StateFlow<Boolean> = _showRoadControlsOverlay.asStateFlow()
 
     /**
-     * Unified Heatmap Road Controls list combining non-deleted locally learned controls
-     * (Confirmed + Candidate) and non-suppressed cached OSM nodes. Any spot with
-     * `userDeleted == true` (or `DISMISSED`) is hidden and suppresses nearby OSM nodes (~25m).
+     * Unified Heatmap Road Controls canvas list combining active local Room overrides
+     * (`USER_LOCKED` / `CONFIRMED`, excluding legacy passive `CANDIDATE` rows and tombstones)
+     * and non-suppressed cached OSM/API nodes. Any spot with `userDeleted == true` (or `DISMISSED`)
+     * is hidden and suppresses nearby OSM/API nodes within `25.0 m`, while active local overrides
+     * cleanly replace nearby OSM/API nodes within `25.0 m`.
      *
      * Also applies 75 m RLC-to-Traffic-Light corroboration (for non-userLocked pins) and attaches
      * co-located `RED_LIGHT_CAMERA` / `COMBINED` camera metadata + active RLC/MRCD mute status
@@ -173,9 +180,13 @@ internal class HeatmapViewModelDelegate(
                 liveSabreAlerts = liveSabreAlerts
             )
             val suppressionRadius = RoadControlLearningEngine.TOMBSTONE_SUPPRESSION_RADIUS_METERS
+            val overrideMatchRadius = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
             val activeLearned = learnedEntities.filter { entity ->
-                !entity.userDeleted &&
-                    !entity.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)
+                !AlertDatabaseRepository.isLegacyPassiveCandidate(entity) &&
+                    RoadControlLearningEngine.isActiveLocalOverride(entity)
+            }
+            val tombstones = learnedEntities.filter { entity ->
+                RoadControlLearningEngine.isTombstoneEntity(entity)
             }
             val pins = ArrayList<HeatmapRoadControlPin>(activeLearned.size + osmNodes.size)
             activeLearned.forEach { entity ->
@@ -203,6 +214,12 @@ internal class HeatmapViewModelDelegate(
                 }
                 val isMuted = coLocatedCam != null &&
                     LockoutEngine.findActiveLinkedRlcMrcdLockout(coLocatedCam, rules) != null
+                val rawDistinctTrips = entity.distinctTripCount()
+                val effectiveDistinctTrips = if (entity.stopCount == 0 && entity.passThroughCount == 0) {
+                    rawDistinctTrips
+                } else {
+                    rawDistinctTrips.coerceAtLeast(1)
+                }
                 pins.add(
                     HeatmapRoadControlPin(
                         id = entity.id,
@@ -214,7 +231,7 @@ internal class HeatmapViewModelDelegate(
                         status = effectiveStatus,
                         stopCount = entity.stopCount,
                         passThroughCount = entity.passThroughCount,
-                        distinctTripCount = entity.distinctTripCount().coerceAtLeast(1),
+                        distinctTripCount = effectiveDistinctTrips,
                         userLocked = entity.userLocked,
                         headingDeg = entity.headingDeg,
                         coLocatedCameraId = coLocatedCam?.id,
@@ -225,13 +242,20 @@ internal class HeatmapViewModelDelegate(
             }
             osmNodes.forEach { osm ->
                 val osmPt = LatLngPoint(osm.latitude, osm.longitude)
-                val coveredOrTombstoned = learnedEntities.any { entity ->
+                val suppressedByTombstone = RoadControlLearningEngine.isSuppressedByTombstone(
+                    latitude = osm.latitude,
+                    longitude = osm.longitude,
+                    localOverrides = tombstones,
+                    suppressionRadiusMeters = suppressionRadius
+                )
+                if (suppressedByTombstone) return@forEach
+                val replacedByActiveOverride = activeLearned.any { entity ->
                     AheadFilter.haversineMeters(
                         osmPt,
                         LatLngPoint(entity.latitude, entity.longitude)
-                    ) <= suppressionRadius
+                    ) <= overrideMatchRadius
                 }
-                if (coveredOrTombstoned) return@forEach
+                if (replacedByActiveOverride) return@forEach
                 val effectiveOsmType = if (
                     osm.controlType != RoadControlType.TRAFFIC_LIGHT &&
                     RoadControlLearningEngine.findCorroboratingRlcCamera(
@@ -287,6 +311,17 @@ internal class HeatmapViewModelDelegate(
             }
             pins
         }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    /**
+     * Verified/Manual Road Controls list projection: strictly excludes legacy passive `CANDIDATE`
+     * rows and raw cached OSM/API nodes (which stay canvas-only).
+     */
+    val verifiedManualRoadControlPins: StateFlow<List<HeatmapRoadControlPin>> =
+        heatmapRoadControlPins
+            .map { pins -> filterVerifiedManualRoadControlPins(pins) }
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
             .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
@@ -442,6 +477,113 @@ internal class HeatmapViewModelDelegate(
     fun setShowMuteZonesOverlay(show: Boolean) { _showMuteZonesOverlay.value = show }
     fun setShowRoadControlsOverlay(show: Boolean) { _showRoadControlsOverlay.value = show }
 
+    fun findActiveHeatmapRoadControlNear(
+        latitude: Double,
+        longitude: Double,
+        radiusMeters: Double = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+    ): HeatmapRoadControlPin? = findActiveHeatmapPinWithinRadius(
+        pins = heatmapRoadControlPins.value,
+        lat = latitude,
+        lon = longitude,
+        radiusMeters = radiusMeters
+    )
+
+    fun insertOrResolveHeatmapRoadControl(
+        controlType: RoadControlType,
+        latitude: Double,
+        longitude: Double,
+        roadName: String? = null,
+        serviceRunning: Boolean,
+        onResolvedPinId: (String) -> Unit = {}
+    ) {
+        if (!latitude.isFinite() || !longitude.isFinite()) return
+        val existingPin = findActiveHeatmapRoadControlNear(
+            latitude = latitude,
+            longitude = longitude,
+            radiusMeters = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+        )
+        if (existingPin != null) {
+            onResolvedPinId(existingPin.id)
+            return
+        }
+        val sanitizedRoadName = AlertDatabaseRepository.sanitizeManualRoadLabel(roadName, controlType)
+        val approachHeadingDeg = RadarAppState.currentLocation.value
+            ?.takeIf { it.hasBearing() && it.bearing.isFinite() }
+            ?.bearing
+            ?.toDouble()
+        if (serviceRunning) {
+            RadarAppState.requestInsertManualRoadControl(
+                controlType = controlType,
+                latitude = latitude,
+                longitude = longitude,
+                roadName = sanitizedRoadName,
+                headingDeg = approachHeadingDeg
+            )
+            RadarAppState.appendLog(
+                "ROAD CTRL",
+                "Requested manual ${controlType.label} at $sanitizedRoadName"
+            )
+            scope.launch(Dispatchers.Default) {
+                val resolvedEntity = withTimeoutOrNull(2_000L) {
+                    alertDbRepository.observeLearnedRoadControls()
+                        .map { entities ->
+                            val targetPt = LatLngPoint(latitude, longitude)
+                            entities
+                                .filter { entity ->
+                                    !AlertDatabaseRepository.isLegacyPassiveCandidate(entity) &&
+                                        RoadControlLearningEngine.isActiveLocalOverride(entity)
+                                }
+                                .minByOrNull { entity ->
+                                    AheadFilter.haversineMeters(
+                                        targetPt,
+                                        LatLngPoint(entity.latitude, entity.longitude)
+                                    )
+                                }
+                                ?.takeIf { entity ->
+                                    AheadFilter.haversineMeters(
+                                        targetPt,
+                                        LatLngPoint(entity.latitude, entity.longitude)
+                                    ) <= RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+                                }
+                        }
+                        .firstOrNull { it != null }
+                }
+                if (resolvedEntity != null) {
+                    withContext(Dispatchers.Main.immediate) {
+                        onResolvedPinId(resolvedEntity.id)
+                    }
+                }
+            }
+        } else {
+            scope.launch(Dispatchers.IO) {
+                val resolution = runCatching {
+                    alertDbRepository.insertOrResolveManualRoadControl(
+                        controlType = controlType,
+                        latitude = latitude,
+                        longitude = longitude,
+                        roadName = sanitizedRoadName,
+                        headingDeg = approachHeadingDeg
+                    )
+                }.getOrNull()
+                if (resolution != null) {
+                    refreshInMemoryRoadControlsFromDb()
+                    val actionLabel = when (resolution.action) {
+                        ManualRoadControlAction.CREATED_NEW -> "Added manual"
+                        ManualRoadControlAction.RESURRECTED_TOMBSTONE -> "Restored"
+                        ManualRoadControlAction.MATCHED_EXISTING_ACTIVE -> "Selected existing"
+                    }
+                    RadarAppState.appendLog(
+                        "ROAD CTRL",
+                        "$actionLabel ${controlType.label} at ${resolution.entity.roadName.orEmpty().ifBlank { sanitizedRoadName }}"
+                    )
+                    withContext(Dispatchers.Main.immediate) {
+                        onResolvedPinId(resolution.entity.id)
+                    }
+                }
+            }
+        }
+    }
+
     fun switchHeatmapRoadControlType(pin: HeatmapRoadControlPin, serviceRunning: Boolean) {
         val nextType = pin.controlType.toggled()
         if (serviceRunning) {
@@ -473,6 +615,7 @@ internal class HeatmapViewModelDelegate(
                             cameras = mergedCameras
                         )
                     }
+                    refreshInMemoryRoadControlsFromDb()
                 }
             }
         }
@@ -501,6 +644,7 @@ internal class HeatmapViewModelDelegate(
                         fallbackLongitude = pin.longitude,
                         fallbackRoadName = pin.roadName
                     )
+                    refreshInMemoryRoadControlsFromDb()
                 }
             }
         }
@@ -538,6 +682,7 @@ internal class HeatmapViewModelDelegate(
                         lng = pin.longitude,
                         cameras = mergedCameras
                     )
+                    refreshInMemoryRoadControlsFromDb()
                 }
             }
         }
@@ -545,6 +690,15 @@ internal class HeatmapViewModelDelegate(
             "ROAD CTRL",
             "Ignored & tombstoned ${pin.controlType.label} at ${pin.roadName.ifBlank { "intersection" }}"
         )
+    }
+
+    private suspend fun refreshInMemoryRoadControlsFromDb() {
+        runCatching {
+            val refreshed = alertDbRepository.getLearnedRoadControlsSnapshot()
+                .filterNot { AlertDatabaseRepository.isLegacyPassiveCandidate(it) }
+                .map { RoadControlLearningEngine.toDomainModel(it) }
+            RadarAppState.updateLearnedRoadControls(refreshed)
+        }
     }
 
     fun setTrafficLightRlcMrcdLockout(
@@ -876,6 +1030,67 @@ internal class HeatmapViewModelDelegate(
         scope.launch {
             alertDbRepository.clearSabreAlerts()
             RadarAppState.appendLog("SABRE HEAT", "Cleared historical SABRE alert zones")
+        }
+    }
+
+    companion object {
+        /**
+         * Pure-JVM projection returning only curated local overrides (Verified/Manual pins),
+         * excluding raw cached OSM/API canvas nodes as well as legacy passive `CANDIDATE` and
+         * `DISMISSED` rows.
+         */
+        fun filterVerifiedManualRoadControlPins(
+            pins: List<HeatmapRoadControlPin>
+        ): List<HeatmapRoadControlPin> = pins.filter { pin ->
+            pin.source != RoadControlSource.OSM &&
+                pin.status != RoadControlStatus.CANDIDATE &&
+                pin.status != RoadControlStatus.DISMISSED
+        }
+
+        /**
+         * Pure-JVM 25 m long-press resolver locating the nearest active Heatmap road-control pin
+         * within [radiusMeters] (default `25.0 m`). Breaks near-ties in favor of local overrides
+         * over raw cached OSM nodes so long-pressing near an existing pin edits rather than duplicates.
+         */
+        fun findActiveHeatmapPinWithinRadius(
+            pins: List<HeatmapRoadControlPin>,
+            lat: Double,
+            lon: Double,
+            radiusMeters: Double = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+        ): HeatmapRoadControlPin? {
+            if (pins.isEmpty() || !lat.isFinite() || !lon.isFinite()) return null
+            val safeRadius = if (radiusMeters.isFinite()) {
+                radiusMeters.coerceAtLeast(0.0)
+            } else {
+                RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+            }
+            val targetPt = LatLngPoint(lat, lon)
+            var bestPin: HeatmapRoadControlPin? = null
+            var bestDistance = Double.POSITIVE_INFINITY
+            for (i in pins.indices) {
+                val pin = pins[i]
+                if (pin.status == RoadControlStatus.CANDIDATE ||
+                    pin.status == RoadControlStatus.DISMISSED
+                ) {
+                    continue
+                }
+                if (!pin.latitude.isFinite() || !pin.longitude.isFinite()) continue
+                val dist = AheadFilter.haversineMeters(
+                    targetPt,
+                    LatLngPoint(pin.latitude, pin.longitude)
+                )
+                if (!dist.isFinite() || dist > safeRadius) continue
+                val isBetter = bestPin == null ||
+                    dist < bestDistance - 0.05 ||
+                    (abs(dist - bestDistance) <= 0.05 &&
+                        pin.source != RoadControlSource.OSM &&
+                        bestPin.source == RoadControlSource.OSM)
+                if (isBetter) {
+                    bestPin = pin
+                    bestDistance = dist
+                }
+            }
+            return bestPin
         }
     }
 }

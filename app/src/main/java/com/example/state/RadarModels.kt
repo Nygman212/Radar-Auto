@@ -991,7 +991,10 @@ data class RadarHudSettings(
     val playCompliantAaLayoutEnabled: Boolean = com.example.BuildConfig.IS_PLAY_STORE,
     val wazeAlertFilters: WazeAlertFilterConfig = WazeAlertFilterConfig(),
     val showRoadControlsEnabled: Boolean = false,
+    /** Legacy passive learning toggle retained for DriverModeSilo JSON compatibility (unused after 11.20A). */
     val roadControlLearningEnabled: Boolean = false,
+    val roadControlDownloadRadiusMi: Int = com.example.service.DEFAULT_ROAD_CONTROL_RADIUS_MI,
+    val roadControlWeeklyWifiAutoRefreshEnabled: Boolean = true,
     val use24HourTime: Boolean = false
 ) {
     val clampedTopHudFontScale: Float
@@ -999,6 +1002,9 @@ data class RadarHudSettings(
 
     val clampedCameraDownloadRadiusMi: Int
         get() = normalizeCameraDownloadRadiusMi(cameraDownloadRadiusMi)
+
+    val clampedRoadControlDownloadRadiusMi: Int
+        get() = com.example.service.sanitizeRoadControlRadiusMi(roadControlDownloadRadiusMi)
 
     val clampedXBandMinAlertBars: Int
         get() = xBandMinAlertBars.coerceIn(
@@ -3064,6 +3070,43 @@ data class UpcomingRoadControl(
     val distanceMiles: Double get() = distanceMeters / 1609.344
 
     fun formattedDistance(): String = ThreatDistanceFormatter.formatDistanceMeters(distanceMeters.toDouble())
+}
+
+/**
+ * Live and persisted synchronization state for the read-only regional road-control cache
+ * (traffic lights and stop signs). Published reactively via `SettingsStore.roadControlCacheSyncState`.
+ */
+data class RoadControlCacheSyncState(
+    val isSyncing: Boolean = false,
+    val cachedTrafficLightCount: Int = 0,
+    val cachedStopSignCount: Int = 0,
+    val lastSyncEpochMs: Long = 0L,
+    val lastProviderName: String? = null,
+    val lastError: String? = null
+) {
+    val totalCachedCount: Int get() = cachedTrafficLightCount + cachedStopSignCount
+
+    companion object {
+        const val DEFAULT_WEEKLY_REFRESH_INTERVAL_MS: Long = 7L * 24L * 60L * 60L * 1_000L
+    }
+}
+
+/**
+ * Pure-JVM eligibility gate for automatic 7-day Wi-Fi regional road-control cache refreshes.
+ */
+fun shouldRunWeeklyRoadControlRefresh(
+    lastSyncEpochMs: Long,
+    nowMs: Long,
+    weeklyWifiEnabled: Boolean,
+    isWifiConnected: Boolean,
+    showRoadControlsEnabled: Boolean,
+    refreshIntervalMs: Long = RoadControlCacheSyncState.DEFAULT_WEEKLY_REFRESH_INTERVAL_MS
+): Boolean {
+    if (!showRoadControlsEnabled || !weeklyWifiEnabled || !isWifiConnected) return false
+    val safeInterval = refreshIntervalMs.coerceAtLeast(1L)
+    if (lastSyncEpochMs <= 0L) return true
+    if (nowMs <= lastSyncEpochMs) return false
+    return (nowMs - lastSyncEpochMs) >= safeInterval
 }
 
 /**

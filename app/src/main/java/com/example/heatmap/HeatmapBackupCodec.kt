@@ -11,6 +11,7 @@ import com.example.db.LearnedRoadControlEntity
 import com.example.db.RejectedSuggestionEntity
 import com.example.db.TrafficCameraEntity
 import com.example.sabre.AheadFilter
+import com.example.service.RoadControlLearningEngine
 import com.example.state.AlertEncounter
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
@@ -595,6 +596,11 @@ data class BackupLearnedRoadControlDto(
             val resolvedSource = rawSource ?: if (userLocked) SOURCE_USER_LOCKED else SOURCE_LEARNED
             val createdAt = obj.optLong("createdAtMs", 0L)
             val lastSeen = obj.optLong("lastSeenAtMs", createdAt)
+            val defaultStatus = when {
+                userDeleted -> LearnedRoadControlEntity.STATUS_DISMISSED
+                userLocked -> LearnedRoadControlEntity.STATUS_CONFIRMED
+                else -> LearnedRoadControlEntity.STATUS_CANDIDATE
+            }
             return BackupLearnedRoadControlDto(
                 id = obj.optString("id", ""),
                 controlType = obj.optString("controlType", ""),
@@ -602,11 +608,11 @@ data class BackupLearnedRoadControlDto(
                 longitude = lng,
                 headingDeg = obj.optNullableDouble("headingDeg"),
                 roadName = obj.optNullableString("roadName"),
-                stopCount = obj.optInt("stopCount", 1).coerceAtLeast(0),
+                stopCount = obj.optInt("stopCount", 0).coerceAtLeast(0),
                 passThroughCount = obj.optInt("passThroughCount", 0).coerceAtLeast(0),
                 avgStopDurationMs = obj.optLong("avgStopDurationMs", 0L).coerceAtLeast(0L),
                 distinctTripIdsCsv = obj.optString("distinctTripIdsCsv", ""),
-                status = obj.optString("status", LearnedRoadControlEntity.STATUS_CANDIDATE),
+                status = obj.optString("status", defaultStatus),
                 createdAtMs = createdAt,
                 lastSeenAtMs = lastSeen,
                 userLocked = userLocked,
@@ -864,12 +870,48 @@ object HeatmapBackupCodec {
     private const val ALERT_DEDUPE_TIME_WINDOW_MS = 5_000L
     private const val ZONE_DEDUPE_DISTANCE_METERS = 60.0
     private const val GPS_LOSS_ZONE_DEDUPE_DISTANCE_METERS = 50.0
-    private const val ROAD_CONTROL_DEDUPE_DISTANCE_METERS = 25.0
+    private const val ROAD_CONTROL_DEDUPE_DISTANCE_METERS =
+        RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
     private const val CAMERA_DEDUPE_DISTANCE_METERS = 35.0
 
     fun isOsmOverpassSource(source: String?): Boolean {
         val normalized = source?.trim()?.uppercase(Locale.US) ?: return false
         return normalized == "OSM" || normalized == "OSM_OVERPASS" || normalized == "OVERPASS"
+    }
+
+    /**
+     * Pure-JVM predicate identifying legacy passive `CANDIDATE` rows excluded from backup export
+     * and restore/merge after the Phase 11.20A passive-learning clean cut.
+     */
+    fun isLegacyPassiveRoadControlCandidate(entity: LearnedRoadControlEntity): Boolean {
+        return AlertDatabaseRepository.isLegacyPassiveCandidate(entity)
+    }
+
+    /**
+     * Pure-JVM export filter for road controls:
+     * - Preserves 0-pass manual pins (`stopCount = 0`, `userLocked = true`, `userDeleted = false`)
+     *   and user tombstones (`userDeleted = true`) in Curated mode.
+     * - Strictly excludes legacy passive `CANDIDATE` rows in both Curated and Full modes.
+     */
+    fun filterRoadControlsForBackupExport(
+        learnedRoadControls: List<LearnedRoadControlEntity>,
+        includeAutoLearnedAndCachedOsm: Boolean = false
+    ): List<LearnedRoadControlEntity> {
+        return if (includeAutoLearnedAndCachedOsm) {
+            learnedRoadControls.filterNot { isLegacyPassiveRoadControlCandidate(it) }
+        } else {
+            learnedRoadControls.filter {
+                (it.userLocked || it.userDeleted) && !isLegacyPassiveRoadControlCandidate(it)
+            }
+        }
+    }
+
+    /**
+     * Pure-JVM DTO round-trip helper verifying 0-pass manual pins and tombstones survive
+     * entity -> DTO -> entity conversion losslessly without touching Android `org.json`.
+     */
+    fun roundTripRoadControlDto(entity: LearnedRoadControlEntity): LearnedRoadControlEntity {
+        return BackupLearnedRoadControlDto.fromEntity(entity).toEntity()
     }
 
     fun encodeBackup(
@@ -910,11 +952,10 @@ object HeatmapBackupCodec {
         gpsLossMuteZones.forEach { gpsLossArr.put(BackupGpsLossMuteZoneDto.fromEntity(it).toJson()) }
         root.put("gpsLossMuteZones", gpsLossArr)
 
-        val filteredRoadControls = if (includeAutoLearnedAndCachedOsm) {
-            learnedRoadControls
-        } else {
-            learnedRoadControls.filter { it.userLocked || it.userDeleted }
-        }
+        val filteredRoadControls = filterRoadControlsForBackupExport(
+            learnedRoadControls = learnedRoadControls,
+            includeAutoLearnedAndCachedOsm = includeAutoLearnedAndCachedOsm
+        )
         val roadControlsArr = JSONArray()
         filteredRoadControls.forEach {
             roadControlsArr.put(BackupLearnedRoadControlDto.fromEntity(it).toJson())
@@ -1139,7 +1180,7 @@ object HeatmapBackupCodec {
             existingZones = existingGpsLossZones,
             incomingDtos = payload.gpsLossMuteZones
         )
-        val roadControlMerge = planLearnedRoadControlsMerge(
+        val roadControlMerge = planRoadControlsMerge(
             existingControls = existingRoadControls,
             incomingDtos = payload.learnedRoadControls
         )
@@ -1208,7 +1249,7 @@ object HeatmapBackupCodec {
         return added to skipped
     }
 
-    private data class RoadControlMergeResult(
+    data class RoadControlBackupMergeResult(
         val controlsToUpsert: List<LearnedRoadControlEntity>,
         val addedCount: Int,
         val updatedCount: Int,
@@ -1216,17 +1257,37 @@ object HeatmapBackupCodec {
     )
 
     /**
-     * Merges `learned_road_controls` with 25 m spatial matching and strict 3-tier conflict precedence:
-     * - Tier 1: Explicit user edits (`userDeleted` or `userLocked`) always beat passive rows.
-     * - Tier 2: Explicit vs. explicit -> newer `lastSeenAtMs` wins; on timestamp tie, `userDeleted`
-     *   beats `userLocked`; if flags and timestamps match, keep the local record for idempotency.
-     * - Tier 3: Passive vs. passive -> merge non-destructively (`CONFIRMED` > `CANDIDATE`, max counts,
-     *   union of trip IDs, newer `lastSeenAtMs`).
+     * Pure-JVM convenience overload merging incoming [LearnedRoadControlEntity] records through
+     * [BackupLearnedRoadControlDto] conversion and [planRoadControlsMerge] without `org.json`.
      */
-    private fun planLearnedRoadControlsMerge(
+    fun mergeRoadControlsForBackup(
+        existingControls: List<LearnedRoadControlEntity>,
+        incomingControls: List<LearnedRoadControlEntity>
+    ): RoadControlBackupMergeResult {
+        return planRoadControlsMerge(
+            existingControls = existingControls,
+            incomingDtos = incomingControls.map { BackupLearnedRoadControlDto.fromEntity(it) }
+        )
+    }
+
+    /**
+     * Pure-JVM merge planner for `learned_road_controls` with 25 m spatial matching, legacy
+     * `CANDIDATE` clean-cut exclusion, 0-pass manual pin preservation, and timestamp-ordered
+     * resurrection vs. tombstone conflict precedence:
+     * - Clean-cut: legacy passive `CANDIDATE` rows (`status == CANDIDATE && !userLocked && !userDeleted`)
+     *   in incoming backups are skipped cleanly without throwing so devices never re-ingest passive noise.
+     * - Tier 1: Explicit user edits (`userDeleted` / `DISMISSED` tombstone or `userLocked`) always
+     *   beat passive rows and replace stale local `CANDIDATE` rows in place.
+     * - Tier 2: Explicit vs. explicit -> newer `lastSeenAtMs` wins (a newer resurrection with
+     *   `userLocked = true, userDeleted = false` beats an older tombstone, and a newer tombstone
+     *   beats an older active pin); on timestamp tie, tombstone (`userDeleted`) beats `userLocked`;
+     *   if flags and timestamps match, keep local for strict idempotency.
+     * - Tier 3: Passive `CONFIRMED` vs. passive `CONFIRMED` -> non-destructive merge.
+     */
+    fun planRoadControlsMerge(
         existingControls: List<LearnedRoadControlEntity>,
         incomingDtos: List<BackupLearnedRoadControlDto>
-    ): RoadControlMergeResult {
+    ): RoadControlBackupMergeResult {
         val existingIds = existingControls.mapTo(HashSet(existingControls.size)) { it.id }
         val working = ArrayList<LearnedRoadControlEntity>(existingControls)
         val upsertsById = LinkedHashMap<String, LearnedRoadControlEntity>()
@@ -1241,6 +1302,10 @@ object HeatmapBackupCodec {
                 continue
             }
             val incoming = dto.toEntity()
+            if (isLegacyPassiveRoadControlCandidate(incoming)) {
+                skipped++
+                continue
+            }
             val matchIndex = findMatchingRoadControlIndex(working, incoming)
             if (matchIndex < 0) {
                 working.add(incoming)
@@ -1261,7 +1326,7 @@ object HeatmapBackupCodec {
         val toUpsert = upsertsById.values.toList()
         val addedCount = toUpsert.count { it.id !in existingIds }
         val updatedCount = toUpsert.size - addedCount
-        return RoadControlMergeResult(
+        return RoadControlBackupMergeResult(
             controlsToUpsert = toUpsert,
             addedCount = addedCount,
             updatedCount = updatedCount,
@@ -1277,57 +1342,96 @@ object HeatmapBackupCodec {
         if (byId >= 0) return byId
 
         val incomingPt = LatLngPoint(incoming.latitude, incoming.longitude)
-        var bestIdx = -1
-        var bestDist = Double.MAX_VALUE
+        var bestNonCandidateIdx = -1
+        var bestNonCandidateDist = Double.MAX_VALUE
+        var bestCandidateIdx = -1
+        var bestCandidateDist = Double.MAX_VALUE
+
         for (i in working.indices) {
             val candidate = working[i]
             val dist = AheadFilter.haversineMeters(
                 LatLngPoint(candidate.latitude, candidate.longitude),
                 incomingPt
             )
-            if (dist <= ROAD_CONTROL_DEDUPE_DISTANCE_METERS && dist < bestDist) {
-                bestDist = dist
-                bestIdx = i
+            if (!dist.isFinite() || dist > ROAD_CONTROL_DEDUPE_DISTANCE_METERS) continue
+            if (isLegacyPassiveRoadControlCandidate(candidate)) {
+                if (dist < bestCandidateDist) {
+                    bestCandidateDist = dist
+                    bestCandidateIdx = i
+                }
+            } else if (dist < bestNonCandidateDist) {
+                bestNonCandidateDist = dist
+                bestNonCandidateIdx = i
             }
         }
-        return bestIdx
+        return if (bestNonCandidateIdx >= 0) bestNonCandidateIdx else bestCandidateIdx
     }
 
     private fun resolveRoadControlConflict(
         current: LearnedRoadControlEntity,
         incoming: LearnedRoadControlEntity
     ): LearnedRoadControlEntity? {
-        val currentExplicit = current.userDeleted || current.userLocked
-        val incomingExplicit = incoming.userDeleted || incoming.userLocked
+        // Stale local passive CANDIDATE row is always upgraded/replaced cleanly by any valid incoming row
+        if (isLegacyPassiveRoadControlCandidate(current)) {
+            return incoming.copy(
+                id = current.id,
+                roadName = incoming.roadName?.takeIf { it.isNotBlank() } ?: current.roadName,
+                headingDeg = incoming.headingDeg ?: current.headingDeg,
+                createdAtMs = minPositiveTimestamp(current.createdAtMs, incoming.createdAtMs)
+            )
+        }
 
-        // Tier 1: Explicit user intent (userDeleted or userLocked) beats passive learning
+        val currentTombstone = RoadControlLearningEngine.isTombstoneEntity(current)
+        val incomingTombstone = RoadControlLearningEngine.isTombstoneEntity(incoming)
+        val currentExplicit = currentTombstone || current.userLocked
+        val incomingExplicit = incomingTombstone || incoming.userLocked
+
+        // Tier 1: Explicit user intent (tombstone or userLocked) beats passive rows
         if (currentExplicit && !incomingExplicit) {
             return null
         }
         if (!currentExplicit && incomingExplicit) {
             return incoming.copy(
                 id = current.id,
+                status = if (incomingTombstone) {
+                    LearnedRoadControlEntity.STATUS_DISMISSED
+                } else {
+                    LearnedRoadControlEntity.STATUS_CONFIRMED
+                },
+                userDeleted = incomingTombstone,
+                userLocked = incoming.userLocked,
                 roadName = incoming.roadName?.takeIf { it.isNotBlank() } ?: current.roadName,
                 headingDeg = incoming.headingDeg ?: current.headingDeg,
-                stopCount = maxOf(current.stopCount, incoming.stopCount),
-                passThroughCount = maxOf(current.passThroughCount, incoming.passThroughCount),
+                stopCount = if (incomingTombstone) incoming.stopCount else maxOf(current.stopCount, incoming.stopCount),
+                passThroughCount = if (incomingTombstone) {
+                    incoming.passThroughCount
+                } else {
+                    maxOf(current.passThroughCount, incoming.passThroughCount)
+                },
                 distinctTripIdsCsv = unionTripIdsCsv(current, incoming),
                 createdAtMs = minPositiveTimestamp(current.createdAtMs, incoming.createdAtMs)
             )
         }
 
-        // Tier 2: Explicit user edit vs. explicit user edit
+        // Tier 2: Explicit user edit vs. explicit user edit (timestamp-ordered resurrection/tombstone precedence)
         if (currentExplicit && incomingExplicit) {
             return when {
                 incoming.lastSeenAtMs > current.lastSeenAtMs -> incoming.copy(
                     id = current.id,
+                    status = if (incomingTombstone) {
+                        LearnedRoadControlEntity.STATUS_DISMISSED
+                    } else {
+                        LearnedRoadControlEntity.STATUS_CONFIRMED
+                    },
+                    userDeleted = incomingTombstone,
+                    userLocked = if (incomingTombstone) incoming.userLocked else true,
                     roadName = incoming.roadName?.takeIf { it.isNotBlank() } ?: current.roadName,
                     headingDeg = incoming.headingDeg ?: current.headingDeg,
                     createdAtMs = minPositiveTimestamp(current.createdAtMs, incoming.createdAtMs)
                 )
                 current.lastSeenAtMs > incoming.lastSeenAtMs -> null
-                // Timestamp tie: userDeleted = true beats userLocked = true
-                incoming.userDeleted && !current.userDeleted -> incoming.copy(
+                // Timestamp tie: tombstone beats userLocked
+                incomingTombstone && !currentTombstone -> incoming.copy(
                     id = current.id,
                     status = LearnedRoadControlEntity.STATUS_DISMISSED,
                     userDeleted = true,
@@ -1340,7 +1444,7 @@ object HeatmapBackupCodec {
             }
         }
 
-        // Tier 3: Passive vs. passive non-destructive merge
+        // Tier 3: Passive CONFIRMED vs. passive CONFIRMED non-destructive merge
         val currentRank = passiveStatusRank(current.status)
         val incomingRank = passiveStatusRank(incoming.status)
         val mergedStatus = if (incomingRank > currentRank) incoming.status else current.status

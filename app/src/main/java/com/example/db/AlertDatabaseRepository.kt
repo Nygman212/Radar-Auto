@@ -10,6 +10,7 @@ import com.example.heatmap.SabreAlertHistoryStore
 import com.example.lockout.LockoutEngine
 import com.example.lockout.LockoutStore
 import com.example.sabre.AheadFilter
+import com.example.service.RoadControlLearningEngine
 import com.example.state.AlertEncounter
 import com.example.state.Bogey
 import com.example.state.GeoLockoutRule
@@ -30,7 +31,27 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+
+/**
+ * Outcome category for a 25 m manual road-control placement / override request.
+ */
+enum class ManualRoadControlAction {
+    MATCHED_EXISTING_ACTIVE,
+    RESURRECTED_TOMBSTONE,
+    CREATED_NEW
+}
+
+/**
+ * Result of resolving a manual road-control placement against local Room rows within
+ * [RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS] (`25.0 m`).
+ */
+data class ManualRoadControlResolution(
+    val entity: LearnedRoadControlEntity,
+    val action: ManualRoadControlAction,
+    val matchedDistanceMeters: Double? = null
+)
 
 /**
  * Point-in-time snapshot of persistent Room v7 tables eligible for JSON backup/restore.
@@ -96,6 +117,141 @@ class AlertDatabaseRepository(
 
         internal fun isValidCoordinate(lat: Double, lng: Double): Boolean {
             return lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0
+        }
+
+        /**
+         * Pure-JVM predicate matching ONLY legacy passive `CANDIDATE` rows
+         * (`status == STATUS_CANDIDATE && !userLocked && !userDeleted`).
+         */
+        fun isLegacyPassiveCandidate(entity: LearnedRoadControlEntity): Boolean {
+            return entity.status.equals(LearnedRoadControlEntity.STATUS_CANDIDATE, ignoreCase = true) &&
+                !entity.userLocked &&
+                !entity.userDeleted
+        }
+
+        /**
+         * Pure-JVM offline-safe road label sanitizer for manual road-control overrides and
+         * tombstone resurrections.
+         */
+        fun sanitizeManualRoadLabel(rawRoadName: String?, controlType: RoadControlType): String {
+            val trimmed = rawRoadName?.trim().orEmpty()
+            return if (trimmed.isNotEmpty()) trimmed else "Manual ${controlType.label}"
+        }
+
+        /**
+         * Pure-JVM 25 m manual road-control resolver aligned to [RoadControlLearningEngine]
+         * (`MANUAL_OVERRIDE_MATCH_RADIUS_METERS = 25.0`, `isActiveLocalOverride`, `isTombstoneEntity`):
+         * - Active match within `25.0 m`: returns existing active pin ([ManualRoadControlAction.MATCHED_EXISTING_ACTIVE])
+         *   so Heatmap opens its edit sheet rather than creating a duplicate.
+         * - Tombstone match within `25.0 m`: resurrects in place ([ManualRoadControlAction.RESURRECTED_TOMBSTONE])
+         *   with `status = STATUS_CONFIRMED`, `userLocked = true`, `userDeleted = false`, updated
+         *   `controlType`, non-blank road label (or offline-safe fallback), and `lastSeenAtMs = nowMs`
+         *   while preserving existing metadata cleanly.
+         * - No match within `25.0 m` (ignoring legacy stale `CANDIDATE` rows): creates a new 0-pass
+         *   manual override ([ManualRoadControlAction.CREATED_NEW]) with `stopCount = 0`,
+         *   `passThroughCount = 0`, `status = STATUS_CONFIRMED`, `userLocked = true`, `userDeleted = false`.
+         */
+        fun resolveManualRoadControlInsert(
+            existing: List<LearnedRoadControlEntity>,
+            controlType: RoadControlType,
+            latitude: Double,
+            longitude: Double,
+            roadName: String? = null,
+            headingDeg: Double? = null,
+            nowMs: Long = System.currentTimeMillis(),
+            matchRadiusMeters: Double = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS,
+            newIdProvider: () -> String = { "lrc_manual_${UUID.randomUUID().toString().take(12)}" }
+        ): ManualRoadControlResolution {
+            val safeRadius = if (matchRadiusMeters.isFinite()) {
+                matchRadiusMeters.coerceAtLeast(0.0)
+            } else {
+                RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+            }
+            val targetPt = LatLngPoint(latitude, longitude)
+
+            var nearestActive: LearnedRoadControlEntity? = null
+            var nearestActiveDist = Double.POSITIVE_INFINITY
+            var nearestTombstone: LearnedRoadControlEntity? = null
+            var nearestTombstoneDist = Double.POSITIVE_INFINITY
+
+            for (entity in existing) {
+                if (!isValidCoordinate(entity.latitude, entity.longitude)) continue
+                val dist = AheadFilter.haversineMeters(
+                    targetPt,
+                    LatLngPoint(entity.latitude, entity.longitude)
+                )
+                if (!dist.isFinite() || dist > safeRadius) continue
+
+                when {
+                    RoadControlLearningEngine.isActiveLocalOverride(entity) -> {
+                        if (dist < nearestActiveDist) {
+                            nearestActiveDist = dist
+                            nearestActive = entity
+                        }
+                    }
+                    RoadControlLearningEngine.isTombstoneEntity(entity) -> {
+                        if (dist < nearestTombstoneDist) {
+                            nearestTombstoneDist = dist
+                            nearestTombstone = entity
+                        }
+                    }
+                    // Ignore legacy stale CANDIDATE rows so passive clutter never blocks a manual override.
+                }
+            }
+
+            if (nearestActive != null) {
+                return ManualRoadControlResolution(
+                    entity = nearestActive,
+                    action = ManualRoadControlAction.MATCHED_EXISTING_ACTIVE,
+                    matchedDistanceMeters = nearestActiveDist
+                )
+            }
+
+            val cleanHeading = headingDeg?.takeIf { it.isFinite() }
+            val cleanInputRoadName = roadName?.trim()?.takeIf { it.isNotEmpty() }
+
+            if (nearestTombstone != null) {
+                val resolvedLabel = cleanInputRoadName
+                    ?: nearestTombstone.roadName?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: sanitizeManualRoadLabel(null, controlType)
+                val resurrected = nearestTombstone.copy(
+                    controlType = controlType.name,
+                    headingDeg = cleanHeading ?: nearestTombstone.headingDeg,
+                    roadName = resolvedLabel,
+                    status = LearnedRoadControlEntity.STATUS_CONFIRMED,
+                    lastSeenAtMs = nowMs,
+                    userLocked = true,
+                    userDeleted = false
+                )
+                return ManualRoadControlResolution(
+                    entity = resurrected,
+                    action = ManualRoadControlAction.RESURRECTED_TOMBSTONE,
+                    matchedDistanceMeters = nearestTombstoneDist
+                )
+            }
+
+            val created = LearnedRoadControlEntity(
+                id = newIdProvider(),
+                controlType = controlType.name,
+                latitude = latitude,
+                longitude = longitude,
+                headingDeg = cleanHeading,
+                roadName = sanitizeManualRoadLabel(cleanInputRoadName, controlType),
+                stopCount = 0,
+                passThroughCount = 0,
+                avgStopDurationMs = 0L,
+                distinctTripIdsCsv = "",
+                status = LearnedRoadControlEntity.STATUS_CONFIRMED,
+                createdAtMs = nowMs,
+                lastSeenAtMs = nowMs,
+                userLocked = true,
+                userDeleted = false
+            )
+            return ManualRoadControlResolution(
+                entity = created,
+                action = ManualRoadControlAction.CREATED_NEW,
+                matchedDistanceMeters = null
+            )
         }
     }
 
@@ -625,9 +781,9 @@ class AlertDatabaseRepository(
             val rejected = rejectedDao.getAllRejected()
             val gpsLossZones = gpsLossMuteZoneDao.getAllZones()
             val roadControls = if (includeAutoLearnedAndCachedOsm) {
-                learnedRoadControlDao.getAll()
+                learnedRoadControlDao.getAll().filterNot { isLegacyPassiveCandidate(it) }
             } else {
-                learnedRoadControlDao.getCuratedControls()
+                learnedRoadControlDao.getCuratedControls().filterNot { isLegacyPassiveCandidate(it) }
             }
             val trafficCameras = trafficCameraDao.getAllCameras().let { all ->
                 if (includeAutoLearnedAndCachedOsm) {
@@ -763,7 +919,58 @@ class AlertDatabaseRepository(
     suspend fun getCuratedLearnedRoadControlsSnapshot(): List<LearnedRoadControlEntity> =
         withContext(Dispatchers.IO) {
             learnedRoadControlDao.getCuratedControls()
+                .filterNot { isLegacyPassiveCandidate(it) }
         }
+
+    /**
+     * Resolves a manual road-control placement within `25.0 m` against existing Room rows:
+     * returns an existing active override without duplicating, resurrects a matching tombstone
+     * in place, or inserts a new 0-pass manual override (`userLocked = true`, `userDeleted = false`,
+     * `status = STATUS_CONFIRMED`, `stopCount = 0`, `passThroughCount = 0`).
+     */
+    suspend fun insertOrResolveManualRoadControl(
+        controlType: RoadControlType,
+        latitude: Double,
+        longitude: Double,
+        roadName: String? = null,
+        headingDeg: Double? = null,
+        nowMs: Long = clock()
+    ): ManualRoadControlResolution? {
+        if (!isValidCoordinate(latitude, longitude)) return null
+        return withContext(Dispatchers.IO) {
+            val existing = learnedRoadControlDao.getAll()
+            val resolution = resolveManualRoadControlInsert(
+                existing = existing,
+                controlType = controlType,
+                latitude = latitude,
+                longitude = longitude,
+                roadName = roadName,
+                headingDeg = headingDeg,
+                nowMs = nowMs
+            )
+            if (resolution.action != ManualRoadControlAction.MATCHED_EXISTING_ACTIVE) {
+                learnedRoadControlDao.upsert(resolution.entity)
+            }
+            resolution
+        }
+    }
+
+    /**
+     * Purges ONLY legacy passive `CANDIDATE` rows (`status == STATUS_CANDIDATE && !userLocked && !userDeleted`)
+     * using existing Room v7 DAO methods (`getAll()` + `deleteById(id)`), strictly preserving all
+     * `CONFIRMED`, `USER_LOCKED`, `userDeleted` tombstones, and linked RLC/MRCD lockouts.
+     */
+    suspend fun purgeStaleCandidateRoadControls(): Int {
+        return withContext(Dispatchers.IO) {
+            val staleCandidates = learnedRoadControlDao.getAll()
+                .filter { isLegacyPassiveCandidate(it) }
+            if (staleCandidates.isEmpty()) return@withContext 0
+            for (entity in staleCandidates) {
+                learnedRoadControlDao.deleteById(entity.id)
+            }
+            staleCandidates.size
+        }
+    }
 
     suspend fun upsertLearnedRoadControl(entity: LearnedRoadControlEntity) {
         if (!isValidCoordinate(entity.latitude, entity.longitude)) return

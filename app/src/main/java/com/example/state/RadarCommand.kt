@@ -115,6 +115,15 @@ sealed interface RadarCommand {
         val roadName: String? = null
     ) : RadarCommand
     data class DeleteRoadControl(val id: String) : RadarCommand
+    data class InsertManualRoadControl(
+        val controlType: RoadControlType,
+        val latitude: Double,
+        val longitude: Double,
+        val roadName: String? = null,
+        val headingDeg: Double? = null
+    ) : RadarCommand
+    data class SyncOsmRoadControlsNow(val forceRefresh: Boolean = true) : RadarCommand
+    data object ClearOsmRoadControlsCache : RadarCommand
     data object ClearLearnedRoadControls : RadarCommand
     data class SetTrafficLightRlcMrcdLockout(
         val pin: HeatmapRoadControlPin,

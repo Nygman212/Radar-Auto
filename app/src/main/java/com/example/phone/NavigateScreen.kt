@@ -31,15 +31,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -132,11 +136,65 @@ fun NavigateScreen(
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
     val vehicleProfiles by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
     val parkedVehiclePin by viewModel.parkedVehiclePin.collectAsStateWithLifecycle()
+    val breadcrumbs7Day by viewModel.breadcrumbs7Day.collectAsStateWithLifecycle()
     val homeGarageOrientationPromptVehicleId by viewModel.homeGarageOrientationPromptVehicleId.collectAsStateWithLifecycle()
     val evTelemetryState by viewModel.evTelemetryState.collectAsStateWithLifecycle()
     val carHardwareIsElectric by viewModel.carHardwareIsElectric.collectAsStateWithLifecycle()
     val activeVehicleParkedPin = remember(parkedVehiclePin, activeVehicleProfile.id) {
         parkedVehiclePin?.takeIf { it.isValid() && it.vehicleId == activeVehicleProfile.id }
+    }
+    val homeFavorite = remember(favorites) {
+        favorites.firstOrNull { it.slotType == FavoriteSlotType.HOME }
+    }
+    val homeCoordinate = remember(homeFavorite) {
+        homeFavorite?.destination?.let { LatLngPoint(it.lat, it.lng) }
+    }
+    val homeEntranceCoordinate = remember(homeFavorite) {
+        val lat = homeFavorite?.entranceLat
+        val lon = homeFavorite?.entranceLon
+        if (homeFavorite?.hasEntrancePin == true && lat != null && lon != null) {
+            LatLngPoint(lat, lon)
+        } else {
+            null
+        }
+    }
+    val isSavedPinSuppressedAtHome = remember(
+        activeVehicleParkedPin,
+        homeCoordinate,
+        homeEntranceCoordinate
+    ) {
+        activeVehicleParkedPin != null && isPointWithinPhoneHomeSuppressRadius(
+            lat = activeVehicleParkedPin.lat,
+            lon = activeVehicleParkedPin.lon,
+            homeCoordinate = homeCoordinate,
+            homeEntranceCoordinate = homeEntranceCoordinate
+        )
+    }
+    val isCurrentLocationNearHome = remember(
+        currentLocation?.latitude,
+        currentLocation?.longitude,
+        homeCoordinate,
+        homeEntranceCoordinate
+    ) {
+        val loc = currentLocation ?: return@remember false
+        isPointWithinPhoneHomeSuppressRadius(
+            lat = loc.latitude,
+            lon = loc.longitude,
+            homeCoordinate = homeCoordinate,
+            homeEntranceCoordinate = homeEntranceCoordinate
+        )
+    }
+    val visiblePhoneParkedPin = remember(activeVehicleParkedPin, isSavedPinSuppressedAtHome) {
+        if (isSavedPinSuppressedAtHome) null else activeVehicleParkedPin
+    }
+    val showPhoneParkedPinControl = remember(
+        visiblePhoneParkedPin,
+        isCurrentLocationNearHome,
+        currentLocation,
+        isSavedPinSuppressedAtHome
+    ) {
+        visiblePhoneParkedPin != null ||
+            !(isCurrentLocationNearHome || (currentLocation == null && isSavedPinSuppressedAtHome))
     }
     val homeGaragePromptVehicle = remember(
         homeGarageOrientationPromptVehicleId,
@@ -197,6 +255,8 @@ fun NavigateScreen(
     var pendingPinFavoriteAfterPassengerConfirm by remember { mutableStateOf<FavoriteDestination?>(null) }
     var showPassengerConfirmForPin by remember { mutableStateOf(false) }
     var focusParkedPinTrigger by remember { mutableIntStateOf(0) }
+    var isMapUserPanned by remember { mutableStateOf(false) }
+    var recenterMapTrigger by remember { mutableIntStateOf(0) }
 
     val useDarkMap = when (settings.mapStyleMode) {
         MapStyleMode.DARK -> true
@@ -258,6 +318,12 @@ fun NavigateScreen(
             parkedVehiclePin = activeVehicleParkedPin,
             focusParkedPinTrigger = focusParkedPinTrigger,
             recenterBottomPadding = floatingBottomClearance,
+            breadcrumbs7Day = breadcrumbs7Day,
+            homeCoordinate = homeCoordinate,
+            homeEntranceCoordinate = homeEntranceCoordinate,
+            externalRecenterTrigger = recenterMapTrigger,
+            onUserPannedChanged = { isMapUserPanned = it },
+            showBuiltInRecenterButton = false,
             onMapViewThemeChange = { theme ->
                 if (!isSimulationLoopActive) {
                     viewModel.saveSettings(settings.copy(mapViewTheme = theme))
@@ -297,10 +363,11 @@ fun NavigateScreen(
                 .fillMaxWidth()
         )
 
-        // 2a) Non-overlapping bottom-start Parked Pin control (leaves top = 74.dp 100% clear for Street | Satellite / Hybrid)
+        // 2a) Unified zero-overlap bottom control stack (leaves top = 74.dp clear for Street | Satellite / Hybrid):
+        //     7-day Breadcrumbs pill aligned above a single aligned bottom Row hosting ParkedPin & Recenter.
         if (!isSimulationLoopActive) {
-            val parkedPinDistanceMeters = remember(activeVehicleParkedPin, currentLocation) {
-                val pin = activeVehicleParkedPin ?: return@remember null
+            val parkedPinDistanceMeters = remember(visiblePhoneParkedPin, currentLocation) {
+                val pin = visiblePhoneParkedPin ?: return@remember null
                 val loc = currentLocation ?: return@remember null
                 if (!loc.latitude.isFinite() || !loc.longitude.isFinite()) return@remember null
                 AheadFilter.haversineMeters(
@@ -308,35 +375,65 @@ fun NavigateScreen(
                     LatLngPoint(pin.lat, pin.lon)
                 ).takeIf { it.isFinite() && it >= 10.0 }
             }
-            ParkedPinTopStartControl(
-                savedPin = activeVehicleParkedPin,
-                vehicleName = activeVehicleProfile.displayName,
-                distanceMeters = parkedPinDistanceMeters,
-                useMetricUnits = settings.useMetricUnits,
-                onSetPinHere = handleSetParkedPinHere,
-                onFocusPin = { focusParkedPinTrigger++ },
-                onClearPin = { viewModel.clearParkedPin(activeVehicleProfile.id) },
+            val showRecenterButton = isMapUserPanned && (isRouteInProgress || currentLocation != null)
+
+            Column(
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
                     .navigationBarsPadding()
                     .padding(
                         start = if (isExpandedWidth) 24.dp else 14.dp,
+                        end = if (isExpandedWidth) 24.dp else 14.dp,
                         bottom = floatingBottomClearance
                     )
-            )
+                    .testTag("phone_map_bottom_controls_container"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.End
+            ) {
+                BreadcrumbsTogglePill(
+                    enabled = settings.showBreadcrumbs7Day,
+                    onToggle = { viewModel.setShowBreadcrumbs7Day(!settings.showBreadcrumbs7Day) }
+                )
 
-            // Persistent bottom-end 7-day Breadcrumbs ON/OFF toggle stacked cleanly above Recenter button
-            BreadcrumbsTogglePill(
-                enabled = settings.showBreadcrumbs7Day,
-                onToggle = { viewModel.setShowBreadcrumbs7Day(!settings.showBreadcrumbs7Day) },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .navigationBarsPadding()
-                    .padding(
-                        end = if (isExpandedWidth) 24.dp else 16.dp,
-                        bottom = floatingBottomClearance + 58.dp
-                    )
-            )
+                if (showPhoneParkedPinControl || showRecenterButton) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("phone_map_bottom_action_row"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (showPhoneParkedPinControl) {
+                                ParkedPinTopStartControl(
+                                    savedPin = visiblePhoneParkedPin,
+                                    vehicleName = activeVehicleProfile.displayName,
+                                    distanceMeters = parkedPinDistanceMeters,
+                                    useMetricUnits = settings.useMetricUnits,
+                                    onSetPinHere = handleSetParkedPinHere,
+                                    onFocusPin = { focusParkedPinTrigger++ },
+                                    onClearPin = { viewModel.clearParkedPin(activeVehicleProfile.id) }
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showRecenterButton,
+                            enter = fadeIn(),
+                            exit = fadeOut()
+                        ) {
+                            PhoneMapRecenterButton(
+                                hasActiveRoute = isRouteInProgress,
+                                onClick = { recenterMapTrigger++ }
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // 2b) Zero-key OSRM fallback / unmet avoidance status chip (clears immediately on TomTom or route end)
@@ -1145,6 +1242,7 @@ private fun ParkedPinTopStartControl(
             // Tapping the saved badge pans/zooms the map directly onto the saved parked pin
             Row(
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp))
                     .clickable(role = Role.Button, onClick = onFocusPin)
@@ -1282,9 +1380,50 @@ private fun BreadcrumbsTogglePill(
                 fontWeight = if (enabled) FontWeight.Bold else FontWeight.Medium,
                 color = tint,
                 maxLines = 1,
-                softWrap = false
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+@Composable
+private fun PhoneMapRecenterButton(
+    hasActiveRoute: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    Button(
+        onClick = onClick,
+        shape = RoundedCornerShape(24.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+            contentColor = tc.accent
+        ),
+        border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.55f)),
+        elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .testTag("map_recenter_button")
+    ) {
+        Icon(
+            imageVector = if (hasActiveRoute) Icons.Default.CenterFocusStrong else Icons.Default.MyLocation,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = stringResource(
+                if (hasActiveRoute) R.string.overview_fit_route else R.string.overview_recenter
+            ),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 6.dp)
+        )
     }
 }
 

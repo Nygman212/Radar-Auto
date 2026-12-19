@@ -531,6 +531,9 @@ object RadarAppState {
     private val _cachedOsmRoadControls = MutableStateFlow<List<CachedOsmRoadControl>>(emptyList())
     val cachedOsmRoadControls: StateFlow<List<CachedOsmRoadControl>> = _cachedOsmRoadControls.asStateFlow()
 
+    val roadControlCacheSyncState: StateFlow<RoadControlCacheSyncState> =
+        SettingsStore.roadControlCacheSyncState
+
     private val _upcomingRoadControls = MutableStateFlow<List<UpcomingRoadControl>>(emptyList())
     val upcomingRoadControls: StateFlow<List<UpcomingRoadControl>> = _upcomingRoadControls.asStateFlow()
 
@@ -5035,6 +5038,32 @@ object RadarAppState {
 
     fun requestClearLearnedRoadControls() {
         dispatch(RadarCommand.ClearLearnedRoadControls)
+    }
+
+    fun requestInsertManualRoadControl(
+        controlType: RoadControlType,
+        latitude: Double,
+        longitude: Double,
+        roadName: String? = null,
+        headingDeg: Double? = null
+    ) {
+        dispatch(
+            RadarCommand.InsertManualRoadControl(
+                controlType = controlType,
+                latitude = latitude,
+                longitude = longitude,
+                roadName = roadName,
+                headingDeg = headingDeg
+            )
+        )
+    }
+
+    fun requestSyncOsmRoadControlsNow(forceRefresh: Boolean = true) {
+        dispatch(RadarCommand.SyncOsmRoadControlsNow(forceRefresh = forceRefresh))
+    }
+
+    fun requestClearOsmRoadControlsCache() {
+        dispatch(RadarCommand.ClearOsmRoadControlsCache)
     }
 
     fun requestSetTrafficLightRlcMrcdLockout(

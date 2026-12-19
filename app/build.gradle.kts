@@ -17,7 +17,7 @@ android {
     minSdk = 26
     targetSdk = 36
     versionCode = 100
-    versionName = "100.11.19.5"
+    versionName = "100.11.20c-2"
 
     val isPlayStoreBuild =
       (providers.gradleProperty("isPlayStore").orNull

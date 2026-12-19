@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ExpandMore
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -104,14 +106,14 @@ import com.example.ui.theme.RadarTheme
 import java.util.Locale
 
 /**
- * Consolidated 6-Accordion Settings coordinator.
+ * Consolidated 8-Accordion Settings coordinator.
  *
  * - Keeps ONLY the top Active Vehicle Context + Driver Mode (`Standard` / `Enthusiast`) cards
  *   expanded by default (stacked vertically on `< 600dp`, side-by-side full-width row on `>= 600dp`).
- * - Groups all remaining settings into 6 collapsed-by-default expandable accordions with crisp
+ * - Groups all remaining settings into 8 collapsed-by-default expandable accordions with crisp
  *   1-line live summaries and `Modifier.animateContentSize()`.
- * - On unfolded screens (`>= 600dp`), arranges the 6 accordions in two independent vertical columns
- *   (Left: 1–3, Right: 4–6) with `16.dp` spacing so expanding one column never leaves blank gaps
+ * - On unfolded screens (`>= 600dp`), arranges the 8 accordions in two balanced vertical columns
+ *   (Left: 1–4, Right: 5–8) with `16.dp` spacing so expanding one column never leaves blank gaps
  *   in the opposite column.
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -141,11 +143,13 @@ fun SettingsScreen(
     var showPassengerConfirmDialog by rememberSaveable { mutableStateOf(false) }
     var showSetupWizardRerun by rememberSaveable { mutableStateOf(false) }
 
-    // All 6 top-level accordions collapsed by default
+    // All 8 top-level accordions collapsed by default
     var generalExpanded by rememberSaveable { mutableStateOf(false) }
     var radarExpanded by rememberSaveable { mutableStateOf(false) }
     var audioExpanded by rememberSaveable { mutableStateOf(false) }
-    var mapCamerasExpanded by rememberSaveable { mutableStateOf(false) }
+    var navigationMapExpanded by rememberSaveable { mutableStateOf(false) }
+    var camerasWzSabreExpanded by rememberSaveable { mutableStateOf(false) }
+    var roadControlsExpanded by rememberSaveable { mutableStateOf(false) }
     var apiKeysExpanded by rememberSaveable { mutableStateOf(false) }
     var tripsStorageExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -165,7 +169,7 @@ fun SettingsScreen(
 
     LaunchedEffect(pendingExpandMapCameras) {
         if (pendingExpandMapCameras) {
-            mapCamerasExpanded = true
+            camerasWzSabreExpanded = true
             viewModel.consumeExpandMapCamerasSection()
             runCatching { mapCamerasBringIntoViewRequester.bringIntoView() }
         }
@@ -231,13 +235,13 @@ fun SettingsScreen(
         )
     }
 
-    val renderAudioWazeAccordion: @Composable () -> Unit = {
+    val renderAudioAccordion: @Composable () -> Unit = {
         val ttsText = if (settings.ttsEnabled) "TTS On" else "TTS Off"
         val duckingText = if (settings.audioDuckingEnabled) "Ducking On" else "Ducking Off"
-        val wazeText = "${settings.wazeAlertFilters.enabledCategoryCount}/${WazeAlertFilterConfig.TOTAL_CATEGORY_COUNT} Waze"
+        val tonesText = if (settings.alertTonesEnabled) "Tones On" else "Tones Off"
         SettingsAccordionCard(
-            title = "Audio, Voice & Waze",
-            summary = "$ttsText • $duckingText • $wazeText",
+            title = "Audio & Voice",
+            summary = "$ttsText • $duckingText • $tonesText",
             icon = Icons.Default.RecordVoiceOver,
             expanded = audioExpanded,
             onToggleExpanded = { audioExpanded = !audioExpanded },
@@ -248,26 +252,42 @@ fun SettingsScreen(
                 settings = settings,
                 uiPolicy = uiPolicy
             )
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-            SettingsWazeAlertFiltersContent(
-                viewModel = viewModel,
-                settings = settings,
-                isMotionLocked = isDriverModeMotionLocked,
-                onRequirePassengerConfirm = onRequirePassengerConfirm
-            )
         }
     }
 
-    val renderMapCamerasAccordion: @Composable () -> Unit = {
-        SettingsMapCamerasAccordion(
+    val renderNavigationMapAccordion: @Composable () -> Unit = {
+        SettingsNavigationMapAccordion(
             viewModel = viewModel,
             settings = settings,
             uiPolicy = uiPolicy,
-            expanded = mapCamerasExpanded,
-            onToggleExpanded = { mapCamerasExpanded = !mapCamerasExpanded },
+            expanded = navigationMapExpanded,
+            onToggleExpanded = { navigationMapExpanded = !navigationMapExpanded },
+            isMotionLocked = isDriverModeMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+
+    val renderCamerasWzSabreAccordion: @Composable () -> Unit = {
+        SettingsCamerasWzSabreAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            expanded = camerasWzSabreExpanded,
+            onToggleExpanded = { camerasWzSabreExpanded = !camerasWzSabreExpanded },
             isMotionLocked = isDriverModeMotionLocked,
             onRequirePassengerConfirm = onRequirePassengerConfirm,
             modifier = Modifier.bringIntoViewRequester(mapCamerasBringIntoViewRequester)
+        )
+    }
+
+    val renderRoadControlsAccordion: @Composable () -> Unit = {
+        SettingsRoadControlsAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            expanded = roadControlsExpanded,
+            onToggleExpanded = { roadControlsExpanded = !roadControlsExpanded },
+            isMotionLocked = isDriverModeMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
         )
     }
 
@@ -335,7 +355,7 @@ fun SettingsScreen(
                 )
             }
 
-            // Two independent vertical accordion columns (Left: 1-3, Right: 4-6)
+            // Two balanced vertical accordion columns (Left: 1-4, Right: 5-8)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -349,7 +369,8 @@ fun SettingsScreen(
                 ) {
                     renderGeneralAccordion()
                     renderRadarAccordion()
-                    renderAudioWazeAccordion()
+                    renderAudioAccordion()
+                    renderNavigationMapAccordion()
                 }
                 Column(
                     modifier = Modifier
@@ -357,7 +378,8 @@ fun SettingsScreen(
                         .testTag("settings_expanded_right_pane"),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    renderMapCamerasAccordion()
+                    renderCamerasWzSabreAccordion()
+                    renderRoadControlsAccordion()
                     renderApiKeysAccordion()
                     renderTripsStorageAccordion()
                 }
@@ -379,8 +401,10 @@ fun SettingsScreen(
 
             renderGeneralAccordion()
             renderRadarAccordion()
-            renderAudioWazeAccordion()
-            renderMapCamerasAccordion()
+            renderAudioAccordion()
+            renderNavigationMapAccordion()
+            renderCamerasWzSabreAccordion()
+            renderRoadControlsAccordion()
             renderApiKeysAccordion()
             renderTripsStorageAccordion()
         }
@@ -594,7 +618,7 @@ private fun SettingsRadarAccordion(
 }
 
 @Composable
-private fun SettingsMapCamerasAccordion(
+private fun SettingsNavigationMapAccordion(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy,
@@ -604,7 +628,6 @@ private fun SettingsMapCamerasAccordion(
     onRequirePassengerConfirm: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val dbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
     val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
     val hasTomTomKey = remember(tomTomKeyRevision) {
         com.example.service.MapsConfig.hasConfiguredTomTomKey()
@@ -615,7 +638,11 @@ private fun SettingsMapCamerasAccordion(
     } else {
         normalizedTheme.shortLabel
     }
-    val cameraSummary = "${dbStatus.speedCameraCount} SC / ${dbStatus.redLightCameraCount} RLC"
+    val zoomSummary = if (settings.speedAutoZoomEnabled) {
+        "Zoom: ${settings.highwayFollowZoomMode.shortLabel}"
+    } else {
+        "Zoom: Manual"
+    }
     val previewSummary = when {
         uiPolicy.isStandardMode -> "Preview: Auto"
         RadarHudSettings.isTurnPreviewAlways(settings.clampedHighwayPreGateLookaheadMiles) -> "Preview: Always"
@@ -623,18 +650,96 @@ private fun SettingsMapCamerasAccordion(
     }
 
     SettingsAccordionCard(
-        title = "Map, Cameras & Navigation",
-        summary = "$mapLabel • $cameraSummary • $previewSummary",
+        title = "Navigation & Map",
+        summary = "$mapLabel • $zoomSummary • $previewSummary",
         icon = Icons.Default.Map,
         expanded = expanded,
         onToggleExpanded = onToggleExpanded,
-        testTag = "settings_accordion_map",
+        testTag = "settings_accordion_navigation_map",
         modifier = modifier
     ) {
-        SettingsMapCamerasAndNavigationContent(
+        SettingsNavigationAndMapContent(
             viewModel = viewModel,
             settings = settings,
             uiPolicy = uiPolicy,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+}
+
+@Composable
+private fun SettingsCamerasWzSabreAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val dbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
+    val sabreStatus by viewModel.sabreStatus.collectAsStateWithLifecycle()
+    val sabreIpc by viewModel.sabreIpcDiagnostics.collectAsStateWithLifecycle()
+    val summary = formatCamerasWzSabreAccordionSummary(
+        speedCameraCount = dbStatus.speedCameraCount,
+        redLightCameraCount = dbStatus.redLightCameraCount,
+        wazeEnabledCount = settings.wazeAlertFilters.enabledCategoryCount,
+        wazeTotalCount = WazeAlertFilterConfig.TOTAL_CATEGORY_COUNT,
+        sabreHandshakeConfirmed = sabreStatus == SabreStatus.PLUGIN_ACTIVE || sabreIpc.handshakeConfirmed,
+        sabreHasError = sabreStatus == SabreStatus.ERROR ||
+            !sabreIpc.lastErrorMessage.isNullOrBlank() ||
+            sabreIpc.consecutiveFetchTimeouts > 0
+    )
+
+    SettingsAccordionCard(
+        title = "Cameras & WzSabre",
+        summary = summary,
+        icon = Icons.Default.CameraAlt,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "settings_accordion_cameras_wzsabre",
+        modifier = modifier
+    ) {
+        SettingsCamerasAndWzSabreContent(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+}
+
+@Composable
+private fun SettingsRoadControlsAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val syncState by viewModel.roadControlCacheSyncState.collectAsStateWithLifecycle()
+    val summary = formatRoadControlsAccordionSummary(
+        showRoadControlsEnabled = settings.showRoadControlsEnabled,
+        syncState = syncState
+    )
+
+    SettingsAccordionCard(
+        title = "Road Controls",
+        summary = summary,
+        icon = Icons.Default.Traffic,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "settings_accordion_road_controls",
+        modifier = modifier
+    ) {
+        SettingsRoadControlsContent(
+            viewModel = viewModel,
+            settings = settings,
             isMotionLocked = isMotionLocked,
             onRequirePassengerConfirm = onRequirePassengerConfirm
         )

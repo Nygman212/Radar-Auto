@@ -53,11 +53,13 @@ import com.example.state.RadarBand
 import com.example.state.RadarCommand
 import com.example.state.RecentDestinationsStore
 import com.example.state.RoadAlert
+import com.example.state.RoadControlType
 import com.example.state.SabreStatus
 import com.example.state.SettingsStore
 import com.example.state.ThreatBanner
 import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
+import com.example.state.shouldRunWeeklyRoadControlRefresh
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleProfile
 import com.example.trip.AverageSpeedZoneTracker
@@ -1329,6 +1331,15 @@ class RadarForegroundService : Service() {
         serviceScope.launch(Dispatchers.IO) {
             runCatching { alertDbRepository.ensureInitializedAndMigrated() }
             runCatching {
+                val purgedCandidates = alertDbRepository.purgeStaleCandidateRoadControls()
+                if (purgedCandidates > 0) {
+                    RadarAppState.appendLog(
+                        "ROAD CTRL",
+                        "Purged $purgedCandidates legacy passive candidate road control(s)"
+                    )
+                }
+            }
+            runCatching {
                 val trail = breadcrumbRepository.loadAggregated7DayTrail()
                 val rawCount = breadcrumbRepository.countActiveSegments()
                 RadarAppState.updateBreadcrumbs7Day(trail, rawCount)
@@ -1342,9 +1353,11 @@ class RadarForegroundService : Service() {
                 RadarAppState.updateTrafficCameras(cams)
             }
             runCatching { settingsStore.getTrafficCameraDbStatus() }
+            runCatching { settingsStore.getRoadControlLastSyncEpochMs() }
             runCatching {
                 val nowMs = System.currentTimeMillis()
                 maybeRunWeeklyWifiCameraRefreshAsync(RadarAppState.currentLocation.value, nowMs)
+                maybeRunWeeklyWifiRoadControlRefreshAsync(RadarAppState.currentLocation.value, nowMs)
             }
             runCatching { settingsStore.getHasCompletedFirstInstallSetup() }
             runCatching {
@@ -2946,6 +2959,48 @@ class RadarForegroundService : Service() {
                     }
                 }
             }
+            is RadarCommand.InsertManualRoadControl -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val resolution = alertDbRepository.insertOrResolveManualRoadControl(
+                            controlType = command.controlType,
+                            latitude = command.latitude,
+                            longitude = command.longitude,
+                            roadName = command.roadName,
+                            headingDeg = command.headingDeg
+                        )
+                        if (resolution != null) {
+                            val refreshed = alertDbRepository.getLearnedRoadControlsSnapshot()
+                            roadControlLearningEngine.updateCachedLearnedControls(refreshed)
+                            recomputeUpcomingRoadControlsNow()
+                        }
+                    }
+                }
+            }
+            is RadarCommand.SyncOsmRoadControlsNow -> {
+                syncOsmRoadControlsNowAsync(forceRefresh = command.forceRefresh)
+            }
+            RadarCommand.ClearOsmRoadControlsCache -> {
+                roadControlOsmRefreshJob?.cancel()
+                roadControlLearningEngine.updateCachedExternalNodes(emptyList())
+                SettingsStore.updateRoadControlCacheSyncState { current ->
+                    current.copy(
+                        isSyncing = false,
+                        cachedTrafficLightCount = 0,
+                        cachedStopSignCount = 0,
+                        lastSyncEpochMs = 0L,
+                        lastError = null
+                    )
+                }
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { settingsStore.setRoadControlLastSyncEpochMs(0L) }
+                }
+                recomputeUpcomingRoadControlsNow()
+                RadarAppState.appendLog(
+                    "ROAD CTRL",
+                    "Cleared cached OSM road controls (local overrides & lockouts preserved)"
+                )
+            }
             RadarCommand.ClearLearnedRoadControls -> {
                 roadControlLearningEngine.clearPendingStops()
                 RadarAppState.updateUpcomingRoadControls(emptyList())
@@ -3578,6 +3633,7 @@ class RadarForegroundService : Service() {
             maybeRunWeeklyWifiCameraRefreshAsync(enrichedLocation, nowMs)
             if (settings.showRoadControlsEnabled) {
                 maybeRefreshOsmRoadControlsAsync(enrichedLocation, settings, nowMs)
+                maybeRunWeeklyWifiRoadControlRefreshAsync(enrichedLocation, nowMs)
             }
 
             unidenCoordinator.flushIfIdle(nowMs) { completed ->
@@ -3587,7 +3643,7 @@ class RadarForegroundService : Service() {
             pollingCoordinator.refreshFavoriteEtasIfNeeded(force = false)
         }
 
-        if (settings.roadControlLearningEnabled || settings.showRoadControlsEnabled) {
+        if (settings.showRoadControlsEnabled) {
             processRoadControlTickAsync(
                 location = enrichedLocation,
                 speedMph = speedMph,
@@ -5069,10 +5125,165 @@ class RadarForegroundService : Service() {
         if (!settings.showRoadControlsEnabled) return
         if (roadControlOsmRefreshJob?.isActive == true) return
         val snapshotLoc = Location(location)
+        val radiusMi = sanitizeRoadControlRadiusMi(settings.roadControlDownloadRadiusMi)
+        val previousResult = roadControlLearningEngine.lastSyncResult()
         roadControlOsmRefreshJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
-                roadControlLearningEngine.maybeRefreshOsmRoadControls(snapshotLoc, settings, nowMs)
+                val apiKey = runCatching { ApiKeyVault.effectiveOverpassApiKey() }.getOrNull()
+                roadControlLearningEngine.maybeRefreshOsmRoadControls(
+                    location = snapshotLoc,
+                    settings = settings,
+                    nowMs = nowMs,
+                    radiusMiles = radiusMi,
+                    apiKey = apiKey,
+                    force = false
+                )
+                val latestResult = roadControlLearningEngine.lastSyncResult()
+                if (latestResult != null && latestResult !== previousResult) {
+                    if (latestResult.success) {
+                        val lightCount = latestResult.nodes.count { it.controlType == RoadControlType.TRAFFIC_LIGHT }
+                        val stopCount = latestResult.nodes.count { it.controlType == RoadControlType.STOP_SIGN }
+                        settingsStore.setRoadControlLastSyncEpochMs(latestResult.fetchedAtMs)
+                        SettingsStore.updateRoadControlCacheSyncState { current ->
+                            current.copy(
+                                isSyncing = false,
+                                cachedTrafficLightCount = lightCount,
+                                cachedStopSignCount = stopCount,
+                                lastSyncEpochMs = latestResult.fetchedAtMs,
+                                lastProviderName = latestResult.endpointLabel
+                                    ?: roadControlLearningEngine.currentProvider().displayName,
+                                lastError = null
+                            )
+                        }
+                    } else if (!latestResult.errorMessage.isNullOrBlank()) {
+                        SettingsStore.updateRoadControlCacheSyncState { current ->
+                            current.copy(
+                                isSyncing = false,
+                                lastError = ApiKeyVault.redactSecrets(latestResult.errorMessage)
+                            )
+                        }
+                    }
+                }
                 recomputeUpcomingRoadControlsNow()
+            }
+        }
+    }
+
+    private fun maybeRunWeeklyWifiRoadControlRefreshAsync(
+        location: Location?,
+        nowMs: Long
+    ) {
+        if (roadControlOsmRefreshJob?.isActive == true) return
+        val settings = RadarAppState.settings.value
+        val syncState = SettingsStore.roadControlCacheSyncState.value
+        if (syncState.isSyncing) return
+        val shouldRefresh = shouldRunWeeklyRoadControlRefresh(
+            lastSyncEpochMs = syncState.lastSyncEpochMs,
+            nowMs = nowMs,
+            weeklyWifiEnabled = settings.roadControlWeeklyWifiAutoRefreshEnabled,
+            isWifiConnected = CameraNetworkPolicy.isOnUnmeteredWifi(applicationContext),
+            showRoadControlsEnabled = settings.showRoadControlsEnabled
+        )
+        if (!shouldRefresh) return
+        syncOsmRoadControlsNowAsync(forceRefresh = false, activeLocation = location)
+    }
+
+    private fun syncOsmRoadControlsNowAsync(
+        forceRefresh: Boolean = true,
+        activeLocation: Location? = null
+    ) {
+        if (forceRefresh) {
+            roadControlOsmRefreshJob?.cancel()
+        } else if (roadControlOsmRefreshJob?.isActive == true) {
+            return
+        }
+        val snapshotLoc = activeLocation?.let { Location(it) }
+        SettingsStore.updateRoadControlCacheSyncState { current ->
+            current.copy(isSyncing = true, lastError = null)
+        }
+        roadControlOsmRefreshJob = serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val center = resolveCameraDownloadCenter(snapshotLoc)
+                if (center == null) {
+                    if (forceRefresh) {
+                        val missingFixMsg = "GPS fix or saved Home address required to sync road controls."
+                        SettingsStore.updateRoadControlCacheSyncState { current ->
+                            current.copy(
+                                isSyncing = false,
+                                lastError = missingFixMsg
+                            )
+                        }
+                        RadarAppState.appendLog("ROAD CTRL", missingFixMsg, isWarning = true)
+                    } else {
+                        SettingsStore.updateRoadControlCacheSyncState { current ->
+                            current.copy(isSyncing = false)
+                        }
+                    }
+                    return@launch
+                }
+                val settings = RadarAppState.settings.value
+                val radiusMi = sanitizeRoadControlRadiusMi(settings.roadControlDownloadRadiusMi)
+                val nowMs = System.currentTimeMillis()
+                val apiKey = runCatching { ApiKeyVault.effectiveOverpassApiKey() }.getOrNull()
+                val result = roadControlLearningEngine.refreshRoadControls(
+                    centerLat = center.location.latitude,
+                    centerLon = center.location.longitude,
+                    radiusMiles = radiusMi,
+                    customEndpointUrl = settings.overpassEndpointUrl.takeIf { it.isNotBlank() },
+                    apiKey = apiKey,
+                    nowMs = nowMs
+                )
+                if (result.success) {
+                    val lightCount = result.nodes.count { it.controlType == RoadControlType.TRAFFIC_LIGHT }
+                    val stopCount = result.nodes.count { it.controlType == RoadControlType.STOP_SIGN }
+                    val providerLabel = result.endpointLabel
+                        ?: roadControlLearningEngine.currentProvider().displayName
+                    settingsStore.setRoadControlLastSyncEpochMs(result.fetchedAtMs)
+                    SettingsStore.updateRoadControlCacheSyncState { current ->
+                        current.copy(
+                            isSyncing = false,
+                            cachedTrafficLightCount = lightCount,
+                            cachedStopSignCount = stopCount,
+                            lastSyncEpochMs = result.fetchedAtMs,
+                            lastProviderName = providerLabel,
+                            lastError = null
+                        )
+                    }
+                    recomputeUpcomingRoadControlsNow()
+                    RadarAppState.appendLog(
+                        "ROAD CTRL",
+                        "Synced $lightCount light(s) & $stopCount stop sign(s) (${radiusMi} mi via ${center.sourceLabel} • $providerLabel)"
+                    )
+                } else {
+                    val safeErr = ApiKeyVault.redactSecrets(
+                        result.errorMessage ?: "Overpass road-control sync failed"
+                    )
+                    SettingsStore.updateRoadControlCacheSyncState { current ->
+                        current.copy(
+                            isSyncing = false,
+                            lastError = safeErr
+                        )
+                    }
+                    RadarAppState.appendLog(
+                        "ROAD CTRL",
+                        "Road-control sync failed ($safeErr) — keeping existing cache",
+                        isWarning = true
+                    )
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                val safeErr = ApiKeyVault.redactSecrets(err.localizedMessage ?: "Road-control sync error")
+                SettingsStore.updateRoadControlCacheSyncState { current ->
+                    current.copy(
+                        isSyncing = false,
+                        lastError = safeErr
+                    )
+                }
+                RadarAppState.appendLog(
+                    "ROAD CTRL",
+                    "Road-control sync failed ($safeErr) — keeping existing cache",
+                    isWarning = true
+                )
             }
         }
     }

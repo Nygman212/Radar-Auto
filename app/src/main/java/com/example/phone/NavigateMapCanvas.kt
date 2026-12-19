@@ -67,6 +67,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auto.CarMapOverlayRenderer
 import com.example.auto.HeadingSmoother
 import com.example.auto.MapThemeResolver
 import com.example.overlays.BanditAvatarRenderState
@@ -89,6 +90,7 @@ import com.example.state.ParkedVehiclePin
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.ReactiveAvatarEffectsState
+import com.example.state.RenderedBreadcrumbSegment
 import com.example.state.RoadAlert
 import com.example.state.RoadControlSource
 import com.example.state.RoadControlType
@@ -243,6 +245,77 @@ internal const val PHONE_COMPACT_CAR_MAX_DP = 28f
 internal const val PHONE_LIVE_CAR_INTERVAL_MS = 1_000L
 internal const val PHONE_DARK_HALO_ARGB = 0xCC0F172A.toInt()
 internal const val PARKED_PIN_FOCUS_MIN_ZOOM = 17.5
+internal const val HOME_PARKED_PIN_UI_SUPPRESS_RADIUS_METERS: Double = 36.6
+internal const val PHONE_BREADCRUMB_PRIMARY_COLOR_ARGB: Int = 0xD122D3EE.toInt()
+
+/**
+ * Pure-JVM helper for Phone Map UI-only Home pin suppression.
+ * Returns true when [distanceToHomeMeters] is finite, non-negative, and within
+ * [suppressRadiusMeters] (`36.6 m` / ~120 ft by default).
+ *
+ * Strictly controls Phone Map marker/pill visibility and NEVER deletes or skips
+ * silent background [ParkedVehiclePin] persistence or cold-start dead reckoning.
+ */
+internal fun shouldSuppressPhoneHomeParkedPinUi(
+    distanceToHomeMeters: Double?,
+    suppressRadiusMeters: Double = HOME_PARKED_PIN_UI_SUPPRESS_RADIUS_METERS
+): Boolean {
+    val distance = distanceToHomeMeters ?: return false
+    if (!distance.isFinite() || distance < 0.0) return false
+    val radius = suppressRadiusMeters.takeIf { it.isFinite() && it >= 0.0 }
+        ?: HOME_PARKED_PIN_UI_SUPPRESS_RADIUS_METERS
+    return distance <= radius
+}
+
+/**
+ * Pure-JVM helper for Phone Map UI-only Home pin suppression using raw coordinates.
+ * Returns true when `(pinLat, pinLon)` lies within [suppressRadiusMeters] (`36.6 m` / ~120 ft)
+ * of `(homeLat, homeLon)`. Returns false if Home is unset or any coordinate is invalid.
+ */
+internal fun shouldSuppressPhoneHomeParkedPinUi(
+    pinLat: Double,
+    pinLon: Double,
+    homeLat: Double?,
+    homeLon: Double?,
+    suppressRadiusMeters: Double = HOME_PARKED_PIN_UI_SUPPRESS_RADIUS_METERS
+): Boolean {
+    if (homeLat == null || homeLon == null) return false
+    if (!pinLat.isFinite() || !pinLon.isFinite() || !homeLat.isFinite() || !homeLon.isFinite()) {
+        return false
+    }
+    if ((pinLat == 0.0 && pinLon == 0.0) || (homeLat == 0.0 && homeLon == 0.0)) {
+        return false
+    }
+    val distanceMeters = AheadFilter.haversineMeters(
+        LatLngPoint(pinLat, pinLon),
+        LatLngPoint(homeLat, homeLon)
+    )
+    return shouldSuppressPhoneHomeParkedPinUi(
+        distanceToHomeMeters = distanceMeters,
+        suppressRadiusMeters = suppressRadiusMeters
+    )
+}
+
+internal fun isPointWithinPhoneHomeSuppressRadius(
+    lat: Double,
+    lon: Double,
+    homeCoordinate: LatLngPoint?,
+    homeEntranceCoordinate: LatLngPoint? = null,
+    suppressRadiusMeters: Double = HOME_PARKED_PIN_UI_SUPPRESS_RADIUS_METERS
+): Boolean =
+    shouldSuppressPhoneHomeParkedPinUi(
+        pinLat = lat,
+        pinLon = lon,
+        homeLat = homeCoordinate?.lat,
+        homeLon = homeCoordinate?.lng,
+        suppressRadiusMeters = suppressRadiusMeters
+    ) || shouldSuppressPhoneHomeParkedPinUi(
+        pinLat = lat,
+        pinLon = lon,
+        homeLat = homeEntranceCoordinate?.lat,
+        homeLon = homeEntranceCoordinate?.lng,
+        suppressRadiusMeters = suppressRadiusMeters
+    )
 
 internal data class RoadControlDrawableCacheKey(
     val controlType: RoadControlType,
@@ -480,7 +553,13 @@ internal fun RouteOverviewMapCanvas(
     onMapViewThemeChange: ((MapViewTheme) -> Unit)? = null,
     parkedVehiclePin: ParkedVehiclePin? = null,
     focusParkedPinTrigger: Int = 0,
-    recenterBottomPadding: Dp = 18.dp
+    recenterBottomPadding: Dp = 18.dp,
+    breadcrumbs7Day: List<RenderedBreadcrumbSegment> = emptyList(),
+    homeCoordinate: LatLngPoint? = null,
+    homeEntranceCoordinate: LatLngPoint? = null,
+    externalRecenterTrigger: Int = 0,
+    onUserPannedChanged: ((Boolean) -> Unit)? = null,
+    showBuiltInRecenterButton: Boolean = true
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -547,6 +626,8 @@ internal fun RouteOverviewMapCanvas(
     }
 
     var labelsTileOverlay by remember { mutableStateOf<Overlay?>(null) }
+    val breadcrumbOverlays = remember { mutableListOf<Polyline>() }
+    var lastBreadcrumbSignature by remember { mutableStateOf<Int?>(null) }
     val routeOverlays = remember { mutableListOf<Overlay>() }
     val sabrePoolState = remember { PooledSabreLayerState() }
     val roadControlPoolState = remember { PooledRoadControlLayerState() }
@@ -561,9 +642,20 @@ internal fun RouteOverviewMapCanvas(
     var initialIdleCentered by remember { mutableStateOf(false) }
     var isUserPanned by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
+    val latestOnUserPannedChanged by rememberUpdatedState(onUserPannedChanged)
     val isProgrammaticCameraMove = remember { AtomicBoolean(false) }
     var lastAppliedTileTheme by remember { mutableStateOf<Pair<Boolean, MapViewTheme>?>(null) }
     var lastAppliedKeyRevision by remember { mutableStateOf(tomTomKeyRevision) }
+
+    LaunchedEffect(isUserPanned) {
+        latestOnUserPannedChanged?.invoke(isUserPanned)
+    }
+
+    LaunchedEffect(externalRecenterTrigger) {
+        if (externalRecenterTrigger > 0) {
+            recenterTrigger++
+        }
+    }
 
     val hasActiveRoute = routeAlternatives.isNotEmpty() || routePoints.size >= 2 || activeDestination != null
     val isRouteInProgress = hasActiveRoute && !tripCompleted
@@ -644,6 +736,9 @@ internal fun RouteOverviewMapCanvas(
                 runCatching { marker.onDetach(mapView) }
             }
             carMarker = null
+            breadcrumbOverlays.forEach { mapView.overlays.remove(it) }
+            breadcrumbOverlays.clear()
+            lastBreadcrumbSignature = null
             roadControlPoolState.dispose(mapView)
             sabrePoolState.dispose(mapView)
             runCatching { mapView.setUseDataConnection(false) }
@@ -1169,10 +1264,151 @@ internal fun RouteOverviewMapCanvas(
         mapView.invalidate()
     }
 
-    // Render adaptive Canvas-drawn Parked Car Pin marker (Emerald home/garage vs Electric Cyan car)
-    LaunchedEffect(mapView, parkedVehiclePin, shouldKeepMapActive) {
+    // Render 7-day #22D3EE breadcrumb polylines (matching Free-Drive styling/opacity)
+    // whenever settings.showBreadcrumbs7Day is ON, clearing immediately when toggled OFF.
+    LaunchedEffect(
+        mapView,
+        labelsTileOverlay,
+        settings.showBreadcrumbs7Day,
+        breadcrumbs7Day,
+        isRouteInProgress,
+        routePoints,
+        viewTheme,
+        hasTomTomKey,
+        shouldKeepMapActive
+    ) {
         if (!shouldKeepMapActive) return@LaunchedEffect
-        val validPin = parkedVehiclePin?.takeIf { it.isValid() }
+        val showBreadcrumbs = settings.showBreadcrumbs7Day
+        val isSatelliteOrHybrid = viewTheme == MapViewTheme.SATELLITE && hasTomTomKey
+        val activeMaskPoints = if (isRouteInProgress) routePoints else emptyList()
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val densityBucket = (density * 100f).roundToInt()
+        val baseSig = CarMapOverlayRenderer.computeBreadcrumbsSignature(
+            showBreadcrumbs = showBreadcrumbs,
+            segments = breadcrumbs7Day,
+            activeRoutePoints = activeMaskPoints,
+            isSatelliteOrHybrid = isSatelliteOrHybrid
+        )
+        val nextSig = 31 * baseSig + densityBucket
+        val overlays = mapView.overlays
+        val allAttached = breadcrumbOverlays.all { it in overlays }
+        if (lastBreadcrumbSignature == nextSig && allAttached) {
+            return@LaunchedEffect
+        }
+        lastBreadcrumbSignature = nextSig
+
+        val hadOverlays = breadcrumbOverlays.isNotEmpty()
+        if (hadOverlays) {
+            overlays.removeAll(breadcrumbOverlays)
+            breadcrumbOverlays.clear()
+        }
+
+        if (!showBreadcrumbs || breadcrumbs7Day.isEmpty()) {
+            if (hadOverlays) {
+                mapView.invalidate()
+            }
+            return@LaunchedEffect
+        }
+
+        val visibleSegments = CarMapOverlayRenderer.filterBreadcrumbsOutsideActiveRoute(
+            segments = breadcrumbs7Day,
+            activeRoutePoints = activeMaskPoints
+        )
+        if (visibleSegments.isEmpty()) {
+            if (hadOverlays) {
+                mapView.invalidate()
+            }
+            return@LaunchedEffect
+        }
+
+        val chains = CarMapOverlayRenderer.batchSegmentsIntoChains(segments = visibleSegments)
+        if (chains.isEmpty()) {
+            if (hadOverlays) {
+                mapView.invalidate()
+            }
+            return@LaunchedEffect
+        }
+
+        val minInsertIndex = labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+        val casingColorArgb = CarMapOverlayRenderer.breadcrumbCasingColor(isSatelliteOrHybrid)
+        val chainGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
+        for (chain in chains) {
+            val geoPoints = ArrayList<GeoPoint>(chain.points.size)
+            for (pt in chain.points) {
+                geoPoints.add(GeoPoint(pt.lat, pt.lng))
+            }
+            chainGeoLists.add(geoPoints)
+        }
+
+        var cursor = minInsertIndex.coerceIn(0, overlays.size)
+        // Render dark outer contrast casings first, then #22D3EE / repeat-tier cores above them.
+        for (i in chains.indices) {
+            val geoPts = chainGeoLists[i]
+            if (geoPts.size < 2) continue
+            val chain = chains[i]
+            val casingWidthDp = CarMapOverlayRenderer.breadcrumbCasingWidthDpForTier(
+                tripCount = chain.tier,
+                isSatelliteOrHybrid = isSatelliteOrHybrid
+            )
+            val casingPoly = Polyline(mapView).apply {
+                setPoints(geoPts)
+                outlinePaint.apply {
+                    color = casingColorArgb
+                    strokeWidth = casingWidthDp * density
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                    isAntiAlias = true
+                }
+            }
+            breadcrumbOverlays.add(casingPoly)
+            overlays.add(cursor.coerceIn(0, overlays.size), casingPoly)
+            cursor++
+        }
+        for (i in chains.indices) {
+            val geoPts = chainGeoLists[i]
+            if (geoPts.size < 2) continue
+            val chain = chains[i]
+            val colorArgb = if (chain.tier <= 1) {
+                PHONE_BREADCRUMB_PRIMARY_COLOR_ARGB
+            } else {
+                CarMapOverlayRenderer.breadcrumbColorForTier(
+                    tripCount = chain.tier,
+                    isSatelliteOrHybrid = isSatelliteOrHybrid
+                )
+            }
+            val widthDp = CarMapOverlayRenderer.breadcrumbWidthDpForTier(
+                tripCount = chain.tier,
+                isSatelliteOrHybrid = isSatelliteOrHybrid
+            )
+            val corePoly = Polyline(mapView).apply {
+                setPoints(geoPts)
+                outlinePaint.apply {
+                    color = colorArgb
+                    strokeWidth = widthDp * density
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                    isAntiAlias = true
+                }
+            }
+            breadcrumbOverlays.add(corePoly)
+            overlays.add(cursor.coerceIn(0, overlays.size), corePoly)
+            cursor++
+        }
+        mapView.invalidate()
+    }
+
+    // Render adaptive Canvas-drawn Parked Car Pin marker (suppressed on Phone Map UI within 120 ft / 36.6 m of Home;
+    // underlying persisted ParkedVehiclePin and cold-start DR remain untouched).
+    LaunchedEffect(mapView, parkedVehiclePin, homeCoordinate, homeEntranceCoordinate, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
+        val rawValidPin = parkedVehiclePin?.takeIf { it.isValid() }
+        val suppressedAtHome = rawValidPin != null && isPointWithinPhoneHomeSuppressRadius(
+            lat = rawValidPin.lat,
+            lon = rawValidPin.lon,
+            homeCoordinate = homeCoordinate,
+            homeEntranceCoordinate = homeEntranceCoordinate
+        )
+        val validPin = if (suppressedAtHome) null else rawValidPin
         if (validPin == null) {
             parkedPinMarker?.let { existing ->
                 runCatching { existing.closeInfoWindow() }
@@ -1227,12 +1463,22 @@ internal fun RouteOverviewMapCanvas(
     }
 
     // Pan & zoom smoothly onto the saved Parked Car Pin when triggered (zoom >= 17.5)
-    LaunchedEffect(mapView, focusParkedPinTrigger, parkedVehiclePin, shouldKeepMapActive) {
+    LaunchedEffect(mapView, focusParkedPinTrigger, parkedVehiclePin, homeCoordinate, homeEntranceCoordinate, shouldKeepMapActive) {
         if (!shouldKeepMapActive) return@LaunchedEffect
         if (focusParkedPinTrigger <= 0 || focusParkedPinTrigger == lastHandledParkedFocusTrigger) {
             return@LaunchedEffect
         }
         val pin = parkedVehiclePin?.takeIf { it.isValid() } ?: return@LaunchedEffect
+        if (isPointWithinPhoneHomeSuppressRadius(
+                lat = pin.lat,
+                lon = pin.lon,
+                homeCoordinate = homeCoordinate,
+                homeEntranceCoordinate = homeEntranceCoordinate
+            )
+        ) {
+            lastHandledParkedFocusTrigger = focusParkedPinTrigger
+            return@LaunchedEffect
+        }
         lastHandledParkedFocusTrigger = focusParkedPinTrigger
         isUserPanned = true
         isProgrammaticCameraMove.set(true)
@@ -1341,7 +1587,14 @@ internal fun RouteOverviewMapCanvas(
             }
         }
 
-        var minFloor = labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+        val afterBreadcrumbsFloor = breadcrumbOverlays.lastOrNull()
+            ?.let { overlays.indexOf(it) + 1 }
+            ?.coerceAtLeast(0)
+            ?: 0
+        var minFloor = maxOf(
+            labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+            afterBreadcrumbsFloor
+        )
         var insertCeiling = findRoadControlInsertCeiling(
             overlays = overlays,
             sabreLayerState = sabrePoolState,
@@ -1504,7 +1757,14 @@ internal fun RouteOverviewMapCanvas(
             }
         }
 
-        val afterLabelsFloor = labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+        val afterBreadcrumbsFloor = breadcrumbOverlays.lastOrNull()
+            ?.let { overlays.indexOf(it) + 1 }
+            ?.coerceAtLeast(0)
+            ?: 0
+        val afterLabelsFloor = maxOf(
+            labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+            afterBreadcrumbsFloor
+        )
         var afterRoadControlsFloor = (roadControlPoolState.lastAttachedIndex(overlays) + 1)
             .coerceAtLeast(afterLabelsFloor)
         var insertCeiling = findSabreInsertCeiling(
@@ -2017,7 +2277,7 @@ internal fun RouteOverviewMapCanvas(
 
         // Minimalist floating "Fit Route" / "Recenter" button shown only when the user pans/zooms away
         AnimatedVisibility(
-            visible = isUserPanned && (hasActiveRoute || currentLocation != null),
+            visible = showBuiltInRecenterButton && isUserPanned && (hasActiveRoute || currentLocation != null),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier

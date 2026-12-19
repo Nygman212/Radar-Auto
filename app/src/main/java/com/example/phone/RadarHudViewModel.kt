@@ -298,6 +298,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val trafficCameraDbStatus: StateFlow<com.example.state.TrafficCameraDbStatus> = RadarAppState.trafficCameraDbStatus
     val learnedRoadControls: StateFlow<List<com.example.state.LearnedRoadControl>> = RadarAppState.learnedRoadControls
     val upcomingRoadControls: StateFlow<List<com.example.state.UpcomingRoadControl>> = RadarAppState.upcomingRoadControls
+    val roadControlCacheSyncState: StateFlow<com.example.state.RoadControlCacheSyncState> =
+        RadarAppState.roadControlCacheSyncState
     val hasCompletedFirstInstallSetup: StateFlow<Boolean> = RadarAppState.hasCompletedFirstInstallSetup
 
     val gpsLossZones = RadarAppState.gpsLossZones
@@ -425,6 +427,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val showRoadControlsOverlay: StateFlow<Boolean> get() = heatmapDelegate.showRoadControlsOverlay
     val heatmapRoadControlPins: StateFlow<List<com.example.state.HeatmapRoadControlPin>>
         get() = heatmapDelegate.heatmapRoadControlPins
+    val verifiedManualRoadControlPins: StateFlow<List<com.example.state.HeatmapRoadControlPin>>
+        get() = heatmapDelegate.verifiedManualRoadControlPins
     val filteredDisplayRadarEncounters: StateFlow<List<AlertEncounter>> get() = heatmapDelegate.filteredDisplayRadarEncounters
     val filteredDisplaySabreHistory: StateFlow<List<SabreHistoricalAlert>> get() = heatmapDelegate.filteredDisplaySabreHistory
     val spatialHeatmapClusters: StateFlow<List<HeatmapSpatialCluster>> get() = heatmapDelegate.spatialHeatmapClusters
@@ -877,6 +881,57 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { alertDbRepository.clearAllLearnedRoadControls() }
             }
+        }
+    }
+
+    fun setRoadControlDownloadRadiusMi(radiusMi: Int) {
+        val normalized = com.example.service.sanitizeRoadControlRadiusMi(radiusMi)
+        val current = settings.value
+        if (current.roadControlDownloadRadiusMi != normalized) {
+            RadarAppState.updateSettings(current.copy(roadControlDownloadRadiusMi = normalized))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.setRoadControlDownloadRadiusMi(normalized) }
+        }
+    }
+
+    fun setRoadControlWeeklyWifiAutoRefreshEnabled(enabled: Boolean) {
+        val current = settings.value
+        if (current.roadControlWeeklyWifiAutoRefreshEnabled != enabled) {
+            RadarAppState.updateSettings(
+                current.copy(roadControlWeeklyWifiAutoRefreshEnabled = enabled)
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.setRoadControlWeeklyWifiAutoRefreshEnabled(enabled) }
+        }
+    }
+
+    fun syncOsmRoadControlsNow(forceRefresh: Boolean = true) {
+        RadarAppState.requestSyncOsmRoadControlsNow(forceRefresh = forceRefresh)
+    }
+
+    fun clearOsmRoadControlsCache() {
+        RadarAppState.requestClearOsmRoadControlsCache()
+        if (!serviceRunning.value) {
+            RadarAppState.updateCachedOsmRoadControls(emptyList())
+            RadarAppState.updateUpcomingRoadControls(emptyList())
+            SettingsStore.updateRoadControlCacheSyncState { current ->
+                current.copy(
+                    isSyncing = false,
+                    cachedTrafficLightCount = 0,
+                    cachedStopSignCount = 0,
+                    lastSyncEpochMs = 0L,
+                    lastError = null
+                )
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { settingsStore.setRoadControlLastSyncEpochMs(0L) }
+            }
+            RadarAppState.appendLog(
+                "ROAD CTRL",
+                "Cleared cached OSM road controls (local overrides & lockouts preserved)"
+            )
         }
     }
 
@@ -2787,6 +2842,25 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun clearEncounters() = heatmapDelegate.clearEncounters()
     fun toggleSabreEnforcementOnly() = heatmapDelegate.toggleSabreEnforcementOnly()
     fun setShowRoadControlsOverlay(show: Boolean) = heatmapDelegate.setShowRoadControlsOverlay(show)
+    fun findActiveHeatmapRoadControlNear(
+        latitude: Double,
+        longitude: Double
+    ): com.example.state.HeatmapRoadControlPin? =
+        heatmapDelegate.findActiveHeatmapRoadControlNear(latitude = latitude, longitude = longitude)
+    fun insertOrResolveHeatmapRoadControl(
+        controlType: com.example.state.RoadControlType,
+        latitude: Double,
+        longitude: Double,
+        roadName: String? = null,
+        onResolvedPinId: (String) -> Unit = {}
+    ) = heatmapDelegate.insertOrResolveHeatmapRoadControl(
+        controlType = controlType,
+        latitude = latitude,
+        longitude = longitude,
+        roadName = roadName,
+        serviceRunning = serviceRunning.value,
+        onResolvedPinId = onResolvedPinId
+    )
     fun switchHeatmapRoadControlType(pin: com.example.state.HeatmapRoadControlPin) =
         heatmapDelegate.switchHeatmapRoadControlType(pin, serviceRunning.value)
     fun confirmHeatmapRoadControl(pin: com.example.state.HeatmapRoadControlPin) =

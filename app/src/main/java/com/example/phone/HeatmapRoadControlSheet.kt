@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,13 +36,19 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -58,7 +65,6 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.state.HeatmapRoadControlPin
 import com.example.state.RoadControlSource
-import com.example.state.RoadControlStatus
 import com.example.state.RoadControlType
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
@@ -113,6 +119,7 @@ internal fun HeatmapRoadControlSheetContent(
     onToggleRlcMrcdMute: (HeatmapRoadControlPin, Boolean) -> Unit = { _, _ -> }
 ) {
     val colors = RadarTheme.colors
+    var showDeleteConfirmDialog by remember(pin.id) { mutableStateOf(false) }
     val isStopSign = pin.controlType == RoadControlType.STOP_SIGN
     val switchLabel = if (isStopSign) {
         stringResource(R.string.road_control_switch_to_traffic_light)
@@ -126,12 +133,16 @@ internal fun HeatmapRoadControlSheetContent(
         RoadControlSource.LEARNED -> colors.accent
         RoadControlSource.OSM -> colors.textSecondary
     }
-    val passCountLabel = when {
-        pin.source == RoadControlSource.OSM && pin.totalPassCount == 0 -> "Pass count: 0 (OSM map node)"
-        pin.passThroughCount > 0 ->
-            "Pass count: ${pin.totalPassCount} (${pin.stopCount} stop${if (pin.stopCount == 1) "" else "s"} • ${pin.passThroughCount} green pass${if (pin.passThroughCount == 1) "" else "es"})"
-        else ->
-            "Pass count: ${pin.totalPassCount} (${pin.distinctTripCount.coerceAtLeast(1)} trip${if (pin.distinctTripCount == 1) "" else "s"})"
+    val sourceBadgeLabel = when (pin.source) {
+        RoadControlSource.USER_LOCKED -> "Manual / Locked"
+        RoadControlSource.LEARNED -> "Verified"
+        RoadControlSource.OSM -> "OSM / API"
+    }
+    val sourceStatusSummary = when {
+        pin.userLocked -> "Local manual override • locked across OSM/API syncs"
+        pin.source == RoadControlSource.OSM ->
+            "Regional OSM / API map node • tap Confirm or Switch Type to save a local override"
+        else -> "Verified local road control"
     }
 
     Column(
@@ -178,6 +189,8 @@ internal fun HeatmapRoadControlSheetContent(
                             fontWeight = FontWeight.Bold,
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isStopSign) colors.onDanger else colors.onAccentContainer,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
@@ -200,26 +213,13 @@ internal fun HeatmapRoadControlSheetContent(
                                 )
                             }
                             Text(
-                                text = pin.source.label,
+                                text = sourceBadgeLabel,
                                 fontFamily = MonoFontFamily,
                                 fontWeight = FontWeight.SemiBold,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = sourceColor
-                            )
-                        }
-                    }
-                    if (pin.status == RoadControlStatus.CANDIDATE && !pin.userLocked) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = colors.warningBg
-                        ) {
-                            Text(
-                                text = pin.status.label,
-                                fontFamily = MonoFontFamily,
-                                fontWeight = FontWeight.SemiBold,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onWarning,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                color = sourceColor,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -239,7 +239,7 @@ internal fun HeatmapRoadControlSheetContent(
             }
         }
 
-        // Compact telemetry card: pass count & coordinates
+        // Compact metadata card: lock/source status & coordinates
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = colors.cardElevated,
@@ -253,12 +253,11 @@ internal fun HeatmapRoadControlSheetContent(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = passCountLabel,
-                    fontFamily = MonoFontFamily,
-                    fontWeight = FontWeight.SemiBold,
+                    text = sourceStatusSummary,
                     style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
                     color = colors.textPrimary,
-                    modifier = Modifier.testTag("road_control_pass_count_text")
+                    modifier = Modifier.testTag("road_control_source_status_text")
                 )
                 Text(
                     text = coordLabel,
@@ -423,9 +422,9 @@ internal fun HeatmapRoadControlSheetContent(
             )
         }
 
-        // Action 3: Delete & Ignore Spot -> persists userDeleted = true tombstone (~25m)
+        // Action 3: Delete & Ignore Spot -> guarded behind confirmation dialog (userDeleted = true tombstone ~25m)
         OutlinedButton(
-            onClick = { onDeleteAndIgnore(pin) },
+            onClick = { showDeleteConfirmDialog = true },
             border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.75f)),
             shape = RoundedCornerShape(12.dp),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -448,6 +447,217 @@ internal fun HeatmapRoadControlSheetContent(
             )
         }
     }
+
+    if (showDeleteConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmDialog = false },
+            containerColor = colors.card,
+            titleContentColor = colors.textPrimary,
+            textContentColor = colors.textSecondary,
+            title = {
+                Text(
+                    text = "Delete & Ignore Spot?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "This spot will be hidden with a local tombstone (~25 m) so it stays suppressed across future OSM/API syncs, and any linked RLC/MRCD lockout here will be removed.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirmDialog = false
+                        onDeleteAndIgnore(pin)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.dangerBg,
+                        contentColor = colors.onDanger
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("road_control_delete_confirm_button")
+                ) {
+                    Text(
+                        text = "Delete & Ignore",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteConfirmDialog = false },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("road_control_delete_cancel_button")
+                ) {
+                    Text(
+                        text = "Cancel",
+                        color = colors.textSecondary
+                    )
+                }
+            },
+            modifier = Modifier.testTag("road_control_delete_confirm_dialog")
+        )
+    }
+}
+
+/**
+ * Compact Material 3 dialog opened when long-pressing the zoomed-in Heatmap (>= 16.5x)
+ * with no active road control within 25 m, letting the driver add a Stop Sign or Traffic Light
+ * override with an optional offline-safe label.
+ */
+@Composable
+fun HeatmapManualRoadControlInsertDialog(
+    latitude: Double,
+    longitude: Double,
+    onConfirmInsert: (controlType: RoadControlType, roadName: String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    var selectedType by remember { mutableStateOf(RoadControlType.STOP_SIGN) }
+    var roadLabelInput by remember { mutableStateOf("") }
+    val coordLabel = String.format(Locale.US, "%.5f, %.5f", latitude, longitude)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.card,
+        titleContentColor = colors.textPrimary,
+        textContentColor = colors.textSecondary,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Add Road Control",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = coordLabel,
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    listOf(
+                        RoadControlType.STOP_SIGN to "manual_road_control_type_stop_sign",
+                        RoadControlType.TRAFFIC_LIGHT to "manual_road_control_type_traffic_light"
+                    ).forEach { (type, tag) ->
+                        val isSelected = selectedType == type
+                        val accent = if (type == RoadControlType.STOP_SIGN) colors.dangerAccent else colors.accent
+                        Surface(
+                            onClick = { selectedType = type },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) accent.copy(alpha = 0.16f) else colors.cardElevated,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) accent else colors.outline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 72.dp)
+                                .testTag(tag)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                RoadControlIconPreview(
+                                    controlType = type,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                                Text(
+                                    text = type.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) colors.textPrimary else colors.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = roadLabelInput,
+                    onValueChange = { raw -> roadLabelInput = raw.take(64) },
+                    singleLine = true,
+                    label = {
+                        Text(
+                            text = "Road / Intersection (optional)",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            text = "e.g., Main St & 5th Ave",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("manual_road_control_road_name_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirmInsert(
+                        selectedType,
+                        roadLabelInput.trim().takeIf { it.isNotEmpty() }
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("manual_road_control_save_button")
+            ) {
+                Text(
+                    text = "Add ${selectedType.label}",
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("manual_road_control_cancel_button")
+            ) {
+                Text(
+                    text = "Cancel",
+                    color = colors.textSecondary
+                )
+            }
+        },
+        modifier = Modifier.testTag("manual_road_control_insert_dialog")
+    )
 }
 
 @Composable

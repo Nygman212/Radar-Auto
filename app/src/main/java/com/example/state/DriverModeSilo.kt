@@ -628,6 +628,8 @@ object DriverModeSilo {
             playCompliantAaLayoutEnabled = currentGlobal.playCompliantAaLayoutEnabled,
             cameraDownloadRadiusMi = currentGlobal.clampedCameraDownloadRadiusMi,
             cameraWeeklyWifiAutoRefreshEnabled = currentGlobal.cameraWeeklyWifiAutoRefreshEnabled,
+            roadControlDownloadRadiusMi = currentGlobal.clampedRoadControlDownloadRadiusMi,
+            roadControlWeeklyWifiAutoRefreshEnabled = currentGlobal.roadControlWeeklyWifiAutoRefreshEnabled,
             overpassEndpointUrl = currentGlobal.overpassEndpointUrl
         )
     }
@@ -806,6 +808,8 @@ object DriverModeSilo {
         json.put("wazeFilterTrafficJams", settings.wazeAlertFilters.trafficJamsEnabled)
         json.put("showRoadControlsEnabled", settings.showRoadControlsEnabled)
         json.put("roadControlLearningEnabled", settings.roadControlLearningEnabled)
+        json.put("roadControlDownloadRadiusMi", settings.clampedRoadControlDownloadRadiusMi)
+        json.put("roadControlWeeklyWifiAutoRefreshEnabled", settings.roadControlWeeklyWifiAutoRefreshEnabled)
         return json.toString()
     }
 
@@ -1045,7 +1049,14 @@ object DriverModeSilo {
                     trafficJamsEnabled = json.optBoolean("wazeFilterTrafficJams", fallback.wazeAlertFilters.trafficJamsEnabled)
                 ),
                 showRoadControlsEnabled = json.optBoolean("showRoadControlsEnabled", fallback.showRoadControlsEnabled),
-                roadControlLearningEnabled = json.optBoolean("roadControlLearningEnabled", fallback.roadControlLearningEnabled)
+                roadControlLearningEnabled = json.optBoolean("roadControlLearningEnabled", fallback.roadControlLearningEnabled),
+                roadControlDownloadRadiusMi = com.example.service.sanitizeRoadControlRadiusMi(
+                    json.optInt("roadControlDownloadRadiusMi", fallback.clampedRoadControlDownloadRadiusMi)
+                ),
+                roadControlWeeklyWifiAutoRefreshEnabled = json.optBoolean(
+                    "roadControlWeeklyWifiAutoRefreshEnabled",
+                    fallback.roadControlWeeklyWifiAutoRefreshEnabled
+                )
             )
         } catch (_: Exception) {
             fallback

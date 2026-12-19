@@ -1,5 +1,6 @@
 package com.example.phone
 
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -31,7 +32,10 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Traffic
@@ -77,9 +81,12 @@ import com.example.R
 import com.example.auto.MapThemeResolver
 import com.example.db.AlertSource
 import com.example.state.HeatmapBandQuickFilter
+import com.example.state.HeatmapRoadControlPin
 import com.example.state.HeatmapTimeWindow
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RoadControlSource
+import com.example.state.RoadControlType
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import kotlinx.coroutines.Dispatchers
@@ -134,6 +141,7 @@ fun HeatmapScreen(
     val showMuteZonesOverlay by viewModel.showMuteZonesOverlay.collectAsStateWithLifecycle()
     val showRoadControlsOverlay by viewModel.showRoadControlsOverlay.collectAsStateWithLifecycle()
     val roadControlPins by viewModel.heatmapRoadControlPins.collectAsStateWithLifecycle()
+    val verifiedManualRoadControls by viewModel.verifiedManualRoadControlPins.collectAsStateWithLifecycle()
 
     var sourceFilter by rememberSaveable { mutableStateOf(HeatmapSourceFilter.ALL) }
     var selectedSpatialClusterId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -141,7 +149,12 @@ fun HeatmapScreen(
     var selectedRoadControlId by rememberSaveable { mutableStateOf<String?>(null) }
     var includeAutoLearnedAndCachedOsm by rememberSaveable { mutableStateOf(false) }
     var lastRestoreSummary by rememberSaveable { mutableStateOf<String?>(null) }
+    var roadControlsExpanded by rememberSaveable { mutableStateOf(false) }
+    var suggestionsExpanded by rememberSaveable { mutableStateOf(false) }
+    var muteZonesExpanded by rememberSaveable { mutableStateOf(false) }
+    var pendingManualInsertCoords by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var mapFocusPoint by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var mapFocusZoom by remember { mutableStateOf(14.8) }
     var mapFocusNonce by remember { mutableStateOf(0) }
 
     val visibleRadarForHeat = remember(displayRadarEncounters, sourceFilter) {
@@ -288,6 +301,7 @@ fun HeatmapScreen(
             showMutedZones = showMuteZonesOverlay,
             focusTarget = mapFocusPoint,
             focusNonce = mapFocusNonce,
+            focusZoomLevel = mapFocusZoom,
             useDarkMap = useDarkMap,
             viewTheme = settings.mapViewTheme,
             onSpatialClusterTapped = { cluster ->
@@ -295,6 +309,7 @@ fun HeatmapScreen(
                 selectedRoadControlId = null
                 selectedSpatialClusterId = cluster.id
                 mapFocusPoint = cluster.centerLat to cluster.centerLng
+                mapFocusZoom = 14.8
                 mapFocusNonce++
             },
             onSabreGroupTapped = { group ->
@@ -302,6 +317,7 @@ fun HeatmapScreen(
                 selectedRoadControlId = null
                 selectedSabreGroupId = group.id
                 mapFocusPoint = group.centerLat to group.centerLng
+                mapFocusZoom = 14.8
                 mapFocusNonce++
             },
             roadControlPins = roadControlPins,
@@ -312,7 +328,36 @@ fun HeatmapScreen(
                 selectedSabreGroupId = null
                 selectedRoadControlId = pin.id
                 mapFocusPoint = pin.latitude to pin.longitude
+                mapFocusZoom = 17.2
                 mapFocusNonce++
+            },
+            onRoadControlLongPressed = { lat, lon, zoomLevel ->
+                when (evaluateHeatmapLongPressGate(showRoadControlsOverlay, zoomLevel)) {
+                    HeatmapLongPressGateResult.ZOOMED_OUT -> {
+                        Toast.makeText(
+                            context,
+                            "Zoom in closer (>= 16.5x) to add or edit a road control",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    HeatmapLongPressGateResult.AUTO_ENABLE_AND_PROCEED,
+                    HeatmapLongPressGateResult.PROCEED -> {
+                        if (!showRoadControlsOverlay) {
+                            viewModel.setShowRoadControlsOverlay(true)
+                        }
+                        val existingPin = viewModel.findActiveHeatmapRoadControlNear(lat, lon)
+                        if (existingPin != null) {
+                            selectedSpatialClusterId = null
+                            selectedSabreGroupId = null
+                            selectedRoadControlId = existingPin.id
+                            mapFocusPoint = existingPin.latitude to existingPin.longitude
+                            mapFocusZoom = 17.2
+                            mapFocusNonce++
+                        } else {
+                            pendingManualInsertCoords = lat to lon
+                        }
+                    }
+                }
             },
             modifier = mapModifier
         )
@@ -344,7 +389,10 @@ fun HeatmapScreen(
                                         "${stringResource(R.string.heatmap_toggle_count_circles)}: On"
                                     } else {
                                         "${stringResource(R.string.heatmap_toggle_count_circles)}: Off"
-                                    }
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
                             leadingIcon = {
@@ -369,7 +417,10 @@ fun HeatmapScreen(
                             onClick = { viewModel.setShowMuteZonesOverlay(!showMuteZonesOverlay) },
                             label = {
                                 Text(
-                                    "${stringResource(R.string.heatmap_toggle_mute_zones)} (${savedZones.count { it.enabled }})"
+                                    text = "${stringResource(R.string.heatmap_toggle_mute_zones)} (${savedZones.count { it.enabled }})",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
                             leadingIcon = {
@@ -398,7 +449,10 @@ fun HeatmapScreen(
                                         stringResource(R.string.heatmap_toggle_show_muted)
                                     } else {
                                         stringResource(R.string.heatmap_toggle_hide_muted)
-                                    }
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
                             leadingIcon = {
@@ -432,7 +486,10 @@ fun HeatmapScreen(
                                         "$baseLabel (${roadControlPins.size})"
                                     } else {
                                         baseLabel
-                                    }
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
                             leadingIcon = {
@@ -502,7 +559,9 @@ fun HeatmapScreen(
                                     Text(
                                         text = window.shortLabel,
                                         fontFamily = MonoFontFamily,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -518,7 +577,14 @@ fun HeatmapScreen(
                             FilterChip(
                                 selected = sourceFilter == filter,
                                 onClick = { sourceFilter = filter },
-                                label = { Text(filter.label) },
+                                label = {
+                                    Text(
+                                        text = filter.label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = colors.cardElevated,
                                     selectedLabelColor = colors.accent
@@ -621,8 +687,10 @@ fun HeatmapScreen(
                                 Surface(
                                     onClick = {
                                         selectedSabreGroupId = null
+                                        selectedRoadControlId = null
                                         selectedSpatialClusterId = cluster.id
                                         mapFocusPoint = cluster.centerLat to cluster.centerLng
+                                        mapFocusZoom = 14.8
                                         mapFocusNonce++
                                     },
                                     shape = RoundedCornerShape(10.dp),
@@ -650,7 +718,9 @@ fun HeatmapScreen(
                                             fontFamily = MonoFontFamily,
                                             fontWeight = FontWeight.Bold,
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = tint
+                                            color = tint,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                         Text(
                                             text = cluster.roadName,
@@ -668,8 +738,10 @@ fun HeatmapScreen(
                                 Surface(
                                     onClick = {
                                         selectedSpatialClusterId = null
+                                        selectedRoadControlId = null
                                         selectedSabreGroupId = group.id
                                         mapFocusPoint = group.centerLat to group.centerLng
+                                        mapFocusZoom = 14.8
                                         mapFocusNonce++
                                     },
                                     shape = RoundedCornerShape(10.dp),
@@ -735,194 +807,242 @@ fun HeatmapScreen(
             }
         }
 
-        // Section 2: Multi-Trip Weak K/X Auto-Mute Suggestions (Ka, Laser, MRCD Exempt)
-        item(key = "suggestions_header", contentType = "section_header") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoFixHigh,
-                        contentDescription = null,
-                        tint = colors.warningAccent
-                    )
-                    Text(
-                        text = "Auto-Mute Suggestions",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = colors.textPrimary
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (suggestions.isNotEmpty()) colors.warningBg else colors.cardElevated
-                ) {
-                    Text(
-                        text = "${suggestions.size} pending",
-                        fontFamily = MonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (suggestions.isNotEmpty()) colors.onWarning else colors.textSecondary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-            }
+        // Accordion 1 (Collapsed by default): Verified / Manual Road Controls (canvas OSM nodes excluded)
+        item(key = "verified_road_controls_accordion", contentType = "accordion_header") {
+            HeatmapAccordionHeader(
+                title = "Verified / Manual Road Controls",
+                count = verifiedManualRoadControls.size,
+                expanded = roadControlsExpanded,
+                onToggle = { roadControlsExpanded = !roadControlsExpanded },
+                icon = Icons.Default.Traffic,
+                iconTint = colors.successAccent,
+                badgeContainerColor = if (verifiedManualRoadControls.isNotEmpty()) {
+                    colors.successAccent.copy(alpha = 0.16f)
+                } else {
+                    colors.cardElevated
+                },
+                badgeContentColor = if (verifiedManualRoadControls.isNotEmpty()) {
+                    colors.successAccent
+                } else {
+                    colors.textSecondary
+                },
+                testTag = "accordion_verified_road_controls"
+            )
         }
 
-        if (suggestions.isEmpty()) {
-            item(key = "empty_suggestions", contentType = "empty") {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = colors.card),
-                    border = BorderStroke(1.dp, colors.outline),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("empty_suggestions_card")
-                ) {
-                    Column(
+        if (roadControlsExpanded) {
+            if (verifiedManualRoadControls.isEmpty()) {
+                item(key = "empty_verified_road_controls", contentType = "empty") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.outline),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .testTag("empty_verified_road_controls_card")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = colors.successAccent,
-                            modifier = Modifier.size(28.dp)
-                        )
                         Text(
-                            text = "No Pending Auto-Mute Suggestions",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary,
-                            textAlign = TextAlign.Center
-                        )
-                        Text(
-                            text = "Filtered weak K and X alerts that repeat on 2+ separate trips appear here for one-tap review. Ka, Laser, and MRCD are never auto-suggested.",
+                            text = "No manual or verified road-control overrides yet. Regional OSM/API controls stay on the map canvas; zoom in (>= 16.5x) and long-press the map or confirm any pin to manage it here.",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
-                            textAlign = TextAlign.Center
+                            modifier = Modifier.padding(14.dp)
                         )
                     }
                 }
-            }
-        } else {
-            items(
-                items = suggestions,
-                key = { it.fingerprintKey },
-                contentType = { "suggestion" }
-            ) { suggestion ->
-                AutoMuteSuggestionCard(
-                    suggestion = suggestion,
-                    onFocusOnMap = { target ->
-                        mapFocusPoint = target.centerLat to target.centerLng
-                        mapFocusNonce++
-                    },
-                    onAccept = { target ->
-                        val zone = viewModel.acceptAutoMuteSuggestion(target)
-                        onShowFeedback(
-                            "Auto-mute saved for ${target.band.displayName} at ${target.roadName}",
-                            "Undo"
-                        ) {
-                            viewModel.deleteAutoMuteZone(zone.id)
-                        }
-                    },
-                    onReject = { target ->
-                        viewModel.rejectAutoMuteSuggestion(target)
-                        onShowFeedback("Dismissed suggestion at ${target.roadName}", null, null)
-                    }
-                )
-            }
-        }
-
-        // Section 3: Remembered Geofenced Auto-Mute Zones
-        item(key = "mute_zones_header", contentType = "section_header") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DoNotDisturbOn,
-                        contentDescription = null,
-                        tint = colors.accent
-                    )
-                    Text(
-                        text = "Mute Zones (${savedZones.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.textPrimary
-                    )
-                }
-                if (rejectedSuggestions.isNotEmpty()) {
-                    TextButton(
+            } else {
+                items(
+                    items = verifiedManualRoadControls,
+                    key = { "verified_rc_${it.id}" },
+                    contentType = { "verified_road_control" }
+                ) { pin ->
+                    VerifiedManualRoadControlRow(
+                        pin = pin,
+                        selected = pin.id == selectedRoadControl?.id,
                         onClick = {
-                            viewModel.resetRejectedSuggestions()
-                            onShowFeedback("Restored ${rejectedSuggestions.size} dismissed suggestion(s)", null, null)
-                        },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("reset_rejected_suggestions_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Reset (${rejectedSuggestions.size})")
-                    }
+                            if (!showRoadControlsOverlay) {
+                                viewModel.setShowRoadControlsOverlay(true)
+                            }
+                            selectedSpatialClusterId = null
+                            selectedSabreGroupId = null
+                            selectedRoadControlId = pin.id
+                            mapFocusPoint = pin.latitude to pin.longitude
+                            mapFocusZoom = 17.2
+                            mapFocusNonce++
+                        }
+                    )
                 }
             }
         }
 
-        if (savedZones.isEmpty()) {
-            item(key = "empty_mute_zones", contentType = "empty") {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = colors.card),
-                    border = BorderStroke(1.dp, colors.outline),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "No mute zones saved yet. Tap any cluster on the heatmap to mute individual K, X, or directional MRCD signatures.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                        modifier = Modifier.padding(14.dp)
+        // Accordion 2 (Collapsed by default): Multi-Trip Weak K/X Auto-Mute Suggestions (Ka, Laser, MRCD Exempt)
+        item(key = "suggestions_header", contentType = "accordion_header") {
+            HeatmapAccordionHeader(
+                title = "Auto-Mute Suggestions",
+                count = suggestions.size,
+                expanded = suggestionsExpanded,
+                onToggle = { suggestionsExpanded = !suggestionsExpanded },
+                icon = Icons.Default.AutoFixHigh,
+                iconTint = colors.warningAccent,
+                badgeContainerColor = if (suggestions.isNotEmpty()) colors.warningBg else colors.cardElevated,
+                badgeContentColor = if (suggestions.isNotEmpty()) colors.onWarning else colors.textSecondary,
+                testTag = "accordion_auto_mute_suggestions"
+            )
+        }
+
+        if (suggestionsExpanded) {
+            if (suggestions.isEmpty()) {
+                item(key = "empty_suggestions", contentType = "empty") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.outline),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("empty_suggestions_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = colors.successAccent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text(
+                                text = "No Pending Auto-Mute Suggestions",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.textPrimary,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "Filtered weak K and X alerts that repeat on 2+ separate trips appear here for one-tap review. Ka, Laser, and MRCD are never auto-suggested.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(
+                    items = suggestions,
+                    key = { it.fingerprintKey },
+                    contentType = { "suggestion" }
+                ) { suggestion ->
+                    AutoMuteSuggestionCard(
+                        suggestion = suggestion,
+                        onFocusOnMap = { target ->
+                            mapFocusPoint = target.centerLat to target.centerLng
+                            mapFocusZoom = 15.2
+                            mapFocusNonce++
+                        },
+                        onAccept = { target ->
+                            val zone = viewModel.acceptAutoMuteSuggestion(target)
+                            onShowFeedback(
+                                "Auto-mute saved for ${target.band.displayName} at ${target.roadName}",
+                                "Undo"
+                            ) {
+                                viewModel.deleteAutoMuteZone(zone.id)
+                            }
+                        },
+                        onReject = { target ->
+                            viewModel.rejectAutoMuteSuggestion(target)
+                            onShowFeedback("Dismissed suggestion at ${target.roadName}", null, null)
+                        }
                     )
                 }
             }
-        } else {
-            items(
-                items = savedZones,
-                key = { it.id },
-                contentType = { "mute_zone" }
-            ) { zone ->
-                SavedAutoMuteZoneCard(
-                    zone = zone,
-                    onFocusOnMap = { target ->
-                        viewModel.setShowMuteZonesOverlay(true)
-                        mapFocusPoint = target.lat to target.lng
-                        mapFocusNonce++
-                    },
-                    onToggleEnabled = { id -> viewModel.toggleAutoMuteZone(id) },
-                    onDelete = { id ->
-                        viewModel.deleteAutoMuteZone(id)
-                        onShowFeedback("Removed mute zone", null, null)
+        }
+
+        // Accordion 3 (Collapsed by default): Remembered Geofenced Auto-Mute Zones
+        item(key = "mute_zones_header", contentType = "accordion_header") {
+            HeatmapAccordionHeader(
+                title = "Mute Zones",
+                count = savedZones.size,
+                expanded = muteZonesExpanded,
+                onToggle = { muteZonesExpanded = !muteZonesExpanded },
+                icon = Icons.Default.DoNotDisturbOn,
+                iconTint = colors.accent,
+                badgeContainerColor = if (savedZones.isNotEmpty()) colors.accentContainer else colors.cardElevated,
+                badgeContentColor = if (savedZones.isNotEmpty()) colors.onAccentContainer else colors.textSecondary,
+                testTag = "accordion_mute_zones"
+            )
+        }
+
+        if (muteZonesExpanded) {
+            if (rejectedSuggestions.isNotEmpty()) {
+                item(key = "reset_rejected_suggestions_row", contentType = "action") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                viewModel.resetRejectedSuggestions()
+                                onShowFeedback(
+                                    "Restored ${rejectedSuggestions.size} dismissed suggestion(s)",
+                                    null,
+                                    null
+                                )
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("reset_rejected_suggestions_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Reset Dismissed (${rejectedSuggestions.size})")
+                        }
                     }
-                )
+                }
+            }
+
+            if (savedZones.isEmpty()) {
+                item(key = "empty_mute_zones", contentType = "empty") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.outline),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "No mute zones saved yet. Tap any cluster on the heatmap to mute individual K, X, or directional MRCD signatures.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
+                }
+            } else {
+                items(
+                    items = savedZones,
+                    key = { it.id },
+                    contentType = { "mute_zone" }
+                ) { zone ->
+                    SavedAutoMuteZoneCard(
+                        zone = zone,
+                        onFocusOnMap = { target ->
+                            viewModel.setShowMuteZonesOverlay(true)
+                            mapFocusPoint = target.lat to target.lng
+                            mapFocusZoom = 15.2
+                            mapFocusNonce++
+                        },
+                        onToggleEnabled = { id -> viewModel.toggleAutoMuteZone(id) },
+                        onDelete = { id ->
+                            viewModel.deleteAutoMuteZone(id)
+                            onShowFeedback("Removed mute zone", null, null)
+                        }
+                    )
+                }
             }
         }
 
@@ -1311,5 +1431,220 @@ fun HeatmapScreen(
                 )
             }
         )
+    }
+
+    // Manual Road Control type chooser opened on zoomed-in (>= 16.5x) long-press with no pin within 25 m
+    pendingManualInsertCoords?.let { (lat, lon) ->
+        HeatmapManualRoadControlInsertDialog(
+            latitude = lat,
+            longitude = lon,
+            onConfirmInsert = { controlType, roadName ->
+                pendingManualInsertCoords = null
+                if (!showRoadControlsOverlay) {
+                    viewModel.setShowRoadControlsOverlay(true)
+                }
+                viewModel.insertOrResolveHeatmapRoadControl(
+                    controlType = controlType,
+                    latitude = lat,
+                    longitude = lon,
+                    roadName = roadName
+                ) { resolvedId ->
+                    selectedSpatialClusterId = null
+                    selectedSabreGroupId = null
+                    selectedRoadControlId = resolvedId
+                    mapFocusPoint = lat to lon
+                    mapFocusZoom = 17.2
+                    mapFocusNonce++
+                }
+                onShowFeedback(
+                    "Saved manual ${controlType.label} override",
+                    null,
+                    null
+                )
+            },
+            onDismiss = { pendingManualInsertCoords = null }
+        )
+    }
+}
+
+@Composable
+private fun HeatmapAccordionHeader(
+    title: String,
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    iconTint: androidx.compose.ui.graphics.Color,
+    badgeContainerColor: androidx.compose.ui.graphics.Color,
+    badgeContentColor: androidx.compose.ui.graphics.Color,
+    testTag: String
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        onClick = onToggle,
+        shape = RoundedCornerShape(14.dp),
+        color = colors.card,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (expanded) colors.accent.copy(alpha = 0.45f) else colors.outline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = badgeContainerColor
+            ) {
+                Text(
+                    text = count.toString(),
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = badgeContentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                tint = colors.textSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun VerifiedManualRoadControlRow(
+    pin: HeatmapRoadControlPin,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    val isStopSign = pin.controlType == RoadControlType.STOP_SIGN
+    val typeAccent = if (isStopSign) colors.dangerAccent else colors.accent
+    val sourceLabel = if (pin.source == RoadControlSource.USER_LOCKED) "Manual" else "Verified"
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) typeAccent.copy(alpha = 0.14f) else colors.card,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) typeAccent else colors.outline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("verified_road_control_row_${pin.id}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = if (isStopSign) colors.dangerBg else colors.accentContainer
+            ) {
+                Text(
+                    text = pin.controlType.shortLabel,
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isStopSign) colors.onDanger else colors.onAccentContainer,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = pin.roadName.ifBlank { pin.controlType.label },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = String.format(Locale.US, "%.5f, %.5f", pin.latitude, pin.longitude),
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            if (pin.isRlcMrcdMuted) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = colors.successAccent.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, colors.successAccent.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = "RLC Muted",
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.successAccent,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                if (pin.userLocked) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = colors.successAccent,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+                Text(
+                    text = sourceLabel,
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (pin.userLocked) colors.successAccent else colors.textSecondary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
     }
 }

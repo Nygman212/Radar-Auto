@@ -14,6 +14,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -142,6 +143,12 @@ import kotlin.math.roundToInt
 private val COORDINATE_PAIR_DELIMITER_REGEX = Regex("[,;\\s]+")
 private const val ENTRANCE_PIN_PICKER_INITIAL_ZOOM = 18.0
 private const val REFERENCE_DOT_DARK_HALO_ARGB = 0xCC0F172A.toInt()
+internal const val COMPACT_SLAB_WIDTH_DP: Int = 400
+
+/**
+ * Pure-JVM breakpoint helper for narrow folded cover / slab displays (`maxWidth < 400.dp`).
+ */
+internal fun isCompactSlabCoverWidth(widthDp: Int): Boolean = widthDp < COMPACT_SLAB_WIDTH_DP
 
 /**
  * Pure-JVM parser for pasted coordinate pairs in comma- or whitespace-separated forms
@@ -199,209 +206,251 @@ internal fun FavoriteSpeedDialsSection(
     val workFav = remember(favorites) { favorites.firstOrNull { it.slotType == FavoriteSlotType.WORK } }
     val customFavs = remember(favorites) { favorites.filter { it.slotType == FavoriteSlotType.CUSTOM } }
 
-    Column(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .testTag("speed_dials_section"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .testTag("speed_dials_section")
     ) {
-        Row(
+        val isCompactSlab = isCompactSlabCoverWidth(maxWidth.value.toInt())
+        val chipMaxWidth = maxWidth
+        val sectionSpacing = if (isCompactSlab) 8.dp else 10.dp
+        val slotRowSpacing = if (isCompactSlab) 6.dp else 10.dp
+
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(sectionSpacing)
         ) {
-            Text(
-                text = stringResource(R.string.speed_dials_title),
-                style = MaterialTheme.typography.titleMedium,
-                color = TextSecondary
-            )
-            if (hasCurrentLocation) {
-                TextButton(
-                    onClick = { onRequestAssignSlot(FavoriteSlotType.CUSTOM) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("save_current_gps_favorite_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AddLocationAlt,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = ElectricCyan
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Save Current Spot", color = ElectricCyan)
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            val homeEta = homeFav?.let { favoriteEtas[it.id] }
-            SpeedDialSlotCard(
-                slotLabel = stringResource(R.string.favorite_home),
-                icon = Icons.Default.Home,
-                accent = SignalEmerald,
-                favorite = homeFav,
-                etaSummary = homeEta,
-                evBadge = homeFav?.let { evBadgeResolver?.invoke(it, homeEta) },
-                onClick = {
-                    if (homeFav != null) {
-                        onSelectFavorite(homeFav)
-                    } else {
-                        onRequestAssignSlot(FavoriteSlotType.HOME)
-                    }
-                },
-                onEditOrClear = {
-                    if (homeFav != null) {
-                        onRemoveFavorite(homeFav.id)
-                    } else {
-                        onRequestAssignSlot(FavoriteSlotType.HOME)
-                    }
-                },
-                onEditEntrancePin = if (homeFav != null && onEditEntrancePin != null) {
-                    { onEditEntrancePin(homeFav) }
-                } else {
-                    null
-                },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("speed_dial_home")
-            )
-
-            val workEta = workFav?.let { favoriteEtas[it.id] }
-            SpeedDialSlotCard(
-                slotLabel = stringResource(R.string.favorite_work),
-                icon = Icons.Default.Work,
-                accent = ElectricCyan,
-                favorite = workFav,
-                etaSummary = workEta,
-                evBadge = workFav?.let { evBadgeResolver?.invoke(it, workEta) },
-                onClick = {
-                    if (workFav != null) {
-                        onSelectFavorite(workFav)
-                    } else {
-                        onRequestAssignSlot(FavoriteSlotType.WORK)
-                    }
-                },
-                onEditOrClear = {
-                    if (workFav != null) {
-                        onRemoveFavorite(workFav.id)
-                    } else {
-                        onRequestAssignSlot(FavoriteSlotType.WORK)
-                    }
-                },
-                onEditEntrancePin = if (workFav != null && onEditEntrancePin != null) {
-                    { onEditEntrancePin(workFav) }
-                } else {
-                    null
-                },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("speed_dial_work")
-            )
-        }
-
-        if (customFavs.isNotEmpty()) {
-            FlowWrapRow(
-                horizontalSpacing = 8.dp,
-                verticalSpacing = 8.dp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactSlab) 4.dp else 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                customFavs.forEach { fav ->
-                    val eta = favoriteEtas[fav.id]
-                    val etaTint = when {
-                        eta == null -> RadarAmber
-                        eta.delayMinutes >= 5 -> LaserCrimson
-                        eta.delayMinutes >= 1 -> RadarAmber
-                        else -> SignalEmerald
-                    }
-                    val customEvBadge = evBadgeResolver?.invoke(fav, eta)
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.55f)),
+                Text(
+                    text = stringResource(R.string.speed_dials_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (hasCurrentLocation) {
+                    TextButton(
+                        onClick = { onRequestAssignSlot(FavoriteSlotType.CUSTOM) },
+                        contentPadding = if (isCompactSlab) {
+                            PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        } else {
+                            PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        },
                         modifier = Modifier
                             .heightIn(min = 48.dp)
-                            .clickable { onSelectFavorite(fav) }
-                            .testTag("speed_dial_custom_${fav.id}")
+                            .testTag("save_current_gps_favorite_button")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Icon(
+                            imageVector = Icons.Default.AddLocationAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(if (isCompactSlab) 16.dp else 18.dp),
+                            tint = ElectricCyan
+                        )
+                        Spacer(modifier = Modifier.width(if (isCompactSlab) 4.dp else 6.dp))
+                        Text(
+                            text = "Save Current Spot",
+                            color = ElectricCyan,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(slotRowSpacing)
+            ) {
+                val homeEta = homeFav?.let { favoriteEtas[it.id] }
+                SpeedDialSlotCard(
+                    slotLabel = stringResource(R.string.favorite_home),
+                    icon = Icons.Default.Home,
+                    accent = SignalEmerald,
+                    favorite = homeFav,
+                    etaSummary = homeEta,
+                    evBadge = homeFav?.let { evBadgeResolver?.invoke(it, homeEta) },
+                    isCompactSlab = isCompactSlab,
+                    onClick = {
+                        if (homeFav != null) {
+                            onSelectFavorite(homeFav)
+                        } else {
+                            onRequestAssignSlot(FavoriteSlotType.HOME)
+                        }
+                    },
+                    onEditOrClear = {
+                        if (homeFav != null) {
+                            onRemoveFavorite(homeFav.id)
+                        } else {
+                            onRequestAssignSlot(FavoriteSlotType.HOME)
+                        }
+                    },
+                    onEditEntrancePin = if (homeFav != null && onEditEntrancePin != null) {
+                        { onEditEntrancePin(homeFav) }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("speed_dial_home")
+                )
+
+                val workEta = workFav?.let { favoriteEtas[it.id] }
+                SpeedDialSlotCard(
+                    slotLabel = stringResource(R.string.favorite_work),
+                    icon = Icons.Default.Work,
+                    accent = ElectricCyan,
+                    favorite = workFav,
+                    etaSummary = workEta,
+                    evBadge = workFav?.let { evBadgeResolver?.invoke(it, workEta) },
+                    isCompactSlab = isCompactSlab,
+                    onClick = {
+                        if (workFav != null) {
+                            onSelectFavorite(workFav)
+                        } else {
+                            onRequestAssignSlot(FavoriteSlotType.WORK)
+                        }
+                    },
+                    onEditOrClear = {
+                        if (workFav != null) {
+                            onRemoveFavorite(workFav.id)
+                        } else {
+                            onRequestAssignSlot(FavoriteSlotType.WORK)
+                        }
+                    },
+                    onEditEntrancePin = if (workFav != null && onEditEntrancePin != null) {
+                        { onEditEntrancePin(workFav) }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("speed_dial_work")
+                )
+            }
+
+            if (customFavs.isNotEmpty()) {
+                FlowWrapRow(
+                    horizontalSpacing = if (isCompactSlab) 6.dp else 8.dp,
+                    verticalSpacing = if (isCompactSlab) 6.dp else 8.dp
+                ) {
+                    customFavs.forEach { fav ->
+                        val eta = favoriteEtas[fav.id]
+                        val etaTint = when {
+                            eta == null -> RadarAmber
+                            eta.delayMinutes >= 5 -> LaserCrimson
+                            eta.delayMinutes >= 1 -> RadarAmber
+                            else -> SignalEmerald
+                        }
+                        val customEvBadge = evBadgeResolver?.invoke(fav, eta)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .widthIn(max = chipMaxWidth)
+                                .heightIn(min = 48.dp)
+                                .clickable { onSelectFavorite(fav) }
+                                .testTag("speed_dial_custom_${fav.id}")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Star,
-                                contentDescription = null,
-                                tint = RadarAmber,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = fav.label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (fav.hasEntrancePin) {
-                                    EntrancePinActiveBadge(
-                                        modifier = Modifier.testTag("entrance_pin_active_badge_${fav.id}")
-                                    )
-                                }
-                                if (customEvBadge != null) {
-                                    PhoneEvRouteEstimateBadge(
-                                        badge = customEvBadge,
-                                        compact = isCompactEvBadge,
-                                        modifier = Modifier.testTag("speed_dial_ev_badge_${fav.id}")
-                                    )
-                                }
-                            }
-                            if (eta != null) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = etaTint.copy(alpha = 0.18f),
-                                    border = BorderStroke(1.dp, etaTint.copy(alpha = 0.5f)),
-                                    modifier = Modifier.testTag("speed_dial_eta_${fav.id}")
-                                ) {
-                                    Text(
-                                        text = eta.formattedEtaLabel(),
-                                        fontFamily = MonoFontFamily,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = etaTint,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                            if (onEditEntrancePin != null) {
-                                IconButton(
-                                    onClick = { onEditEntrancePin(fav) },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .testTag("edit_entrance_pin_${fav.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.EditLocationAlt,
-                                        contentDescription = "Edit Entrance Pin for ${fav.label}",
-                                        tint = if (fav.hasEntrancePin) ElectricCyan else TextSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = { onRemoveFavorite(fav.id) },
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .testTag("remove_favorite_${fav.id}")
+                            Row(
+                                modifier = Modifier.padding(
+                                    start = if (isCompactSlab) 8.dp else 12.dp,
+                                    end = if (isCompactSlab) 2.dp else 4.dp,
+                                    top = 4.dp,
+                                    bottom = 4.dp
+                                ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(if (isCompactSlab) 4.dp else 6.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Remove ${fav.label}",
-                                    tint = TextSecondary,
-                                    modifier = Modifier.size(16.dp)
+                                    imageVector = Icons.Default.Star,
+                                    contentDescription = null,
+                                    tint = RadarAmber,
+                                    modifier = Modifier.size(if (isCompactSlab) 14.dp else 16.dp)
                                 )
+                                Column(
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = fav.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (fav.hasEntrancePin) {
+                                        EntrancePinActiveBadge(
+                                            isCompactSlab = isCompactSlab,
+                                            modifier = Modifier.testTag("entrance_pin_active_badge_${fav.id}")
+                                        )
+                                    }
+                                    if (customEvBadge != null) {
+                                        PhoneEvRouteEstimateBadge(
+                                            badge = customEvBadge,
+                                            compact = isCompactEvBadge || isCompactSlab,
+                                            modifier = Modifier.testTag("speed_dial_ev_badge_${fav.id}")
+                                        )
+                                    }
+                                }
+                                if (eta != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = etaTint.copy(alpha = 0.18f),
+                                        border = BorderStroke(1.dp, etaTint.copy(alpha = 0.5f)),
+                                        modifier = Modifier.testTag("speed_dial_eta_${fav.id}")
+                                    ) {
+                                        Text(
+                                            text = eta.formattedEtaLabel(),
+                                            fontFamily = MonoFontFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = etaTint,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(
+                                                horizontal = if (isCompactSlab) 4.dp else 6.dp,
+                                                vertical = 2.dp
+                                            )
+                                        )
+                                    }
+                                }
+                                if (onEditEntrancePin != null) {
+                                    IconButton(
+                                        onClick = { onEditEntrancePin(fav) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("edit_entrance_pin_${fav.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.EditLocationAlt,
+                                            contentDescription = "Edit Entrance Pin for ${fav.label}",
+                                            tint = if (fav.hasEntrancePin) ElectricCyan else TextSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onRemoveFavorite(fav.id) },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("remove_favorite_${fav.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove ${fav.label}",
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -413,6 +462,7 @@ internal fun FavoriteSpeedDialsSection(
 
 @Composable
 private fun EntrancePinActiveBadge(
+    isCompactSlab: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -422,9 +472,12 @@ private fun EntrancePinActiveBadge(
         modifier = modifier
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            modifier = Modifier.padding(
+                horizontal = if (isCompactSlab) 4.dp else 5.dp,
+                vertical = 1.dp
+            ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (isCompactSlab) 2.dp else 3.dp)
         ) {
             Icon(
                 imageVector = Icons.Default.PushPin,
@@ -439,6 +492,7 @@ private fun EntrancePinActiveBadge(
                 fontWeight = FontWeight.SemiBold,
                 color = ElectricCyan,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
         }
@@ -453,11 +507,16 @@ private fun SpeedDialSlotCard(
     favorite: FavoriteDestination?,
     etaSummary: FavoriteEtaSummary? = null,
     evBadge: PhoneRouteEvBadgeModel? = null,
+    isCompactSlab: Boolean = false,
     onClick: () -> Unit,
     onEditOrClear: () -> Unit,
     onEditEntrancePin: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val startPad = if (isCompactSlab) 8.dp else 12.dp
+    val endPad = if (isCompactSlab) 2.dp else 4.dp
+    val rowGap = if (isCompactSlab) 6.dp else 10.dp
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(
@@ -473,35 +532,42 @@ private fun SpeedDialSlotCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, top = 10.dp, bottom = if (favorite != null && (onEditEntrancePin != null || favorite.hasEntrancePin || evBadge != null)) 2.dp else 10.dp, end = 4.dp),
+                    .padding(
+                        start = startPad,
+                        top = if (isCompactSlab) 8.dp else 10.dp,
+                        bottom = if (favorite != null && (onEditEntrancePin != null || favorite.hasEntrancePin || evBadge != null)) 2.dp else if (isCompactSlab) 8.dp else 10.dp,
+                        end = endPad
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(rowGap)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(if (isCompactSlab) 8.dp else 10.dp),
                     color = accent.copy(alpha = if (favorite != null) 0.18f else 0.08f),
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(if (isCompactSlab) 30.dp else 36.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = icon,
                             contentDescription = slotLabel,
                             tint = if (favorite != null) accent else TextSecondary,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(if (isCompactSlab) 16.dp else 20.dp)
                         )
                     }
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompactSlab) 4.dp else 6.dp)
                     ) {
                         Text(
                             text = slotLabel,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         if (etaSummary != null) {
                             val etaColor = when {
@@ -522,7 +588,12 @@ private fun SpeedDialSlotCard(
                                     fontWeight = FontWeight.Bold,
                                     color = etaColor,
                                     maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(
+                                        horizontal = if (isCompactSlab) 4.dp else 5.dp,
+                                        vertical = 1.dp
+                                    )
                                 )
                             }
                         }
@@ -532,6 +603,7 @@ private fun SpeedDialSlotCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = if (favorite != null) accent else TextSecondary,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -539,7 +611,7 @@ private fun SpeedDialSlotCard(
                     IconButton(
                         onClick = onEditOrClear,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("clear_${slotLabel.lowercase()}_favorite")
                     ) {
                         Icon(
@@ -555,7 +627,12 @@ private fun SpeedDialSlotCard(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = if (onEditEntrancePin != null || favorite.hasEntrancePin) 2.dp else 8.dp)
+                        .padding(
+                            start = startPad,
+                            end = startPad,
+                            top = 2.dp,
+                            bottom = if (onEditEntrancePin != null || favorite.hasEntrancePin) 2.dp else 8.dp
+                        )
                 ) {
                     PhoneEvRouteEstimateBadge(
                         badge = evBadge,
@@ -568,22 +645,29 @@ private fun SpeedDialSlotCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 4.dp, bottom = 4.dp),
+                        .padding(start = startPad, end = endPad, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompactSlab) 4.dp else 6.dp)
                 ) {
-                    if (favorite.hasEntrancePin) {
-                        EntrancePinActiveBadge(
-                            modifier = Modifier.testTag("entrance_pin_active_badge_${favorite.id}")
-                        )
-                    } else {
-                        Text(
-                            text = "Entrance Pin",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (favorite.hasEntrancePin) {
+                            EntrancePinActiveBadge(
+                                isCompactSlab = isCompactSlab,
+                                modifier = Modifier.testTag("entrance_pin_active_badge_${favorite.id}")
+                            )
+                        } else {
+                            Text(
+                                text = "Entrance Pin",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     if (onEditEntrancePin != null) {
                         IconButton(

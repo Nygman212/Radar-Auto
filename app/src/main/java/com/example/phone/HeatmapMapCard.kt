@@ -83,7 +83,6 @@ import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RoadControlSource
-import com.example.state.RoadControlStatus
 import com.example.state.SabreHistoricalAlert
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.LaserCrimson
@@ -91,9 +90,11 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
+import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polygon
@@ -104,6 +105,35 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private const val EARTH_RADIUS_METERS = 6_371_000.0
+
+/** Minimum osmdroid zoom level required to long-press add or edit a road control on the Heatmap. */
+const val HEATMAP_LONG_PRESS_MIN_ZOOM: Double = 16.5
+
+enum class HeatmapLongPressGateResult {
+    ZOOMED_OUT,
+    AUTO_ENABLE_AND_PROCEED,
+    PROCEED
+}
+
+/**
+ * Pure-JVM zoom gate for long-press road-control placement/editing on the Heatmap.
+ * Requires [zoomLevel] >= [HEATMAP_LONG_PRESS_MIN_ZOOM] (`16.5`). When zoomed in and
+ * [showRoadControls] is OFF, signals [HeatmapLongPressGateResult.AUTO_ENABLE_AND_PROCEED]
+ * so the caller auto-enables the Road Controls overlay before resolving or creating a pin.
+ */
+fun evaluateHeatmapLongPressGate(
+    showRoadControls: Boolean,
+    zoomLevel: Double
+): HeatmapLongPressGateResult {
+    if (!zoomLevel.isFinite() || zoomLevel < HEATMAP_LONG_PRESS_MIN_ZOOM) {
+        return HeatmapLongPressGateResult.ZOOMED_OUT
+    }
+    return if (showRoadControls) {
+        HeatmapLongPressGateResult.PROCEED
+    } else {
+        HeatmapLongPressGateResult.AUTO_ENABLE_AND_PROCEED
+    }
+}
 
 /**
  * Interactive osmdroid Alert Heatmap with:
@@ -135,7 +165,9 @@ internal fun GroupedAlertHeatmapCard(
     showRoadControls: Boolean = false,
     onRoadControlTapped: (HeatmapRoadControlPin) -> Unit = {},
     carSessionActive: Boolean = false,
-    isMapTabActive: Boolean = true
+    isMapTabActive: Boolean = true,
+    focusZoomLevel: Double = 14.8,
+    onRoadControlLongPressed: (lat: Double, lon: Double, zoomLevel: Double) -> Unit = { _, _, _ -> }
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -153,6 +185,10 @@ internal fun GroupedAlertHeatmapCard(
         carSessionActive = isAndroidAutoProjecting
     )
     val latestShouldKeepMapActive by rememberUpdatedState(shouldKeepMapActive)
+    val latestOnSpatialClusterTapped by rememberUpdatedState(onSpatialClusterTapped)
+    val latestOnSabreGroupTapped by rememberUpdatedState(onSabreGroupTapped)
+    val latestOnRoadControlTapped by rememberUpdatedState(onRoadControlTapped)
+    val latestOnRoadControlLongPressed by rememberUpdatedState(onRoadControlLongPressed)
     val density = context.resources.displayMetrics.density
     var mapViewportPx by remember { mutableStateOf(IntSize.Zero) }
 
@@ -204,6 +240,23 @@ internal fun GroupedAlertHeatmapCard(
     val zoneBadgeOverlay = remember(context) {
         ZoneLabelBadgeOverlay(density = context.resources.displayMetrics.density)
     }
+    val mapEventsOverlay = remember(mapView) {
+        MapEventsOverlay(
+            object : MapEventsReceiver {
+                override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean = false
+
+                override fun longPressHelper(p: GeoPoint?): Boolean {
+                    if (p == null || !p.latitude.isFinite() || !p.longitude.isFinite()) return false
+                    latestOnRoadControlLongPressed(
+                        p.latitude,
+                        p.longitude,
+                        mapView.zoomLevelDouble
+                    )
+                    return true
+                }
+            }
+        )
+    }
     val clusterMarkers = remember { mutableListOf<Marker>() }
     val roadControlMarkers = remember { mutableListOf<Marker>() }
     val mutedZonePolygons = remember { mutableListOf<Polygon>() }
@@ -230,10 +283,11 @@ internal fun GroupedAlertHeatmapCard(
         }
     }
 
-    LaunchedEffect(focusNonce, focusTarget, shouldKeepMapActive) {
+    LaunchedEffect(focusNonce, focusTarget, focusZoomLevel, shouldKeepMapActive) {
         if (!shouldKeepMapActive) return@LaunchedEffect
         val target = focusTarget ?: return@LaunchedEffect
-        mapView.controller.animateTo(GeoPoint(target.first, target.second), 14.8, 360L)
+        val safeZoom = if (focusZoomLevel.isFinite()) focusZoomLevel.coerceIn(10.0, 18.8) else 14.8
+        mapView.controller.animateTo(GeoPoint(target.first, target.second), safeZoom, 360L)
     }
 
     LaunchedEffect(spatialClusters.size, sabreGroups.size, currentLocation, shouldKeepMapActive) {
@@ -264,6 +318,31 @@ internal fun GroupedAlertHeatmapCard(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            clusterMarkers.forEach { marker ->
+                runCatching {
+                    mapView.overlays.remove(marker)
+                    marker.onDetach(mapView)
+                }
+            }
+            clusterMarkers.clear()
+            roadControlMarkers.forEach { marker ->
+                runCatching {
+                    mapView.overlays.remove(marker)
+                    marker.onDetach(mapView)
+                }
+            }
+            roadControlMarkers.clear()
+            mutedZonePolygons.forEach { polygon ->
+                runCatching {
+                    mapView.overlays.remove(polygon)
+                    polygon.onDetach(mapView)
+                }
+            }
+            mutedZonePolygons.clear()
+            runCatching {
+                mapView.overlays.remove(mapEventsOverlay)
+                mapEventsOverlay.onDetach(mapView)
+            }
             runCatching {
                 labelsTileOverlay?.onDetach(mapView)
                 mapView.setUseDataConnection(false)
@@ -407,7 +486,10 @@ internal fun GroupedAlertHeatmapCard(
                     if (cache.enabledZonesSig != enabledZonesSig || cache.showMuted != showMutedZones) {
                         cache.enabledZonesSig = enabledZonesSig
                         cache.showMuted = showMutedZones
-                        mutedZonePolygons.forEach { view.overlays.remove(it) }
+                        mutedZonePolygons.forEach { polygon ->
+                            view.overlays.remove(polygon)
+                            runCatching { polygon.onDetach(view) }
+                        }
                         mutedZonePolygons.clear()
                         if (showMutedZones) {
                             val ringDensity = context.resources.displayMetrics.density
@@ -460,7 +542,10 @@ internal fun GroupedAlertHeatmapCard(
                         cache.selectedSabreId = selectedSabreGroupId
                         cache.showCircles = showCountCircles
 
-                        clusterMarkers.forEach { view.overlays.remove(it) }
+                        clusterMarkers.forEach { oldMarker ->
+                            view.overlays.remove(oldMarker)
+                            runCatching { oldMarker.onDetach(view) }
+                        }
                         clusterMarkers.clear()
 
                         if (showCountCircles) {
@@ -497,7 +582,7 @@ internal fun GroupedAlertHeatmapCard(
                                     title = "${cluster.roadName} (${cluster.totalSessionCount}×)"
                                     icon = cachedIcon
                                     setOnMarkerClickListener { _, _ ->
-                                        onSpatialClusterTapped(cluster)
+                                        latestOnSpatialClusterTapped(cluster)
                                         true
                                     }
                                 }
@@ -528,7 +613,7 @@ internal fun GroupedAlertHeatmapCard(
                                     title = "${group.primaryLabel} (${group.hitCount}×)"
                                     icon = cachedIcon
                                     setOnMarkerClickListener { _, _ ->
-                                        onSabreGroupTapped(group)
+                                        latestOnSabreGroupTapped(group)
                                         true
                                     }
                                 }
@@ -548,7 +633,10 @@ internal fun GroupedAlertHeatmapCard(
                         cache.selectedRoadControlId = selectedRoadControlId
                         cache.showRoadControls = showRoadControls
 
-                        roadControlMarkers.forEach { view.overlays.remove(it) }
+                        roadControlMarkers.forEach { oldMarker ->
+                            view.overlays.remove(oldMarker)
+                            runCatching { oldMarker.onDetach(view) }
+                        }
                         roadControlMarkers.clear()
 
                         if (showRoadControls && roadControlPins.isNotEmpty()) {
@@ -556,11 +644,29 @@ internal fun GroupedAlertHeatmapCard(
                                 val isSelected = pin.id == selectedRoadControlId
                                 val isLearnedOrLocked = pin.source == RoadControlSource.LEARNED ||
                                     pin.source == RoadControlSource.USER_LOCKED
-                                val pinScale = if (isSelected) 1.35f else 1.05f
-                                val pinAlpha = when {
-                                    isSelected -> 1.0f
-                                    pin.status == RoadControlStatus.CANDIDATE && !pin.userLocked -> 0.78f
-                                    else -> 0.96f
+                                val pinAlpha = if (isSelected) 1.0f else 0.96f
+                                val pinIcon = if (isSelected) {
+                                    val selectedKey = "rc_sel:${pin.controlType.name}:$isLearnedOrLocked"
+                                    badgeDrawableCache.getOrPut(selectedKey) {
+                                        val baseDrawable = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                                            context = context,
+                                            controlType = pin.controlType,
+                                            hazardIconScale = 1.25f,
+                                            isLearned = isLearnedOrLocked
+                                        )
+                                        createSelectedRoadControlMarkerDrawable(
+                                            context = context,
+                                            baseDrawable = baseDrawable,
+                                            ringArgb = ElectricCyan.toArgb()
+                                        )
+                                    }
+                                } else {
+                                    WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                                        context = context,
+                                        controlType = pin.controlType,
+                                        hazardIconScale = 1.05f,
+                                        isLearned = isLearnedOrLocked
+                                    )
                                 }
                                 val marker = Marker(view).apply {
                                     position = GeoPoint(pin.latitude, pin.longitude)
@@ -570,14 +676,9 @@ internal fun GroupedAlertHeatmapCard(
                                     alpha = pinAlpha
                                     title = pin.controlType.label
                                     snippet = pin.roadName.ifBlank { pin.source.label }
-                                    icon = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
-                                        context = context,
-                                        controlType = pin.controlType,
-                                        hazardIconScale = pinScale,
-                                        isLearned = isLearnedOrLocked
-                                    )
+                                    icon = pinIcon
                                     setOnMarkerClickListener { _, _ ->
-                                        onRoadControlTapped(pin)
+                                        latestOnRoadControlTapped(pin)
                                         true
                                     }
                                 }
@@ -623,12 +724,19 @@ internal fun GroupedAlertHeatmapCard(
                         dirty = true
                     }
 
-                    // Ensure satellite vector labels always stay at index 0 beneath heatmaps & geofence rings
+                    // Ensure satellite vector labels stay at index 0 and MapEventsOverlay stays beneath markers
                     labelsTileOverlay?.let { labelLayer ->
                         if (view.overlays.contains(labelLayer) && view.overlays.firstOrNull() !== labelLayer) {
                             view.overlays.remove(labelLayer)
                             view.overlays.add(0, labelLayer)
                         }
+                    }
+                    val targetEventsIdx = if (labelsTileOverlay != null && view.overlays.firstOrNull() === labelsTileOverlay) 1 else 0
+                    val currentEventsIdx = view.overlays.indexOf(mapEventsOverlay)
+                    if (currentEventsIdx != targetEventsIdx) {
+                        if (currentEventsIdx >= 0) view.overlays.removeAt(currentEventsIdx)
+                        view.overlays.add(targetEventsIdx.coerceAtMost(view.overlays.size), mapEventsOverlay)
+                        dirty = true
                     }
 
                     if (dirty) view.invalidate()
@@ -843,6 +951,9 @@ private fun createClusterCountBadgeDrawable(
         clusterHaloPaint.color = fillArgb
         clusterHaloPaint.alpha = 95
         canvas.drawCircle(cx, cy, sizePx * 0.49f, clusterHaloPaint)
+        clusterStrokePaint.color = android.graphics.Color.WHITE
+        clusterStrokePaint.strokeWidth = 2.0f * density
+        canvas.drawCircle(cx, cy, sizePx * 0.465f, clusterStrokePaint)
     }
 
     clusterFillPaint.color = fillArgb
@@ -853,6 +964,7 @@ private fun createClusterCountBadgeDrawable(
         clusterMutedStrokePaint.strokeWidth = (if (selected) 3f else 2.2f) * density
         canvas.drawCircle(cx, cy, r, clusterMutedStrokePaint)
     } else {
+        clusterStrokePaint.color = android.graphics.Color.WHITE
         clusterStrokePaint.strokeWidth = (if (selected) 3f else 2f) * density
         canvas.drawCircle(cx, cy, r, clusterStrokePaint)
     }
@@ -860,5 +972,35 @@ private fun createClusterCountBadgeDrawable(
     clusterTextPaint.textSize = (if (countText.length > 2) 11f else 13f) * density
     val textY = cy - (clusterTextPaint.descent() + clusterTextPaint.ascent()) / 2f
     canvas.drawText(countText, cx, textY, clusterTextPaint)
+    return BitmapDrawable(context.resources, bmp)
+}
+
+private fun createSelectedRoadControlMarkerDrawable(
+    context: Context,
+    baseDrawable: Drawable,
+    ringArgb: Int
+): Drawable {
+    val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+    val baseW = baseDrawable.intrinsicWidth.takeIf { it > 0 } ?: (30f * density).roundToInt()
+    val baseH = baseDrawable.intrinsicHeight.takeIf { it > 0 } ?: (30f * density).roundToInt()
+    val padPx = (6f * density).roundToInt().coerceAtLeast(6)
+    val sizePx = (maxOf(baseW, baseH) + padPx * 2).coerceAtLeast(40)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val cx = sizePx / 2f
+    val cy = sizePx / 2f
+
+    clusterHaloPaint.color = ringArgb
+    clusterHaloPaint.alpha = 72
+    canvas.drawCircle(cx, cy, sizePx * 0.48f, clusterHaloPaint)
+
+    clusterStrokePaint.color = ringArgb
+    clusterStrokePaint.strokeWidth = 2.4f * density
+    canvas.drawCircle(cx, cy, sizePx * 0.455f, clusterStrokePaint)
+
+    val left = ((sizePx - baseW) / 2f).roundToInt()
+    val top = ((sizePx - baseH) / 2f).roundToInt()
+    baseDrawable.setBounds(left, top, left + baseW, top + baseH)
+    baseDrawable.draw(canvas)
     return BitmapDrawable(context.resources, bmp)
 }

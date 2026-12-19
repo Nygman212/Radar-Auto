@@ -12,9 +12,13 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.updateAndGet
 
 private val Context.radarSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "radar_hud_settings"
@@ -184,6 +188,10 @@ class SettingsStore(private val context: Context) {
         val WAZE_FILTER_TRAFFIC_JAMS = booleanPreferencesKey("waze_filter_traffic_jams")
         val SHOW_ROAD_CONTROLS_ENABLED = booleanPreferencesKey("show_road_controls_enabled")
         val ROAD_CONTROL_LEARNING_ENABLED = booleanPreferencesKey("road_control_learning_enabled")
+        val ROAD_CONTROL_DOWNLOAD_RADIUS_MI = intPreferencesKey("road_control_download_radius_mi")
+        val ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH =
+            booleanPreferencesKey("road_control_weekly_wifi_auto_refresh")
+        val ROAD_CONTROL_LAST_SYNC_MS = longPreferencesKey("road_control_last_sync_ms")
         val CAMERA_DOWNLOAD_RADIUS_MI = intPreferencesKey("camera_download_radius_mi")
         val CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED =
             booleanPreferencesKey("camera_weekly_wifi_auto_refresh_enabled")
@@ -487,8 +495,25 @@ class SettingsStore(private val context: Context) {
             ),
             showRoadControlsEnabled = prefs[Keys.SHOW_ROAD_CONTROLS_ENABLED] ?: false,
             roadControlLearningEnabled = prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] ?: false,
+            roadControlDownloadRadiusMi = com.example.service.sanitizeRoadControlRadiusMi(
+                prefs[Keys.ROAD_CONTROL_DOWNLOAD_RADIUS_MI]
+                    ?: com.example.service.DEFAULT_ROAD_CONTROL_RADIUS_MI
+            ),
+            roadControlWeeklyWifiAutoRefreshEnabled =
+                prefs[Keys.ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH] ?: true,
             use24HourTime = prefs[Keys.USE_24_HOUR_TIME] ?: false
-        )
+        ).also {
+            val persistedLastSync = (prefs[Keys.ROAD_CONTROL_LAST_SYNC_MS] ?: 0L).coerceAtLeast(0L)
+            if (persistedLastSync > 0L && _roadControlCacheSyncState.value.lastSyncEpochMs == 0L) {
+                updateRoadControlCacheSyncState { current ->
+                    if (current.lastSyncEpochMs == 0L) {
+                        current.copy(lastSyncEpochMs = persistedLastSync)
+                    } else {
+                        current
+                    }
+                }
+            }
+        }
     }
 
     private fun readIsolatedEnthusiastTurnTolerances(
@@ -1002,6 +1027,8 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.WAZE_FILTER_TRAFFIC_JAMS] = settings.wazeAlertFilters.trafficJamsEnabled
         prefs[Keys.SHOW_ROAD_CONTROLS_ENABLED] = settings.showRoadControlsEnabled
         prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] = settings.roadControlLearningEnabled
+        prefs[Keys.ROAD_CONTROL_DOWNLOAD_RADIUS_MI] = settings.clampedRoadControlDownloadRadiusMi
+        prefs[Keys.ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH] = settings.roadControlWeeklyWifiAutoRefreshEnabled
         prefs[Keys.USE_24_HOUR_TIME] = settings.use24HourTime
     }
 
@@ -1031,6 +1058,7 @@ class SettingsStore(private val context: Context) {
             cityCompoundTurnGapMiles = settings.clampedCityCompoundTurnGapMiles,
             xBandMinAlertBars = settings.clampedXBandMinAlertBars,
             cameraDownloadRadiusMi = settings.clampedCameraDownloadRadiusMi,
+            roadControlDownloadRadiusMi = settings.clampedRoadControlDownloadRadiusMi,
             defaultLockoutRadiusMeters = settings.defaultLockoutRadiusMeters.coerceIn(100, 300),
             defaultLockoutHeadingConeDeg = settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60),
             ioKaGhostTailDurationSec = settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
@@ -2314,6 +2342,49 @@ class SettingsStore(private val context: Context) {
     }
 
     // -------------------------------------------------------------------------
+    // Dedicated Regional Road-Control Cache Settings & Last Sync Persistence
+    // -------------------------------------------------------------------------
+
+    suspend fun setRoadControlDownloadRadiusMi(radiusMi: Int): Int {
+        val normalized = com.example.service.sanitizeRoadControlRadiusMi(radiusMi)
+        val current = RadarAppState.settings.value
+        saveSettings(current.copy(roadControlDownloadRadiusMi = normalized))
+        return normalized
+    }
+
+    suspend fun setRoadControlWeeklyWifiAutoRefreshEnabled(enabled: Boolean): Boolean {
+        val current = RadarAppState.settings.value
+        saveSettings(current.copy(roadControlWeeklyWifiAutoRefreshEnabled = enabled))
+        return enabled
+    }
+
+    suspend fun setRoadControlLastSyncEpochMs(epochMs: Long): Long {
+        val safeEpochMs = epochMs.coerceAtLeast(0L)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.ROAD_CONTROL_LAST_SYNC_MS] = safeEpochMs
+        }
+        updateRoadControlCacheSyncState { current ->
+            current.copy(lastSyncEpochMs = safeEpochMs)
+        }
+        return safeEpochMs
+    }
+
+    suspend fun getRoadControlLastSyncEpochMs(): Long {
+        val persisted = (context.radarSettingsDataStore.data.first()[Keys.ROAD_CONTROL_LAST_SYNC_MS] ?: 0L)
+            .coerceAtLeast(0L)
+        if (persisted > 0L) {
+            updateRoadControlCacheSyncState { current ->
+                if (current.lastSyncEpochMs == 0L) {
+                    current.copy(lastSyncEpochMs = persisted)
+                } else {
+                    current
+                }
+            }
+        }
+        return persisted
+    }
+
+    // -------------------------------------------------------------------------
     // Fresh-Install-Only First-Install Setup Flag
     // -------------------------------------------------------------------------
 
@@ -2477,6 +2548,23 @@ class SettingsStore(private val context: Context) {
         private val HIGHWAY_ZOOM_JSON_FIELD_REGEX = Regex(
             """"highwayFollowZoomMode"\s*:\s*"[^"]*""""
         )
+
+        private val _roadControlCacheSyncState = MutableStateFlow(RoadControlCacheSyncState())
+
+        /**
+         * Process-wide shared reactive sync state for regional road-control downloads,
+         * observed by service, ViewModel, Heatmap, and Settings without modifying `RadarAppState`.
+         */
+        val roadControlCacheSyncState: StateFlow<RoadControlCacheSyncState> =
+            _roadControlCacheSyncState.asStateFlow()
+
+        fun updateRoadControlCacheSyncState(
+            transform: (RoadControlCacheSyncState) -> RoadControlCacheSyncState
+        ): RoadControlCacheSyncState = _roadControlCacheSyncState.updateAndGet(transform)
+
+        fun resetRoadControlCacheSyncStateForTest() {
+            _roadControlCacheSyncState.value = RoadControlCacheSyncState()
+        }
 
         /**
          * Pure-JVM helper rewriting `"highwayFollowZoomMode"` inside a persisted DriverMode
