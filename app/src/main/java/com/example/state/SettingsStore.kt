@@ -191,6 +191,7 @@ class SettingsStore(private val context: Context) {
         val ROAD_CONTROL_DOWNLOAD_RADIUS_MI = intPreferencesKey("road_control_download_radius_mi")
         val ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH =
             booleanPreferencesKey("road_control_weekly_wifi_auto_refresh")
+        val SHOW_WAZE_HEATMAP_ENABLED = booleanPreferencesKey("show_waze_heatmap_enabled")
         val ROAD_CONTROL_LAST_SYNC_MS = longPreferencesKey("road_control_last_sync_ms")
         val CAMERA_DOWNLOAD_RADIUS_MI = intPreferencesKey("camera_download_radius_mi")
         val CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED =
@@ -501,6 +502,7 @@ class SettingsStore(private val context: Context) {
             ),
             roadControlWeeklyWifiAutoRefreshEnabled =
                 prefs[Keys.ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH] ?: true,
+            showWazeHeatmapEnabled = prefs[Keys.SHOW_WAZE_HEATMAP_ENABLED] ?: false,
             use24HourTime = prefs[Keys.USE_24_HOUR_TIME] ?: false
         ).also {
             val persistedLastSync = (prefs[Keys.ROAD_CONTROL_LAST_SYNC_MS] ?: 0L).coerceAtLeast(0L)
@@ -1029,6 +1031,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] = settings.roadControlLearningEnabled
         prefs[Keys.ROAD_CONTROL_DOWNLOAD_RADIUS_MI] = settings.clampedRoadControlDownloadRadiusMi
         prefs[Keys.ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH] = settings.roadControlWeeklyWifiAutoRefreshEnabled
+        prefs[Keys.SHOW_WAZE_HEATMAP_ENABLED] = settings.showWazeHeatmapEnabled
         prefs[Keys.USE_24_HOUR_TIME] = settings.use24HourTime
     }
 
@@ -2355,6 +2358,12 @@ class SettingsStore(private val context: Context) {
     suspend fun setRoadControlWeeklyWifiAutoRefreshEnabled(enabled: Boolean): Boolean {
         val current = RadarAppState.settings.value
         saveSettings(current.copy(roadControlWeeklyWifiAutoRefreshEnabled = enabled))
+        return enabled
+    }
+
+    suspend fun setShowWazeHeatmapEnabled(enabled: Boolean): Boolean {
+        val current = RadarAppState.settings.value
+        saveSettings(current.copy(showWazeHeatmapEnabled = enabled))
         return enabled
     }
 

@@ -278,22 +278,49 @@ class Step1120AVerificationTest {
         assertEquals(ManualRoadControlAction.MATCHED_EXISTING_ACTIVE, matched.action)
         assertEquals("active_1", matched.entity.id)
 
+        assertEquals(8.0, AlertDatabaseRepository.TOMBSTONE_RESURRECT_RADIUS_METERS, 0.0)
+
+        // Probe within <= 8.0 m (6.0 m away) resurrects in place while keeping original tombstone coordinates
         val resurrected = AlertDatabaseRepository.resolveManualRoadControlInsert(
             existing = listOf(activeExisting, staleCandidate, tombstone),
             controlType = RoadControlType.TRAFFIC_LIGHT,
-            latitude = offsetLatNorthMeters(baseLat, 210.0),
+            latitude = offsetLatNorthMeters(baseLat, 206.0),
             longitude = baseLon,
             roadName = null,
             nowMs = now
         )
         assertEquals(ManualRoadControlAction.RESURRECTED_TOMBSTONE, resurrected.action)
         assertEquals("tomb_old", resurrected.entity.id)
+        assertEquals(tombstone.latitude, resurrected.entity.latitude, 0.0)
+        assertEquals(tombstone.longitude, resurrected.entity.longitude, 0.0)
         assertEquals(LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT, resurrected.entity.controlType)
         assertEquals(LearnedRoadControlEntity.STATUS_CONFIRMED, resurrected.entity.status)
         assertTrue(resurrected.entity.userLocked)
         assertFalse(resurrected.entity.userDeleted)
         assertEquals("Pine St", resurrected.entity.roadName)
         assertEquals(now, resurrected.entity.lastSeenAtMs)
+
+        // Probe between > 8.0 m and <= 25.0 m (10.0 m away) creates a new pin at tapped coordinates
+        val nearTombstoneLat = offsetLatNorthMeters(baseLat, 210.0)
+        val createdNearTombstone = AlertDatabaseRepository.resolveManualRoadControlInsert(
+            existing = listOf(activeExisting, staleCandidate, tombstone),
+            controlType = RoadControlType.TRAFFIC_LIGHT,
+            latitude = nearTombstoneLat,
+            longitude = baseLon,
+            roadName = "Near Pine",
+            nowMs = now,
+            newIdProvider = { "manual_near_tomb_id" }
+        )
+        assertEquals(ManualRoadControlAction.CREATED_NEW, createdNearTombstone.action)
+        assertEquals("manual_near_tomb_id", createdNearTombstone.entity.id)
+        assertEquals(nearTombstoneLat, createdNearTombstone.entity.latitude, 0.0)
+        assertEquals(baseLon, createdNearTombstone.entity.longitude, 0.0)
+        assertEquals(0, createdNearTombstone.entity.stopCount)
+        assertEquals(0, createdNearTombstone.entity.passThroughCount)
+        assertTrue(createdNearTombstone.entity.userLocked)
+        assertFalse(createdNearTombstone.entity.userDeleted)
+        assertEquals(LearnedRoadControlEntity.STATUS_CONFIRMED, createdNearTombstone.entity.status)
+        assertEquals("Near Pine", createdNearTombstone.entity.roadName)
 
         // Stale candidate within 25 m must NOT block a new 0-pass manual pin
         val created = AlertDatabaseRepository.resolveManualRoadControlInsert(

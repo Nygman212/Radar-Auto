@@ -13,6 +13,7 @@ import com.example.sabre.AheadFilter
 import com.example.service.RoadControlLearningEngine
 import com.example.state.AlertEncounter
 import com.example.state.Bogey
+import com.example.state.CachedOsmRoadControl
 import com.example.state.GeoLockoutRule
 import com.example.state.HeatmapRoadControlPin
 import com.example.state.LatLngPoint
@@ -97,6 +98,7 @@ class AlertDatabaseRepository(
     companion object {
         const val RETENTION_DAYS: Long = 30L
         val RETENTION_MS: Long = TimeUnit.DAYS.toMillis(RETENTION_DAYS)
+        const val TOMBSTONE_RESURRECT_RADIUS_METERS: Double = 8.0
         private const val PRUNE_THROTTLE_MS = 60L * 60L * 1_000L
         private const val MIGRATION_PREFS = "radarhud_room_migration"
         private const val KEY_LEGACY_MIGRATED_V1 = "legacy_datastore_migrated_v1"
@@ -139,17 +141,22 @@ class AlertDatabaseRepository(
         }
 
         /**
-         * Pure-JVM 25 m manual road-control resolver aligned to [RoadControlLearningEngine]
-         * (`MANUAL_OVERRIDE_MATCH_RADIUS_METERS = 25.0`, `isActiveLocalOverride`, `isTombstoneEntity`):
-         * - Active match within `25.0 m`: returns existing active pin ([ManualRoadControlAction.MATCHED_EXISTING_ACTIVE])
-         *   so Heatmap opens its edit sheet rather than creating a duplicate.
-         * - Tombstone match within `25.0 m`: resurrects in place ([ManualRoadControlAction.RESURRECTED_TOMBSTONE])
-         *   with `status = STATUS_CONFIRMED`, `userLocked = true`, `userDeleted = false`, updated
-         *   `controlType`, non-blank road label (or offline-safe fallback), and `lastSeenAtMs = nowMs`
-         *   while preserving existing metadata cleanly.
-         * - No match within `25.0 m` (ignoring legacy stale `CANDIDATE` rows): creates a new 0-pass
-         *   manual override ([ManualRoadControlAction.CREATED_NEW]) with `stopCount = 0`,
-         *   `passThroughCount = 0`, `status = STATUS_CONFIRMED`, `userLocked = true`, `userDeleted = false`.
+         * Pure-JVM manual road-control resolver aligned to [RoadControlLearningEngine]
+         * (`MANUAL_OVERRIDE_MATCH_RADIUS_METERS = 25.0`, `isActiveLocalOverride`, `isTombstoneEntity`)
+         * and [TOMBSTONE_RESURRECT_RADIUS_METERS] (`8.0 m`):
+         * - Active match within `<= matchRadiusMeters` (`25.0 m`): returns existing active pin
+         *   ([ManualRoadControlAction.MATCHED_EXISTING_ACTIVE]) so Heatmap opens its edit sheet
+         *   rather than creating a duplicate.
+         * - Tombstone match within `<= tombstoneResurrectRadiusMeters` (`8.0 m`, when no active
+         *   pin matches within `25.0 m`): resurrects in place
+         *   ([ManualRoadControlAction.RESURRECTED_TOMBSTONE]) while preserving the tombstone's
+         *   original `latitude` and `longitude`, updating `controlType`, `status = STATUS_CONFIRMED`,
+         *   `userLocked = true`, `userDeleted = false`, non-blank road label (or offline-safe
+         *   fallback), and `lastSeenAtMs = nowMs`.
+         * - Tombstone between `> 8.0 m` and `<= 25.0 m` (or no match at all, ignoring legacy stale
+         *   `CANDIDATE` rows): creates a new 0-pass manual override
+         *   ([ManualRoadControlAction.CREATED_NEW]) at the tapped `(latitude, longitude)`, leaving
+         *   any existing tombstone row intact in Room.
          */
         fun resolveManualRoadControlInsert(
             existing: List<LearnedRoadControlEntity>,
@@ -160,13 +167,20 @@ class AlertDatabaseRepository(
             headingDeg: Double? = null,
             nowMs: Long = System.currentTimeMillis(),
             matchRadiusMeters: Double = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS,
-            newIdProvider: () -> String = { "lrc_manual_${UUID.randomUUID().toString().take(12)}" }
+            newIdProvider: () -> String = { "lrc_manual_${UUID.randomUUID().toString().take(12)}" },
+            tombstoneResurrectRadiusMeters: Double = TOMBSTONE_RESURRECT_RADIUS_METERS
         ): ManualRoadControlResolution {
             val safeRadius = if (matchRadiusMeters.isFinite()) {
                 matchRadiusMeters.coerceAtLeast(0.0)
             } else {
                 RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
             }
+            val safeTombstoneRadius = if (tombstoneResurrectRadiusMeters.isFinite()) {
+                tombstoneResurrectRadiusMeters.coerceAtLeast(0.0)
+            } else {
+                TOMBSTONE_RESURRECT_RADIUS_METERS
+            }
+            val maxSearchRadius = maxOf(safeRadius, safeTombstoneRadius)
             val targetPt = LatLngPoint(latitude, longitude)
 
             var nearestActive: LearnedRoadControlEntity? = null
@@ -180,17 +194,17 @@ class AlertDatabaseRepository(
                     targetPt,
                     LatLngPoint(entity.latitude, entity.longitude)
                 )
-                if (!dist.isFinite() || dist > safeRadius) continue
+                if (!dist.isFinite() || dist > maxSearchRadius) continue
 
                 when {
                     RoadControlLearningEngine.isActiveLocalOverride(entity) -> {
-                        if (dist < nearestActiveDist) {
+                        if (dist <= safeRadius && dist < nearestActiveDist) {
                             nearestActiveDist = dist
                             nearestActive = entity
                         }
                     }
                     RoadControlLearningEngine.isTombstoneEntity(entity) -> {
-                        if (dist < nearestTombstoneDist) {
+                        if (dist <= safeTombstoneRadius && dist < nearestTombstoneDist) {
                             nearestTombstoneDist = dist
                             nearestTombstone = entity
                         }
@@ -252,6 +266,94 @@ class AlertDatabaseRepository(
                 action = ManualRoadControlAction.CREATED_NEW,
                 matchedDistanceMeters = null
             )
+        }
+
+        /**
+         * Pure-JVM orphan RLC/MRCD cleanup selector for full local road-control override resets
+         * (`AUD-06`): inspects active local `TRAFFIC_LIGHT` overrides being cleared and returns
+         * coordinates whose linked `suppressCameraCallout` RLC/MRCD lockouts have no remaining
+         * external OSM traffic light within [linkRadiusMeters] (`75.0 m`).
+         *
+         * Never reads `RadarAppState`; keeps Ka/Laser/POP protection strictly untouched downstream.
+         */
+        fun selectOrphanedRlcCleanupTargetsForReset(
+            localControlsBeingCleared: List<LearnedRoadControlEntity>,
+            remainingOsmTrafficLights: List<CachedOsmRoadControl>,
+            mergedCameras: List<TrafficCamera>,
+            linkRadiusMeters: Double = LockoutEngine.TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS
+        ): List<LatLngPoint> {
+            if (localControlsBeingCleared.isEmpty()) return emptyList()
+            val safeLinkRadius = (if (linkRadiusMeters.isFinite()) {
+                linkRadiusMeters
+            } else {
+                LockoutEngine.TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS
+            }).coerceIn(10.0, 250.0)
+
+            val remainingOsmLightPoints = ArrayList<LatLngPoint>()
+            for (osm in remainingOsmTrafficLights) {
+                if (!isValidCoordinate(osm.latitude, osm.longitude)) continue
+                val effectiveType = if (
+                    osm.controlType != RoadControlType.TRAFFIC_LIGHT &&
+                    RoadControlLearningEngine.findCorroboratingRlcCamera(
+                        lat = osm.latitude,
+                        lng = osm.longitude,
+                        cameras = mergedCameras
+                    ) != null
+                ) {
+                    RoadControlType.TRAFFIC_LIGHT
+                } else {
+                    osm.controlType
+                }
+                if (effectiveType == RoadControlType.TRAFFIC_LIGHT) {
+                    remainingOsmLightPoints.add(LatLngPoint(osm.latitude, osm.longitude))
+                }
+            }
+
+            val rlcCameras = mergedCameras.filter { cam ->
+                LockoutEngine.isRedLightOrCombinedCamera(cam) &&
+                    isValidCoordinate(cam.lat, cam.lng)
+            }
+
+            val targets = ArrayList<LatLngPoint>()
+            for (entity in localControlsBeingCleared) {
+                if (!isValidCoordinate(entity.latitude, entity.longitude)) continue
+                if (!RoadControlLearningEngine.isActiveLocalOverride(entity)) continue
+                val rawType = RoadControlType.fromStorageName(entity.controlType)
+                val effectiveType = if (
+                    rawType != RoadControlType.TRAFFIC_LIGHT &&
+                    !entity.userLocked &&
+                    RoadControlLearningEngine.findCorroboratingRlcCamera(
+                        lat = entity.latitude,
+                        lng = entity.longitude,
+                        cameras = mergedCameras
+                    ) != null
+                ) {
+                    RoadControlType.TRAFFIC_LIGHT
+                } else {
+                    rawType
+                }
+                if (effectiveType != RoadControlType.TRAFFIC_LIGHT) continue
+
+                val candidatePt = LatLngPoint(entity.latitude, entity.longitude)
+                val coLocatedCams = rlcCameras.filter { cam ->
+                    AheadFilter.haversineMeters(candidatePt, LatLngPoint(cam.lat, cam.lng)) <= safeLinkRadius
+                }
+                val backedByRemainingOsmLight = remainingOsmLightPoints.any { osmLightPt ->
+                    AheadFilter.haversineMeters(candidatePt, osmLightPt) <= safeLinkRadius ||
+                        coLocatedCams.any { cam ->
+                            AheadFilter.haversineMeters(LatLngPoint(cam.lat, cam.lng), osmLightPt) <= safeLinkRadius
+                        }
+                }
+                if (!backedByRemainingOsmLight) {
+                    val alreadyQueued = targets.any { existing ->
+                        AheadFilter.haversineMeters(existing, candidatePt) <= 5.0
+                    }
+                    if (!alreadyQueued) {
+                        targets.add(candidatePt)
+                    }
+                }
+            }
+            return targets
         }
     }
 
@@ -1139,10 +1241,28 @@ class AlertDatabaseRepository(
         }
     }
 
-    suspend fun clearAllLearnedRoadControls() {
-        withContext(Dispatchers.IO) {
+    suspend fun clearAllLearnedRoadControls(
+        remainingOsmTrafficLights: List<CachedOsmRoadControl> = emptyList(),
+        mergedCameras: List<TrafficCamera> = emptyList()
+    ): Int {
+        val orphanTargets = withContext(Dispatchers.IO) {
+            val existingLocal = learnedRoadControlDao.getAll()
             learnedRoadControlDao.deleteAll()
+            selectOrphanedRlcCleanupTargetsForReset(
+                localControlsBeingCleared = existingLocal,
+                remainingOsmTrafficLights = remainingOsmTrafficLights,
+                mergedCameras = mergedCameras
+            )
         }
+        var removedCount = 0
+        for (target in orphanTargets) {
+            removedCount += cleanupOrphanedRlcLockoutsForRoadControl(
+                lat = target.lat,
+                lng = target.lng,
+                cameras = mergedCameras
+            )
+        }
+        return removedCount
     }
 
     // -------------------------------------------------------------------------

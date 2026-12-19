@@ -18,7 +18,16 @@ import com.example.state.RoadControlType
 import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
 import com.example.state.UpcomingRoadControl
+import kotlinx.coroutines.CancellationException
+import java.io.BufferedWriter
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
 
 /**
@@ -89,6 +98,26 @@ object OverpassRoadControlClient {
 }
 
 /**
+ * Immutable anchor snapshot stamped strictly after a successful, non-empty external road-control
+ * sync so 1 Hz GPS ticks can evaluate displacement, TTL, and radius-upgrade rules without holding
+ * mutable [Location] instances (`AUD-04`).
+ */
+data class OsmRefreshThrottleSnapshot(
+    val anchor: LatLngPoint,
+    val refreshedAtMs: Long,
+    val radiusMi: Int
+)
+
+/**
+ * Pure-JVM partition of local Room road-control entities into active overrides vs. tombstones,
+ * excluding legacy passive `CANDIDATE` rows (`AUD-13`).
+ */
+data class ManualRoadControlOverridePartition(
+    val activeOverrides: List<LearnedRoadControlEntity>,
+    val tombstones: List<LearnedRoadControlEntity>
+)
+
+/**
  * Pure-JVM resolved road-control node produced by merging read-only external provider nodes
  * with local Room overrides, 25 m tombstones, and 75 m RLC corroboration.
  */
@@ -146,8 +175,12 @@ class RoadControlLearningEngine(
         const val CRUISE_CONE_HALF_ANGLE_DEG: Double = 40.0
         const val MAX_UPCOMING_CONTROLS: Int = 12
 
-        private const val OSM_REFRESH_DISTANCE_METERS: Float = 4_000f
-        private const val OSM_REFRESH_TTL_MS: Long = 30L * 60L * 1_000L
+        const val OSM_ROAD_CONTROLS_CACHE_FILENAME: String = "osm_road_controls_cache.json"
+        const val OSM_REFRESH_MIN_DISPLACEMENT_METERS: Double = 4_000.0
+        const val OSM_REFRESH_TTL_MS: Long = 30L * 60L * 1_000L
+        const val OSM_REFRESH_FAILURE_BACKOFF_MS: Long = 30_000L
+
+        private const val DISK_CACHE_SCHEMA_VERSION: Int = 1
 
         fun toDomainModel(entity: LearnedRoadControlEntity): LearnedRoadControl = LearnedRoadControl(
             id = entity.id,
@@ -178,6 +211,296 @@ class RoadControlLearningEngine(
         }
 
         /**
+         * Pure-JVM atomic disk cache writer (`AUD-02`) using zero `org.json` Android stubs.
+         * Writes a versioned JSON envelope to a sibling `.tmp` file, flushes/syncs/closes, and
+         * atomically replaces [cacheFile] while cleaning up `.tmp` on any error. Never throws.
+         */
+        fun savePersistedExternalNodes(
+            cacheFile: File,
+            nodes: List<ExternalRoadControlNode>
+        ): Boolean {
+            val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+            return try {
+                val parent = cacheFile.parentFile
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs()
+                }
+                FileOutputStream(tmpFile).use { fos ->
+                    BufferedWriter(OutputStreamWriter(fos, StandardCharsets.UTF_8)).use { writer ->
+                        writer.write("{\"version\":")
+                        writer.write(DISK_CACHE_SCHEMA_VERSION.toString())
+                        writer.write(",\"nodes\":[")
+                        var wroteFirst = false
+                        for (i in nodes.indices) {
+                            val node = nodes[i]
+                            if (node.id.isBlank()) continue
+                            if (!node.latitude.isFinite() || !node.longitude.isFinite() ||
+                                node.latitude !in -90.0..90.0 || node.longitude !in -180.0..180.0
+                            ) {
+                                continue
+                            }
+                            if (wroteFirst) {
+                                writer.append(',')
+                            } else {
+                                wroteFirst = true
+                            }
+                            writer.write("{\"id\":")
+                            writeJsonString(writer, node.id)
+                            writer.write(",\"controlType\":")
+                            writeJsonString(writer, node.controlType.name)
+                            writer.write(",\"lat\":")
+                            writer.write(node.latitude.toString())
+                            writer.write(",\"lon\":")
+                            writer.write(node.longitude.toString())
+                            writer.write(",\"roadName\":")
+                            writeJsonString(writer, node.roadName)
+                            writer.write(",\"providerId\":")
+                            writeJsonString(writer, node.providerId)
+                            writer.write(",\"sourceTag\":")
+                            writeJsonString(writer, node.sourceTag)
+                            writer.append('}')
+                        }
+                        writer.write("]}")
+                        writer.flush()
+                    }
+                    runCatching { fos.fd.sync() }
+                }
+
+                try {
+                    Files.move(
+                        tmpFile.toPath(),
+                        cacheFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: Throwable) {
+                    try {
+                        Files.move(
+                            tmpFile.toPath(),
+                            cacheFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                    } catch (_: Throwable) {
+                        if (cacheFile.exists()) {
+                            cacheFile.delete()
+                        }
+                        if (!tmpFile.renameTo(cacheFile)) {
+                            runCatching { tmpFile.delete() }
+                            return false
+                        }
+                    }
+                }
+                true
+            } catch (_: Throwable) {
+                runCatching { tmpFile.delete() }
+                false
+            }
+        }
+
+        /**
+         * Pure-JVM disk cache loader (`AUD-02`) backed by [MiniJsonParser] (zero `org.json`).
+         * Safely returns `emptyList()` on missing, empty, or corrupt files without throwing.
+         */
+        fun loadPersistedExternalNodes(cacheFile: File): List<ExternalRoadControlNode> {
+            return try {
+                if (!cacheFile.exists() || !cacheFile.isFile || cacheFile.length() <= 0L) {
+                    return emptyList()
+                }
+                val raw = cacheFile.readText(StandardCharsets.UTF_8)
+                if (raw.isBlank()) return emptyList()
+                val root = MiniJsonParser.parseObject(raw) ?: return emptyList()
+                val rawNodes = root["nodes"] as? List<*> ?: return emptyList()
+                if (rawNodes.isEmpty()) return emptyList()
+
+                val loaded = ArrayList<ExternalRoadControlNode>(rawNodes.size)
+                for (rawItem in rawNodes) {
+                    val map = rawItem as? Map<*, *> ?: continue
+                    val id = asTrimmedString(map["id"])
+                    if (id.isEmpty()) continue
+                    val rawType = asTrimmedString(map["controlType"])
+                    val controlType = when {
+                        rawType.equals(RoadControlType.TRAFFIC_LIGHT.name, ignoreCase = true) ->
+                            RoadControlType.TRAFFIC_LIGHT
+                        rawType.equals(RoadControlType.STOP_SIGN.name, ignoreCase = true) ->
+                            RoadControlType.STOP_SIGN
+                        else -> continue
+                    }
+                    val lat = asDouble(map["lat"] ?: map["latitude"]) ?: continue
+                    val lon = asDouble(map["lon"] ?: map["longitude"]) ?: continue
+                    if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+                        continue
+                    }
+                    val roadName = asTrimmedString(map["roadName"])
+                    val providerId = asTrimmedString(map["providerId"])
+                        .ifBlank { OverpassRoadControlProvider.PROVIDER_ID }
+                    val sourceTag = asTrimmedString(map["sourceTag"])
+                    loaded.add(
+                        ExternalRoadControlNode(
+                            id = id,
+                            controlType = controlType,
+                            latitude = lat,
+                            longitude = lon,
+                            roadName = roadName,
+                            providerId = providerId,
+                            sourceTag = sourceTag
+                        )
+                    )
+                }
+                loaded
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+
+        /**
+         * Explicitly removes the persisted disk cache file and any stray `.tmp` sibling file.
+         * Intended for user-initiated Clear Cache actions. Never throws.
+         */
+        fun clearPersistedExternalNodes(cacheFile: File): Boolean {
+            return try {
+                val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+                if (tmpFile.exists()) {
+                    tmpFile.delete()
+                }
+                if (cacheFile.exists()) {
+                    cacheFile.delete()
+                }
+                !cacheFile.exists() && !tmpFile.exists()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
+         * Pure-JVM `O(N)` Add-Only / Replace merger for external road-control nodes (`AUD-10`):
+         * - **Fail-closed:** Returns [existing] untouched whenever [incoming] is empty in both modes.
+         * - **Replace (`replaceExisting = true`):** Returns [incoming] deduplicated via
+         *   [OverpassRoadControlProvider.dedupeExternalRoadControlNodes].
+         * - **Add-Only (`replaceExisting = false`):** Combines [existing] + [incoming], collapsing
+         *   exact `(id, controlType)` pairs first (preserving existing coordinates/order while
+         *   upgrading blank `roadName` when [incoming] supplies a non-blank name), then delegates
+         *   spatial deduplication to [OverpassRoadControlProvider.dedupeExternalRoadControlNodes].
+         */
+        fun mergeExternalRoadControlNodes(
+            existing: List<ExternalRoadControlNode>,
+            incoming: List<ExternalRoadControlNode>,
+            replaceExisting: Boolean = false,
+            toleranceMeters: Double = EFFECTIVE_DEDUPE_RADIUS_METERS
+        ): List<ExternalRoadControlNode> {
+            if (incoming.isEmpty()) return existing
+            if (replaceExisting) {
+                return OverpassRoadControlProvider.dedupeExternalRoadControlNodes(
+                    nodes = incoming,
+                    toleranceMeters = toleranceMeters
+                )
+            }
+            val combined = ArrayList<ExternalRoadControlNode>(existing.size + incoming.size)
+            val indexByKey = HashMap<Pair<String, RoadControlType>, Int>(existing.size + incoming.size)
+
+            fun appendNode(node: ExternalRoadControlNode) {
+                val key = node.id to node.controlType
+                val priorIdx = indexByKey[key]
+                if (priorIdx != null) {
+                    val prior = combined[priorIdx]
+                    if (prior.roadName.isBlank() && node.roadName.isNotBlank()) {
+                        combined[priorIdx] = prior.copy(roadName = node.roadName)
+                    }
+                } else {
+                    indexByKey[key] = combined.size
+                    combined.add(node)
+                }
+            }
+
+            for (i in existing.indices) {
+                appendNode(existing[i])
+            }
+            for (i in incoming.indices) {
+                appendNode(incoming[i])
+            }
+
+            return OverpassRoadControlProvider.dedupeExternalRoadControlNodes(
+                nodes = combined,
+                toleranceMeters = toleranceMeters
+            )
+        }
+
+        /**
+         * Pure-JVM cheap lat/lon bounding-window pre-filter (`OPUS-02`) applied to cached external
+         * nodes BEFORE [resolveEffectiveRoadControls] on 1 Hz lookahead ticks.
+         */
+        fun filterExternalNodesWithinBoundingWindow(
+            externalNodes: List<ExternalRoadControlNode>,
+            centerLat: Double,
+            centerLon: Double,
+            windowMeters: Double = LOOKAHEAD_METERS + 100.0
+        ): List<ExternalRoadControlNode> {
+            if (externalNodes.isEmpty() || !centerLat.isFinite() || !centerLon.isFinite()) {
+                return emptyList()
+            }
+            val safeWindowMeters = if (windowMeters.isFinite()) {
+                windowMeters.coerceAtLeast(0.0)
+            } else {
+                LOOKAHEAD_METERS + 100.0
+            }
+            val latDelta = safeWindowMeters / 111_320.0
+            val cosLat = cos(Math.toRadians(abs(centerLat).coerceAtMost(85.0))).coerceAtLeast(0.05)
+            val lonDelta = safeWindowMeters / (111_320.0 * cosLat)
+            val minLat = centerLat - latDelta
+            val maxLat = centerLat + latDelta
+            val minLon = centerLon - lonDelta
+            val maxLon = centerLon + lonDelta
+
+            val filtered = ArrayList<ExternalRoadControlNode>()
+            for (i in externalNodes.indices) {
+                val node = externalNodes[i]
+                if (!node.latitude.isFinite() || !node.longitude.isFinite()) continue
+                if (node.latitude in minLat..maxLat && node.longitude in minLon..maxLon) {
+                    filtered.add(node)
+                }
+            }
+            return filtered
+        }
+
+        /**
+         * Pure-JVM post-success throttle decision helper (`AUD-04`):
+         * - Suppresses retries during the [failureBackoffMs] window after a failed attempt.
+         * - Triggers a refresh when no prior success exists, when [sanitizedRadiusMi] upgrades
+         *   above [OsmRefreshThrottleSnapshot.radiusMi], when [ttlMs] has elapsed, or when
+         *   Haversine displacement from [OsmRefreshThrottleSnapshot.anchor] reaches
+         *   [minDisplacementMeters].
+         */
+        fun shouldRefreshOsmRoadControls(
+            currentPoint: LatLngPoint,
+            sanitizedRadiusMi: Int,
+            nowMs: Long,
+            lastSuccess: OsmRefreshThrottleSnapshot?,
+            lastFailureAtMs: Long,
+            ttlMs: Long = OSM_REFRESH_TTL_MS,
+            minDisplacementMeters: Double = OSM_REFRESH_MIN_DISPLACEMENT_METERS,
+            failureBackoffMs: Long = OSM_REFRESH_FAILURE_BACKOFF_MS
+        ): Boolean {
+            if (!currentPoint.lat.isFinite() || !currentPoint.lng.isFinite()) return false
+            val safeBackoffMs = failureBackoffMs.coerceAtLeast(0L)
+            if (lastFailureAtMs > 0L && nowMs >= lastFailureAtMs && (nowMs - lastFailureAtMs) < safeBackoffMs) {
+                return false
+            }
+            if (lastSuccess == null) return true
+            val normalizedRadius = sanitizeRoadControlRadiusMi(sanitizedRadiusMi)
+            if (normalizedRadius > lastSuccess.radiusMi) return true
+            val safeTtlMs = ttlMs.coerceAtLeast(1L)
+            if (nowMs >= lastSuccess.refreshedAtMs && (nowMs - lastSuccess.refreshedAtMs) >= safeTtlMs) {
+                return true
+            }
+            val safeMinDisplacement = if (minDisplacementMeters.isFinite()) {
+                minDisplacementMeters.coerceAtLeast(0.0)
+            } else {
+                OSM_REFRESH_MIN_DISPLACEMENT_METERS
+            }
+            val displacement = AheadFilter.haversineMeters(lastSuccess.anchor, currentPoint)
+            return displacement.isFinite() && displacement >= safeMinDisplacement
+        }
+
+        /**
          * Pure-JVM predicate identifying local Room tombstones (`userDeleted == true` or
          * legacy `DISMISSED` rows) that permanently suppress nearby external road-control nodes.
          */
@@ -194,6 +517,36 @@ class RoadControlLearningEngine(
             if (isTombstoneEntity(entity)) return false
             return entity.userLocked ||
                 entity.status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true)
+        }
+
+        /**
+         * Pure-JVM helper (`AUD-13`) filtering out legacy passive `CANDIDATE` rows and
+         * non-finite coordinates, partitioning valid Room entities into active overrides vs.
+         * tombstones via [isTombstoneEntity] and [isActiveLocalOverride].
+         */
+        fun partitionManualRoadControlOverrides(
+            entities: List<LearnedRoadControlEntity>
+        ): ManualRoadControlOverridePartition {
+            if (entities.isEmpty()) {
+                return ManualRoadControlOverridePartition(
+                    activeOverrides = emptyList(),
+                    tombstones = emptyList()
+                )
+            }
+            val activeOverrides = ArrayList<LearnedRoadControlEntity>()
+            val tombstones = ArrayList<LearnedRoadControlEntity>()
+            for (entity in entities) {
+                if (!entity.latitude.isFinite() || !entity.longitude.isFinite()) continue
+                when {
+                    isTombstoneEntity(entity) -> tombstones.add(entity)
+                    isActiveLocalOverride(entity) -> activeOverrides.add(entity)
+                    // Stale legacy passive CANDIDATE rows are intentionally excluded (clean cut).
+                }
+            }
+            return ManualRoadControlOverridePartition(
+                activeOverrides = activeOverrides,
+                tombstones = tombstones
+            )
         }
 
         /**
@@ -359,16 +712,9 @@ class RoadControlLearningEngine(
                 EFFECTIVE_DEDUPE_RADIUS_METERS
             }
 
-            val tombstones = ArrayList<LearnedRoadControlEntity>()
-            val activeOverrides = ArrayList<LearnedRoadControlEntity>()
-            for (entity in localOverrides) {
-                if (!entity.latitude.isFinite() || !entity.longitude.isFinite()) continue
-                when {
-                    isTombstoneEntity(entity) -> tombstones.add(entity)
-                    isActiveLocalOverride(entity) -> activeOverrides.add(entity)
-                    // Stale legacy CANDIDATE rows are intentionally ignored (clean cut).
-                }
-            }
+            val partition = partitionManualRoadControlOverrides(localOverrides)
+            val tombstones = partition.tombstones
+            val activeOverrides = partition.activeOverrides
 
             val merged = ArrayList<ResolvedRoadControl>(activeOverrides.size + externalNodes.size)
 
@@ -439,22 +785,70 @@ class RoadControlLearningEngine(
             return deduped
         }
 
+        private fun writeJsonString(writer: BufferedWriter, value: String) {
+            writer.append('"')
+            for (i in value.indices) {
+                when (val ch = value[i]) {
+                    '"' -> writer.write("\\\"")
+                    '\\' -> writer.write("\\\\")
+                    '\b' -> writer.write("\\b")
+                    '\u000C' -> writer.write("\\f")
+                    '\n' -> writer.write("\\n")
+                    '\r' -> writer.write("\\r")
+                    '\t' -> writer.write("\\t")
+                    else -> {
+                        if (ch.code < 0x20) {
+                            writer.write("\\u")
+                            val hex = ch.code.toString(16).padStart(4, '0')
+                            writer.write(hex)
+                        } else {
+                            writer.write(ch.code)
+                        }
+                    }
+                }
+            }
+            writer.append('"')
+        }
+
+        private fun asTrimmedString(value: Any?): String = when (value) {
+            is String -> value.trim()
+            else -> ""
+        }
+
+        private fun asDouble(value: Any?): Double? = when (value) {
+            is Double -> value.takeIf { it.isFinite() }
+            is Long -> value.toDouble()
+            is Int -> value.toDouble()
+            is Number -> value.toDouble().takeIf { it.isFinite() }
+            is String -> value.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+            else -> null
+        }
+
         private fun angularDifferenceDeg(a: Double, b: Double): Double {
             val diff = abs((a - b + 540.0) % 360.0 - 180.0)
             return diff.coerceIn(0.0, 180.0)
         }
     }
 
+    private val externalCacheLock = Any()
+
     @Volatile private var lastCruiseHeadingDeg: Double? = null
     @Volatile private var cachedLearnedEntities: List<LearnedRoadControlEntity> = emptyList()
     @Volatile private var cachedExternalNodes: List<ExternalRoadControlNode> = emptyList()
-    @Volatile private var lastOsmRefreshLoc: Location? = null
-    @Volatile private var lastOsmRefreshAtMs: Long = 0L
+    @Volatile private var lastOsmRefreshSuccess: OsmRefreshThrottleSnapshot? = null
+    @Volatile private var lastOsmRefreshFailureAtMs: Long = 0L
     @Volatile private var lastFetchResult: RoadControlFetchResult? = null
 
     fun currentProvider(): RoadControlSourceProvider = sourceProvider
 
     fun lastSyncResult(): RoadControlFetchResult? = lastFetchResult
+
+    fun currentCachedExternalNodes(): List<ExternalRoadControlNode> = cachedExternalNodes
+
+    fun resetOsmRefreshThrottle() {
+        lastOsmRefreshSuccess = null
+        lastOsmRefreshFailureAtMs = 0L
+    }
 
     fun updateCachedLearnedControls(entities: List<LearnedRoadControlEntity>) {
         cachedLearnedEntities = entities
@@ -462,8 +856,31 @@ class RoadControlLearningEngine(
     }
 
     fun updateCachedExternalNodes(nodes: List<ExternalRoadControlNode>) {
-        cachedExternalNodes = nodes
+        synchronized(externalCacheLock) {
+            cachedExternalNodes = nodes
+        }
         RadarAppState.updateCachedOsmRoadControls(nodes.map { it.toCachedOsmRoadControl() })
+    }
+
+    /**
+     * Atomically seeds the in-memory external road-control cache ONLY when it is currently empty
+     * and [nodes] is non-empty, guaranteeing startup disk hydration never overwrites fresher live
+     * sync data.
+     */
+    fun hydrateCachedExternalNodesIfEmpty(nodes: List<ExternalRoadControlNode>): Boolean {
+        if (nodes.isEmpty()) return false
+        val hydrated = synchronized(externalCacheLock) {
+            if (cachedExternalNodes.isNotEmpty()) {
+                false
+            } else {
+                cachedExternalNodes = nodes
+                true
+            }
+        }
+        if (hydrated) {
+            RadarAppState.updateCachedOsmRoadControls(nodes.map { it.toCachedOsmRoadControl() })
+        }
+        return hydrated
     }
 
     /**
@@ -515,9 +932,13 @@ class RoadControlLearningEngine(
     }
 
     /**
-     * Directly syncs read-only external road controls via the configured [RoadControlSourceProvider]
-     * and updates the in-memory + [RadarAppState] cache on success (preserving previous cached nodes
-     * untouched on offline/network failures).
+     * Directly syncs read-only external road controls via the configured [RoadControlSourceProvider],
+     * merges into the in-memory + [RadarAppState] cache on non-empty success via
+     * [mergeExternalRoadControlNodes] (Add-Only by default, or Replace when [replaceExisting] is
+     * `true`), and stamps the immutable post-success throttle snapshot.
+     *
+     * On offline/network failure or empty results, preserves existing cached nodes untouched and
+     * records a 30-second failure backoff timestamp. Always rethrows [CancellationException].
      */
     suspend fun refreshRoadControls(
         centerLat: Double,
@@ -525,28 +946,66 @@ class RoadControlLearningEngine(
         radiusMiles: Int = DEFAULT_ROAD_CONTROL_RADIUS_MI,
         customEndpointUrl: String? = null,
         apiKey: String? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        replaceExisting: Boolean = false
     ): RoadControlFetchResult {
-        val result = sourceProvider.fetchRoadControls(
-            RoadControlFetchRequest(
-                centerLat = centerLat,
-                centerLon = centerLon,
-                radiusMiles = sanitizeRoadControlRadiusMi(radiusMiles),
-                customEndpointUrl = customEndpointUrl,
-                apiKey = apiKey
+        val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
+        val result = try {
+            sourceProvider.fetchRoadControls(
+                RoadControlFetchRequest(
+                    centerLat = centerLat,
+                    centerLon = centerLon,
+                    radiusMiles = safeRadiusMi,
+                    customEndpointUrl = customEndpointUrl,
+                    apiKey = apiKey
+                )
             )
-        )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            lastOsmRefreshFailureAtMs = nowMs
+            val failed = RoadControlFetchResult(
+                success = false,
+                nodes = emptyList(),
+                providerId = sourceProvider.providerId,
+                errorMessage = ApiKeyVault.redactSecrets(t.localizedMessage ?: "Overpass road-control sync failed"),
+                fetchedAtMs = nowMs
+            )
+            lastFetchResult = failed
+            return failed
+        }
+
         lastFetchResult = result
-        if (result.success) {
-            lastOsmRefreshAtMs = nowMs
-            updateCachedExternalNodes(result.nodes)
+        if (result.success && result.nodes.isNotEmpty()) {
+            val mergedNodes = synchronized(externalCacheLock) {
+                val merged = mergeExternalRoadControlNodes(
+                    existing = cachedExternalNodes,
+                    incoming = result.nodes,
+                    replaceExisting = replaceExisting
+                )
+                cachedExternalNodes = merged
+                merged
+            }
+            RadarAppState.updateCachedOsmRoadControls(mergedNodes.map { it.toCachedOsmRoadControl() })
+            if (centerLat.isFinite() && centerLon.isFinite()) {
+                lastOsmRefreshSuccess = OsmRefreshThrottleSnapshot(
+                    anchor = LatLngPoint(centerLat, centerLon),
+                    refreshedAtMs = nowMs,
+                    radiusMi = safeRadiusMi
+                )
+            }
+            lastOsmRefreshFailureAtMs = 0L
+        } else {
+            lastOsmRefreshFailureAtMs = nowMs
         }
         return result
     }
 
     /**
      * Lazily/opportunistically fetches nearby road controls via [sourceProvider] when
-     * `showRoadControlsEnabled == true`, throttled by distance (`4 km`) and TTL (`30 min`).
+     * `showRoadControlsEnabled == true`, gated by [shouldRefreshOsmRoadControls] (distance `4 km`,
+     * TTL `30 min`, radius upgrades, and `30 s` failure backoff) without retaining mutable
+     * [Location] state.
      */
     suspend fun maybeRefreshOsmRoadControls(
         location: Location,
@@ -557,19 +1016,26 @@ class RoadControlLearningEngine(
         force: Boolean = false
     ) {
         if (!settings.showRoadControlsEnabled && !force) return
-        val prev = lastOsmRefreshLoc
-        val movedEnough = prev == null || prev.distanceTo(location) >= OSM_REFRESH_DISTANCE_METERS
-        val ttlExpired = (nowMs - lastOsmRefreshAtMs) >= OSM_REFRESH_TTL_MS
-        if (!force && !movedEnough && !ttlExpired) return
+        if (!location.latitude.isFinite() || !location.longitude.isFinite()) return
 
-        lastOsmRefreshLoc = Location(location)
-        lastOsmRefreshAtMs = nowMs
+        val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
+        val currentPoint = LatLngPoint(location.latitude, location.longitude)
+        if (!force && !shouldRefreshOsmRoadControls(
+                currentPoint = currentPoint,
+                sanitizedRadiusMi = safeRadiusMi,
+                nowMs = nowMs,
+                lastSuccess = lastOsmRefreshSuccess,
+                lastFailureAtMs = lastOsmRefreshFailureAtMs
+            )
+        ) {
+            return
+        }
 
         val resolvedApiKey = apiKey ?: runCatching { ApiKeyVault.effectiveOverpassApiKey() }.getOrNull()
         refreshRoadControls(
-            centerLat = location.latitude,
-            centerLon = location.longitude,
-            radiusMiles = radiusMiles,
+            centerLat = currentPoint.lat,
+            centerLon = currentPoint.lng,
+            radiusMiles = safeRadiusMi,
             customEndpointUrl = settings.overpassEndpointUrl.takeIf { it.isNotBlank() },
             apiKey = resolvedApiKey,
             nowMs = nowMs
@@ -577,9 +1043,9 @@ class RoadControlLearningEngine(
     }
 
     /**
-     * Recomputes the 0.5-mile lookahead list immediately from the read-only external cache
-     * merged with local Room overrides, 25 m tombstones, stale `CANDIDATE` exclusion, and
-     * 75 m RLC corroboration.
+     * Recomputes the 0.5-mile lookahead list immediately from the bounding-window pre-filtered
+     * read-only external cache (`OPUS-02`) merged with ALL local Room overrides, 25 m tombstones,
+     * stale `CANDIDATE` exclusion, and 75 m RLC corroboration.
      */
     fun evaluateUpcomingRoadControls(
         location: Location?,
@@ -594,8 +1060,14 @@ class RoadControlLearningEngine(
         val hasHeading = location.hasBearing() && (!location.hasSpeed() || location.speed >= 1.5f)
         val carHeading = if (hasHeading) location.bearing.toDouble() else lastCruiseHeadingDeg
 
-        val resolved = resolveEffectiveRoadControls(
+        val nearbyExternalNodes = filterExternalNodesWithinBoundingWindow(
             externalNodes = cachedExternalNodes,
+            centerLat = location.latitude,
+            centerLon = location.longitude
+        )
+
+        val resolved = resolveEffectiveRoadControls(
+            externalNodes = nearbyExternalNodes,
             localOverrides = cachedLearnedEntities,
             trafficCameras = trafficCameras
         )

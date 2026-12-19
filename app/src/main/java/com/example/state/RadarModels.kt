@@ -995,6 +995,7 @@ data class RadarHudSettings(
     val roadControlLearningEnabled: Boolean = false,
     val roadControlDownloadRadiusMi: Int = com.example.service.DEFAULT_ROAD_CONTROL_RADIUS_MI,
     val roadControlWeeklyWifiAutoRefreshEnabled: Boolean = true,
+    val showWazeHeatmapEnabled: Boolean = false,
     val use24HourTime: Boolean = false
 ) {
     val clampedTopHudFontScale: Float
@@ -3088,11 +3089,13 @@ data class RoadControlCacheSyncState(
 
     companion object {
         const val DEFAULT_WEEKLY_REFRESH_INTERVAL_MS: Long = 7L * 24L * 60L * 60L * 1_000L
+        const val DEFAULT_WEEKLY_RETRY_COOLDOWN_MS: Long = 20L * 60L * 1_000L
     }
 }
 
 /**
- * Pure-JVM eligibility gate for automatic 7-day Wi-Fi regional road-control cache refreshes.
+ * Pure-JVM eligibility gate for automatic 7-day Wi-Fi regional road-control cache refreshes,
+ * including a 20-minute retry cooldown (`SONNET-01`) and empty-cache recovery.
  */
 fun shouldRunWeeklyRoadControlRefresh(
     lastSyncEpochMs: Long,
@@ -3100,13 +3103,65 @@ fun shouldRunWeeklyRoadControlRefresh(
     weeklyWifiEnabled: Boolean,
     isWifiConnected: Boolean,
     showRoadControlsEnabled: Boolean,
-    refreshIntervalMs: Long = RoadControlCacheSyncState.DEFAULT_WEEKLY_REFRESH_INTERVAL_MS
+    refreshIntervalMs: Long = RoadControlCacheSyncState.DEFAULT_WEEKLY_REFRESH_INTERVAL_MS,
+    cachedNodeCount: Int = 1,
+    lastAttemptEpochMs: Long = 0L,
+    minRetryIntervalMs: Long = RoadControlCacheSyncState.DEFAULT_WEEKLY_RETRY_COOLDOWN_MS
 ): Boolean {
-    if (!showRoadControlsEnabled || !weeklyWifiEnabled || !isWifiConnected) return false
+    if (!weeklyWifiEnabled || !isWifiConnected || !showRoadControlsEnabled) return false
+    val safeCooldownMs = minRetryIntervalMs.coerceAtLeast(0L)
+    if (lastAttemptEpochMs > 0L && nowMs >= lastAttemptEpochMs && (nowMs - lastAttemptEpochMs) < safeCooldownMs) {
+        return false
+    }
+    if (cachedNodeCount <= 0) return true
     val safeInterval = refreshIntervalMs.coerceAtLeast(1L)
     if (lastSyncEpochMs <= 0L) return true
-    if (nowMs <= lastSyncEpochMs) return false
+    if (nowMs < lastSyncEpochMs) return false
     return (nowMs - lastSyncEpochMs) >= safeInterval
+}
+
+/**
+ * Pure-JVM builder unifying [RoadControlCacheSyncState] updates across foreground service and
+ * ViewModel sync paths. Fail-closed: preserves previous cached counts and `lastSyncEpochMs`
+ * whenever [success] is `false` or [effectiveNodes] is empty, and redacts error strings via
+ * [redactSecrets].
+ */
+fun buildRoadControlSyncStateFromResult(
+    previous: RoadControlCacheSyncState,
+    success: Boolean,
+    providerName: String?,
+    errorMessage: String?,
+    effectiveNodes: List<com.example.service.ExternalRoadControlNode>,
+    nowMs: Long,
+    redactSecrets: (String) -> String = { it }
+): RoadControlCacheSyncState {
+    val cleanProvider = providerName?.trim()?.takeIf { it.isNotEmpty() } ?: previous.lastProviderName
+    if (success && effectiveNodes.isNotEmpty()) {
+        var lightCount = 0
+        var stopCount = 0
+        for (i in effectiveNodes.indices) {
+            when (effectiveNodes[i].controlType) {
+                RoadControlType.TRAFFIC_LIGHT -> lightCount++
+                RoadControlType.STOP_SIGN -> stopCount++
+            }
+        }
+        return previous.copy(
+            isSyncing = false,
+            cachedTrafficLightCount = lightCount,
+            cachedStopSignCount = stopCount,
+            lastSyncEpochMs = nowMs,
+            lastProviderName = cleanProvider,
+            lastError = null
+        )
+    }
+    val rawError = errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+        ?: if (success) "Road-control sync returned no nodes" else "Road-control sync failed"
+    val safeError = redactSecrets(rawError).trim().takeIf { it.isNotEmpty() }
+    return previous.copy(
+        isSyncing = false,
+        lastProviderName = cleanProvider,
+        lastError = safeError
+    )
 }
 
 /**

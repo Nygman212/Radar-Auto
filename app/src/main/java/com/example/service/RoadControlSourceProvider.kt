@@ -6,13 +6,18 @@ import com.example.sabre.AheadFilter
 import com.example.state.CachedOsmRoadControl
 import com.example.state.LatLngPoint
 import com.example.state.RoadControlType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.Locale
+import java.util.concurrent.ThreadLocalRandom
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 
 /**
  * Dedicated road-control sync radius options (miles), intentionally independent of the
@@ -107,8 +112,9 @@ interface RoadControlSourceProvider {
  *   normalized via [OverpassCameraClient.normalizeCustomEndpointUrl] and optional API key header.
  * - Executes a compact **node-only** Overpass QL query (`highway=traffic_signals`,
  *   `highway=stop`, `traffic_sign=stop`) to avoid public mirror timeouts in dense metros.
- * - Uses pure-JVM query construction and JSON parsing with tight-tolerance deduplication and
- *   non-fatal offline error handling.
+ * - Performs bounded 5-attempt round-robin mirror retries with pure-JVM backoff, single-pass
+ *   fail-closed JSON validation/parsing, batch-constant `cos(lat)`-scaled `O(N)` spatial-grid
+ *   deduplication, and non-fatal offline error handling.
  */
 class OverpassRoadControlProvider(
     private val httpClient: OkHttpClient = defaultHttpClient,
@@ -119,12 +125,35 @@ class OverpassRoadControlProvider(
     override val displayName: String = DISPLAY_NAME
     override val requiresApiKey: Boolean = false
 
+    internal data class OverpassRootInspection(
+        val errorMessage: String? = null,
+        val errorRemark: String? = null
+    )
+
+    internal data class OverpassParsedResponse(
+        val nodes: List<ExternalRoadControlNode> = emptyList(),
+        val errorMessage: String? = null,
+        val errorRemark: String? = null
+    ) {
+        val isValid: Boolean get() = errorMessage == null
+    }
+
     companion object {
         private const val TAG = "OverpassRoadControl"
         const val PROVIDER_ID: String = "osm_overpass"
         const val DISPLAY_NAME: String = "OpenStreetMap Overpass"
         const val DEFAULT_QUERY_TIMEOUT_SEC: Int = 18
         const val DUPLICATE_NODE_TOLERANCE_METERS: Double = 8.0
+        const val MAX_FETCH_ATTEMPTS: Int = 5
+
+        private const val MAX_RETRY_JITTER_MS: Long = 1_000L
+        private val RETRY_BACKOFF_DELAYS_MS: LongArray = longArrayOf(
+            0L,
+            1_500L,
+            2_500L,
+            6_000L,
+            10_000L
+        )
 
         private const val MILES_TO_KM: Double = 1.609344
         private const val MILES_TO_METERS: Double = 1609.344
@@ -148,6 +177,24 @@ class OverpassRoadControlProvider(
 
         private class OverpassHttpException(val statusCode: Int, message: String) : IllegalStateException(message)
         private class OverpassRemarkException(val remark: String) : IllegalStateException("Overpass remark error: $remark")
+
+        /**
+         * Pure-JVM bounded retry delay calculator mapping attempt index
+         * `0 -> 0L`, `1 -> 1_500L`, `2 -> 2_500L`, `3 -> 6_000L`, `4+ -> 10_000L`
+         * plus sanitized jitter (`jitterMs.coerceIn(0L, 1_000L)`) for retries `attemptIndex >= 1`.
+         */
+        fun computeRoadControlRetryDelayMs(
+            attemptIndex: Int,
+            jitterMs: Long = 0L
+        ): Long {
+            if (attemptIndex <= 0) return 0L
+            val clampedIndex = attemptIndex.coerceIn(0, RETRY_BACKOFF_DELAYS_MS.lastIndex)
+            val safeJitter = jitterMs.coerceIn(0L, MAX_RETRY_JITTER_MS)
+            return RETRY_BACKOFF_DELAYS_MS[clampedIndex] + safeJitter
+        }
+
+        internal fun isRetryableHttpStatus(statusCode: Int): Boolean =
+            statusCode == 408 || statusCode == 429 || statusCode in 500..599
 
         /**
          * Pure-JVM helper resolving the ordered endpoint list for a road-control fetch:
@@ -197,12 +244,106 @@ class OverpassRoadControlProvider(
         }
 
         /**
+         * Pure-JVM `O(N)` spatial-grid deduplicator for [ExternalRoadControlNode] lists with
+         * batch-constant `cos(lat)`-scaled cell steps and minimum-index tie-breaking:
+         * - Computes `maxAbsLat` across the batch (capped at 85 deg) so `latStepDeg` and
+         *   `lonStepDeg` remain constant across the entire pass with guaranteed 3x3 Haversine
+         *   coverage at every latitude (zero cell-index drift, zero high-latitude shrinkage).
+         * - Preserves first-seen ordering/coordinates and upgrades blank `roadName` in place
+         *   when a matching duplicate supplies a non-blank `roadName`.
+         */
+        fun dedupeExternalRoadControlNodes(
+            nodes: List<ExternalRoadControlNode>,
+            toleranceMeters: Double = DUPLICATE_NODE_TOLERANCE_METERS
+        ): List<ExternalRoadControlNode> {
+            if (nodes.isEmpty()) return emptyList()
+
+            val effectiveToleranceMeters = if (toleranceMeters.isFinite()) {
+                toleranceMeters.coerceAtLeast(0.0)
+            } else {
+                DUPLICATE_NODE_TOLERANCE_METERS
+            }
+            if (effectiveToleranceMeters <= 0.0 || nodes.size == 1) {
+                return nodes.toList()
+            }
+
+            val maxAbsLat = nodes
+                .maxOf { node -> if (node.latitude.isFinite()) abs(node.latitude) else 0.0 }
+                .coerceAtMost(85.0)
+            val cosMaxLat = cos(Math.toRadians(maxAbsLat)).coerceAtLeast(0.05)
+            // 1.01x margin ensures grid cells strictly exceed spherical-Earth Haversine meters
+            // (R = 6,371,000 m -> 111,194.93 m/deg vs 111,320 m/deg) for complete 3x3 coverage.
+            val stepMeters = effectiveToleranceMeters * 1.01
+            val latStepDeg = (stepMeters / 111_320.0).coerceAtLeast(1e-6)
+            val lonStepDeg = (stepMeters / (111_320.0 * cosMaxLat)).coerceAtLeast(1e-6)
+
+            val deduped = ArrayList<ExternalRoadControlNode>(nodes.size)
+            val spatialGrid = HashMap<Long, MutableList<Int>>(nodes.size)
+
+            for (candidate in nodes) {
+                if (!candidate.latitude.isFinite() || !candidate.longitude.isFinite() ||
+                    candidate.latitude !in -90.0..90.0 || candidate.longitude !in -180.0..180.0
+                ) {
+                    deduped.add(candidate)
+                    continue
+                }
+
+                val latCell = floor(candidate.latitude / latStepDeg).toInt()
+                val lonCell = floor(candidate.longitude / lonStepDeg).toInt()
+                val candidatePt = LatLngPoint(candidate.latitude, candidate.longitude)
+
+                var minMatchIndex = Int.MAX_VALUE
+                for (dLat in -1..1) {
+                    for (dLon in -1..1) {
+                        val bucket = spatialGrid[packSpatialCellKey(latCell + dLat, lonCell + dLon)]
+                            ?: continue
+                        for (existingIdx in bucket) {
+                            if (existingIdx >= minMatchIndex) continue
+                            val existing = deduped[existingIdx]
+                            if (existing.controlType == candidate.controlType &&
+                                AheadFilter.haversineMeters(
+                                    candidatePt,
+                                    LatLngPoint(existing.latitude, existing.longitude)
+                                ) <= effectiveToleranceMeters
+                            ) {
+                                minMatchIndex = existingIdx
+                            }
+                        }
+                    }
+                }
+
+                if (minMatchIndex != Int.MAX_VALUE) {
+                    val existing = deduped[minMatchIndex]
+                    if (existing.roadName.isBlank() && candidate.roadName.isNotBlank()) {
+                        deduped[minMatchIndex] = existing.copy(roadName = candidate.roadName)
+                    }
+                    continue
+                }
+
+                val newIndex = deduped.size
+                deduped.add(candidate)
+                val cellKey = packSpatialCellKey(latCell, lonCell)
+                val bucket = spatialGrid[cellKey]
+                if (bucket != null) {
+                    bucket.add(newIndex)
+                } else {
+                    spatialGrid[cellKey] = mutableListOf(newIndex)
+                }
+            }
+
+            return deduped
+        }
+
+        private fun packSpatialCellKey(latCell: Int, lonCell: Int): Long =
+            (latCell.toLong() shl 32) or (lonCell.toLong() and 0xFFFFFFFFL)
+
+        /**
          * Pure-JVM JSON parser converting an Overpass API response into deduplicated
          * [ExternalRoadControlNode] items:
          * - Maps `highway=traffic_signals` -> [RoadControlType.TRAFFIC_LIGHT]
          * - Maps `highway=stop` and `traffic_sign=stop` -> [RoadControlType.STOP_SIGN]
          * - Deduplicates exact node IDs and near-duplicate nodes of the same control type
-         *   within [dedupeToleranceMeters] (default `8.0 m`)
+         *   within [dedupeToleranceMeters] (default `8.0 m`) via [dedupeExternalRoadControlNodes]
          * - Safely ignores malformed payloads or incomplete elements without throwing.
          */
         fun parseOverpassRoadControlsJson(
@@ -212,16 +353,23 @@ class OverpassRoadControlProvider(
         ): List<ExternalRoadControlNode> {
             if (json.isBlank()) return emptyList()
             val root = MiniJsonParser.parseObject(json) ?: return emptyList()
+            return parseOverpassRoadControlsFromRoot(
+                root = root,
+                providerId = providerId,
+                dedupeToleranceMeters = dedupeToleranceMeters
+            )
+        }
+
+        internal fun parseOverpassRoadControlsFromRoot(
+            root: Map<String, Any?>,
+            providerId: String = PROVIDER_ID,
+            dedupeToleranceMeters: Double = DUPLICATE_NODE_TOLERANCE_METERS
+        ): List<ExternalRoadControlNode> {
             val elements = root["elements"] as? List<*> ?: return emptyList()
+            if (elements.isEmpty()) return emptyList()
 
-            val safeTolerance = if (dedupeToleranceMeters.isFinite()) {
-                dedupeToleranceMeters.coerceAtLeast(0.0)
-            } else {
-                DUPLICATE_NODE_TOLERANCE_METERS
-            }
-
-            val seenIds = HashSet<String>()
-            val parsed = ArrayList<ExternalRoadControlNode>(elements.size)
+            val seenIds = HashSet<String>(elements.size)
+            val extracted = ArrayList<ExternalRoadControlNode>(elements.size)
 
             for (rawEl in elements) {
                 val el = rawEl as? Map<*, *> ?: continue
@@ -254,59 +402,105 @@ class OverpassRoadControlProvider(
                     .ifBlank { asTrimmedString(tags["ref"]) }
                     .ifBlank { asTrimmedString(tags["addr:street"]) }
 
-                val candidate = ExternalRoadControlNode(
-                    id = nodeId,
-                    controlType = classification.first,
-                    latitude = lat,
-                    longitude = lon,
-                    roadName = roadName,
-                    providerId = providerId,
-                    sourceTag = classification.second
+                extracted.add(
+                    ExternalRoadControlNode(
+                        id = nodeId,
+                        controlType = classification.first,
+                        latitude = lat,
+                        longitude = lon,
+                        roadName = roadName,
+                        providerId = providerId,
+                        sourceTag = classification.second
+                    )
                 )
-
-                if (safeTolerance > 0.0) {
-                    val candidatePt = LatLngPoint(lat, lon)
-                    val dupIdx = parsed.indexOfFirst { existing ->
-                        existing.controlType == candidate.controlType &&
-                            AheadFilter.haversineMeters(
-                                candidatePt,
-                                LatLngPoint(existing.latitude, existing.longitude)
-                            ) <= safeTolerance
-                    }
-                    if (dupIdx >= 0) {
-                        val existing = parsed[dupIdx]
-                        if (existing.roadName.isBlank() && candidate.roadName.isNotBlank()) {
-                            parsed[dupIdx] = existing.copy(roadName = candidate.roadName)
-                        }
-                        continue
-                    }
-                }
-
-                parsed.add(candidate)
             }
 
-            return parsed
+            return dedupeExternalRoadControlNodes(
+                nodes = extracted,
+                toleranceMeters = dedupeToleranceMeters
+            )
         }
 
+        internal fun inspectOverpassRoot(root: Map<String, Any?>): OverpassRootInspection {
+            val elements = root["elements"] as? List<*>
+                ?: return OverpassRootInspection(
+                    errorMessage = "Invalid Overpass response (missing elements array)"
+                )
+            val remark = asTrimmedString(root["remark"])
+            if (remark.isNotEmpty() && isOverpassErrorRemark(remark)) {
+                return OverpassRootInspection(
+                    errorMessage = "Overpass remark error: $remark",
+                    errorRemark = remark
+                )
+            }
+            if (elements.isEmpty()) {
+                return OverpassRootInspection(
+                    errorMessage = "Empty Overpass elements array"
+                )
+            }
+            return OverpassRootInspection()
+        }
+
+        internal fun inspectOverpassRootForErrors(root: Map<String, Any?>): String? =
+            inspectOverpassRoot(root).errorMessage
+
+        /**
+         * Pure-JVM fail-closed Overpass payload inspector:
+         * - Rejects blank, malformed, missing-elements, and empty-elements payloads.
+         * - Rejects mid-stream Overpass error remarks even when `elements` contains partial rows.
+         * - Allows benign informational remarks on valid HTTP 200 payloads.
+         */
         internal fun inspectOverpassPayloadForErrors(rawJson: String): String? {
             if (rawJson.isBlank()) return "Empty Overpass response"
             val root = MiniJsonParser.parseObject(rawJson)
                 ?: return "Invalid Overpass JSON response"
-            val elements = root["elements"] as? List<*>
-                ?: return "Invalid Overpass response (missing elements array)"
-            val remark = asTrimmedString(root["remark"])
-            if (elements.isEmpty() && remark.isNotEmpty()) {
-                val lower = remark.lowercase(Locale.US)
-                if (lower.contains("runtime error") ||
-                    lower.contains("timed out") ||
-                    lower.contains("timeout") ||
-                    lower.contains("too many requests") ||
-                    lower.contains("out of memory")
-                ) {
-                    throw OverpassRemarkException(remark)
-                }
+            return inspectOverpassRootForErrors(root)
+        }
+
+        /**
+         * Single-pass pure-JVM validator & parser so live Overpass responses are decoded
+         * once via [MiniJsonParser], validated fail-closed (remarks + empty elements + zero
+         * valid road-control nodes), and deduplicated from the same parsed root map.
+         */
+        internal fun parseAndValidateOverpassResponse(
+            rawJson: String,
+            providerId: String = PROVIDER_ID,
+            dedupeToleranceMeters: Double = DUPLICATE_NODE_TOLERANCE_METERS
+        ): OverpassParsedResponse {
+            if (rawJson.isBlank()) {
+                return OverpassParsedResponse(errorMessage = "Empty Overpass response")
             }
-            return null
+            val root = MiniJsonParser.parseObject(rawJson)
+                ?: return OverpassParsedResponse(errorMessage = "Invalid Overpass JSON response")
+            val inspection = inspectOverpassRoot(root)
+            if (inspection.errorMessage != null) {
+                return OverpassParsedResponse(
+                    errorMessage = inspection.errorMessage,
+                    errorRemark = inspection.errorRemark
+                )
+            }
+            val parsedNodes = parseOverpassRoadControlsFromRoot(
+                root = root,
+                providerId = providerId,
+                dedupeToleranceMeters = dedupeToleranceMeters
+            )
+            if (parsedNodes.isEmpty()) {
+                return OverpassParsedResponse(
+                    errorMessage = "Empty Overpass road-control result (0 valid nodes)"
+                )
+            }
+            return OverpassParsedResponse(nodes = parsedNodes)
+        }
+
+        private fun isOverpassErrorRemark(remark: String): Boolean {
+            if (remark.isBlank()) return false
+            val lower = remark.lowercase(Locale.US)
+            return lower.contains("runtime error") ||
+                lower.contains("timed out") ||
+                lower.contains("timeout") ||
+                lower.contains("too many requests") ||
+                lower.contains("out of memory") ||
+                lower.contains("rate_limited")
         }
 
         private fun hasStopTrafficSignTag(rawTrafficSign: String): Boolean {
@@ -382,18 +576,42 @@ class OverpassRoadControlProvider(
             val centerPt = LatLngPoint(request.centerLat, request.centerLon)
             val cleanApiKey = ApiKeyVault.sanitizeApiKey(request.apiKey)
 
-            val attempts = ArrayList<OverpassMirrorAttempt>(endpoints.size)
+            val attempts = ArrayList<OverpassMirrorAttempt>(MAX_FETCH_ATTEMPTS)
+            val nonTransientFailedEndpoints = HashSet<Int>()
+            var nextMirrorCursor = 0
             var lastErrorMessage = "Overpass road-control request failed"
 
-            for ((index, endpointUrl) in endpoints.withIndex()) {
+            for (attemptIndex in 0 until MAX_FETCH_ATTEMPTS) {
+                var endpointIndex = -1
+                for (offset in endpoints.indices) {
+                    val candidateIdx = (nextMirrorCursor + offset) % endpoints.size
+                    if (candidateIdx !in nonTransientFailedEndpoints) {
+                        endpointIndex = candidateIdx
+                        nextMirrorCursor = (candidateIdx + 1) % endpoints.size
+                        break
+                    }
+                }
+                if (endpointIndex < 0) break
+
+                if (attemptIndex >= 1) {
+                    val jitterMs = ThreadLocalRandom.current().nextLong(0L, MAX_RETRY_JITTER_MS + 1L)
+                    val retryDelayMs = computeRoadControlRetryDelayMs(attemptIndex, jitterMs)
+                    if (retryDelayMs > 0L) {
+                        delay(retryDelayMs)
+                    }
+                }
+
+                val endpointUrl = endpoints[endpointIndex]
                 val label = if (isCustomEndpoint) {
                     OverpassCameraClient.CUSTOM_LABEL
                 } else {
-                    OverpassCameraClient.friendlyLabelForMirror(endpointUrl, index)
+                    OverpassCameraClient.friendlyLabelForMirror(endpointUrl, endpointIndex)
                 }
                 val startedNanos = System.nanoTime()
 
-                val attempt = runCatching {
+                var succeededResult: Pair<Int, List<ExternalRoadControlNode>>? = null
+                var attemptError: Throwable? = null
+                try {
                     val formBody = FormBody.Builder()
                         .add("data", query)
                         .build()
@@ -410,6 +628,7 @@ class OverpassRoadControlProvider(
                         val code = resp.code
                         if (!resp.isSuccessful) {
                             val reason = when {
+                                code == 408 -> "HTTP 408 (request timeout)"
                                 code == 429 -> "HTTP 429 (rate limited)"
                                 code in 500..599 -> "HTTP $code (server error)"
                                 else -> "HTTP $code"
@@ -417,26 +636,38 @@ class OverpassRoadControlProvider(
                             throw OverpassHttpException(code, "Overpass $reason")
                         }
                         val body = resp.body?.string().orEmpty()
-                        val structuralError = inspectOverpassPayloadForErrors(body)
-                        if (structuralError != null) {
-                            error(structuralError)
-                        }
-                        val parsed = parseOverpassRoadControlsJson(
-                            json = body,
+                        val parsedResponse = parseAndValidateOverpassResponse(
+                            rawJson = body,
                             providerId = providerId
-                        ).filter { node ->
+                        )
+                        if (!parsedResponse.isValid) {
+                            val errorRemark = parsedResponse.errorRemark
+                            if (errorRemark != null) {
+                                throw OverpassRemarkException(errorRemark)
+                            }
+                            error(parsedResponse.errorMessage ?: "Invalid Overpass response")
+                        }
+                        val inRadiusNodes = parsedResponse.nodes.filter { node ->
                             AheadFilter.haversineMeters(
                                 centerPt,
                                 LatLngPoint(node.latitude, node.longitude)
                             ) <= maxDistanceMeters
                         }
-                        code to parsed
+                        if (inRadiusNodes.isEmpty()) {
+                            error("Empty Overpass road-control result (0 nodes within radius)")
+                        }
+                        succeededResult = code to inRadiusNodes
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    attemptError = t
                 }
 
                 val latencyMs = ((System.nanoTime() - startedNanos) / 1_000_000L).coerceAtLeast(0L)
-                if (attempt.isSuccess) {
-                    val (httpCode, nodes) = attempt.getOrThrow()
+                val successPair = succeededResult
+                if (successPair != null) {
+                    val (httpCode, nodes) = successPair
                     val hadPriorFailure = attempts.any { !it.succeeded }
                     attempts.add(
                         OverpassMirrorAttempt(
@@ -453,12 +684,12 @@ class OverpassRoadControlProvider(
                         providerId = providerId,
                         endpointUsed = endpointUrl,
                         endpointLabel = label,
-                        usedFallback = !isCustomEndpoint && (hadPriorFailure || index > 0),
+                        usedFallback = !isCustomEndpoint && (hadPriorFailure || endpointIndex > 0),
                         attempts = attempts.toList()
                     )
                 }
 
-                val err = attempt.exceptionOrNull()
+                val err = attemptError
                 val httpCode = (err as? OverpassHttpException)?.statusCode
                 val remark = (err as? OverpassRemarkException)?.remark
                 val safeErrMsg = ApiKeyVault.redactSecrets(err?.localizedMessage.orEmpty())
@@ -487,9 +718,16 @@ class OverpassRoadControlProvider(
                 runCatching {
                     Log.w(
                         TAG,
-                        "Overpass road-control $label mirror failed " +
+                        "Overpass road-control $label mirror attempt ${attemptIndex + 1}/$MAX_FETCH_ATTEMPTS failed " +
                             "(${OverpassCameraClient.extractEndpointHost(endpointUrl) ?: "unknown"}, ${latencyMs}ms): $reason"
                     )
+                }
+
+                if (httpCode != null && !isRetryableHttpStatus(httpCode)) {
+                    nonTransientFailedEndpoints.add(endpointIndex)
+                    if (isCustomEndpoint) {
+                        break
+                    }
                 }
             }
 

@@ -59,6 +59,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,6 +91,7 @@ import com.example.state.RoadControlType
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -124,7 +126,33 @@ fun HeatmapScreen(
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
-    val currentLocation by viewModel.currentLocation.collectAsStateWithLifecycle()
+    var initialGpsLocation by remember {
+        mutableStateOf(
+            viewModel.currentLocation.value?.takeIf {
+                it.latitude.isFinite() && it.longitude.isFinite()
+            }
+        )
+    }
+    LaunchedEffect(viewModel) {
+        val existing = initialGpsLocation
+        if (existing != null) {
+            HeatmapViewModelDelegate.seedInitialDiscreteRoadControlAnchorIfUnset(
+                existing.latitude,
+                existing.longitude
+            )
+            return@LaunchedEffect
+        }
+        val firstFix = viewModel.currentLocation.first { loc ->
+            loc != null && loc.latitude.isFinite() && loc.longitude.isFinite()
+        }
+        if (firstFix != null) {
+            initialGpsLocation = firstFix
+            HeatmapViewModelDelegate.seedInitialDiscreteRoadControlAnchorIfUnset(
+                firstFix.latitude,
+                firstFix.longitude
+            )
+        }
+    }
     val displayRadarEncounters by viewModel.filteredDisplayRadarEncounters.collectAsStateWithLifecycle()
     val displaySabreHistory by viewModel.filteredDisplaySabreHistory.collectAsStateWithLifecycle()
     val spatialClusters by viewModel.spatialHeatmapClusters.collectAsStateWithLifecycle()
@@ -143,11 +171,15 @@ fun HeatmapScreen(
     val roadControlPins by viewModel.heatmapRoadControlPins.collectAsStateWithLifecycle()
     val verifiedManualRoadControls by viewModel.verifiedManualRoadControlPins.collectAsStateWithLifecycle()
 
-    var sourceFilter by rememberSaveable { mutableStateOf(HeatmapSourceFilter.ALL) }
+    val showWazeHeatmap = settings.showWazeHeatmapEnabled
+    var sourceFilter by rememberSaveable { mutableStateOf(HeatmapSourceFilter.RADAR) }
+    val effectiveSourceFilter = if (showWazeHeatmap) sourceFilter else HeatmapSourceFilter.RADAR
     var selectedSpatialClusterId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedSabreGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedRoadControlId by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastResolvedRoadControlPin by remember { mutableStateOf<HeatmapRoadControlPin?>(null) }
     var includeAutoLearnedAndCachedOsm by rememberSaveable { mutableStateOf(false) }
+    var alertClustersExpanded by rememberSaveable { mutableStateOf(false) }
     var lastRestoreSummary by rememberSaveable { mutableStateOf<String?>(null) }
     var roadControlsExpanded by rememberSaveable { mutableStateOf(false) }
     var suggestionsExpanded by rememberSaveable { mutableStateOf(false) }
@@ -157,18 +189,32 @@ fun HeatmapScreen(
     var mapFocusZoom by remember { mutableStateOf(14.8) }
     var mapFocusNonce by remember { mutableStateOf(0) }
 
-    val visibleRadarForHeat = remember(displayRadarEncounters, sourceFilter) {
-        if (sourceFilter == HeatmapSourceFilter.SABRE) emptyList() else displayRadarEncounters
+    fun focusMapAt(lat: Double, lon: Double, zoom: Double) {
+        HeatmapViewModelDelegate.updateDiscreteRoadControlAnchor(lat, lon)
+        mapFocusPoint = lat to lon
+        mapFocusZoom = zoom
+        mapFocusNonce++
     }
-    val visibleSabreForHeat = remember(displaySabreHistory, sourceFilter) {
-        if (sourceFilter == HeatmapSourceFilter.RADAR) emptyList() else displaySabreHistory
+
+    val visibleRadarForHeat = remember(displayRadarEncounters, effectiveSourceFilter) {
+        if (effectiveSourceFilter == HeatmapSourceFilter.SABRE) emptyList() else displayRadarEncounters
     }
-    val visibleSpatialClusters = remember(spatialClusters, sourceFilter) {
-        if (sourceFilter == HeatmapSourceFilter.SABRE) emptyList() else spatialClusters
+    val visibleSabreForHeat = remember(displaySabreHistory, effectiveSourceFilter, showWazeHeatmap) {
+        if (!showWazeHeatmap || effectiveSourceFilter == HeatmapSourceFilter.RADAR) {
+            emptyList()
+        } else {
+            displaySabreHistory
+        }
     }
-    val visibleSabreGroups = remember(allGroups, sourceFilter) {
-        if (sourceFilter == HeatmapSourceFilter.RADAR) emptyList()
-        else allGroups.filter { it.source == AlertSource.SABRE }
+    val visibleSpatialClusters = remember(spatialClusters, effectiveSourceFilter) {
+        if (effectiveSourceFilter == HeatmapSourceFilter.SABRE) emptyList() else spatialClusters
+    }
+    val visibleSabreGroups = remember(allGroups, effectiveSourceFilter, showWazeHeatmap) {
+        if (!showWazeHeatmap || effectiveSourceFilter == HeatmapSourceFilter.RADAR) {
+            emptyList()
+        } else {
+            allGroups.filter { it.source == AlertSource.SABRE }
+        }
     }
 
     val selectedSpatialCluster = remember(visibleSpatialClusters, selectedSpatialClusterId) {
@@ -177,9 +223,18 @@ fun HeatmapScreen(
     val selectedSabreGroup = remember(visibleSabreGroups, selectedSabreGroupId) {
         visibleSabreGroups.firstOrNull { it.id == selectedSabreGroupId }
     }
-    val selectedRoadControl = remember(roadControlPins, selectedRoadControlId, showRoadControlsOverlay) {
-        if (!showRoadControlsOverlay) null
-        else roadControlPins.firstOrNull { it.id == selectedRoadControlId }
+    val selectedRoadControl = remember(
+        roadControlPins,
+        selectedRoadControlId,
+        showRoadControlsOverlay,
+        lastResolvedRoadControlPin
+    ) {
+        if (!showRoadControlsOverlay) {
+            null
+        } else {
+            roadControlPins.firstOrNull { it.id == selectedRoadControlId }
+                ?: lastResolvedRoadControlPin?.takeIf { it.id == selectedRoadControlId }
+        }
     }
 
     val useDarkMap = MapThemeResolver.resolve(
@@ -289,7 +344,7 @@ fun HeatmapScreen(
 
     val mapCardBlock: @Composable (Modifier) -> Unit = { mapModifier ->
         GroupedAlertHeatmapCard(
-            currentLocation = currentLocation,
+            currentLocation = initialGpsLocation,
             radarEncounters = visibleRadarForHeat,
             sabreHistory = visibleSabreForHeat,
             spatialClusters = visibleSpatialClusters,
@@ -307,18 +362,16 @@ fun HeatmapScreen(
             onSpatialClusterTapped = { cluster ->
                 selectedSabreGroupId = null
                 selectedRoadControlId = null
+                lastResolvedRoadControlPin = null
                 selectedSpatialClusterId = cluster.id
-                mapFocusPoint = cluster.centerLat to cluster.centerLng
-                mapFocusZoom = 14.8
-                mapFocusNonce++
+                focusMapAt(cluster.centerLat, cluster.centerLng, 14.8)
             },
             onSabreGroupTapped = { group ->
                 selectedSpatialClusterId = null
                 selectedRoadControlId = null
+                lastResolvedRoadControlPin = null
                 selectedSabreGroupId = group.id
-                mapFocusPoint = group.centerLat to group.centerLng
-                mapFocusZoom = 14.8
-                mapFocusNonce++
+                focusMapAt(group.centerLat, group.centerLng, 14.8)
             },
             roadControlPins = roadControlPins,
             selectedRoadControlId = selectedRoadControl?.id,
@@ -326,10 +379,9 @@ fun HeatmapScreen(
             onRoadControlTapped = { pin ->
                 selectedSpatialClusterId = null
                 selectedSabreGroupId = null
+                lastResolvedRoadControlPin = pin
                 selectedRoadControlId = pin.id
-                mapFocusPoint = pin.latitude to pin.longitude
-                mapFocusZoom = 17.2
-                mapFocusNonce++
+                focusMapAt(pin.latitude, pin.longitude, 17.2)
             },
             onRoadControlLongPressed = { lat, lon, zoomLevel ->
                 when (evaluateHeatmapLongPressGate(showRoadControlsOverlay, zoomLevel)) {
@@ -342,6 +394,7 @@ fun HeatmapScreen(
                     }
                     HeatmapLongPressGateResult.AUTO_ENABLE_AND_PROCEED,
                     HeatmapLongPressGateResult.PROCEED -> {
+                        HeatmapViewModelDelegate.updateDiscreteRoadControlAnchor(lat, lon)
                         if (!showRoadControlsOverlay) {
                             viewModel.setShowRoadControlsOverlay(true)
                         }
@@ -349,15 +402,17 @@ fun HeatmapScreen(
                         if (existingPin != null) {
                             selectedSpatialClusterId = null
                             selectedSabreGroupId = null
+                            lastResolvedRoadControlPin = existingPin
                             selectedRoadControlId = existingPin.id
-                            mapFocusPoint = existingPin.latitude to existingPin.longitude
-                            mapFocusZoom = 17.2
-                            mapFocusNonce++
+                            focusMapAt(existingPin.latitude, existingPin.longitude, 17.2)
                         } else {
                             pendingManualInsertCoords = lat to lon
                         }
                     }
                 }
+            },
+            onMapViewportSettled = { lat, lon ->
+                HeatmapViewModelDelegate.updateDiscreteRoadControlAnchor(lat, lon)
             },
             modifier = mapModifier
         )
@@ -477,7 +532,10 @@ fun HeatmapScreen(
                             onClick = {
                                 val next = !showRoadControlsOverlay
                                 viewModel.setShowRoadControlsOverlay(next)
-                                if (!next) selectedRoadControlId = null
+                                if (!next) {
+                                    selectedRoadControlId = null
+                                    lastResolvedRoadControlPin = null
+                                }
                             },
                             label = {
                                 val baseLabel = stringResource(R.string.heatmap_toggle_road_controls)
@@ -511,7 +569,7 @@ fun HeatmapScreen(
                     }
 
                     // Row 2: Quick Band Filter Chips (All, Ka, K, X, MRCD, Laser)
-                    if (sourceFilter != HeatmapSourceFilter.SABRE) {
+                    if (effectiveSourceFilter != HeatmapSourceFilter.SABRE) {
                         FlowWrapRow(horizontalSpacing = 8.dp, verticalSpacing = 6.dp) {
                             HeatmapBandQuickFilter.entries.forEach { quickBand ->
                                 val selected = bandQuickFilter == quickBand
@@ -549,7 +607,12 @@ fun HeatmapScreen(
                         }
                     }
 
-                    // Row 3: Time Window (7d, 30d, 90d, All) + Source Filter
+                    // Row 3: Time Window (7d, 30d, 90d, All) + Source Filter (Waze/SABRE gated by Settings)
+                    val visibleSourceFilters = if (showWazeHeatmap) {
+                        HeatmapSourceFilter.entries
+                    } else {
+                        listOf(HeatmapSourceFilter.RADAR)
+                    }
                     FlowWrapRow(horizontalSpacing = 8.dp, verticalSpacing = 6.dp) {
                         HeatmapTimeWindow.entries.forEach { window ->
                             FilterChip(
@@ -573,9 +636,9 @@ fun HeatmapScreen(
                                     .testTag("time_window_${window.shortLabel.lowercase(Locale.US)}")
                             )
                         }
-                        HeatmapSourceFilter.entries.forEach { filter ->
+                        visibleSourceFilters.forEach { filter ->
                             FilterChip(
-                                selected = sourceFilter == filter,
+                                selected = effectiveSourceFilter == filter,
                                 onClick = { sourceFilter = filter },
                                 label = {
                                     Text(
@@ -655,121 +718,177 @@ fun HeatmapScreen(
                         )
                     }
 
-                    HorizontalDivider(color = colors.divider)
+                }
+            }
+        }
 
-                    // Tappable Cluster Summary List
-                    if (visibleSpatialClusters.isEmpty() && visibleSabreGroups.isEmpty()) {
+        // Accordion 0 (Collapsed by default): Alert Clusters (Radar spatial clusters + optional SABRE groups)
+        val totalAlertClusterCount = visibleSpatialClusters.size + visibleSabreGroups.size
+        item(key = "alert_clusters_header", contentType = "accordion_header") {
+            HeatmapAccordionHeader(
+                title = "Alert Clusters",
+                count = totalAlertClusterCount,
+                expanded = alertClustersExpanded,
+                onToggle = { alertClustersExpanded = !alertClustersExpanded },
+                icon = Icons.Default.Layers,
+                iconTint = colors.accent,
+                badgeContainerColor = if (totalAlertClusterCount > 0) {
+                    colors.accentContainer
+                } else {
+                    colors.cardElevated
+                },
+                badgeContentColor = if (totalAlertClusterCount > 0) {
+                    colors.onAccentContainer
+                } else {
+                    colors.textSecondary
+                },
+                testTag = "accordion_alert_clusters"
+            )
+        }
+
+        if (alertClustersExpanded) {
+            if (visibleSpatialClusters.isEmpty() && visibleSabreGroups.isEmpty()) {
+                item(key = "empty_alert_clusters", contentType = "empty") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.outline),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("empty_alert_clusters_card")
+                    ) {
                         Text(
                             text = if (totalRetainedCount == 0) {
-                                "No alerts logged yet. Uniden R8 sessions (excluding BSM & weak false hits) and SABRE alerts populate your heatmap as you drive."
+                                if (showWazeHeatmap) {
+                                    "No alerts logged yet. Uniden R8 sessions (excluding BSM & weak false hits) and SABRE alerts populate your heatmap as you drive."
+                                } else {
+                                    "No radar alerts logged yet. Uniden R8 sessions (excluding BSM & weak false hits) populate your heatmap as you drive."
+                                }
                             } else {
                                 "No alert clusters match the current band, time window, weak-signal, or mute filters."
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(14.dp)
                         )
-                    } else {
-                        Text(
-                            text = "Alert Clusters (${visibleSpatialClusters.size + visibleSabreGroups.size}) — tap to inspect signatures:",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary
-                        )
-                        FlowWrapRow(horizontalSpacing = 8.dp, verticalSpacing = 6.dp) {
-                            visibleSpatialClusters.take(10).forEach { cluster ->
-                                val isSelected = cluster.id == selectedSpatialCluster?.id
-                                val tint = when {
-                                    cluster.isFullyMuted -> colors.textMuted
-                                    cluster.dominantBand == RadarBand.KA ||
-                                        cluster.dominantBand == RadarBand.LASER -> colors.dangerAccent
-                                    cluster.dominantBand == RadarBand.MRCD -> colors.warningAccent
-                                    else -> colors.accent
-                                }
-                                Surface(
-                                    onClick = {
-                                        selectedSabreGroupId = null
-                                        selectedRoadControlId = null
-                                        selectedSpatialClusterId = cluster.id
-                                        mapFocusPoint = cluster.centerLat to cluster.centerLng
-                                        mapFocusZoom = 14.8
-                                        mapFocusNonce++
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (isSelected) tint.copy(alpha = 0.22f) else colors.cardElevated,
-                                    border = BorderStroke(1.dp, if (isSelected) tint else colors.outline),
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("heatmap_cluster_chip_${cluster.id}")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    }
+                }
+            } else {
+                item(key = "alert_clusters_list", contentType = "alert_clusters") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.outline),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("alert_clusters_list_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Alert Clusters ($totalAlertClusterCount) — tap to inspect signatures:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary
+                            )
+                            FlowWrapRow(horizontalSpacing = 8.dp, verticalSpacing = 6.dp) {
+                                visibleSpatialClusters.take(10).forEach { cluster ->
+                                    val isSelected = cluster.id == selectedSpatialCluster?.id
+                                    val tint = when {
+                                        cluster.isFullyMuted -> colors.textMuted
+                                        cluster.dominantBand == RadarBand.KA ||
+                                            cluster.dominantBand == RadarBand.LASER -> colors.dangerAccent
+                                        cluster.dominantBand == RadarBand.MRCD -> colors.warningAccent
+                                        else -> colors.accent
+                                    }
+                                    Surface(
+                                        onClick = {
+                                            selectedSabreGroupId = null
+                                            selectedRoadControlId = null
+                                            lastResolvedRoadControlPin = null
+                                            selectedSpatialClusterId = cluster.id
+                                            focusMapAt(cluster.centerLat, cluster.centerLng, 14.8)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isSelected) tint.copy(alpha = 0.22f) else colors.cardElevated,
+                                        border = BorderStroke(1.dp, if (isSelected) tint else colors.outline),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("heatmap_cluster_chip_${cluster.id}")
                                     ) {
-                                        if (cluster.hasMutedSignatures) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.VolumeOff,
-                                                contentDescription = "Contains muted signature",
-                                                tint = colors.warningAccent,
-                                                modifier = Modifier.size(14.dp)
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (cluster.hasMutedSignatures) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                                                    contentDescription = "Contains muted signature",
+                                                    tint = colors.warningAccent,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = "${cluster.dominantBand.displayName} ×${cluster.totalSessionCount}",
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = tint,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                            Text(
+                                                text = cluster.roadName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                        Text(
-                                            text = "${cluster.dominantBand.displayName} ×${cluster.totalSessionCount}",
-                                            fontFamily = MonoFontFamily,
-                                            fontWeight = FontWeight.Bold,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = tint,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                        Text(
-                                            text = cluster.roadName,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
                                     }
                                 }
-                            }
 
-                            visibleSabreGroups.take(6).forEach { group ->
-                                val isSelected = group.id == selectedSabreGroup?.id
-                                Surface(
-                                    onClick = {
-                                        selectedSpatialClusterId = null
-                                        selectedRoadControlId = null
-                                        selectedSabreGroupId = group.id
-                                        mapFocusPoint = group.centerLat to group.centerLng
-                                        mapFocusZoom = 14.8
-                                        mapFocusNonce++
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (isSelected) colors.warningAccent.copy(alpha = 0.22f) else colors.cardElevated,
-                                    border = BorderStroke(1.dp, if (isSelected) colors.warningAccent else colors.outline),
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("heatmap_group_chip_${group.id}")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                visibleSabreGroups.take(6).forEach { group ->
+                                    val isSelected = group.id == selectedSabreGroup?.id
+                                    Surface(
+                                        onClick = {
+                                            selectedSpatialClusterId = null
+                                            selectedRoadControlId = null
+                                            lastResolvedRoadControlPin = null
+                                            selectedSabreGroupId = group.id
+                                            focusMapAt(group.centerLat, group.centerLng, 14.8)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isSelected) colors.warningAccent.copy(alpha = 0.22f) else colors.cardElevated,
+                                        border = BorderStroke(1.dp, if (isSelected) colors.warningAccent else colors.outline),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("heatmap_group_chip_${group.id}")
                                     ) {
-                                        Text(
-                                            text = "${group.primaryLabel} ×${group.hitCount}",
-                                            fontFamily = MonoFontFamily,
-                                            fontWeight = FontWeight.Bold,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = colors.warningAccent
-                                        )
-                                        Text(
-                                            text = group.roadName,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "${group.primaryLabel} ×${group.hitCount}",
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = colors.warningAccent
+                                            )
+                                            Text(
+                                                text = group.roadName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -864,10 +983,9 @@ fun HeatmapScreen(
                             }
                             selectedSpatialClusterId = null
                             selectedSabreGroupId = null
+                            lastResolvedRoadControlPin = pin
                             selectedRoadControlId = pin.id
-                            mapFocusPoint = pin.latitude to pin.longitude
-                            mapFocusZoom = 17.2
-                            mapFocusNonce++
+                            focusMapAt(pin.latitude, pin.longitude, 17.2)
                         }
                     )
                 }
@@ -937,9 +1055,7 @@ fun HeatmapScreen(
                     AutoMuteSuggestionCard(
                         suggestion = suggestion,
                         onFocusOnMap = { target ->
-                            mapFocusPoint = target.centerLat to target.centerLng
-                            mapFocusZoom = 15.2
-                            mapFocusNonce++
+                            focusMapAt(target.centerLat, target.centerLng, 15.2)
                         },
                         onAccept = { target ->
                             val zone = viewModel.acceptAutoMuteSuggestion(target)
@@ -1032,9 +1148,7 @@ fun HeatmapScreen(
                         zone = zone,
                         onFocusOnMap = { target ->
                             viewModel.setShowMuteZonesOverlay(true)
-                            mapFocusPoint = target.lat to target.lng
-                            mapFocusZoom = 15.2
-                            mapFocusNonce++
+                            focusMapAt(target.lat, target.lng, 15.2)
                         },
                         onToggleEnabled = { id -> viewModel.toggleAutoMuteZone(id) },
                         onDelete = { id ->
@@ -1402,6 +1516,7 @@ fun HeatmapScreen(
             onConfirm = { target ->
                 viewModel.confirmHeatmapRoadControl(target)
                 selectedRoadControlId = null
+                lastResolvedRoadControlPin = null
                 onShowFeedback(
                     "Confirmed & locked ${target.controlType.label}",
                     null,
@@ -1411,13 +1526,17 @@ fun HeatmapScreen(
             onDeleteAndIgnore = { target ->
                 viewModel.deleteAndIgnoreHeatmapRoadControl(target)
                 selectedRoadControlId = null
+                lastResolvedRoadControlPin = null
                 onShowFeedback(
                     "Deleted & ignored ${target.controlType.label} spot (~25 m)",
                     null,
                     null
                 )
             },
-            onDismiss = { selectedRoadControlId = null },
+            onDismiss = {
+                selectedRoadControlId = null
+                lastResolvedRoadControlPin = null
+            },
             onToggleRlcMrcdMute = { target, enabled ->
                 viewModel.setTrafficLightRlcMrcdLockout(target, enabled)
                 onShowFeedback(
@@ -1451,10 +1570,9 @@ fun HeatmapScreen(
                 ) { resolvedId ->
                     selectedSpatialClusterId = null
                     selectedSabreGroupId = null
+                    lastResolvedRoadControlPin = null
                     selectedRoadControlId = resolvedId
-                    mapFocusPoint = lat to lon
-                    mapFocusZoom = 17.2
-                    mapFocusNonce++
+                    focusMapAt(lat, lon, 17.2)
                 }
                 onShowFeedback(
                     "Saved manual ${controlType.label} override",

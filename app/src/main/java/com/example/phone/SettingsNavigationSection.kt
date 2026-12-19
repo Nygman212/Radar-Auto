@@ -62,7 +62,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -80,8 +83,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
+import com.example.db.LearnedRoadControlEntity
 import com.example.overlays.MachEHeadlightController
 import com.example.service.ROAD_CONTROL_RADIUS_OPTIONS_MI
+import com.example.service.RoadControlLearningEngine
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
@@ -94,14 +99,71 @@ import com.example.state.RadarHudSettings
 import com.example.state.RoadControlCacheSyncState
 import com.example.state.SabreStatus
 import com.example.state.TelemetrySlotMode
+import com.example.state.TelemetryTripMode
 import com.example.state.WazeAlertFilterConfig
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * 2-minute (`120_000L`) refresh cadence for solar/daytime and relative-time displays in
+ * Navigation, Cameras, and Road Controls settings (`AUD-12`).
+ */
+const val SOLAR_TICKER_INTERVAL_MS: Long = 120_000L
+
+/**
+ * Quantizes valid GPS coordinates to 0.01 deg (~1.1 km) for solar sunrise/sunset UI calculations
+ * so continuous 1-5 Hz driving telemetry does not trigger recomposition churn.
+ */
+internal fun quantizeSolarCoordinates(
+    latitude: Double?,
+    longitude: Double?
+): Pair<Double, Double>? {
+    if (latitude == null || longitude == null) return null
+    if (!MachEHeadlightController.isValidGpsCoordinates(latitude, longitude)) return null
+    return ((latitude * 100.0).roundToInt() / 100.0) to ((longitude * 100.0).roundToInt() / 100.0)
+}
+
+/**
+ * Cancellation-safe 2-minute `produceState` clock ticker (`AUD-12`) replacing per-recomposition
+ * `System.currentTimeMillis()` / `ZonedDateTime.now()` calls for solar & relative-time UI.
+ */
+@Composable
+internal fun rememberTwoMinuteClockEpochMs(
+    intervalMs: Long = SOLAR_TICKER_INTERVAL_MS
+): Long {
+    val safeIntervalMs = intervalMs.coerceAtLeast(1_000L)
+    val initialNowMs = remember(safeIntervalMs) { System.currentTimeMillis() }
+    val nowMs by produceState(initialValue = initialNowMs, key1 = safeIntervalMs) {
+        while (true) {
+            try {
+                delay(safeIntervalMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+            value = System.currentTimeMillis()
+        }
+    }
+    return nowMs
+}
+
+private data class TelemetrySettingsUiSnapshot(
+    val activeGauge: ActiveTelemetryGauge,
+    val tripMode: TelemetryTripMode,
+    val liveAutoClearDeadlineMs: Long?,
+    val lastResetFeedback: String?,
+    val calibrationFeedback: String?
+)
 
 /**
  * Pure-JVM relative timestamp formatter for regional OSM cache sync summaries.
@@ -179,8 +241,34 @@ internal fun SettingsNavigationAndMapContent(
 ) {
     val colors = RadarTheme.colors
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
-    val currentLocation by RadarAppState.currentLocation.collectAsStateWithLifecycle()
-    val ambientWeather by RadarAppState.ambientWeather.collectAsStateWithLifecycle()
+    val solarCoordsFlow = remember(viewModel) {
+        RadarAppState.currentLocation
+            .map { loc ->
+                loc?.takeIf { MachEHeadlightController.isValidGpsFix(it) }?.let { valid ->
+                    quantizeSolarCoordinates(valid.latitude, valid.longitude)
+                }
+            }
+            .distinctUntilChanged()
+    }
+    val initialSolarCoords = remember(viewModel) {
+        RadarAppState.currentLocation.value
+            ?.takeIf { MachEHeadlightController.isValidGpsFix(it) }
+            ?.let { valid -> quantizeSolarCoordinates(valid.latitude, valid.longitude) }
+    }
+    val solarCoords by solarCoordsFlow.collectAsStateWithLifecycle(initialValue = initialSolarCoords)
+
+    val isPrecipitatingFlow = remember(viewModel) {
+        RadarAppState.ambientWeather
+            .map { it?.isPrecipitating == true }
+            .distinctUntilChanged()
+    }
+    val initialIsPrecipitating = remember(viewModel) {
+        RadarAppState.ambientWeather.value?.isPrecipitating == true
+    }
+    val isPrecipitating by isPrecipitatingFlow.collectAsStateWithLifecycle(
+        initialValue = initialIsPrecipitating
+    )
+
     val normalizedMapTheme = settings.mapViewTheme.normalizedForTomTom()
     val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
     val hasTomTomKey = remember(tomTomKeyRevision) {
@@ -191,22 +279,66 @@ internal fun SettingsNavigationAndMapContent(
     } else {
         "OpenStreetMap Free Default (Street Map & OSRM Routing)"
     }
-    val headlightsNowOn = MachEHeadlightController.shouldEnableHeadlights(
-        mode = settings.machEHeadlightMode,
-        offsetMinutes = settings.headlightSolarOffsetMinutes,
-        location = currentLocation,
-        carIsDarkMode = carDarkMode,
-        persistedLatitude = settings.lastValidGpsLat,
-        persistedLongitude = settings.lastValidGpsLng,
-        isPrecipitating = ambientWeather?.isPrecipitating == true
-    )
-    val daytimeWindowSummary = MachEHeadlightController.formatDaytimeWindowSummary(
-        latitude = currentLocation?.takeIf { MachEHeadlightController.isValidGpsFix(it) }?.latitude,
-        longitude = currentLocation?.takeIf { MachEHeadlightController.isValidGpsFix(it) }?.longitude,
-        offsetMinutes = settings.headlightSolarOffsetMinutes,
-        persistedLatitude = settings.lastValidGpsLat,
-        persistedLongitude = settings.lastValidGpsLng
-    )
+
+    val solarNowMs = rememberTwoMinuteClockEpochMs()
+    val solarNow = remember(solarNowMs) {
+        Instant.ofEpochMilli(solarNowMs).atZone(ZoneId.systemDefault())
+    }
+    val headlightsNowOn = remember(
+        settings.machEHeadlightMode,
+        settings.headlightSolarOffsetMinutes,
+        solarCoords,
+        carDarkMode,
+        solarNow,
+        settings.lastValidGpsLat,
+        settings.lastValidGpsLng,
+        isPrecipitating
+    ) {
+        MachEHeadlightController.shouldEnableHeadlights(
+            mode = settings.machEHeadlightMode,
+            offsetMinutes = settings.headlightSolarOffsetMinutes,
+            latitude = solarCoords?.first,
+            longitude = solarCoords?.second,
+            carIsDarkMode = carDarkMode,
+            now = solarNow,
+            persistedLatitude = settings.lastValidGpsLat,
+            persistedLongitude = settings.lastValidGpsLng,
+            isPrecipitating = isPrecipitating
+        )
+    }
+    val daytimeWindowSummary = remember(
+        solarCoords,
+        settings.headlightSolarOffsetMinutes,
+        solarNow,
+        settings.lastValidGpsLat,
+        settings.lastValidGpsLng
+    ) {
+        MachEHeadlightController.formatDaytimeWindowSummary(
+            latitude = solarCoords?.first,
+            longitude = solarCoords?.second,
+            offsetMinutes = settings.headlightSolarOffsetMinutes,
+            now = solarNow,
+            persistedLatitude = settings.lastValidGpsLat,
+            persistedLongitude = settings.lastValidGpsLng
+        )
+    }
+
+    var lockedSliderBounceKey by remember { mutableIntStateOf(0) }
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+    fun guardPassengerSliderEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            lockedSliderBounceKey++
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -214,6 +346,38 @@ internal fun SettingsNavigationAndMapContent(
             .testTag("section_map_style"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (isMotionLocked) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_navigation_map_motion_lock_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Motion locked",
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Locked above 5 mph — tap any control to confirm passenger access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
         // 1. Map View, Style & Overlays
         Text(
             text = "Active Map Provider: $activeMapProviderLabel",
@@ -235,12 +399,14 @@ internal fun SettingsNavigationAndMapContent(
             FilterChip(
                 selected = !isSatelliteOrHybridSelected,
                 onClick = {
-                    val streetTarget = if (normalizedMapTheme == MapViewTheme.SATELLITE) {
-                        MapViewTheme.AUTO_ADAPTIVE
-                    } else {
-                        normalizedMapTheme
+                    guardPassengerEdit {
+                        val streetTarget = if (normalizedMapTheme == MapViewTheme.SATELLITE) {
+                            MapViewTheme.AUTO_ADAPTIVE
+                        } else {
+                            normalizedMapTheme
+                        }
+                        viewModel.saveSettings(settings.copy(mapViewTheme = streetTarget))
                     }
-                    viewModel.saveSettings(settings.copy(mapViewTheme = streetTarget))
                 },
                 label = { Text("Street") },
                 colors = settingsThemeFilterChipColors(),
@@ -252,8 +418,10 @@ internal fun SettingsNavigationAndMapContent(
                 selected = isSatelliteOrHybridSelected,
                 enabled = hasTomTomKey,
                 onClick = {
-                    if (hasTomTomKey) {
-                        viewModel.saveSettings(settings.copy(mapViewTheme = MapViewTheme.SATELLITE))
+                    guardPassengerEdit {
+                        if (hasTomTomKey) {
+                            viewModel.saveSettings(settings.copy(mapViewTheme = MapViewTheme.SATELLITE))
+                        }
                     }
                 },
                 label = { Text(if (hasTomTomKey) "Satellite / Hybrid" else "Satellite / Hybrid (Requires TomTom Key)") },
@@ -290,8 +458,10 @@ internal fun SettingsNavigationAndMapContent(
                     selected = normalizedMapTheme == theme && chipEnabled,
                     enabled = chipEnabled,
                     onClick = {
-                        if (chipEnabled) {
-                            viewModel.saveSettings(settings.copy(mapViewTheme = theme))
+                        guardPassengerEdit {
+                            if (chipEnabled) {
+                                viewModel.saveSettings(settings.copy(mapViewTheme = theme))
+                            }
                         }
                     },
                     label = {
@@ -326,19 +496,21 @@ internal fun SettingsNavigationAndMapContent(
                 FilterChip(
                     selected = settings.mapStyleMode == mode,
                     onClick = {
-                        val syncedViewTheme = when {
-                            mode == MapStyleMode.DARK && settings.mapViewTheme == MapViewTheme.DAYLIGHT_CRISP ->
-                                MapViewTheme.AUTO_ADAPTIVE
-                            mode == MapStyleMode.LIGHT && settings.mapViewTheme == MapViewTheme.STEALTH_DARK ->
-                                MapViewTheme.AUTO_ADAPTIVE
-                            else -> settings.mapViewTheme
-                        }
-                        viewModel.saveSettings(
-                            settings.copy(
-                                mapStyleMode = mode,
-                                mapViewTheme = syncedViewTheme
+                        guardPassengerEdit {
+                            val syncedViewTheme = when {
+                                mode == MapStyleMode.DARK && settings.mapViewTheme == MapViewTheme.DAYLIGHT_CRISP ->
+                                    MapViewTheme.AUTO_ADAPTIVE
+                                mode == MapStyleMode.LIGHT && settings.mapViewTheme == MapViewTheme.STEALTH_DARK ->
+                                    MapViewTheme.AUTO_ADAPTIVE
+                                else -> settings.mapViewTheme
+                            }
+                            viewModel.saveSettings(
+                                settings.copy(
+                                    mapStyleMode = mode,
+                                    mapViewTheme = syncedViewTheme
+                                )
                             )
-                        )
+                        }
                     },
                     label = { Text(mode.label) },
                     colors = settingsThemeFilterChipColors(),
@@ -356,7 +528,9 @@ internal fun SettingsNavigationAndMapContent(
             title = "TomTom Orbis Traffic & Incidents",
             subtitle = "Overlay live Orbis flow tiles and incident markers on map",
             checked = settings.showTrafficLayer,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(showTrafficLayer = it)) },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.saveSettings(settings.copy(showTrafficLayer = enabled)) }
+            },
             testTag = "settings_toggle_traffic"
         )
         ToggleSettingRow(
@@ -364,7 +538,9 @@ internal fun SettingsNavigationAndMapContent(
             title = stringResource(R.string.speed_auto_zoom_title),
             subtitle = stringResource(R.string.speed_auto_zoom_subtitle),
             checked = settings.speedAutoZoomEnabled,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(speedAutoZoomEnabled = it)) },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.saveSettings(settings.copy(speedAutoZoomEnabled = enabled)) }
+            },
             testTag = "settings_toggle_speed_auto_zoom"
         )
         AnimatedVisibility(
@@ -376,10 +552,10 @@ internal fun SettingsNavigationAndMapContent(
                 selectedMode = settings.highwayFollowZoomMode,
                 isMotionLocked = isMotionLocked,
                 onSelectMode = { mode ->
-                    if (isMotionLocked) {
-                        onRequirePassengerConfirm()
-                    } else if (mode != settings.highwayFollowZoomMode) {
-                        viewModel.saveSettings(settings.copy(highwayFollowZoomMode = mode))
+                    guardPassengerEdit {
+                        if (mode != settings.highwayFollowZoomMode) {
+                            viewModel.saveSettings(settings.copy(highwayFollowZoomMode = mode))
+                        }
                     }
                 }
             )
@@ -389,7 +565,9 @@ internal fun SettingsNavigationAndMapContent(
             title = stringResource(R.string.avoid_tolls_label),
             subtitle = "Exclude toll roads from TomTom Extended Routing & Matrix ETAs",
             checked = settings.avoidTolls,
-            onCheckedChange = { if (it != settings.avoidTolls) viewModel.toggleAvoidTolls() },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { if (enabled != settings.avoidTolls) viewModel.toggleAvoidTolls() }
+            },
             testTag = "settings_toggle_avoid_tolls"
         )
         ToggleSettingRow(
@@ -397,7 +575,9 @@ internal fun SettingsNavigationAndMapContent(
             title = stringResource(R.string.avoid_highways_label),
             subtitle = "Prefer surface roads over motorways when routing",
             checked = settings.avoidHighways,
-            onCheckedChange = { if (it != settings.avoidHighways) viewModel.toggleAvoidHighways() },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { if (enabled != settings.avoidHighways) viewModel.toggleAvoidHighways() }
+            },
             testTag = "settings_toggle_avoid_highways"
         )
         ToggleSettingRow(
@@ -405,14 +585,18 @@ internal fun SettingsNavigationAndMapContent(
             title = "SABRE Trap Heatmap Overlay",
             subtitle = "Highlight recurring speed trap zones on map",
             checked = settings.showSabreHeatmapLayer,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(showSabreHeatmapLayer = it)) }
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.saveSettings(settings.copy(showSabreHeatmapLayer = enabled)) }
+            }
         )
         ToggleSettingRow(
             icon = Icons.Default.Layers,
             title = "NEXRAD Weather Radar Layer",
             subtitle = "Overlay live precipitation tiles",
             checked = settings.showWeatherRadarLayer,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(showWeatherRadarLayer = it)) }
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.saveSettings(settings.copy(showWeatherRadarLayer = enabled)) }
+            }
         )
         if (uiPolicy.showGranularNavigationSliders) {
             ToggleSettingRow(
@@ -420,7 +604,9 @@ internal fun SettingsNavigationAndMapContent(
                 title = "Overhead Aircraft Layer",
                 subtitle = "Show nearby ADS-B enforcement aircraft",
                 checked = settings.showAircraftLayer,
-                onCheckedChange = { viewModel.saveSettings(settings.copy(showAircraftLayer = it)) },
+                onCheckedChange = { enabled ->
+                    guardPassengerEdit { viewModel.saveSettings(settings.copy(showAircraftLayer = enabled)) }
+                },
                 testTag = "settings_toggle_aircraft_layer"
             )
         }
@@ -429,7 +615,9 @@ internal fun SettingsNavigationAndMapContent(
             title = stringResource(R.string.altitude_pill_title),
             subtitle = stringResource(R.string.altitude_pill_subtitle),
             checked = settings.showAltitudeInStatusPill,
-            onCheckedChange = { viewModel.setShowAltitudeInStatusPill(it) },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setShowAltitudeInStatusPill(enabled) }
+            },
             testTag = "settings_toggle_altitude_pill"
         )
 
@@ -472,7 +660,11 @@ internal fun SettingsNavigationAndMapContent(
             MachEHeadlightMode.entries.forEach { mode ->
                 FilterChip(
                     selected = settings.machEHeadlightMode == mode,
-                    onClick = { viewModel.saveSettings(settings.copy(machEHeadlightMode = mode)) },
+                    onClick = {
+                        guardPassengerEdit {
+                            viewModel.saveSettings(settings.copy(machEHeadlightMode = mode))
+                        }
+                    },
                     label = {
                         Text(
                             text = mode.shortLabel,
@@ -494,18 +686,22 @@ internal fun SettingsNavigationAndMapContent(
             color = colors.textSecondary
         )
         if (uiPolicy.showGranularNavigationSliders && settings.machEHeadlightMode == MachEHeadlightMode.SUNRISE_SUNSET) {
-            SliderSettingRow(
-                title = stringResource(R.string.mache_headlight_offset_title),
-                value = settings.headlightSolarOffsetMinutes.toFloat(),
-                valueRange = 0f..100f,
-                valueFormatter = { "${it.roundToInt()} min" },
-                onValueCommitted = {
-                    viewModel.saveSettings(
-                        settings.copy(headlightSolarOffsetMinutes = it.roundToInt().coerceIn(0, 100))
-                    )
-                },
-                testTag = "mache_headlight_offset_slider"
-            )
+            key(lockedSliderBounceKey) {
+                SliderSettingRow(
+                    title = stringResource(R.string.mache_headlight_offset_title),
+                    value = settings.headlightSolarOffsetMinutes.toFloat(),
+                    valueRange = 0f..100f,
+                    valueFormatter = { "${it.roundToInt()} min" },
+                    onValueCommitted = { offset ->
+                        guardPassengerSliderEdit {
+                            viewModel.saveSettings(
+                                settings.copy(headlightSolarOffsetMinutes = offset.roundToInt().coerceIn(0, 100))
+                            )
+                        }
+                    },
+                    testTag = "mache_headlight_offset_slider"
+                )
+            }
             Text(
                 text = "$daytimeWindowSummary • Auto-refreshes every 2 min",
                 style = MaterialTheme.typography.bodySmall,
@@ -515,7 +711,20 @@ internal fun SettingsNavigationAndMapContent(
 
         // 5. Top HUD Text Scale
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        SettingsTopHudFontScaleSection(viewModel = viewModel)
+        Box(modifier = Modifier.fillMaxWidth()) {
+            SettingsTopHudFontScaleSection(viewModel = viewModel)
+            if (isMotionLocked) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clickable(
+                            role = Role.Button,
+                            onClick = onRequirePassengerConfirm
+                        )
+                        .testTag("settings_top_hud_font_scale_motion_lock_overlay")
+                )
+            }
+        }
 
         // 6. Cockpit Upcoming Steps (3 | 4)
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
@@ -567,7 +776,9 @@ internal fun SettingsNavigationAndMapContent(
                     val tag = "settings_cockpit_upcoming_steps_$stepCount"
                     if (selected) {
                         Button(
-                            onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
+                            onClick = {
+                                guardPassengerEdit { viewModel.setCockpitUpcomingStepsCount(stepCount) }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -588,7 +799,9 @@ internal fun SettingsNavigationAndMapContent(
                         }
                     } else {
                         OutlinedButton(
-                            onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
+                            onClick = {
+                                guardPassengerEdit { viewModel.setCockpitUpcomingStepsCount(stepCount) }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -616,7 +829,9 @@ internal fun SettingsNavigationAndMapContent(
             SettingsCorridorFiltersContent(
                 viewModel = viewModel,
                 settings = settings,
-                uiPolicy = uiPolicy
+                uiPolicy = uiPolicy,
+                isMotionLocked = isMotionLocked,
+                onRequirePassengerConfirm = onRequirePassengerConfirm
             )
         }
 
@@ -625,7 +840,9 @@ internal fun SettingsNavigationAndMapContent(
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
             SettingsTelemetrySlotEnthusiastContent(
                 viewModel = viewModel,
-                settings = settings
+                settings = settings,
+                isMotionLocked = isMotionLocked,
+                onRequirePassengerConfirm = onRequirePassengerConfirm
             )
         }
     }
@@ -732,11 +949,62 @@ private fun HighwayFollowZoomSelector(
 @Composable
 private fun SettingsTelemetrySlotEnthusiastContent(
     viewModel: RadarHudViewModel,
-    settings: RadarHudSettings
+    settings: RadarHudSettings,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
 ) {
     val colors = RadarTheme.colors
-    val telemetryGaugeState by viewModel.telemetryGaugeState.collectAsStateWithLifecycle()
-    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val telemetryUiFlow = remember(viewModel) {
+        viewModel.telemetryGaugeState
+            .map { state ->
+                TelemetrySettingsUiSnapshot(
+                    activeGauge = state.activeGauge,
+                    tripMode = state.tripMode,
+                    liveAutoClearDeadlineMs = state.liveAutoClearDeadlineMs,
+                    lastResetFeedback = state.lastResetFeedback,
+                    calibrationFeedback = state.calibrationFeedback
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val initialTelemetryUi = remember(viewModel) {
+        val state = viewModel.telemetryGaugeState.value
+        TelemetrySettingsUiSnapshot(
+            activeGauge = state.activeGauge,
+            tripMode = state.tripMode,
+            liveAutoClearDeadlineMs = state.liveAutoClearDeadlineMs,
+            lastResetFeedback = state.lastResetFeedback,
+            calibrationFeedback = state.calibrationFeedback
+        )
+    }
+    val telemetryUi by telemetryUiFlow.collectAsStateWithLifecycle(initialValue = initialTelemetryUi)
+
+    val isParkedForCalFlow = remember(viewModel) {
+        viewModel.currentSpeedMph
+            .map { it < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH }
+            .distinctUntilChanged()
+    }
+    val initialIsParkedForCal = remember(viewModel) {
+        viewModel.currentSpeedMph.value < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH
+    }
+    val isParkedForCal by isParkedForCalFlow.collectAsStateWithLifecycle(initialValue = initialIsParkedForCal)
+
+    var lockedSliderBounceKey by remember { mutableIntStateOf(0) }
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+    fun guardPassengerSliderEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            lockedSliderBounceKey++
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -777,7 +1045,7 @@ private fun SettingsTelemetrySlotEnthusiastContent(
             }
             val slotBadgeText = when (settings.telemetrySlotMode) {
                 TelemetrySlotMode.BOTH -> {
-                    val face = when (telemetryGaugeState.activeGauge) {
+                    val face = when (telemetryUi.activeGauge) {
                         ActiveTelemetryGauge.G_FORCE -> "G-Force"
                         ActiveTelemetryGauge.ALTIMETER -> "Altimeter"
                     }
@@ -814,7 +1082,7 @@ private fun SettingsTelemetrySlotEnthusiastContent(
                         val tag = "telemetry_slot_mode_${mode.name.lowercase()}"
                         if (selected) {
                             Button(
-                                onClick = { viewModel.setTelemetrySlotMode(mode) },
+                                onClick = { guardPassengerEdit { viewModel.setTelemetrySlotMode(mode) } },
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
@@ -835,7 +1103,7 @@ private fun SettingsTelemetrySlotEnthusiastContent(
                             }
                         } else {
                             OutlinedButton(
-                                onClick = { viewModel.setTelemetrySlotMode(mode) },
+                                onClick = { guardPassengerEdit { viewModel.setTelemetrySlotMode(mode) } },
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
@@ -863,7 +1131,9 @@ private fun SettingsTelemetrySlotEnthusiastContent(
             title = stringResource(R.string.telemetry_slot_auto_toggle_title),
             subtitle = stringResource(R.string.telemetry_slot_auto_toggle_subtitle),
             checked = settings.showTelemetryGaugeOnAuto,
-            onCheckedChange = { viewModel.setShowTelemetryGaugeOnAuto(it) },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setShowTelemetryGaugeOnAuto(enabled) }
+            },
             testTag = "settings_toggle_telemetry_on_auto"
         )
 
@@ -874,10 +1144,10 @@ private fun SettingsTelemetrySlotEnthusiastContent(
                 color = colors.accent
             )
             TelemetryTripModeSelectorRow(
-                selectedMode = telemetryGaugeState.tripMode,
-                liveAutoClearDeadlineMs = telemetryGaugeState.liveAutoClearDeadlineMs,
-                onSelect = { viewModel.setTelemetryTripMode(it) },
-                onHoldReset = { viewModel.resetTelemetryTripBucket(it) },
+                selectedMode = telemetryUi.tripMode,
+                liveAutoClearDeadlineMs = telemetryUi.liveAutoClearDeadlineMs,
+                onSelect = { mode -> guardPassengerEdit { viewModel.setTelemetryTripMode(mode) } },
+                onHoldReset = { mode -> guardPassengerEdit { viewModel.resetTelemetryTripBucket(mode) } },
                 testTagPrefix = "settings_telemetry_trip",
                 compact = false
             )
@@ -886,7 +1156,7 @@ private fun SettingsTelemetrySlotEnthusiastContent(
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary
             )
-            telemetryGaugeState.lastResetFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
+            telemetryUi.lastResetFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
                 Text(
                     text = feedback,
                     style = MaterialTheme.typography.labelSmall,
@@ -896,30 +1166,33 @@ private fun SettingsTelemetrySlotEnthusiastContent(
             }
         }
 
-        SliderSettingRow(
-            title = stringResource(R.string.telemetry_comet_tail_title),
-            value = settings.gForceCometTailSeconds.coerceIn(0f, 5f),
-            valueRange = 0f..5f,
-            steps = 9,
-            valueFormatter = { raw ->
-                val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
-                if (snapped <= 0.01f) "Off" else String.format(Locale.US, "%.1fs", snapped)
-            },
-            onValueCommitted = { raw ->
-                val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
-                viewModel.setGForceCometTailSeconds(snapped)
-            },
-            testTag = "slider_gforce_comet_tail"
-        )
+        key(lockedSliderBounceKey) {
+            SliderSettingRow(
+                title = stringResource(R.string.telemetry_comet_tail_title),
+                value = settings.gForceCometTailSeconds.coerceIn(0f, 5f),
+                valueRange = 0f..5f,
+                steps = 9,
+                valueFormatter = { raw ->
+                    val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                    if (snapped <= 0.01f) "Off" else String.format(Locale.US, "%.1fs", snapped)
+                },
+                onValueCommitted = { raw ->
+                    guardPassengerSliderEdit {
+                        val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                        viewModel.setGForceCometTailSeconds(snapped)
+                    }
+                },
+                testTag = "slider_gforce_comet_tail"
+            )
+        }
         Text(
             text = stringResource(R.string.telemetry_comet_tail_caption),
             style = MaterialTheme.typography.bodySmall,
             color = colors.textSecondary
         )
 
-        val isParkedForCal = currentSpeedMph < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH
         OutlinedButton(
-            onClick = { viewModel.calibrateGForceZero() },
+            onClick = { guardPassengerEdit { viewModel.calibrateGForceZero() } },
             enabled = isParkedForCal,
             border = BorderStroke(1.dp, if (isParkedForCal) colors.accent else colors.outline),
             modifier = Modifier
@@ -951,7 +1224,7 @@ private fun SettingsTelemetrySlotEnthusiastContent(
             style = MaterialTheme.typography.bodySmall,
             color = colors.textSecondary
         )
-        telemetryGaugeState.calibrationFeedback?.takeIf { it.isNotBlank() }?.let { calFeedback ->
+        telemetryUi.calibrationFeedback?.takeIf { it.isNotBlank() }?.let { calFeedback ->
             Text(
                 text = calFeedback,
                 style = MaterialTheme.typography.labelSmall,
@@ -966,7 +1239,9 @@ private fun SettingsTelemetrySlotEnthusiastContent(
 internal fun SettingsCorridorFiltersContent(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
-    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
+    isMotionLocked: Boolean = false,
+    onRequirePassengerConfirm: () -> Unit = {}
 ) {
     if (!uiPolicy.showCorridorFiltersCard) return
     val colors = RadarTheme.colors
@@ -974,6 +1249,22 @@ internal fun SettingsCorridorFiltersContent(
     val isNativeAaLayout = playCompliantAaLayoutEnabled ||
         settings.playCompliantAaLayoutEnabled ||
         BuildConfig.IS_PLAY_STORE
+    var lockedSliderBounceKey by remember { mutableIntStateOf(0) }
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+    fun guardPassengerSliderEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            lockedSliderBounceKey++
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
     val isHighwayPreset = abs(settings.corridorWidthMeters - 45f) < 3f &&
         abs(settings.lookaheadMiles - 6.0f) < 0.3f &&
         abs(settings.alertThresholdMiles - 1.5f) < 0.2f
@@ -1030,13 +1321,15 @@ internal fun SettingsCorridorFiltersContent(
             FilterChip(
                 selected = isHighwayPreset,
                 onClick = {
-                    viewModel.saveSettings(
-                        settings.copy(
-                            alertThresholdMiles = 1.5f,
-                            corridorWidthMeters = 45f,
-                            lookaheadMiles = 6.0f
+                    guardPassengerEdit {
+                        viewModel.saveSettings(
+                            settings.copy(
+                                alertThresholdMiles = 1.5f,
+                                corridorWidthMeters = 45f,
+                                lookaheadMiles = 6.0f
+                            )
                         )
-                    )
+                    }
                 },
                 label = { Text("Highway (6 mi)") },
                 colors = settingsThemeFilterChipColors(),
@@ -1047,13 +1340,15 @@ internal fun SettingsCorridorFiltersContent(
             FilterChip(
                 selected = isCityPreset,
                 onClick = {
-                    viewModel.saveSettings(
-                        settings.copy(
-                            alertThresholdMiles = 0.8f,
-                            corridorWidthMeters = 30f,
-                            lookaheadMiles = 2.5f
+                    guardPassengerEdit {
+                        viewModel.saveSettings(
+                            settings.copy(
+                                alertThresholdMiles = 0.8f,
+                                corridorWidthMeters = 30f,
+                                lookaheadMiles = 2.5f
+                            )
                         )
-                    )
+                    }
                 },
                 label = { Text("City (2.5 mi)") },
                 colors = settingsThemeFilterChipColors(),
@@ -1064,40 +1359,56 @@ internal fun SettingsCorridorFiltersContent(
         }
 
         if (uiPolicy.showGranularCorridorSliders) {
-            SliderSettingRow(
-                title = "Heads-Up Alert Proximity",
-                value = settings.alertThresholdMiles,
-                valueRange = 0.5f..3.0f,
-                valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
-                onValueCommitted = { viewModel.saveSettings(settings.copy(alertThresholdMiles = it)) },
-                testTag = "slider_corridor_alert_proximity"
-            )
-            SliderSettingRow(
-                title = "Route Corridor Half-Width",
-                value = settings.corridorWidthMeters,
-                valueRange = 25f..80f,
-                valueFormatter = { "${it.roundToInt()} m" },
-                onValueCommitted = { viewModel.saveSettings(settings.copy(corridorWidthMeters = it)) },
-                testTag = "slider_corridor_half_width"
-            )
-            SliderSettingRow(
-                title = "Forward Lookahead Horizon",
-                value = settings.lookaheadMiles,
-                valueRange = 2.0f..10.0f,
-                valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
-                onValueCommitted = { viewModel.saveSettings(settings.copy(lookaheadMiles = it)) },
-                testTag = "slider_corridor_lookahead"
-            )
-            SliderSettingRow(
-                title = "SABRE Polling Interval",
-                value = settings.sabrePollingIntervalSec.toFloat(),
-                valueRange = 10f..60f,
-                valueFormatter = { "${it.roundToInt()} s" },
-                onValueCommitted = {
-                    viewModel.saveSettings(settings.copy(sabrePollingIntervalSec = it.roundToInt()))
-                },
-                testTag = "slider_sabre_polling_interval"
-            )
+            key(lockedSliderBounceKey) {
+                SliderSettingRow(
+                    title = "Heads-Up Alert Proximity",
+                    value = settings.alertThresholdMiles,
+                    valueRange = 0.5f..3.0f,
+                    valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
+                    onValueCommitted = { miles ->
+                        guardPassengerSliderEdit {
+                            viewModel.saveSettings(settings.copy(alertThresholdMiles = miles))
+                        }
+                    },
+                    testTag = "slider_corridor_alert_proximity"
+                )
+                SliderSettingRow(
+                    title = "Route Corridor Half-Width",
+                    value = settings.corridorWidthMeters,
+                    valueRange = 25f..80f,
+                    valueFormatter = { "${it.roundToInt()} m" },
+                    onValueCommitted = { width ->
+                        guardPassengerSliderEdit {
+                            viewModel.saveSettings(settings.copy(corridorWidthMeters = width))
+                        }
+                    },
+                    testTag = "slider_corridor_half_width"
+                )
+                SliderSettingRow(
+                    title = "Forward Lookahead Horizon",
+                    value = settings.lookaheadMiles,
+                    valueRange = 2.0f..10.0f,
+                    valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
+                    onValueCommitted = { horizon ->
+                        guardPassengerSliderEdit {
+                            viewModel.saveSettings(settings.copy(lookaheadMiles = horizon))
+                        }
+                    },
+                    testTag = "slider_corridor_lookahead"
+                )
+                SliderSettingRow(
+                    title = "SABRE Polling Interval",
+                    value = settings.sabrePollingIntervalSec.toFloat(),
+                    valueRange = 10f..60f,
+                    valueFormatter = { "${it.roundToInt()} s" },
+                    onValueCommitted = { sec ->
+                        guardPassengerSliderEdit {
+                            viewModel.saveSettings(settings.copy(sabrePollingIntervalSec = sec.roundToInt()))
+                        }
+                    },
+                    testTag = "slider_sabre_polling_interval"
+                )
+            }
 
             if (uiPolicy.showTurnPreviewTimingCards && !uiPolicy.isStandardMode) {
                 // Card 1: Highway Turn Preview Timing (Enthusiast Mode Only)
@@ -1140,62 +1451,68 @@ internal fun SettingsCorridorFiltersContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary
                         )
-                        SliderSettingRow(
-                            title = "Early \"NEXT\" Preview Distance",
-                            value = RadarHudSettings.toHighwayPreGateSliderPosition(
-                                settings.clampedHighwayPreGateLookaheadMiles
-                            ),
-                            valueRange = RadarHudSettings.MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
-                            steps = 7,
-                            valueFormatter = {
-                                val resolved = RadarHudSettings.fromHighwayPreGateSliderPosition(it)
-                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
-                                    "Always"
-                                } else {
-                                    String.format(Locale.US, "%.1f mi", resolved)
-                                }
-                            },
-                            onValueCommitted = {
-                                viewModel.saveSettings(
-                                    settings.copy(
-                                        highwayPreGateLookaheadMiles = RadarHudSettings.fromHighwayPreGateSliderPosition(it)
-                                    )
-                                )
-                            },
-                            testTag = "slider_corridor_highway_pre_gate_lookahead"
-                        )
-                        if (!isNativeAaLayout) {
+                        key(lockedSliderBounceKey) {
                             SliderSettingRow(
-                                title = "Back-to-Back Turn Gap (\"THEN\")",
-                                value = RadarHudSettings.toHighwayCompoundGapSliderPosition(
-                                    settings.clampedHighwayCompoundTurnGapMiles
+                                title = "Early \"NEXT\" Preview Distance",
+                                value = RadarHudSettings.toHighwayPreGateSliderPosition(
+                                    settings.clampedHighwayPreGateLookaheadMiles
                                 ),
-                                valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-                                steps = 13,
+                                valueRange = RadarHudSettings.MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                                steps = 7,
                                 valueFormatter = {
-                                    val resolved = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
+                                    val resolved = RadarHudSettings.fromHighwayPreGateSliderPosition(it)
                                     if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
                                         "Always"
                                     } else {
                                         String.format(Locale.US, "%.1f mi", resolved)
                                     }
                                 },
-                                onValueCommitted = {
-                                    viewModel.saveSettings(
-                                        settings.copy(
-                                            highwayCompoundTurnGapMiles = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
+                                onValueCommitted = { pos ->
+                                    guardPassengerSliderEdit {
+                                        viewModel.saveSettings(
+                                            settings.copy(
+                                                highwayPreGateLookaheadMiles = RadarHudSettings.fromHighwayPreGateSliderPosition(pos)
+                                            )
                                         )
-                                    )
+                                    }
                                 },
-                                testTag = "slider_corridor_highway_compound_turn_gap"
+                                testTag = "slider_corridor_highway_pre_gate_lookahead"
                             )
-                        } else {
-                            Text(
-                                text = "Native Android Auto active — \"THEN\" turn gap hidden (single \"NEXT\" strip only).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textMuted,
-                                modifier = Modifier.testTag("corridor_highway_then_native_aa_note")
-                            )
+                            if (!isNativeAaLayout) {
+                                SliderSettingRow(
+                                    title = "Back-to-Back Turn Gap (\"THEN\")",
+                                    value = RadarHudSettings.toHighwayCompoundGapSliderPosition(
+                                        settings.clampedHighwayCompoundTurnGapMiles
+                                    ),
+                                    valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                                    steps = 13,
+                                    valueFormatter = {
+                                        val resolved = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
+                                        if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                            "Always"
+                                        } else {
+                                            String.format(Locale.US, "%.1f mi", resolved)
+                                        }
+                                    },
+                                    onValueCommitted = { pos ->
+                                        guardPassengerSliderEdit {
+                                            viewModel.saveSettings(
+                                                settings.copy(
+                                                    highwayCompoundTurnGapMiles = RadarHudSettings.fromHighwayCompoundGapSliderPosition(pos)
+                                                )
+                                            )
+                                        }
+                                    },
+                                    testTag = "slider_corridor_highway_compound_turn_gap"
+                                )
+                            } else {
+                                Text(
+                                    text = "Native Android Auto active — \"THEN\" turn gap hidden (single \"NEXT\" strip only).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textMuted,
+                                    modifier = Modifier.testTag("corridor_highway_then_native_aa_note")
+                                )
+                            }
                         }
                     }
                 }
@@ -1240,63 +1557,69 @@ internal fun SettingsCorridorFiltersContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary
                         )
-                        SliderSettingRow(
-                            title = "Early \"NEXT\" Preview Distance",
-                            value = RadarHudSettings.toCityPreGateSliderPosition(
-                                settings.clampedCityPreGateLookaheadMiles
-                            ),
-                            valueRange = RadarHudSettings.MIN_CITY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_PRE_GATE_LOOKAHEAD_MILES,
-                            steps = 13,
-                            valueFormatter = {
-                                val resolved = RadarHudSettings.fromCityPreGateSliderPosition(it)
-                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
-                                    "Always"
-                                } else {
-                                    String.format(Locale.US, "%.1f mi", resolved)
-                                }
-                            },
-                            onValueCommitted = {
-                                viewModel.saveSettings(
-                                    settings.copy(
-                                        cityPreGateLookaheadMiles = RadarHudSettings.fromCityPreGateSliderPosition(it)
-                                    )
-                                )
-                            },
-                            testTag = "slider_corridor_city_pre_gate_lookahead"
-                        )
-                        if (!isNativeAaLayout) {
+                        key(lockedSliderBounceKey) {
                             SliderSettingRow(
-                                title = "Back-to-Back Turn Gap (\"THEN\")",
-                                value = RadarHudSettings.toCityCompoundGapSliderPosition(
-                                    settings.clampedCityCompoundTurnGapMiles
+                                title = "Early \"NEXT\" Preview Distance",
+                                value = RadarHudSettings.toCityPreGateSliderPosition(
+                                    settings.clampedCityPreGateLookaheadMiles
                                 ),
-                                valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_COMPOUND_TURN_GAP_MILES,
-                                steps = 9,
+                                valueRange = RadarHudSettings.MIN_CITY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                                steps = 13,
                                 valueFormatter = {
-                                    val resolved = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
+                                    val resolved = RadarHudSettings.fromCityPreGateSliderPosition(it)
                                     if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
                                         "Always"
                                     } else {
-                                        val approxFeet = ((resolved * 5280f) / 50f).roundToInt() * 50
-                                        String.format(Locale.US, "%.2f mi (~%d ft)", resolved, approxFeet)
+                                        String.format(Locale.US, "%.1f mi", resolved)
                                     }
                                 },
-                                onValueCommitted = {
-                                    viewModel.saveSettings(
-                                        settings.copy(
-                                            cityCompoundTurnGapMiles = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
+                                onValueCommitted = { pos ->
+                                    guardPassengerSliderEdit {
+                                        viewModel.saveSettings(
+                                            settings.copy(
+                                                cityPreGateLookaheadMiles = RadarHudSettings.fromCityPreGateSliderPosition(pos)
+                                            )
                                         )
-                                    )
+                                    }
                                 },
-                                testTag = "slider_corridor_city_compound_turn_gap"
+                                testTag = "slider_corridor_city_pre_gate_lookahead"
                             )
-                        } else {
-                            Text(
-                                text = "Native Android Auto active — \"THEN\" turn gap hidden (single \"NEXT\" strip only).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textMuted,
-                                modifier = Modifier.testTag("corridor_city_then_native_aa_note")
-                            )
+                            if (!isNativeAaLayout) {
+                                SliderSettingRow(
+                                    title = "Back-to-Back Turn Gap (\"THEN\")",
+                                    value = RadarHudSettings.toCityCompoundGapSliderPosition(
+                                        settings.clampedCityCompoundTurnGapMiles
+                                    ),
+                                    valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_COMPOUND_TURN_GAP_MILES,
+                                    steps = 9,
+                                    valueFormatter = {
+                                        val resolved = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
+                                        if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                            "Always"
+                                        } else {
+                                            val approxFeet = ((resolved * 5280f) / 50f).roundToInt() * 50
+                                            String.format(Locale.US, "%.2f mi (~%d ft)", resolved, approxFeet)
+                                        }
+                                    },
+                                    onValueCommitted = { pos ->
+                                        guardPassengerSliderEdit {
+                                            viewModel.saveSettings(
+                                                settings.copy(
+                                                    cityCompoundTurnGapMiles = RadarHudSettings.fromCityCompoundGapSliderPosition(pos)
+                                                )
+                                            )
+                                        }
+                                    },
+                                    testTag = "slider_corridor_city_compound_turn_gap"
+                                )
+                            } else {
+                                Text(
+                                    text = "Native Android Auto active — \"THEN\" turn gap hidden (single \"NEXT\" strip only).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textMuted,
+                                    modifier = Modifier.testTag("corridor_city_then_native_aa_note")
+                                )
+                            }
                         }
                     }
                 }
@@ -1357,8 +1680,13 @@ internal fun SettingsCamerasAndWzSabreContent(
     }
 
     val selectedCameraRadiusMi = settings.clampedCameraDownloadRadiusMi
-    val cameraLastUpdatedLabel = remember(cameraDbStatus.lastUpdatedMs, cameraDbStatus.isRefreshing) {
-        formatOsmCacheLastUpdated(cameraDbStatus.lastUpdatedMs)
+    val relativeNowMs = rememberTwoMinuteClockEpochMs()
+    val cameraLastUpdatedLabel = remember(
+        cameraDbStatus.lastUpdatedMs,
+        cameraDbStatus.isRefreshing,
+        relativeNowMs
+    ) {
+        formatOsmCacheLastUpdated(cameraDbStatus.lastUpdatedMs, nowMs = relativeNowMs)
     }
     val wazeEnabledCount = settings.wazeAlertFilters.enabledCategoryCount
     val wazeActiveBadge = "$wazeEnabledCount/${WazeAlertFilterConfig.TOTAL_CATEGORY_COUNT} Active"
@@ -1516,7 +1844,9 @@ internal fun SettingsCamerasAndWzSabreContent(
             title = stringResource(R.string.speed_camera_alerts_title),
             subtitle = stringResource(R.string.speed_camera_alerts_subtitle),
             checked = settings.speedCameraAlertsEnabled,
-            onCheckedChange = { viewModel.setSpeedCameraAlertsEnabled(it) },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setSpeedCameraAlertsEnabled(enabled) }
+            },
             testTag = "toggle_speed_camera_alerts"
         )
         ToggleSettingRow(
@@ -1524,7 +1854,9 @@ internal fun SettingsCamerasAndWzSabreContent(
             title = stringResource(R.string.red_light_camera_alerts_title),
             subtitle = stringResource(R.string.red_light_camera_alerts_subtitle),
             checked = settings.redLightCameraAlertsEnabled,
-            onCheckedChange = { viewModel.setRedLightCameraAlertsEnabled(it) },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setRedLightCameraAlertsEnabled(enabled) }
+            },
             testTag = "toggle_red_light_camera_alerts"
         )
 
@@ -1824,7 +2156,20 @@ internal fun SettingsCamerasAndWzSabreContent(
             }
         }
 
-        // 4. Collapsed-by-default Waze Filters Sub-Dropdown (Both modes, active count badge on header)
+        // 4. Show Waze on Heatmap Toggle (OFF by default — Radar-only Heatmap unless enabled)
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.Map,
+            title = "Show Waze on Heatmap",
+            subtitle = "OFF by default — Heatmap shows Radar only unless enabled",
+            checked = settings.showWazeHeatmapEnabled,
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setShowWazeHeatmapEnabled(enabled) }
+            },
+            testTag = "toggle_show_waze_heatmap"
+        )
+
+        // 5. Collapsed-by-default Waze Filters Sub-Dropdown (Both modes, active count badge on header)
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         Card(
             colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
@@ -2097,15 +2442,49 @@ internal fun SettingsRoadControlsContent(
 ) {
     val colors = RadarTheme.colors
     val learnedControls by viewModel.learnedRoadControls.collectAsStateWithLifecycle()
-    val upcomingControls by viewModel.upcomingRoadControls.collectAsStateWithLifecycle()
+    val upcomingControlsCountFlow = remember(viewModel) {
+        viewModel.upcomingRoadControls
+            .map { it.size }
+            .distinctUntilChanged()
+    }
+    val initialUpcomingControlsCount = remember(viewModel) {
+        viewModel.upcomingRoadControls.value.size
+    }
+    val upcomingControlsCount by upcomingControlsCountFlow.collectAsStateWithLifecycle(
+        initialValue = initialUpcomingControlsCount
+    )
     val syncState by viewModel.roadControlCacheSyncState.collectAsStateWithLifecycle()
 
-    val customOverrideCount = learnedControls.count { it.status == com.example.state.RoadControlStatus.CONFIRMED }
-    val hiddenOverrideCount = learnedControls.count { it.status == com.example.state.RoadControlStatus.DISMISSED }
+    val overridePartition = remember(learnedControls) {
+        RoadControlLearningEngine.partitionManualRoadControlOverrides(
+            learnedControls.map { control ->
+                LearnedRoadControlEntity(
+                    id = control.id,
+                    controlType = control.controlType.name,
+                    latitude = control.latitude,
+                    longitude = control.longitude,
+                    headingDeg = control.headingDeg,
+                    roadName = control.roadName,
+                    stopCount = control.stopCount,
+                    passThroughCount = control.passThroughCount,
+                    avgStopDurationMs = control.avgStopDurationMs,
+                    status = control.status.name,
+                    createdAtMs = control.createdAtMs,
+                    lastSeenAtMs = control.lastSeenAtMs,
+                    userLocked = control.userLocked,
+                    userDeleted = control.userDeleted
+                )
+            }
+        )
+    }
+    val customOverrideCount = overridePartition.activeOverrides.size
+    val hiddenOverrideCount = overridePartition.tombstones.size
     val totalManualOverrides = customOverrideCount + hiddenOverrideCount
+    val hasManualOverrides = totalManualOverrides > 0
     val selectedRadiusMi = settings.clampedRoadControlDownloadRadiusMi
-    val lastUpdatedLabel = remember(syncState.lastSyncEpochMs, syncState.isSyncing) {
-        formatOsmCacheLastUpdated(syncState.lastSyncEpochMs)
+    val relativeNowMs = rememberTwoMinuteClockEpochMs()
+    val lastUpdatedLabel = remember(syncState.lastSyncEpochMs, syncState.isSyncing, relativeNowMs) {
+        formatOsmCacheLastUpdated(syncState.lastSyncEpochMs, nowMs = relativeNowMs)
     }
     val badgeLabel = if (settings.showRoadControlsEnabled) "Pins On" else "Off"
 
@@ -2199,7 +2578,7 @@ internal fun SettingsRoadControlsContent(
         ToggleSettingRow(
             icon = Icons.Default.Traffic,
             title = "Show Upcoming Traffic Lights & Stop Signs (0.5 mi)",
-            subtitle = "Display low-clutter stop-sign and signal pins within 0.5 mi along your route or heading (${upcomingControls.size} active ahead)",
+            subtitle = "Display low-clutter stop-sign and signal pins within 0.5 mi along your route or heading ($upcomingControlsCount active ahead)",
             checked = settings.showRoadControlsEnabled,
             onCheckedChange = { enabled ->
                 guardPassengerEdit { viewModel.setShowRoadControlsEnabled(enabled) }
@@ -2520,13 +2899,13 @@ internal fun SettingsRoadControlsContent(
             val stackResetHeader = maxWidth < 300.dp
             val renderClearOverrides: @Composable (Modifier) -> Unit = { clearMod ->
                 HoldToResetSurface(
-                    enabled = learnedControls.isNotEmpty(),
+                    enabled = hasManualOverrides,
                     onHoldComplete = {
                         guardPassengerEdit { viewModel.clearLearnedRoadControls() }
                     },
                     shape = RoundedCornerShape(10.dp),
                     containerColor = colors.cardElevated,
-                    borderColor = if (learnedControls.isNotEmpty()) {
+                    borderColor = if (hasManualOverrides) {
                         colors.dangerAccent.copy(alpha = 0.6f)
                     } else {
                         colors.outline
@@ -2545,7 +2924,7 @@ internal fun SettingsRoadControlsContent(
                             imageVector = Icons.Default.DeleteOutline,
                             contentDescription = null,
                             tint = when {
-                                learnedControls.isEmpty() -> colors.textMuted
+                                !hasManualOverrides -> colors.textMuted
                                 isHolding -> colors.dangerAccent
                                 else -> colors.textSecondary
                             },
@@ -2555,7 +2934,7 @@ internal fun SettingsRoadControlsContent(
                             text = if (isHolding) "Hold 1.5s…" else "Hold to Reset Overrides",
                             style = MaterialTheme.typography.labelSmall,
                             color = when {
-                                learnedControls.isEmpty() -> colors.textMuted
+                                !hasManualOverrides -> colors.textMuted
                                 isHolding -> colors.dangerAccent
                                 else -> colors.textPrimary
                             },
