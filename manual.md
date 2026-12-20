@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 101.11.20 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 104.11.20.3 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---
@@ -40,7 +40,7 @@
    - [4.8 Devices Screen](#48-devices-screen)
    - [4.9 AI Co-Pilot Screen](#49-ai-co-pilot-screen)
    - [4.10 Settings Deep Dive](#410-settings-deep-dive)
-   - [4.11 About Screen & Unlocking Diagnostics](#411-about-screen--unlocking-diagnostics)
+   - [4.11 About Screen](#411-about-screen)
 5. [Radar Detector Hardware & Threat Engine](#5-radar-detector-hardware--threat-engine)
    - [5.1 Supported Hardware Profiles](#51-supported-hardware-profiles)
    - [5.2 Directional vs. Omni Lockouts & Auto-Lockout](#52-directional-vs-omni-lockouts--auto-lockout)
@@ -80,7 +80,7 @@ RadarHUD works immediately on first launch with **zero API keys, zero accounts, 
 | **Routing & Alternatives** | OSRM turn-by-turn routing with alternate paths | **TomTom API Key:** Unlocks traffic-aware TomTom Routing, Matrix v2 live traffic ETAs on Favorites, and Silent Faster Route offers |
 | **Live Traffic** | Static road network | **TomTom API Key:** Unlocks Orbis real-time traffic flow lines and live traffic incident badges |
 | **Weather & Solar Headlights** | Open-Meteo (ambient temp, precipitation, sunrise/sunset) & RainViewer precipitation radar | Included in Zero-Key |
-| **Cameras & Road Controls** | OpenStreetMap/Overpass-backed Road Controls (pluggable source provider, dedicated `10 / 15 / 25 mi` radius, 7-day Wi-Fi refresh, passive GPS learning retired, RLC/MRCD sync retained) + 0.5-mi stop signs & traffic signals | Optional custom Overpass URL & Keystore-encrypted Bearer API key |
+| **Cameras & Road Controls** | OpenStreetMap/Overpass-backed Road Controls (pluggable source provider, dedicated `10 / 15 / 25 mi` radius, 7-day Wi-Fi refresh, passive GPS learning retired, RLC/MRCD sync retained) + 0.5-mi stop signs (clustered at ~22 m) & traffic signals (clustered at ~50 m) | Optional custom Overpass URL & Keystore-encrypted Bearer API key |
 | **Aerial Patrol Tracking** | adsb.fi & Airplanes.live ADS-B aircraft orbit detection | Included in Zero-Key |
 | **AI Co-Pilot & Smart Tagging** | Disabled when no key is set | **Gemini API Key:** Unlocks interactive AI Co-Pilot Q&A, spoken drive briefs, and automated encounter tagging |
 
@@ -238,14 +238,16 @@ When **Play-Compliant AA Layout** is enabled (default on the Play Store build, o
 
 ### 3.5 Navigation Lifecycle on Android Auto
 
-1. **Startup Destination Chips:** When you launch Android Auto without an active route, RadarHUD checks your Home and Work favorites (geofenced so the location you are already within 500 m of is omitted) and displays quick-launch chips. They auto-dismiss after driving 500 meters or after 45 seconds.
+1. **Startup Destination Chips:** When you launch Android Auto without an active route, RadarHUD checks your Home and Work favorites (geofenced so the location you are already within 500 m of is omitted) and displays quick-launch chips. Favorites and startup chips route via **Entrance Pins** with rooftop/entrance deduplication, and entrance-pin origin snapping respects a 12 mph ceiling. They auto-dismiss after driving 500 meters or after 45 seconds.
 2. **Route Overview Overlay:** Selecting a destination opens an interactive overview showing all calculated route alternatives (`1`, `2`, `3`...) on the map with duration and distance callouts:
    - Tap any route card or tap directly on an alternative route polyline on the map to switch routes.
    - Tap **Go** (emerald) to start immediately, or wait for the automatic start countdown to complete.
    - Tap **Cancel** to return to Free-Drive.
 3. **Active Turn-by-Turn Guidance:**
    - Displays primary turn arrow, distance countdown, street name, and lane/maneuver instructions, plus cascading **NEXT** and **THEN** preview pills.
-   - **Speed Auto-Zoom** smoothly adjusts map zoom based on your speed and upcoming turns; panning or tapping Zoom manually pauses Auto-Zoom (`ZOOM PAUSED` shown in the footer ticker) until you tap **Recenter**.
+   - Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain, split-junction maneuver progression checks turn alignment, and reroutes preserve traversed route tails cleanly.
+   - Active-route traffic light icons cluster at **~50 m** (stop signs at **~22 m**) for display clarity, with road-control inner artwork centered cleanly (~70% of the halo) across head-unit densities.
+   - **Speed Auto-Zoom** smoothly adjusts map zoom based on your speed and upcoming turns; panning or tapping Zoom manually pauses Auto-Zoom (`ZOOM PAUSED` shown in the footer ticker) until you tap **Recenter** or auto-recenter triggers (**20 s** moving / **150 s** stationary).
    - **Average Speed Zone Bar:** Inside average-speed enforcement zones, shows your live average speed, zone limit, and recommended exit speed (`AVG ZONE X mph (Lim Y) • Exit <= Z mph`).
    - **Silent Faster Route Offer:** When TomTom routing finds an alternative saving **3 minutes or more**, a non-intrusive prompt appears for 30 seconds. Tap to accept or ignore to stay on your current route.
 4. **End-of-Trip Arrival Debrief:**
@@ -333,14 +335,15 @@ The **Map** tab delivers full interactive phone navigation with the exact same r
 - **Search Sheet (`NavigateSearchSheet`):** Search addresses, businesses, or POIs; filter by quick categories; access **Recents** and **Favorites**; or start hands-free **Voice Search**.
 - **Favorite Entrance Pins:** When saving or editing a Favorite (such as a large shopping center, office park, or home driveway), you can fine-tune the exact **entrance pin** on the map so routing ends at the actual driveway rather than the building centroid.
 - **Interactive Route Overview:** Compare multiple routes side-by-side before tapping **Go**.
-- **Live Map Overlays:** Renders your customized top-down Garage vehicle avatar (with dynamic headlights, brake lights, reactive halo, and weather-actuated convertible/sunroof), 7-day `#22D3EE` breadcrumbs, speed/red-light cameras, WzSabre alert pins, RainViewer precipitation radar, Orbis traffic flow, ADS-B aircraft orbits, and RF/SABRE heatmaps.
+- **Live Map Overlays:** Renders your customized top-down Garage vehicle avatar (with dynamic headlights, brake lights, reactive halo, and weather-actuated convertible/sunroof), 7-day `#22D3EE` breadcrumbs (with turn-aware capture, continuous active-session retention, and per-segment gap/jump splitting across both Android Auto and Phone maps to eliminate diagonal chords), speed/red-light cameras, WzSabre alert pins, RainViewer precipitation radar, Orbis traffic flow, ADS-B aircraft orbits, and RF/SABRE heatmaps.
+- **Map Controls & Reliability:** Improved marker/label reuse, automatic pan recentering (**20 s** moving / **150 s** stationary), parked-pin cleanup when expired guest profiles are pruned, and improved audio cue, plugin IPC, and tunnel dead-reckoning stability. Android Auto vehicle identification is preserved alongside unwhitelisted Bluetooth accessories.
 - **Parked-Pin & Compact Layout Polish:** Automatically suppresses the parked-pin UI within `120 ft` (`36.6 m`) of Home, keeps a zero-overlap bottom control row, and adapts cleanly to `< 400 dp` slab screens.
 - **HUD Speed Gauge Overlay:** Compact floating speed, limit, and radar status pod overlaid cleanly on the phone map.
 
 ### 4.5 Heatmap & Auto-Mute Intelligence
 
 The **Heatmap** tab visualizes every historical radar hit and crowd-sourced speed trap so you can identify true enforcement corridors versus recurring false alarms:
-- **Interactive Heatmap Map Card:** Toggle between **RF Radar Encounters** (color-coded by band), **WzSabre Police/Trap Hotspots** (with tappable SABRE corridor circles), and **Active GPS Lockout Rings**.
+- **Interactive Heatmap Map Card:** Toggle between **RF Radar Encounters** (color-coded by band), **WzSabre Police/Trap Hotspots** (preserved globally across Standard and Enthusiast modes, with tappable SABRE corridor circles), and **Active GPS Lockout Rings** (omnidirectional lockout rings display full 360° coverage when heading-match is off).
 - **Collapsed Accordions & List-to-Map Focus:** Organized into collapsed **Verified/Manual Road Controls**, **Auto-Mute Suggestions**, and **Mute Zones** accordions with direct list-to-map focus when tapping an entry.
 - **Zoom-Gated Road Control Overrides:** At zoom `>= 16.5`, long-press the map to **Add** or **Hide** Road Control overrides (with a `25 m` resolver and a guarded **Delete & Ignore** confirmation dialog).
 - **Cluster Inspector Sheet:** Tap any cluster on the map to view encounter count, frequency histogram (`RadarFrequencyChartCard`), directional spread, and time-of-day distribution.
@@ -493,7 +496,7 @@ Modern vehicles with radar-based Blind Spot Monitoring (BSM) frequently emit K-b
 - **Low-Speed Quiet Ride:** Automatically mutes lower-priority radar audio below your chosen speed threshold (`Off`, `20`, `25`, `35`, or `45 mph`) so parking lots and drive-thrus stay peaceful.
 - **Mute All Under Speed Limit:** Optionally suppresses alert audio whenever your GPS speed is at or below the posted speed limit.
 - **Auto-Mute:** Automatically lowers alert volume after the initial alert chime (Standard defaults: `4s` for X/K, `10s` for Ka/MRCD).
-- **Garage Dead-Zone Muting (`GpsSignalLossMonitor`):** When you park inside a covered garage or underground lot where GPS repeatedly drops out, RadarHUD offers a one-tap banner inside the Driving Session panel to save that spot as a **Garage Dead Zone** and automatically mute radar while parked there.
+- **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate **only** when indoor GPS signal is degraded or lost (keeping indoor **15/17 mph** exit thresholds and **2.5 s** spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release after consecutive crisp outdoor fixes. When you park inside a covered garage or underground lot where GPS repeatedly drops out, RadarHUD offers a one-tap banner inside the Driving Session panel to save that spot as a **Garage Dead Zone**.
 
 ### 5.5 Non-Negotiable Safety Guarantees (Ka & Laser)
 
@@ -511,7 +514,7 @@ RadarHUD integrates with the separate **WzSabre (v2.3+)** companion app using lo
 - **Zero-Footprint Graceful Hiding:** If WzSabre is not installed on your device, RadarHUD automatically hides the lower-left `REPORT` pill on Android Auto and disables SABRE polling without errors or broken buttons.
 - **7 Filterable Waze Alert Categories:** Independently toggle `Police`, `Speed Trap`, `Crash`, `Hazard`, `Roadwork`, `Weather`, and `Traffic Jam` in **Settings → Navigation & Overlays**.
 - **Ahead-Corridor Filtering (`AheadFilter`):** Only alerts positioned ahead of your travel heading and within your active Highway/City corridor width trigger banners and voice prompts, eliminating alerts from parallel frontage roads or opposite highway lanes.
-- **Two-Way Crowd Voting:** Confirm active traps (**`Still There`**) or clear gone hazards (**`Not There`**) via the Cockpit card, Android Auto Quick Actions, or hands-free Voice Commands.
+- **Two-Way Crowd Voting:** Confirm active traps (**`Still There`**) or clear gone hazards (**`Not There`**) via the Cockpit card, Android Auto Quick Actions, or hands-free Voice Commands. Hotspot dismissals sync live to Android Auto and reset cleanly at trip end.
 - **Correlated Threat Escalation:** When a WzSabre Police/Speed Trap report coincides spatially with an active radar detector hit, RadarHUD upgrades the warning to a **Correlated Confirmed Threat** with priority visual and voice callouts.
 
 ---
