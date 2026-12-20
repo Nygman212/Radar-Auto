@@ -70,8 +70,26 @@ class Step11202VerificationTest {
             radiusMeters = 150.0,
             enabled = true
         )
-        val initialMuted = GpsLossMuteState(
+        val crispOutdoorMuted = GpsLossMuteState(
             isGpsLost = false,
+            isMutedForGpsLoss = true,
+            matchedZoneId = homeZone.id,
+            matchedZoneLabel = homeZone.label
+        )
+        val releasedByCrispGps = GpsSignalLossMonitor.advanceGeofenceGarageMuteStateForSpeed(
+            state = crispOutdoorMuted,
+            lat = 41.0502,
+            lng = -73.8500,
+            speedMph = 5.0,
+            savedZones = listOf(homeZone),
+            nowMs = 9_000L,
+            isGpsSignalDegradedOrLost = false
+        )
+        assertFalse(releasedByCrispGps.isMutedForGpsLoss)
+        assertNull(releasedByCrispGps.matchedZoneId)
+
+        val initialMuted = GpsLossMuteState(
+            isGpsLost = true,
             isMutedForGpsLoss = true,
             matchedZoneId = homeZone.id,
             matchedZoneLabel = homeZone.label

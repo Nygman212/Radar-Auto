@@ -65,9 +65,14 @@ import kotlin.math.sin
 object NavigatorHolder {
 
     private const val STEP_ADVANCE_RADIUS_METERS = 25.0 // ~82 ft deterministic step advance radius
+    internal const val SPLIT_JUNCTION_PAST_ANCHOR_METERS = 8.0
+    internal const val SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG = 35.0
+    internal const val SPLIT_JUNCTION_MIN_TURN_ANGLE_DEG = 20.0
     internal const val ARRIVAL_RADIUS_MAX_FEET = 150.0
     internal const val ARRIVAL_RADIUS_METERS = 45.72 // 150.0 ft strict maximum arrival radius
     internal const val ARRIVAL_PASS_BY_MIN_RADIUS_METERS = 22.86 // 75.0 ft tight pass-by radius at higher speeds
+    internal const val ARRIVAL_ALONG_ROUTE_FINAL_LEG_TOLERANCE_METERS = 60.0
+    internal const val FINAL_APPROACH_HOUSE_NUMBER_MAX_ALONG_ROUTE_METERS = 483.0 // 0.3 mi (matches AddressDisplayFormatter.FINAL_APPROACH_MAX_DISTANCE_METERS)
     private const val TRAVERSED_TAIL_MIN_POINT_SPACING_METERS = 1.5
     private const val TRAVERSED_TAIL_OVERLAP_MATCH_METERS = 18.0
     private const val TRAVERSED_TAIL_MAX_PROJECTION_METERS = 160.0
@@ -140,6 +145,7 @@ object NavigatorHolder {
     private const val MAX_PENDING_PREFETCH_BATCHES = 3
     private const val CACHED_LOOKUP_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS = 350.0
     const val FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS: Double = 120.0
+    const val ENTRANCE_PIN_ORIGIN_SNAP_MAX_SPEED_MPH: Double = 12.0
 
     private val HIGHWAY_ROAD_TAGS = setOf(
         "limitedaccess",
@@ -158,6 +164,7 @@ object NavigatorHolder {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val routeRequestSeq = AtomicLong(0L)
     private val trafficReevalSeq = AtomicLong(0L)
+    private val cachedOfflineUpgradeSeq = AtomicLong(0L)
 
     @Volatile
     private var activePlan: OpenRoutePlan? = null
@@ -341,7 +348,26 @@ object NavigatorHolder {
     private var cachedOfflineUpgradeJob: Job? = null
 
     @Volatile
+    private var cachedOfflineUpgradeRequestJob: Job? = null
+
+    @Volatile
     private var lastCachedOfflineUpgradeAttemptMs: Long = 0L
+
+    internal fun currentRouteGenerationToken(): Long = routeRequestSeq.get()
+
+    fun isRouteGenerationCurrent(
+        expectedRouteToken: Long,
+        currentRouteToken: Long = routeRequestSeq.get()
+    ): Boolean = expectedRouteToken == currentRouteToken
+
+    private fun cancelCachedOfflineUpgradeJobs() {
+        cachedOfflineUpgradeSeq.incrementAndGet()
+        cachedOfflineUpgradeJob?.cancel()
+        cachedOfflineUpgradeJob = null
+        cachedOfflineUpgradeRequestJob?.cancel()
+        cachedOfflineUpgradeRequestJob = null
+        cachedOfflineUpgradeInFlight.set(false)
+    }
 
     private val networkCallbackLock = Any()
     private val validatedNetworks = mutableMapOf<Network, Boolean>()
@@ -416,38 +442,59 @@ object NavigatorHolder {
             val cosLat = cos(Math.toRadians(carPoint.lat)).coerceAtLeast(0.1)
             val mPerDegLat = 111_132.0
             val mPerDegLng = 111_320.0 * cosLat
-            var bestSegIdx = -1
-            var bestT = 0.0
-            var bestDistMeters = Double.MAX_VALUE
-            var bestProjLat = routePoints[0].lat
-            var bestProjLng = routePoints[0].lng
 
-            for (i in 0 until routePoints.lastIndex) {
-                val a = routePoints[i]
-                val b = routePoints[i + 1]
-                val ax = (a.lng - carPoint.lng) * mPerDegLng
-                val ay = (a.lat - carPoint.lat) * mPerDegLat
-                val bx = (b.lng - carPoint.lng) * mPerDegLng
-                val by = (b.lat - carPoint.lat) * mPerDegLat
-                val dx = bx - ax
-                val dy = by - ay
-                val lenSq = dx * dx + dy * dy
-                val t = if (lenSq <= 1e-6) {
-                    0.0
-                } else {
-                    ((-ax * dx - ay * dy) / lenSq).coerceIn(0.0, 1.0)
+            fun findBestProjection(startSegIdx: Int): Triple<Int, Double, Triple<Double, Double, Double>> {
+                var bestSegIdx = -1
+                var bestT = 0.0
+                var bestDistMeters = Double.MAX_VALUE
+                var bestProjLat = routePoints[0].lat
+                var bestProjLng = routePoints[0].lng
+
+                for (i in startSegIdx until routePoints.lastIndex) {
+                    val a = routePoints[i]
+                    val b = routePoints[i + 1]
+                    val ax = (a.lng - carPoint.lng) * mPerDegLng
+                    val ay = (a.lat - carPoint.lat) * mPerDegLat
+                    val bx = (b.lng - carPoint.lng) * mPerDegLng
+                    val by = (b.lat - carPoint.lat) * mPerDegLat
+                    val dx = bx - ax
+                    val dy = by - ay
+                    val lenSq = dx * dx + dy * dy
+                    val t = if (lenSq <= 1e-6) {
+                        0.0
+                    } else {
+                        ((-ax * dx - ay * dy) / lenSq).coerceIn(0.0, 1.0)
+                    }
+                    val px = ax + dx * t
+                    val py = ay + dy * t
+                    val distMeters = kotlin.math.sqrt(px * px + py * py)
+                    if (distMeters < bestDistMeters) {
+                        bestDistMeters = distMeters
+                        bestSegIdx = i
+                        bestT = t
+                        bestProjLat = a.lat + (b.lat - a.lat) * t
+                        bestProjLng = a.lng + (b.lng - a.lng) * t
+                    }
                 }
-                val px = ax + dx * t
-                val py = ay + dy * t
-                val distMeters = kotlin.math.sqrt(px * px + py * py)
-                if (distMeters < bestDistMeters) {
-                    bestDistMeters = distMeters
-                    bestSegIdx = i
-                    bestT = t
-                    bestProjLat = a.lat + (b.lat - a.lat) * t
-                    bestProjLng = a.lng + (b.lng - a.lng) * t
-                }
+                return Triple(bestSegIdx, bestT, Triple(bestDistMeters, bestProjLat, bestProjLng))
             }
+
+            // On return loops, prefer projecting near/ahead of fallbackPassedIndex first so an
+            // overlapping outbound stem earlier in the polyline does not steal the projection.
+            val clampedFallback = fallbackPassedIndex.coerceIn(0, routePoints.lastIndex - 1)
+            val forwardWindowStart = if (clampedFallback > 0) (clampedFallback - 12).coerceAtLeast(0) else 0
+            val windowResult = findBestProjection(forwardWindowStart)
+            val chosen = if (windowResult.first >= 0 && windowResult.third.first <= TRAVERSED_TAIL_MAX_PROJECTION_METERS) {
+                windowResult
+            } else if (forwardWindowStart > 0) {
+                findBestProjection(0)
+            } else {
+                windowResult
+            }
+
+            val bestSegIdx = chosen.first
+            val bestT = chosen.second
+            val (bestDistMeters, bestProjLat, bestProjLng) = chosen.third
             if (bestSegIdx >= 0 && bestDistMeters <= TRAVERSED_TAIL_MAX_PROJECTION_METERS) {
                 if (bestSegIdx == 0 && bestT <= 0.02) {
                     return emptyList()
@@ -482,34 +529,141 @@ object NavigatorHolder {
     }
 
     /**
+     * Pure-JVM traversed-tail seam & return-loop stem overlap resolver (`AUD-01`):
+     * Computes the safe start index in [incomingSegment] when appending onto [existingTail] so:
+     * - Sequential segments starting at `existingTail.last()` skip only seam duplicates without
+     *   scanning forward into a later return-loop pass.
+     * - Shared-origin or mid-stem overlapping segments walk monotonically forward along
+     *   [existingTail] to stop at the first contiguous match to `existingTail.last()`, preserving
+     *   any subsequent return loop and refusing to bridge backward across already-traversed geometry
+     *   when [incomingSegment] never reaches `existingTail.last()`.
+     */
+    fun computeTraversedTailAppendStartIndex(
+        existingTail: List<LatLngPoint>,
+        incomingSegment: List<LatLngPoint>,
+        overlapMatchMeters: Double = TRAVERSED_TAIL_OVERLAP_MATCH_METERS
+    ): Int {
+        if (existingTail.isEmpty() || incomingSegment.isEmpty()) return 0
+        val safeMatchMeters = if (overlapMatchMeters.isFinite()) {
+            overlapMatchMeters.coerceAtLeast(1.0)
+        } else {
+            TRAVERSED_TAIL_OVERLAP_MATCH_METERS
+        }
+        val existingStart = existingTail.first()
+        val existingEnd = existingTail.last()
+        val incomingFirst = incomingSegment.first()
+
+        // Case 1: Normal sequential reroute starting cleanly at existingEnd.
+        if (AheadFilter.haversineMeters(incomingFirst, existingEnd) <= safeMatchMeters) {
+            var seamIdx = 0
+            while (seamIdx < incomingSegment.size &&
+                AheadFilter.haversineMeters(incomingSegment[seamIdx], existingEnd) <= TRAVERSED_TAIL_MIN_POINT_SPACING_METERS
+            ) {
+                seamIdx++
+            }
+            return seamIdx
+        }
+
+        // Case 2: Shared origin stem (replacement route re-emits from trip start).
+        val sharesOriginStem = AheadFilter.haversineMeters(incomingFirst, existingStart) <= safeMatchMeters
+        if (sharesOriginStem) {
+            var existingCursor = 0
+            for (i in incomingSegment.indices) {
+                val pt = incomingSegment[i]
+                if (!isValidCoordinate(pt.lat, pt.lng)) continue
+                var foundAdvanceIdx = -1
+                var bestDist = Double.MAX_VALUE
+                for (j in existingCursor until existingTail.size) {
+                    val d = AheadFilter.haversineMeters(pt, existingTail[j])
+                    if (d <= safeMatchMeters && d < bestDist) {
+                        bestDist = d
+                        foundAdvanceIdx = j
+                    } else if (foundAdvanceIdx >= 0 && d > safeMatchMeters * 2.0) {
+                        break
+                    }
+                }
+                if (foundAdvanceIdx >= 0) {
+                    existingCursor = foundAdvanceIdx
+                    if (AheadFilter.haversineMeters(pt, existingEnd) <= safeMatchMeters) {
+                        var endMatchIdx = i
+                        var k = i + 1
+                        while (k < incomingSegment.size &&
+                            AheadFilter.haversineMeters(incomingSegment[k], existingEnd) <= safeMatchMeters
+                        ) {
+                            endMatchIdx = k
+                            k++
+                        }
+                        return endMatchIdx + 1
+                    }
+                } else {
+                    break
+                }
+            }
+            // Shared origin stem did not monotonically reach existingEnd: suppress backward bridge.
+            return incomingSegment.size
+        }
+
+        // Case 3: Incoming begins partway back along already-traversed geometry of existingTail.
+        var startOnExistingIdx = -1
+        var bestStartDist = Double.MAX_VALUE
+        for (j in 0 until existingTail.lastIndex) {
+            val d = AheadFilter.haversineMeters(incomingFirst, existingTail[j])
+            if (d <= safeMatchMeters && d < bestStartDist) {
+                bestStartDist = d
+                startOnExistingIdx = j
+            }
+        }
+        if (startOnExistingIdx >= 0) {
+            var existingCursor = startOnExistingIdx
+            for (i in incomingSegment.indices) {
+                val pt = incomingSegment[i]
+                if (!isValidCoordinate(pt.lat, pt.lng)) continue
+                var foundAdvanceIdx = -1
+                var bestDist = Double.MAX_VALUE
+                for (j in existingCursor until existingTail.size) {
+                    val d = AheadFilter.haversineMeters(pt, existingTail[j])
+                    if (d <= safeMatchMeters && d < bestDist) {
+                        bestDist = d
+                        foundAdvanceIdx = j
+                    } else if (foundAdvanceIdx >= 0 && d > safeMatchMeters * 2.0) {
+                        break
+                    }
+                }
+                if (foundAdvanceIdx >= 0) {
+                    existingCursor = foundAdvanceIdx
+                    if (AheadFilter.haversineMeters(pt, existingEnd) <= safeMatchMeters) {
+                        var endMatchIdx = i
+                        var k = i + 1
+                        while (k < incomingSegment.size &&
+                            AheadFilter.haversineMeters(incomingSegment[k], existingEnd) <= safeMatchMeters
+                        ) {
+                            endMatchIdx = k
+                            k++
+                        }
+                        return endMatchIdx + 1
+                    }
+                } else {
+                    break
+                }
+            }
+            return incomingSegment.size
+        }
+
+        return 0
+    }
+
+    /**
      * Appends a traversed route segment onto [preservedTraversedRouteTail] in strict chronological
-     * order while deduplicating seam vertices and shared-origin overlapping stems across multiple
-     * reroutes in the same trip.
+     * order while deduplicating seam vertices and shared-origin/return-loop overlapping stems
+     * across multiple reroutes in the same trip.
      */
     internal fun appendTraversedRouteSegment(segment: List<LatLngPoint>): List<LatLngPoint> {
         if (segment.size < 2) return getPreservedTraversedRouteTail()
         return synchronized(traversedRouteTailLock) {
-            var startIdx = 0
-            if (preservedTraversedRouteTail.isNotEmpty()) {
-                val existingStart = preservedTraversedRouteTail.first()
-                val existingEnd = preservedTraversedRouteTail.last()
-                val sharesOriginStem = AheadFilter.haversineMeters(segment.first(), existingStart) <=
-                    TRAVERSED_TAIL_OVERLAP_MATCH_METERS
-                if (sharesOriginStem) {
-                    var bestMatchIdx = -1
-                    var bestMatchDist = Double.MAX_VALUE
-                    for (i in segment.indices) {
-                        val d = AheadFilter.haversineMeters(segment[i], existingEnd)
-                        if (d < bestMatchDist) {
-                            bestMatchDist = d
-                            bestMatchIdx = i
-                        }
-                    }
-                    if (bestMatchIdx >= 0 && bestMatchDist <= TRAVERSED_TAIL_OVERLAP_MATCH_METERS) {
-                        startIdx = bestMatchIdx + 1
-                    }
-                }
-            }
+            val startIdx = computeTraversedTailAppendStartIndex(
+                existingTail = preservedTraversedRouteTail,
+                incomingSegment = segment
+            )
             for (i in startIdx until segment.size) {
                 val pt = segment[i]
                 if (!isValidCoordinate(pt.lat, pt.lng)) continue
@@ -898,15 +1052,23 @@ object NavigatorHolder {
 
     /**
      * Destination-Entrance Guard: returns `true` (suppress automatic off-route reroutes) once the
-     * vehicle enters within `60.0` m (`~200 ft`) of the active destination coordinate, remaining
-     * suppressed until the vehicle moves `> 120.0` m away continuously for `> 15` seconds.
+     * vehicle enters within `60.0` m (`~200 ft`) of the active destination coordinate along the
+     * final approach leg (never latching while passing behind/parallel to the destination with
+     * remaining turn maneuvers and along-route distance `> 60.0` m), remaining suppressed until
+     * the vehicle moves `> 120.0` m away continuously for `> 15` seconds.
      */
     internal fun evaluateDestinationEntranceGuard(
         distToDestMeters: Double,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        alongRouteRemainingMeters: Double? = null,
+        remainingTurnManeuvers: Int = 0
     ): Boolean {
         if (!distToDestMeters.isFinite()) return destinationEntranceGuardLatched
-        if (distToDestMeters <= DESTINATION_ENTRANCE_GUARD_RADIUS_METERS) {
+        val blockedByRemainingTurnsAlongRoute = remainingTurnManeuvers > 0 &&
+            alongRouteRemainingMeters != null &&
+            alongRouteRemainingMeters.isFinite() &&
+            alongRouteRemainingMeters > DESTINATION_ENTRANCE_GUARD_RADIUS_METERS
+        if (distToDestMeters <= DESTINATION_ENTRANCE_GUARD_RADIUS_METERS && !blockedByRemainingTurnsAlongRoute) {
             destinationEntranceGuardLatched = true
             destinationEntranceExitStartedMs = null
             return true
@@ -1359,8 +1521,7 @@ object NavigatorHolder {
         prefetchBackoffJob = null
         networkDebounceJob?.cancel()
         networkDebounceJob = null
-        cachedOfflineUpgradeJob?.cancel()
-        cachedOfflineUpgradeJob = null
+        cancelCachedOfflineUpgradeJobs()
         unregisterNetworkCallbackInternal()
     }
 
@@ -1392,10 +1553,8 @@ object NavigatorHolder {
         prefetchBackoffJob = null
         networkDebounceJob?.cancel()
         networkDebounceJob = null
-        cachedOfflineUpgradeJob?.cancel()
-        cachedOfflineUpgradeJob = null
+        cancelCachedOfflineUpgradeJobs()
         prefetchDrainInFlight.set(false)
-        cachedOfflineUpgradeInFlight.set(false)
         lastCachedOfflineUpgradeAttemptMs = 0L
         clearCachedOfflineRouteState(unregisterIfIdle = false)
         unregisterNetworkCallbackInternal()
@@ -1758,8 +1917,7 @@ object NavigatorHolder {
     ) {
         val wasCached = _isUsingCachedOfflineRoute.value
         _isUsingCachedOfflineRoute.value = false
-        cachedOfflineUpgradeJob?.cancel()
-        cachedOfflineUpgradeJob = null
+        cancelCachedOfflineUpgradeJobs()
         if (wasCached ||
             cachedOfflineNoticeActive ||
             RadarAppState.trafficSavingsNotice.value == CACHED_OFFLINE_LABEL
@@ -1787,14 +1945,18 @@ object NavigatorHolder {
     private fun startCachedOfflineLiveUpgradeLoop(
         destination: RouteDestination
     ) {
+        val expectedRouteToken = routeRequestSeq.get()
         cachedOfflineUpgradeJob?.cancel()
         cachedOfflineUpgradeJob = scope.launch {
             while (isActive &&
+                isRouteGenerationCurrent(expectedRouteToken) &&
                 _isUsingCachedOfflineRoute.value &&
                 RadarAppState.activeDestination.value?.placeId == destination.placeId
             ) {
                 delay(CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS)
-                if (!isActive || !_isUsingCachedOfflineRoute.value) break
+                if (!isActive || !isRouteGenerationCurrent(expectedRouteToken) || !_isUsingCachedOfflineRoute.value) {
+                    break
+                }
                 if (isValidatedInternetConnected()) {
                     attemptSilentLiveUpgradeForCachedRoute(reason = "periodic_10s")
                 }
@@ -1817,11 +1979,13 @@ object NavigatorHolder {
 
         lastCachedOfflineUpgradeAttemptMs = nowMs
         val expectedToken = routeRequestSeq.get()
+        val upgradeToken = cachedOfflineUpgradeSeq.incrementAndGet()
         val activeStop = RadarAppState.activePitStop.value
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
         val settings = RadarAppState.settings.value
 
-        scope.launch {
+        cachedOfflineUpgradeRequestJob?.cancel()
+        cachedOfflineUpgradeRequestJob = scope.launch {
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
                 val result = fetchValidatedRoutesWithDetachedRetry(
@@ -1834,7 +1998,8 @@ object NavigatorHolder {
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
-                if (routeRequestSeq.get() != expectedToken ||
+                if (!isRouteGenerationCurrent(expectedToken) ||
+                    cachedOfflineUpgradeSeq.get() != upgradeToken ||
                     RadarAppState.activeDestination.value?.placeId != activeDest.placeId ||
                     !_isUsingCachedOfflineRoute.value
                 ) {
@@ -1859,7 +2024,8 @@ object NavigatorHolder {
                         selectedIndex = 0,
                         usedOsrmFallback = result.usedOsrmFallback,
                         fallbackReason = result.fallbackReason,
-                        isCachedOfflinePlan = false
+                        isCachedOfflinePlan = false,
+                        previousOriginOverride = origin
                     )
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, liveStatusMessage)
                     RadarAppState.appendLog(
@@ -1873,7 +2039,9 @@ object NavigatorHolder {
                     )
                 }
             } finally {
-                cachedOfflineUpgradeInFlight.set(false)
+                if (cachedOfflineUpgradeSeq.get() == upgradeToken) {
+                    cachedOfflineUpgradeInFlight.set(false)
+                }
             }
         }
     }
@@ -2239,15 +2407,38 @@ object NavigatorHolder {
     }
 
     /**
+     * Pure-JVM speed ceiling guard (`AUD-02`) decoupled from `GpsSignalLossMonitor`'s `15.0 mph`
+     * garage threshold. Enforces a dedicated `<= 12.0 mph` ([ENTRANCE_PIN_ORIGIN_SNAP_MAX_SPEED_MPH])
+     * ceiling whenever a finite speed is available so active driving `> 12.0 mph` past a favorite
+     * entrance never snaps the route origin backward to the driveway pin, even if garage mute is
+     * still active.
+     */
+    fun isEligibleForEntrancePinOriginSnap(
+        speedMph: Double,
+        isGarageMuteActive: Boolean,
+        maxSpeedMph: Double = ENTRANCE_PIN_ORIGIN_SNAP_MAX_SPEED_MPH
+    ): Boolean {
+        val safeMaxSpeed = if (maxSpeedMph.isFinite()) {
+            maxSpeedMph.coerceAtLeast(0.0)
+        } else {
+            ENTRANCE_PIN_ORIGIN_SNAP_MAX_SPEED_MPH
+        }
+        if (speedMph.isFinite()) {
+            return speedMph <= safeMaxSpeed
+        }
+        return isGarageMuteActive
+    }
+
+    /**
      * Pure, JVM-testable trip-start origin snap for saved Favorites with an active Entrance Pin.
      *
-     * ONLY when parked/creeping (`speedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH`,
-     * `<= 12.0 mph`) OR while Garage Mute is active (`isGarageMuteActive == true`), finds the
-     * nearest saved Favorite with `fav.hasEntrancePin` whose `entrancePt` OR `fav.destination` is
-     * within [matchRadiusMeters] (`120.0 m`) of [rawOrigin] and returns
-     * `LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)` so TomTom/OSRM snaps the trip origin
-     * cleanly to the driveway entrance street. Outside low-speed / garage conditions (active
-     * driving & normal off-route recalculations), returns [rawOrigin] unchanged.
+     * ONLY when parked/creeping (`speedMph <= ENTRANCE_PIN_ORIGIN_SNAP_MAX_SPEED_MPH`, `<= 12.0 mph`)
+     * OR while Garage Mute is active with unavailable speed, finds the nearest saved Favorite with
+     * `fav.hasEntrancePin` whose `entrancePt` OR `fav.destination` is within [matchRadiusMeters]
+     * (`120.0 m`) of [rawOrigin] and returns `LatLngPoint(fav.entranceLat!!, fav.entranceLon!!)` so
+     * TomTom/OSRM snaps the trip origin cleanly to the driveway entrance street. Outside low-speed
+     * conditions (`> 12.0 mph` active driving & normal off-route recalculations), returns
+     * [rawOrigin] unchanged.
      */
     fun resolveOriginWithFavoriteEntrancePin(
         rawOrigin: LatLngPoint,
@@ -2257,9 +2448,9 @@ object NavigatorHolder {
         matchRadiusMeters: Double = FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS
     ): LatLngPoint {
         if (!isValidCoordinate(rawOrigin.lat, rawOrigin.lng)) return rawOrigin
-        val eligibleLowSpeed = speedMph.isFinite() &&
-            speedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH
-        if (!eligibleLowSpeed && !isGarageMuteActive) return rawOrigin
+        if (!isEligibleForEntrancePinOriginSnap(speedMph = speedMph, isGarageMuteActive = isGarageMuteActive)) {
+            return rawOrigin
+        }
         if (favorites.isEmpty() || !matchRadiusMeters.isFinite() || matchRadiusMeters <= 0.0) {
             return rawOrigin
         }
@@ -2505,9 +2696,14 @@ object NavigatorHolder {
         routeCalculationJob?.cancel()
         TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
+        trafficReevalJob = null
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         isTrafficReevaluating = false
+        RadarAppState.updateFasterRouteOffer(null)
         val previousStep = RadarAppState.navStepPreview.value
         rerouteInFlight = true
         lastRerouteAtMs = nowMs
@@ -2532,7 +2728,7 @@ object NavigatorHolder {
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
-                if (routeRequestSeq.get() != requestToken ||
+                if (!isRouteGenerationCurrent(requestToken) ||
                     RadarAppState.activeDestination.value?.placeId != currentDest.placeId
                 ) {
                     return@launch
@@ -2547,7 +2743,8 @@ object NavigatorHolder {
                         alternatives = plans,
                         selectedIndex = 0,
                         usedOsrmFallback = result.usedOsrmFallback,
-                        fallbackReason = result.fallbackReason
+                        fallbackReason = result.fallbackReason,
+                        previousOriginOverride = origin
                     )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated ($prefTags)")
@@ -2604,9 +2801,14 @@ object NavigatorHolder {
         routeCalculationJob?.cancel()
         TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
+        trafficReevalJob = null
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         isTrafficReevaluating = false
+        RadarAppState.updateFasterRouteOffer(null)
         val previousStep = RadarAppState.navStepPreview.value
         rerouteInFlight = true
         lastRerouteAtMs = nowMs
@@ -2625,7 +2827,7 @@ object NavigatorHolder {
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
-                if (routeRequestSeq.get() != requestToken ||
+                if (!isRouteGenerationCurrent(requestToken) ||
                     RadarAppState.activeDestination.value?.placeId != currentDest.placeId
                 ) {
                     return@launch
@@ -2640,7 +2842,8 @@ object NavigatorHolder {
                         alternatives = plans,
                         selectedIndex = 0,
                         usedOsrmFallback = result.usedOsrmFallback,
-                        fallbackReason = result.fallbackReason
+                        fallbackReason = result.fallbackReason,
+                        previousOriginOverride = origin
                     )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(
@@ -2679,18 +2882,32 @@ object NavigatorHolder {
         val previousStop = RadarAppState.activePitStop.value ?: return
         RadarAppState.updateActivePitStop(null)
         RadarAppState.appendLog("PIT-STOP", "$reason: ${previousStop.name}")
+
+        // AUD-13 hygiene: cancel all in-flight route, traffic re-eval, faster-route, and cached
+        // upgrade work BEFORE any early return so the skipped pit stop can never resurface.
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
+        trafficReevalJob?.cancel()
+        trafficReevalJob = null
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
+        val requestToken = routeRequestSeq.incrementAndGet()
+        trafficReevalSeq.incrementAndGet()
+        isTrafficReevaluating = false
+        rerouteInFlight = false
+        RadarAppState.updateFasterRouteOffer(null)
+
         val currentDest = RadarAppState.activeDestination.value ?: return
         val nowMs = System.currentTimeMillis()
         val origin = resolveStrictLiveOrigin(nowMs = nowMs) ?: run {
             pendingTimeoutRetryReroute = true
+            clearRecalculatingUiFlags(currentDest.placeId)
             RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Waiting for live GPS fix — retrying automatically")
             return
         }
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
 
-        routeCalculationJob?.cancel()
-        TomTomRoutingClient.cancelInFlightCalls()
-        val requestToken = routeRequestSeq.incrementAndGet()
         val previousStep = RadarAppState.navStepPreview.value
         rerouteInFlight = true
         lastRerouteAtMs = nowMs
@@ -2704,7 +2921,7 @@ object NavigatorHolder {
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
-                if (routeRequestSeq.get() != requestToken ||
+                if (!isRouteGenerationCurrent(requestToken) ||
                     RadarAppState.activeDestination.value?.placeId != currentDest.placeId
                 ) {
                     return@launch
@@ -2719,7 +2936,8 @@ object NavigatorHolder {
                         alternatives = plans,
                         selectedIndex = 0,
                         usedOsrmFallback = result.usedOsrmFallback,
-                        fallbackReason = result.fallbackReason
+                        fallbackReason = result.fallbackReason,
+                        previousOriginOverride = origin
                     )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Direct route -> ${currentDest.name}")
@@ -2819,21 +3037,25 @@ object NavigatorHolder {
             }
         }
 
-        // Immediately cancel any in-flight route job & OkHttp socket and reset polyline progress
+        // Immediately cancel any in-flight route/traffic/upgrade job & OkHttp socket.
+        // AUD-01: Do NOT wipe passedPolylineIndex before the replacement route actually commits;
+        // preserve preReroutePassedIndex cleanly if the reroute fails, times out, or cancels.
         routeCalculationJob?.cancel()
         TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
+        trafficReevalJob = null
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         isTrafficReevaluating = false
+        RadarAppState.updateFasterRouteOffer(null)
         offRouteStrikeCount = 0
         fastOffCourseConsecutiveTicks = 0
         previousAutoRerouteCrossTrackMeters = null
         resetDestinationEntranceGuard()
         val preReroutePassedIndex = maxOf(passedPolylineIndex, lastMatchedRoutePointIndex)
-        passedPolylineIndex = 0
-        lastMatchedRoutePointIndex = 0
-        RadarAppState.updatePassedPolylineIndex(0)
 
         if (origin == null) {
             rerouteInFlight = false
@@ -3086,6 +3308,19 @@ object NavigatorHolder {
         if (index == activeAlternativeIndex && activePlan === selectedPlan) {
             return true
         }
+        // AUD-06/AUD-13: Fence against stale in-flight reroutes, traffic re-evals, and cached upgrades.
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
+        trafficReevalJob?.cancel()
+        trafficReevalJob = null
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
+        routeRequestSeq.incrementAndGet()
+        trafficReevalSeq.incrementAndGet()
+        rerouteInFlight = false
+        isTrafficReevaluating = false
+        RadarAppState.updateFasterRouteOffer(null)
         applyPlan(
             plan = selectedPlan,
             alternatives = currentAlternatives,
@@ -3093,7 +3328,8 @@ object NavigatorHolder {
             usedOsrmFallback = isOsrmFallbackPlan(selectedPlan),
             fallbackReason = activeRouteFallbackReason,
             emitNewFallbackEventId = false,
-            preserveCycleState = preserveCycleState
+            preserveCycleState = preserveCycleState,
+            previousOriginOverride = resolveStrictLiveOrigin()
         )
         lastTrafficReevalAtMs = System.currentTimeMillis()
         if (publishCycleNotice) {
@@ -3460,7 +3696,15 @@ object NavigatorHolder {
 
         routeCalculationJob?.cancel()
         TomTomRoutingClient.cancelInFlightCalls()
+        trafficReevalJob?.cancel()
+        trafficReevalJob = null
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
         val requestToken = routeRequestSeq.incrementAndGet()
+        trafficReevalSeq.incrementAndGet()
+        isTrafficReevaluating = false
+        RadarAppState.updateFasterRouteOffer(null)
         rerouteInFlight = true
         offRouteStrikeCount = 0
         fastOffCourseConsecutiveTicks = 0
@@ -3553,7 +3797,15 @@ object NavigatorHolder {
         lastRerouteAtMs = nowMs
         routeCalculationJob?.cancel()
         TomTomRoutingClient.cancelInFlightCalls()
+        trafficReevalJob?.cancel()
+        trafficReevalJob = null
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
         val requestToken = routeRequestSeq.incrementAndGet()
+        trafficReevalSeq.incrementAndGet()
+        isTrafficReevaluating = false
+        RadarAppState.updateFasterRouteOffer(null)
         rerouteInFlight = true
         val activeStop = RadarAppState.activePitStop.value
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
@@ -3576,7 +3828,7 @@ object NavigatorHolder {
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
-                if (routeRequestSeq.get() != requestToken ||
+                if (!isRouteGenerationCurrent(requestToken) ||
                     RadarAppState.activeDestination.value?.placeId != destination.placeId
                 ) {
                     return@launch
@@ -3590,7 +3842,8 @@ object NavigatorHolder {
                         alternatives = resolved,
                         selectedIndex = 0,
                         usedOsrmFallback = result.usedOsrmFallback,
-                        fallbackReason = result.fallbackReason
+                        fallbackReason = result.fallbackReason,
+                        previousOriginOverride = effectiveOrigin
                     )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     val altSuffix = if (resolved.size > 1) " (${resolved.size} routes)" else ""
@@ -3650,10 +3903,26 @@ object NavigatorHolder {
      */
     fun acceptFasterRouteOffer(offer: FasterRouteOffer) {
         if (isSimulationActive()) return
+        // AUD-06/AUD-13: Fence against stale in-flight reroutes, traffic re-evals, and cached upgrades.
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
+        trafficReevalJob?.cancel()
+        trafficReevalJob = null
         fasterRouteDismissJob?.cancel()
         fasterRouteDismissJob = null
+        cancelCachedOfflineUpgradeJobs()
+        routeRequestSeq.incrementAndGet()
+        trafficReevalSeq.incrementAndGet()
+        rerouteInFlight = false
+        isTrafficReevaluating = false
+        pendingTimeoutRetryReroute = false
         RadarAppState.updateFasterRouteOffer(null)
-        applyPlan(offer.candidatePlan, alternatives = offer.alternatives, selectedIndex = 0)
+        applyPlan(
+            plan = offer.candidatePlan,
+            alternatives = offer.alternatives,
+            selectedIndex = 0,
+            previousOriginOverride = resolveStrictLiveOrigin()
+        )
         lastTrafficReevalAtMs = System.currentTimeMillis()
         val label = "Switched to faster route (-${offer.savedMinutes} min)"
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, label)
@@ -3706,7 +3975,8 @@ object NavigatorHolder {
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
-                if (routeRequestSeq.get() != expectedToken ||
+                if (!isRouteGenerationCurrent(expectedToken) ||
+                    trafficReevalSeq.get() != reevalToken ||
                     RadarAppState.activeDestination.value?.placeId != destination.placeId
                 ) {
                     return@launch
@@ -3771,28 +4041,243 @@ object NavigatorHolder {
     }
 
     /**
+     * Pure-JVM helper counting actionable upcoming turn maneuvers in [steps] starting at
+     * [activeStepIndex] before the final destination leg (excludes `DEPART`, `ARRIVE`, `STRAIGHT`).
+     */
+    fun countRemainingTurnManeuvers(
+        steps: List<OpenRouteStep>,
+        activeStepIndex: Int
+    ): Int {
+        if (steps.isEmpty()) return 0
+        val startIdx = activeStepIndex.coerceIn(0, steps.lastIndex)
+        var count = 0
+        for (i in startIdx until steps.size) {
+            if (isNonTrivialTurnDirection(steps[i].maneuverDirection)) {
+                count++
+            }
+        }
+        return count
+    }
+
+    /**
+     * Pure-JVM helper computing remaining along-route polyline distance (in meters) from
+     * [projectedProgressMeters] to the end of [routePoints], or `null` if projection is unavailable.
+     */
+    fun computeAlongRouteRemainingMeters(
+        routePoints: List<LatLngPoint>,
+        projectedProgressMeters: Double?,
+        planTotalDistanceMeters: Int = 0
+    ): Double? {
+        if (projectedProgressMeters == null || !projectedProgressMeters.isFinite()) return null
+        var totalPolylineMeters = 0.0
+        if (routePoints.size >= 2) {
+            for (i in 0 until routePoints.lastIndex) {
+                val d = AheadFilter.haversineMeters(routePoints[i], routePoints[i + 1])
+                if (d.isFinite() && d > 0.0) {
+                    totalPolylineMeters += d
+                }
+            }
+        }
+        val referenceTotal = when {
+            totalPolylineMeters > 1.0 -> totalPolylineMeters
+            planTotalDistanceMeters > 0 -> planTotalDistanceMeters.toDouble()
+            else -> return null
+        }
+        return (referenceTotal - projectedProgressMeters).coerceAtLeast(0.0)
+    }
+
+    /**
+     * Pure-JVM along-route arrival guard (Morning Drive #3):
+     * - Enforces live GNSS accuracy (`< 25 m`), non-dead-reckoning / non-GPS-loss state, and
+     *   speed-aware straight-line proximity (`<= 45.72 m` at `<= 15 mph`, tightening to `22.86 m`
+     *   at `>= 35 mph`).
+     * - Whenever one or more upcoming turn maneuvers remain ([remainingTurnManeuvers] > 0) and
+     *   [alongRouteRemainingMeters] is available, requires remaining **along-route** polyline
+     *   distance to also be within the speed-aware arrival radius so driving parallel/behind a
+     *   destination across a yard or block never triggers premature `Arrived`.
+     * - On the final destination leg (`remainingTurnManeuvers <= 0`), requires
+     *   [alongRouteRemainingMeters] (when known) to be within
+     *   `maxOf(effectiveRadiusMeters, ARRIVAL_ALONG_ROUTE_FINAL_LEG_TOLERANCE_METERS)`.
+     */
+    fun shouldDeclareRouteArrival(
+        straightLineDistToDestMeters: Double,
+        alongRouteRemainingMeters: Double?,
+        remainingTurnManeuvers: Int,
+        speedMph: Double,
+        horizontalAccuracyMeters: Float? = null,
+        isDeadReckoningActive: Boolean = false,
+        isGpsLost: Boolean = false,
+        isDeadReckoningProvider: Boolean = false
+    ): Boolean {
+        if (!straightLineDistToDestMeters.isFinite() || straightLineDistToDestMeters > ARRIVAL_RADIUS_METERS) {
+            return false
+        }
+        if (isDeadReckoningActive || isGpsLost || isDeadReckoningProvider) return false
+        if (horizontalAccuracyMeters != null) {
+            if (!horizontalAccuracyMeters.isFinite() ||
+                horizontalAccuracyMeters <= 0f ||
+                horizontalAccuracyMeters >= ARRIVAL_MAX_VALID_ACCURACY_METERS
+            ) {
+                return false
+            }
+        }
+        val effectiveRadiusMeters = computeSpeedAwareArrivalRadiusMeters(speedMph)
+        if (straightLineDistToDestMeters > effectiveRadiusMeters) return false
+
+        if (alongRouteRemainingMeters != null && alongRouteRemainingMeters.isFinite()) {
+            val safeRemaining = alongRouteRemainingMeters.coerceAtLeast(0.0)
+            if (remainingTurnManeuvers > 0) {
+                if (safeRemaining > effectiveRadiusMeters) {
+                    return false
+                }
+            } else {
+                val finalLegTolerance = maxOf(effectiveRadiusMeters, ARRIVAL_ALONG_ROUTE_FINAL_LEG_TOLERANCE_METERS)
+                if (safeRemaining > finalLegTolerance) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Pure-JVM final-approach house-number display guard (Morning Drive #3):
+     * Allows final-approach house-number override ONLY when no upcoming turn maneuvers remain
+     * before the destination leg (`remainingTurnManeuvers <= 0`) AND remaining along-route
+     * polyline distance (when known) is within [maxAlongRouteMeters] (`483.0 m` / `0.3 mi`).
+     */
+    fun shouldActivateFinalApproachHouseNumber(
+        alongRouteRemainingMeters: Double?,
+        remainingTurnManeuvers: Int,
+        maxAlongRouteMeters: Double = FINAL_APPROACH_HOUSE_NUMBER_MAX_ALONG_ROUTE_METERS
+    ): Boolean {
+        if (remainingTurnManeuvers > 0) return false
+        if (alongRouteRemainingMeters == null || !alongRouteRemainingMeters.isFinite()) {
+            return true
+        }
+        val safeMax = if (maxAlongRouteMeters.isFinite()) {
+            maxAlongRouteMeters.coerceAtLeast(0.0)
+        } else {
+            FINAL_APPROACH_HOUSE_NUMBER_MAX_ALONG_ROUTE_METERS
+        }
+        return alongRouteRemainingMeters.coerceAtLeast(0.0) <= safeMax
+    }
+
+    /**
+     * Pure-JVM split-junction maneuver progression guard (Morning Drive #3):
+     * Prevents approaching a split or multi-branch intersection from skipping or dropping an
+     * actionable turn maneuver prematurely while the vehicle is still approaching the maneuver
+     * anchor along the active route polyline. Requires either monotonic along-route progression
+     * past the maneuver anchor (`stepTargetOffsetMeters + SPLIT_JUNCTION_PAST_ANCHOR_METERS`) or
+     * proximity within `STEP_ADVANCE_RADIUS_METERS` combined with clear post-turn heading alignment
+     * onto [nextLegBearingDeg].
+     */
+    fun shouldAdvanceActiveManeuverStep(
+        maneuverDirection: ManeuverDirection,
+        distanceToManeuverMeters: Double,
+        projectedProgressMeters: Double?,
+        stepTargetOffsetMeters: Double?,
+        vehicleBearingDeg: Double?,
+        approachLegBearingDeg: Double?,
+        nextLegBearingDeg: Double?,
+        stepAdvanceRadiusMeters: Double = STEP_ADVANCE_RADIUS_METERS,
+        pastAnchorBufferMeters: Double = SPLIT_JUNCTION_PAST_ANCHOR_METERS,
+        postTurnHeadingMaxDeltaDeg: Double = SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG
+    ): Boolean {
+        val safeRadius = if (stepAdvanceRadiusMeters.isFinite()) {
+            stepAdvanceRadiusMeters.coerceAtLeast(1.0)
+        } else {
+            STEP_ADVANCE_RADIUS_METERS
+        }
+        val safePastBuffer = if (pastAnchorBufferMeters.isFinite()) {
+            pastAnchorBufferMeters.coerceAtLeast(0.0)
+        } else {
+            SPLIT_JUNCTION_PAST_ANCHOR_METERS
+        }
+        val hasProjection = projectedProgressMeters != null &&
+            projectedProgressMeters.isFinite() &&
+            stepTargetOffsetMeters != null &&
+            stepTargetOffsetMeters.isFinite()
+
+        if (!isNonTrivialTurnDirection(maneuverDirection)) {
+            val passedCumulative = hasProjection &&
+                projectedProgressMeters!! >= (stepTargetOffsetMeters!! - safeRadius)
+            return (distanceToManeuverMeters.isFinite() && distanceToManeuverMeters < safeRadius) ||
+                passedCumulative
+        }
+
+        // 1. Monotonic along-route progression clearly past the maneuver anchor
+        if (hasProjection && projectedProgressMeters!! >= (stepTargetOffsetMeters!! + safePastBuffer)) {
+            return true
+        }
+
+        val nearManeuverByDist = distanceToManeuverMeters.isFinite() && distanceToManeuverMeters < safeRadius
+        val nearManeuverByOffset = hasProjection &&
+            projectedProgressMeters!! >= (stepTargetOffsetMeters!! - safeRadius)
+        if (!nearManeuverByDist && !nearManeuverByOffset) {
+            return false
+        }
+
+        // 2. Post-turn heading alignment check before/at the maneuver anchor
+        val hasVehicleBearing = vehicleBearingDeg != null && vehicleBearingDeg.isFinite()
+        val hasNextLegBearing = nextLegBearingDeg != null && nextLegBearingDeg.isFinite()
+        if (hasVehicleBearing && hasNextLegBearing) {
+            val safeHeadingTolerance = if (postTurnHeadingMaxDeltaDeg.isFinite()) {
+                postTurnHeadingMaxDeltaDeg.coerceIn(10.0, 75.0)
+            } else {
+                SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG
+            }
+            val diffToNext = AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg!!, nextLegBearingDeg!!)
+            val hasApproachBearing = approachLegBearingDeg != null && approachLegBearingDeg.isFinite()
+            if (hasApproachBearing) {
+                val turnAngleDeg = AheadFilter.shortestCircularAngleDiffDeg(approachLegBearingDeg!!, nextLegBearingDeg)
+                val diffToApproach = AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, approachLegBearingDeg)
+                if (turnAngleDeg >= SPLIT_JUNCTION_MIN_TURN_ANGLE_DEG) {
+                    return diffToNext <= safeHeadingTolerance && diffToNext + 8.0 < diffToApproach
+                }
+                if (hasProjection) {
+                    return projectedProgressMeters!! >= stepTargetOffsetMeters!!
+                }
+                return nearManeuverByDist && diffToNext <= safeHeadingTolerance
+            }
+            if (hasProjection) {
+                return projectedProgressMeters!! >= stepTargetOffsetMeters!! && diffToNext <= safeHeadingTolerance
+            }
+            return nearManeuverByDist && diffToNext <= safeHeadingTolerance
+        }
+
+        // 3. No heading telemetry available: require crossing maneuver anchor when projection exists
+        if (hasProjection) {
+            return projectedProgressMeters!! >= stepTargetOffsetMeters!!
+        }
+        return nearManeuverByDist
+    }
+
+    /**
      * Strict arrival geofence guard: never auto-triggers `ARRIVED` / ends guidance unless the
      * vehicle is within a tight, speed-aware destination radius (`<= 150 ft` / `45.72 m`) with
-     * valid live GNSS accuracy `< 25 m` (never during dead-reckoning or GPS signal loss).
+     * valid live GNSS accuracy `< 25 m` (never during dead-reckoning or GPS signal loss) AND
+     * satisfies the along-route remaining-distance guard ([shouldDeclareRouteArrival]).
      */
     internal fun shouldTriggerDestinationArrival(
         distToDestMeters: Double,
         location: Location,
         speedMph: Double,
         isDeadReckoningActive: Boolean = RadarAppState.deadReckoningState.value.isActive,
-        isGpsLost: Boolean = RadarAppState.gpsLossMuteState.value.isGpsLost
+        isGpsLost: Boolean = RadarAppState.gpsLossMuteState.value.isGpsLost,
+        alongRouteRemainingMeters: Double? = null,
+        remainingTurnManeuvers: Int = 0
     ): Boolean {
-        if (!distToDestMeters.isFinite() || distToDestMeters > ARRIVAL_RADIUS_METERS) return false
-        if (isDeadReckoningActive || isGpsLost) return false
-        if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return false
-        if (location.hasAccuracy()) {
-            val acc = location.accuracy
-            if (!acc.isFinite() || acc <= 0f || acc >= ARRIVAL_MAX_VALID_ACCURACY_METERS) {
-                return false
-            }
-        }
-        val effectiveRadiusMeters = computeSpeedAwareArrivalRadiusMeters(speedMph)
-        return distToDestMeters <= effectiveRadiusMeters
+        return shouldDeclareRouteArrival(
+            straightLineDistToDestMeters = distToDestMeters,
+            alongRouteRemainingMeters = alongRouteRemainingMeters,
+            remainingTurnManeuvers = remainingTurnManeuvers,
+            speedMph = speedMph,
+            horizontalAccuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
+            isDeadReckoningActive = isDeadReckoningActive,
+            isGpsLost = isGpsLost,
+            isDeadReckoningProvider = location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING
+        )
     }
 
     fun onLocationUpdated(location: Location) {
@@ -3900,10 +4385,41 @@ object NavigatorHolder {
         val altitudeMeters = if (location.hasAltitude()) location.altitude else null
         val horizontalAccuracy = if (location.hasAccuracy()) location.accuracy else null
 
+        // Heading-, road-class-, and grade-separation-weighted snap projection (Overpass Snap Guard)
+        // Computed before arrival & entrance-guard evaluation so along-route remaining distance
+        // prevents premature Arrived / house-number flashes while driving behind a destination.
+        val guardedProjection = if (plan.points.size >= 2) {
+            TomTomRoadSnapper.projectWithOverpassGuard(
+                point = carPt,
+                route = plan.points,
+                headingDeg = vehicleBearingDeg,
+                motorwayPointRanges = plan.motorwayPointRanges,
+                currentRoadTier = stepWatchdog.currentRoadTier(),
+                traversedRampLink = stepWatchdog.hasTraversedRampLink(),
+                elevationDeltaMeters = stepWatchdog.elevationDeltaFromBaselineMeters(),
+                minSegmentIndex = (lastMatchedRoutePointIndex - 6).coerceAtLeast(0)
+            )
+        } else {
+            null
+        }
+        val projectedProgressMeters = guardedProjection?.progressMeters
+            ?: AheadFilter.projectOntoRoute(carPt, plan.points)?.first
+        val alongRouteRemainingMeters = computeAlongRouteRemainingMeters(
+            routePoints = plan.points,
+            projectedProgressMeters = projectedProgressMeters,
+            planTotalDistanceMeters = plan.totalDistanceMeters
+        )
+        val currentRemainingTurnManeuvers = countRemainingTurnManeuvers(
+            steps = plan.steps,
+            activeStepIndex = activeStepIndex
+        )
+
         if (shouldTriggerDestinationArrival(
                 distToDestMeters = distToDestMeters,
                 location = location,
-                speedMph = speedMph
+                speedMph = speedMph,
+                alongRouteRemainingMeters = alongRouteRemainingMeters,
+                remainingTurnManeuvers = currentRemainingTurnManeuvers
             )
         ) {
             clearActivePlanState()
@@ -3932,21 +4448,6 @@ object NavigatorHolder {
             }
         }
 
-        // Heading-, road-class-, and grade-separation-weighted snap projection (Overpass Snap Guard)
-        val guardedProjection = if (plan.points.size >= 2) {
-            TomTomRoadSnapper.projectWithOverpassGuard(
-                point = carPt,
-                route = plan.points,
-                headingDeg = vehicleBearingDeg,
-                motorwayPointRanges = plan.motorwayPointRanges,
-                currentRoadTier = stepWatchdog.currentRoadTier(),
-                traversedRampLink = stepWatchdog.hasTraversedRampLink(),
-                elevationDeltaMeters = stepWatchdog.elevationDeltaFromBaselineMeters(),
-                minSegmentIndex = (lastMatchedRoutePointIndex - 6).coerceAtLeast(0)
-            )
-        } else {
-            null
-        }
         val lateralJumpDetected = isSingleTickMultipathOrLateralJump(
             previousPoint = null,
             currentPoint = carPt,
@@ -3981,10 +4482,12 @@ object NavigatorHolder {
         val isMovingForAutoReroute = speedMph.isFinite() && speedMph >= STATIONARY_REROUTE_MIN_SPEED_MPH
 
         // Destination-Entrance Guard: suppress automatic off-route triggers within 60m (~200 ft)
-        // of the destination unless the vehicle leaves > 120m away for > 15s.
+        // of the destination on final approach unless the vehicle leaves > 120m away for > 15s.
         val suppressAutoRerouteNearDestination = evaluateDestinationEntranceGuard(
             distToDestMeters = distToDestMeters,
-            nowMs = nowMs
+            nowMs = nowMs,
+            alongRouteRemainingMeters = alongRouteRemainingMeters,
+            remainingTurnManeuvers = currentRemainingTurnManeuvers
         )
         val crossTrackMeters = guardedProjection?.lateralMeters ?: computeDistanceToPolylineMeters(carPt, plan.points)
         val effectiveAutoRerouteCooldownMs = resolveAutoRerouteCooldownMs(
@@ -4095,6 +4598,13 @@ object NavigatorHolder {
                 exitNumber = null,
                 isHighwayRoad = RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY
             )
+            val allowEmptyStepsFinalApproachHouse = shouldActivateFinalApproachHouseNumber(
+                alongRouteRemainingMeters = alongRouteRemainingMeters ?: distToDestMeters,
+                remainingTurnManeuvers = 0
+            )
+            val emptyStepsCurrentRoad = RadarAppState.currentRoadName.value?.let { raw ->
+                if (allowEmptyStepsFinalApproachHouse) raw else AddressDisplayFormatter.stripHouseNumber(raw)
+            }
             RadarAppState.updateActiveNavigationState(
                 ActiveNavigationState.fromRoute(
                     destination = plan.destination,
@@ -4102,12 +4612,12 @@ object NavigatorHolder {
                     requestedStepIndex = -1,
                     remainingManeuverDistanceMeters = distToDestMeters.roundToInt(),
                     laneGuidance = emptyList(),
-                    destinationRemainingMeters = distToDestMeters.roundToInt(),
+                    destinationRemainingMeters = (alongRouteRemainingMeters ?: distToDestMeters).roundToInt(),
                     destinationRemainingSeconds = etaSec,
                     trafficDelaySeconds = delaySec,
                     historicDurationSeconds = scaledHistoricSec,
                     noTrafficDurationSeconds = freeFlowSec,
-                    currentRoad = RadarAppState.currentRoadName.value,
+                    currentRoad = emptyStepsCurrentRoad,
                     isRerouting = rerouteInFlight,
                     activeStepPreview = emptyStepsPreview,
                     nowEpochMs = nowMs
@@ -4141,8 +4651,6 @@ object NavigatorHolder {
                 horizontalAccuracyMeters = horizontalAccuracy
             )
 
-            val projectedProgressMeters = guardedProjection?.progressMeters
-                ?: AheadFilter.projectOntoRoute(carPt, plan.points)?.first
             while (idx < steps.lastIndex) {
                 val iterStep = steps.getOrNull(idx) ?: break
                 val stepTarget = LatLngPoint(iterStep.maneuverLat, iterStep.maneuverLng)
@@ -4154,10 +4662,17 @@ object NavigatorHolder {
                     else ->
                         AheadFilter.projectOntoRoute(stepTarget, plan.points)?.first
                 }
-                val passedCumulativeOffset = projectedProgressMeters != null &&
-                    stepTargetOffsetMeters != null &&
-                    projectedProgressMeters >= (stepTargetOffsetMeters - STEP_ADVANCE_RADIUS_METERS)
-                if (dStep < STEP_ADVANCE_RADIUS_METERS || passedCumulativeOffset) {
+                val stepNextLegBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
+                if (shouldAdvanceActiveManeuverStep(
+                        maneuverDirection = iterStep.maneuverDirection,
+                        distanceToManeuverMeters = dStep,
+                        projectedProgressMeters = projectedProgressMeters,
+                        stepTargetOffsetMeters = stepTargetOffsetMeters,
+                        vehicleBearingDeg = vehicleBearingDeg,
+                        approachLegBearingDeg = guardedProjection?.segmentBearingDeg,
+                        nextLegBearingDeg = stepNextLegBearing
+                    )
+                ) {
                     idx++
                 } else {
                     if (nextStep == null) break
@@ -4175,7 +4690,14 @@ object NavigatorHolder {
                     val nextTarget = LatLngPoint(nextStep.maneuverLat, nextStep.maneuverLng)
                     val dNext = AheadFilter.haversineMeters(carPt, nextTarget)
                     val stepToNext = AheadFilter.haversineMeters(stepTarget, nextTarget)
-                    if (shouldSkipIntermediateStep(dStep, dNext, stepToNext)) {
+                    if (shouldSkipIntermediateStep(
+                            dStep = dStep,
+                            dNext = dNext,
+                            stepToNext = stepToNext,
+                            projectedProgressMeters = projectedProgressMeters,
+                            stepTargetOffsetMeters = stepTargetOffsetMeters
+                        )
+                    ) {
                         idx++
                     } else {
                         break
@@ -4221,8 +4743,14 @@ object NavigatorHolder {
                     RadarAppState.appendLog("TBT-WATCHDOG", "Force-advanced step -> #${idx + 1}: ${action.reason}")
                 }
                 is TbtWatchdogAction.ClearPassedManeuver -> {
-                    clearedPassedFinalStep = true
-                    RadarAppState.appendLog("TBT-WATCHDOG", "Cleared passed final step #${idx + 1}: ${action.reason}")
+                    val remainingTurnsAfterIdx = countRemainingTurnManeuvers(steps, idx)
+                    val stillFarAlongRoute = alongRouteRemainingMeters != null &&
+                        alongRouteRemainingMeters.isFinite() &&
+                        alongRouteRemainingMeters > ARRIVAL_RADIUS_METERS
+                    if (remainingTurnsAfterIdx == 0 && !stillFarAlongRoute) {
+                        clearedPassedFinalStep = true
+                        RadarAppState.appendLog("TBT-WATCHDOG", "Cleared passed final step #${idx + 1}: ${action.reason}")
+                    }
                 }
                 is TbtWatchdogAction.TriggerRouteResnap -> {
                     // Local route re-snap first (confirmed strategy), then silent TomTom reroute only if
@@ -4417,6 +4945,17 @@ object NavigatorHolder {
                 isHighwayRoad = isHighway,
                 nextStep = previewNextStep
             )
+            val postStepRemainingTurns = countRemainingTurnManeuvers(steps, idx)
+            val allowFinalApproachHouseNumber = shouldActivateFinalApproachHouseNumber(
+                alongRouteRemainingMeters = alongRouteRemainingMeters ?: totalRemainingMeters.toDouble(),
+                remainingTurnManeuvers = postStepRemainingTurns
+            )
+            val rawCurrentRoadForNavState = RadarAppState.currentRoadName.value ?: currentStep.roadName
+            val guardedCurrentRoadForNavState = if (allowFinalApproachHouseNumber) {
+                rawCurrentRoadForNavState
+            } else {
+                AddressDisplayFormatter.stripHouseNumber(rawCurrentRoadForNavState)
+            }
             RadarAppState.updateActiveNavigationState(
                 ActiveNavigationState.fromRoute(
                     destination = plan.destination,
@@ -4429,7 +4968,7 @@ object NavigatorHolder {
                     trafficDelaySeconds = remainingDelaySec,
                     historicDurationSeconds = scaledHistoricSec,
                     noTrafficDurationSeconds = freeFlowRemainingSec,
-                    currentRoad = RadarAppState.currentRoadName.value ?: currentStep.roadName,
+                    currentRoad = guardedCurrentRoadForNavState,
                     isRerouting = rerouteInFlight,
                     activeStepPreview = stepPreview,
                     nowEpochMs = nowMs
@@ -4845,8 +5384,20 @@ object NavigatorHolder {
     internal fun shouldSkipIntermediateStep(
         dStep: Double,
         dNext: Double,
-        stepToNext: Double
+        stepToNext: Double,
+        projectedProgressMeters: Double? = null,
+        stepTargetOffsetMeters: Double? = null
     ): Boolean {
+        // Morning Drive #3: never skip an upcoming maneuver while still clearly approaching its
+        // polyline anchor along the active route (prevents premature drops at split junctions).
+        if (projectedProgressMeters != null &&
+            stepTargetOffsetMeters != null &&
+            projectedProgressMeters.isFinite() &&
+            stepTargetOffsetMeters.isFinite() &&
+            projectedProgressMeters < stepTargetOffsetMeters - 5.0
+        ) {
+            return false
+        }
         if (stepToNext <= 50.0) return false
         if (dNext + 35.0 >= stepToNext) return false
         return dNext <= 90.0 || dNext < dStep * 0.65

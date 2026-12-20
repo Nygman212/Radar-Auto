@@ -66,6 +66,7 @@ import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -414,6 +415,137 @@ internal class RadarNavSurfaceController(
         internal const val OVERLAY_REBUILD_MIN_INTERVAL_MS: Long = 1_000L
         internal const val OVERLAY_REBUILD_MIN_DISPLACEMENT_METERS: Double = 20.0
         internal const val GARAGE_EXIT_FOLLOW_RESUME_SPEED_MPH: Double = 8.0
+        internal const val STATIONARY_PAN_REARM_TIMEOUT_MS: Long = 150_000L
+        internal const val MOVING_PAN_AUTO_RECENTER_TIMEOUT_MS: Long = 20_000L
+        internal const val MAX_POOLED_SABRE_MARKERS: Int = 96
+        internal const val MAX_POOLED_INCIDENT_MARKERS: Int = 48
+
+        internal enum class LiveTailAnchorDecision {
+            RETAIN,
+            INITIALIZE_ANCHOR,
+            RESET_GAP_SEGMENT
+        }
+
+        /**
+         * Pass C `AUD-04`: When [RadarForegroundService] is running (`serviceRunning == true`),
+         * the AA surface controller must NOT mutate `RadarAppState.gpsLossMuteState` directly so
+         * the service remains the sole writer of Garage Mute state.
+         */
+        internal fun shouldMutateGpsLossMuteStateFromSurface(serviceRunning: Boolean): Boolean =
+            !serviceRunning
+
+        /**
+         * Pass C `AUD-04`: Re-arms parked follow-camera auto-resume only after sustained
+         * stationary dwell (`>= STATIONARY_PAN_REARM_TIMEOUT_MS`, 150 s), preventing long red
+         * lights from prematurely re-arming follow-resume on a deliberately panned map.
+         */
+        internal fun shouldRearmParkFollowResume(
+            stationarySinceMs: Long,
+            nowMs: Long,
+            effectiveSpeedMph: Double,
+            stationaryThresholdMph: Double = HEADING_LOCK_MIN_SPEED_MPH,
+            rearmTimeoutMs: Long = STATIONARY_PAN_REARM_TIMEOUT_MS
+        ): Boolean {
+            if (stationarySinceMs <= 0L || nowMs < stationarySinceMs) return false
+            if (!effectiveSpeedMph.isFinite() || effectiveSpeedMph >= stationaryThresholdMph) return false
+            return (nowMs - stationarySinceMs) >= rearmTimeoutMs
+        }
+
+        /**
+         * Pass C `AUD-04`: Determines whether a panned AA map should auto-recenter. Keeps
+         * moving-vehicle auto-recenter responsive (`MOVING_PAN_AUTO_RECENTER_TIMEOUT_MS`) while
+         * holding stationary/parked panned maps for `STATIONARY_PAN_REARM_TIMEOUT_MS` (150 s)
+         * so long red lights never yank the map back to the car.
+         */
+        internal fun shouldAutoRecenterPannedMap(
+            isMapPanned: Boolean,
+            isInPanMode: Boolean,
+            lastPanInteractionAtMs: Long,
+            nowMs: Long,
+            effectiveSpeedMph: Double,
+            isRouteOverviewMode: Boolean,
+            hasCompletedTripSummary: Boolean,
+            movingTimeoutMs: Long = MOVING_PAN_AUTO_RECENTER_TIMEOUT_MS,
+            stationaryTimeoutMs: Long = STATIONARY_PAN_REARM_TIMEOUT_MS
+        ): Boolean {
+            if (!isMapPanned || isInPanMode || isRouteOverviewMode || hasCompletedTripSummary) {
+                return false
+            }
+            if (lastPanInteractionAtMs <= 0L) return false
+            val elapsedMs = nowMs - lastPanInteractionAtMs
+            if (elapsedMs < 0L) return false
+            val isMoving = effectiveSpeedMph.isFinite() && effectiveSpeedMph >= HEADING_LOCK_MIN_SPEED_MPH
+            val requiredTimeoutMs = if (isMoving) movingTimeoutMs else stationaryTimeoutMs
+            return elapsedMs >= requiredTimeoutMs
+        }
+
+        /**
+         * Pass C `AUD-12`: Determines whether an existing attached [TomTomVectorLabelOverlay] can
+         * be reused in place across map style/theme refreshes without detaching and discarding its
+         * decoded `.pbf` tile cache and coroutine scope.
+         */
+        internal fun canReuseVectorLabelOverlay(
+            hasExistingOverlay: Boolean,
+            useUprightVectorLabels: Boolean,
+            existingApiKey: String?,
+            targetApiKey: String?,
+            existingDensity: Float,
+            targetDensity: Float,
+            forceKeyRefresh: Boolean = false
+        ): Boolean {
+            if (!hasExistingOverlay || !useUprightVectorLabels || forceKeyRefresh) return false
+            if (!existingDensity.isFinite() || !targetDensity.isFinite()) return false
+            if (abs(existingDensity - targetDensity) > 0.01f) return false
+            return existingApiKey == targetApiKey
+        }
+
+        /**
+         * Morning Drive #4 (Part 2): Guards AA live breadcrumb tail anchor progression so a sudden
+         * jump `> RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS` or time gap
+         * `>= RouteBreadcrumbRepository.MAX_GAP_DURATION_MS` resets the anchor segment cleanly
+         * instead of bridging a straight line across blocks, while brief stops and steady driving
+         * retain the live tail uninterrupted.
+         */
+        internal fun evaluateLiveTailAnchorProgression(
+            previousSamplePoint: LatLngPoint?,
+            previousSampleAtMs: Long,
+            currentPoint: LatLngPoint,
+            nowMs: Long,
+            maxGapDistanceMeters: Double = com.example.service.RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS,
+            maxGapDurationMs: Long = com.example.service.RouteBreadcrumbRepository.MAX_GAP_DURATION_MS
+        ): LiveTailAnchorDecision {
+            if (!currentPoint.lat.isFinite() || !currentPoint.lng.isFinite()) {
+                return LiveTailAnchorDecision.RETAIN
+            }
+            if (previousSamplePoint == null || previousSampleAtMs <= 0L) {
+                return LiveTailAnchorDecision.INITIALIZE_ANCHOR
+            }
+            val elapsedMs = nowMs - previousSampleAtMs
+            if (elapsedMs < 0L || elapsedMs >= maxGapDurationMs) {
+                return LiveTailAnchorDecision.RESET_GAP_SEGMENT
+            }
+            val stepMeters = AheadFilter.haversineMeters(previousSamplePoint, currentPoint)
+            if (!stepMeters.isFinite() || stepMeters > maxGapDistanceMeters) {
+                return LiveTailAnchorDecision.RESET_GAP_SEGMENT
+            }
+            return LiveTailAnchorDecision.RETAIN
+        }
+
+        /**
+         * Morning Drive #4 (Part 2): Clears AA live breadcrumb tail history ONLY on a genuine
+         * trip/session reset, completed-trip debrief transition, or explicit breadcrumb toggle-off.
+         */
+        internal fun shouldClearLiveTailHistoryOnStateChange(
+            showBreadcrumbs7Day: Boolean,
+            hasCompletedTripSummary: Boolean,
+            previousSessionStartedAtMs: Long,
+            currentSessionStartedAtMs: Long
+        ): Boolean {
+            if (!showBreadcrumbs7Day || hasCompletedTripSummary) return true
+            return previousSessionStartedAtMs > 0L &&
+                currentSessionStartedAtMs > 0L &&
+                currentSessionStartedAtMs != previousSessionStartedAtMs
+        }
 
         /**
          * Pure-JVM helper determining whether the Android Auto follow-camera must auto-resume
@@ -733,6 +865,17 @@ internal class RadarNavSurfaceController(
     private var lastLocationOverlayDataSig: Long = 0L
     private var wasInPinHoldOrGarageMute: Boolean = false
     private var hasReceivedLiveMovingPose: Boolean = false
+    private var lastMapPanAtMs: Long = 0L
+    private var stationarySinceAtMs: Long = 0L
+    private var lastVectorLabelApiKey: String? = null
+    private var lastVectorLabelDensity: Float = Float.NaN
+    private var lastSabreMapRef: WeakReference<MapView>? = null
+    private val sabreMarkerPool = HashMap<String, Marker>(64)
+    private var lastIncidentMapRef: WeakReference<MapView>? = null
+    private val incidentMarkerPool = HashMap<String, Marker>(32)
+    private var lastLiveTrailSamplePoint: LatLngPoint? = null
+    private var lastLiveTrailSampleAtMs: Long = 0L
+    private var lastObservedBreadcrumbSessionStartedAtMs: Long = 0L
 
     private val poseFrameRunnable = object : Runnable {
         override fun run() {
@@ -1260,6 +1403,7 @@ internal class RadarNavSurfaceController(
     internal fun handlePanScroll(distanceX: Float, distanceY: Float) {
         if (!distanceX.isFinite() || !distanceY.isFinite()) return
         screen.isMapPanned = true
+        lastMapPanAtMs = System.currentTimeMillis()
         screen.speedAutoZoomController.pauseForManualZoom()
         screen.osmMapView?.let { map ->
             val orientationDeg = if (map.mapOrientation.isFinite()) map.mapOrientation else 0f
@@ -1332,6 +1476,7 @@ internal class RadarNavSurfaceController(
 
     internal fun handleRecenter() {
         screen.isMapPanned = false
+        lastMapPanAtMs = 0L
         panScrollResidualX = 0f
         panScrollResidualY = 0f
         lastPanOrientationDeg = Float.NaN
@@ -1644,11 +1789,15 @@ internal class RadarNavSurfaceController(
             screen.isInPanMode = false
         }
 
+        val nowMs = System.currentTimeMillis()
+        val nowUptimeMs = SystemClock.uptimeMillis()
+
         val isDeadReckonedFix = !isSimActive && (screen.deadReckoningState.isActive ||
             location.provider == com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING)
 
         val currentLossState = screen.gpsLossMuteState
-        if (!isDeadReckonedFix &&
+        if (shouldMutateGpsLossMuteStateFromSurface(RadarAppState.serviceRunning.value) &&
+            !isDeadReckonedFix &&
             (currentLossState.isGpsLost ||
                 currentLossState.shouldPromptSaveZone ||
                 currentLossState.isMutedForGpsLoss) &&
@@ -1687,6 +1836,23 @@ internal class RadarNavSurfaceController(
                 screen.gpsLossMuteState.isMutedForGpsLoss ||
                 screen.gpsLossMuteState.matchedZoneId != null
             )
+        if (!isSimActive && !isDeadReckonedFix) {
+            if (effectiveMph.isFinite() && effectiveMph < HEADING_LOCK_MIN_SPEED_MPH) {
+                if (stationarySinceAtMs <= 0L) {
+                    stationarySinceAtMs = nowMs
+                } else if (hasReceivedLiveMovingPose &&
+                    shouldRearmParkFollowResume(
+                        stationarySinceMs = stationarySinceAtMs,
+                        nowMs = nowMs,
+                        effectiveSpeedMph = effectiveMph
+                    )
+                ) {
+                    hasReceivedLiveMovingPose = false
+                }
+            } else {
+                stationarySinceAtMs = 0L
+            }
+        }
         val shouldAutoResumeGarageExit = !isSimActive && shouldAutoResumeFollowCameraOnGarageExit(
             wasInPinHoldOrGarageMute = wasInPinHoldOrGarageMute,
             isNowInPinHoldOrGarageMute = isNowInPinHoldOrGarageMute,
@@ -1696,9 +1862,19 @@ internal class RadarNavSurfaceController(
             isRouteOverviewMode = screen.isRouteOverviewMode,
             hasCompletedTripSummary = screen.completedTripSummary != null
         )
-        if (shouldAutoResumeGarageExit) {
+        val shouldAutoRecenterPan = !isSimActive && shouldAutoRecenterPannedMap(
+            isMapPanned = screen.isMapPanned,
+            isInPanMode = screen.isInPanMode,
+            lastPanInteractionAtMs = lastMapPanAtMs,
+            nowMs = nowMs,
+            effectiveSpeedMph = effectiveMph,
+            isRouteOverviewMode = screen.isRouteOverviewMode,
+            hasCompletedTripSummary = screen.completedTripSummary != null
+        )
+        if (shouldAutoResumeGarageExit || shouldAutoRecenterPan) {
             screen.isMapPanned = false
             screen.isInPanMode = false
+            lastMapPanAtMs = 0L
             panScrollResidualX = 0f
             panScrollResidualY = 0f
             lastPanOrientationDeg = Float.NaN
@@ -1712,6 +1888,7 @@ internal class RadarNavSurfaceController(
             effectiveMph > GARAGE_EXIT_FOLLOW_RESUME_SPEED_MPH
         ) {
             hasReceivedLiveMovingPose = true
+            stationarySinceAtMs = 0L
         }
 
         val currentStepIdx = RadarAppState.activeNavigationState.value.activeStepIndex
@@ -1720,8 +1897,6 @@ internal class RadarNavSurfaceController(
         val stepIndexTransitioned = currentStepIdx != screen.lastObservedActiveStepIndex
         screen.lastObservedActiveStepIndex = currentStepIdx
 
-        val nowMs = System.currentTimeMillis()
-        val nowUptimeMs = SystemClock.uptimeMillis()
         checkAndRecordPolylineSwap(nowMs)
 
         val rawPoint = LatLngPoint(location.latitude, location.longitude)
@@ -1790,17 +1965,12 @@ internal class RadarNavSurfaceController(
         } else {
             Double.POSITIVE_INFINITY
         }
-        if (currentVisualPt != null &&
-            (!jumpFromVisualMeters.isFinite() || jumpFromVisualMeters > PoseInterpolator.TELEPORT_SNAP_METERS)
-        ) {
-            screen.lastLiveTrailAnchorPoint = null
-            screen.overlayRenderer.clearLiveTailHistory()
-        }
 
         val isStationaryPoseSpeed = !isSimActive && effectiveMph < HEADING_LOCK_MIN_SPEED_MPH
         val clampedTargetPt = if (
             !isSimActive &&
             !shouldAutoResumeGarageExit &&
+            !shouldAutoRecenterPan &&
             !stepIndexTransitioned &&
             currentVisualPt != null &&
             isStationaryPoseSpeed &&
@@ -1846,7 +2016,7 @@ internal class RadarNavSurfaceController(
             nowMs = nowUptimeMs,
             speedMph = if (isSimActive) maxOf(effectiveMph, PoseInterpolator.STOP_LOCK_SPEED_MPH) else effectiveMph,
             headingLocked = headingLocked,
-            forceSnap = (isSimActive && stepIndexTransitioned) || shouldAutoResumeGarageExit
+            forceSnap = (isSimActive && stepIndexTransitioned) || shouldAutoResumeGarageExit || shouldAutoRecenterPan
         )
         lastPoseFrameSpeedMph = effectiveMph
 
@@ -1857,46 +2027,65 @@ internal class RadarNavSurfaceController(
             ?: screen.smoothedHeadingDeg
             ?: derivedBearing
             ?: location.takeIf { it.hasBearing() }?.bearing
-        if (isDeadReckonedFix) {
+        val breadcrumbSettings = RadarAppState.settings.value
+        val currentSessionStartedAtMs = screen.activeTripTelemetry.startedAtMs
+        if (shouldClearLiveTailHistoryOnStateChange(
+                showBreadcrumbs7Day = breadcrumbSettings.showBreadcrumbs7Day,
+                hasCompletedTripSummary = screen.completedTripSummary != null,
+                previousSessionStartedAtMs = lastObservedBreadcrumbSessionStartedAtMs,
+                currentSessionStartedAtMs = currentSessionStartedAtMs
+            )
+        ) {
             screen.lastLiveTrailAnchorPoint = null
+            lastLiveTrailSamplePoint = null
+            lastLiveTrailSampleAtMs = 0L
             screen.overlayRenderer.clearLiveTailHistory()
-        } else {
-            val prevTrailAnchor = screen.lastLiveTrailAnchorPoint
-            if (effectiveMph >= com.example.service.RouteBreadcrumbRepository.MIN_RECORD_SPEED_MPH) {
-                val anchorDist = if (prevTrailAnchor != null) {
-                    AheadFilter.haversineMeters(prevTrailAnchor, smoothPoint)
-                } else {
-                    Double.MAX_VALUE
-                }
-                val anchorHeadingDelta = if (
-                    prevTrailAnchor != null &&
-                    anchorDist >= 12.0 &&
-                    liveTailHeadingDeg != null &&
-                    liveTailHeadingDeg.isFinite()
-                ) {
-                    val anchorBearing = AheadFilter.bearingDegrees(prevTrailAnchor, smoothPoint).toFloat()
-                    kotlin.math.abs(HeadingSmoother.shortestArcDelta(anchorBearing, liveTailHeadingDeg))
-                } else {
-                    0f
-                }
-                if (prevTrailAnchor == null ||
-                    anchorDist > CarMapOverlayRenderer.LIVE_TAIL_MAX_AVATAR_GAP_METERS ||
-                    anchorHeadingDelta > CarMapOverlayRenderer.LIVE_TAIL_MAX_TURN_DELTA_DEG
-                ) {
-                    if (prevTrailAnchor != null && anchorDist > CarMapOverlayRenderer.LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
-                        screen.overlayRenderer.clearLiveTailHistory()
-                    }
+        }
+        if (currentSessionStartedAtMs > 0L) {
+            lastObservedBreadcrumbSessionStartedAtMs = currentSessionStartedAtMs
+        }
+
+        // Morning Drive #4 (Part 2): Retain live tail across transient dead-reckoning pulses and
+        // brief sub-MIN_RECORD_SPEED_MPH red-light stops. Only re-anchor on genuine gap jumps
+        // (> MAX_GAP_DISTANCE_METERS or >= MAX_GAP_DURATION_MS).
+        if (!isDeadReckonedFix &&
+            breadcrumbSettings.showBreadcrumbs7Day &&
+            screen.completedTripSummary == null
+        ) {
+            val anchorDecision = evaluateLiveTailAnchorProgression(
+                previousSamplePoint = lastLiveTrailSamplePoint,
+                previousSampleAtMs = lastLiveTrailSampleAtMs,
+                currentPoint = smoothPoint,
+                nowMs = nowMs
+            )
+            when (anchorDecision) {
+                LiveTailAnchorDecision.RESET_GAP_SEGMENT -> {
+                    screen.overlayRenderer.clearLiveTailHistory()
                     screen.lastLiveTrailAnchorPoint = smoothPoint
                 }
-            } else if (prevTrailAnchor == null) {
-                screen.lastLiveTrailAnchorPoint = smoothPoint
+                LiveTailAnchorDecision.INITIALIZE_ANCHOR -> {
+                    if (screen.lastLiveTrailAnchorPoint == null) {
+                        screen.lastLiveTrailAnchorPoint = smoothPoint
+                    }
+                }
+                LiveTailAnchorDecision.RETAIN -> {
+                    if (screen.lastLiveTrailAnchorPoint == null) {
+                        screen.lastLiveTrailAnchorPoint = smoothPoint
+                    }
+                }
             }
-            screen.overlayRenderer.recordLiveTailSample(
-                lat = smoothPoint.lat,
-                lng = smoothPoint.lng,
-                headingDeg = liveTailHeadingDeg,
-                isDeadReckoningActive = false
-            )
+            lastLiveTrailSamplePoint = smoothPoint
+            lastLiveTrailSampleAtMs = nowMs
+            if (effectiveMph >= com.example.service.RouteBreadcrumbRepository.MIN_RECORD_SPEED_MPH ||
+                anchorDecision != LiveTailAnchorDecision.RETAIN
+            ) {
+                screen.overlayRenderer.recordLiveTailSample(
+                    lat = smoothPoint.lat,
+                    lng = smoothPoint.lng,
+                    headingDeg = liveTailHeadingDeg,
+                    isDeadReckoningActive = false
+                )
+            }
         }
         updateLiveBreadcrumbTailForPoint(map, smoothPoint)
         screen.overlayRenderer.renderDeadReckoningPreview(
@@ -2498,28 +2687,59 @@ internal class RadarNavSurfaceController(
                 map.overlays.remove(existing)
             }
             screen.labelTileOverlay = null
-            screen.vectorLabelOverlay?.let { existing ->
-                runCatching { existing.onDetach(map) }
-                map.overlays.remove(existing)
-            }
-            screen.vectorLabelOverlay = null
             if (stack.useUprightVectorLabels) {
                 val density = carContext.resources.displayMetrics.density
-                val vOverlay = TomTomVectorLabelOverlay(
-                    apiKey = stack.vectorLabelApiKey,
-                    density = density
-                ).apply {
-                    val loc = screen.interpolatedAvatarPoint ?: RadarAppState.currentLocation.value?.let {
-                        LatLngPoint(it.latitude, it.longitude)
-                    }
-                    updateVehicleAvatarExclusion(
+                val targetKey = MapsConfig.sanitizeApiKey(stack.vectorLabelApiKey)
+                val loc = screen.interpolatedAvatarPoint ?: RadarAppState.currentLocation.value?.let {
+                    LatLngPoint(it.latitude, it.longitude)
+                }
+                val existingVector = screen.vectorLabelOverlay
+                if (existingVector != null && canReuseVectorLabelOverlay(
+                        hasExistingOverlay = true,
+                        useUprightVectorLabels = true,
+                        existingApiKey = lastVectorLabelApiKey,
+                        targetApiKey = targetKey,
+                        existingDensity = lastVectorLabelDensity,
+                        targetDensity = density,
+                        forceKeyRefresh = forceKeyRefresh
+                    )
+                ) {
+                    existingVector.isEnabled = true
+                    existingVector.updateVehicleAvatarExclusion(
                         location = loc,
                         radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
                     )
+                    if (!map.overlays.contains(existingVector)) {
+                        map.overlays.add(0, existingVector)
+                    }
+                } else {
+                    existingVector?.let { incompatible ->
+                        runCatching { incompatible.onDetach(map) }
+                        map.overlays.remove(incompatible)
+                    }
+                    screen.vectorLabelOverlay = null
+                    val vOverlay = TomTomVectorLabelOverlay(
+                        apiKey = stack.vectorLabelApiKey,
+                        density = density
+                    ).apply {
+                        updateVehicleAvatarExclusion(
+                            location = loc,
+                            radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
+                        )
+                    }
+                    screen.vectorLabelOverlay = vOverlay
+                    lastVectorLabelApiKey = targetKey
+                    lastVectorLabelDensity = density
+                    map.overlays.add(0, vOverlay)
                 }
-                screen.vectorLabelOverlay = vOverlay
-                map.overlays.add(0, vOverlay)
             } else {
+                screen.vectorLabelOverlay?.let { existing ->
+                    runCatching { existing.onDetach(map) }
+                    map.overlays.remove(existing)
+                }
+                screen.vectorLabelOverlay = null
+                lastVectorLabelApiKey = null
+                lastVectorLabelDensity = Float.NaN
                 stack.overlayTileSource?.let { labelSrc ->
                     val provider = com.example.service.MapTileCacheManager.createTileProvider(
                         carContext.applicationContext,
@@ -2564,22 +2784,27 @@ internal class RadarNavSurfaceController(
         lastLocationOverlayDataSig = 0L
         wasInPinHoldOrGarageMute = false
         hasReceivedLiveMovingPose = false
+        lastMapPanAtMs = 0L
+        stationarySinceAtMs = 0L
         surfaceHandler.removeCallbacks(heatmapSettleFlushRunnable)
         lastRouteCorridorWasActive = false
         detectorGpsPoisObserverJob?.cancel()
         detectorGpsPoisObserverJob = null
         val map = screen.osmMapView
         if (map != null) {
+            // Pass C AUD-07 / [OPUS-01]: Detach tile & vector overlays explicitly and clear
+            // map.overlays BEFORE map.onDetach() so osmdroid never invokes Marker.onDetach(map)
+            // on shared-bitmap / pooled markers.
             runCatching { screen.weatherTileOverlay?.onDetach(map) }
             runCatching { screen.trafficTileOverlay?.onDetach(map) }
             runCatching { screen.incidentsTileOverlay?.onDetach(map) }
             runCatching { screen.labelTileOverlay?.onDetach(map) }
             runCatching { screen.vectorLabelOverlay?.onDetach(map) }
+            runCatching { map.overlays.clear() }
             runCatching {
                 map.onPause()
                 map.onDetach()
             }
-            runCatching { map.overlays.clear() }
         }
         screen.weatherTileOverlay = null
         screen.trafficTileOverlay = null
@@ -2587,6 +2812,8 @@ internal class RadarNavSurfaceController(
         screen.lastTrafficOverlayIsDark = null
         screen.labelTileOverlay = null
         screen.vectorLabelOverlay = null
+        lastVectorLabelApiKey = null
+        lastVectorLabelDensity = Float.NaN
         screen.overlayRenderer.reset()
         screen.vehicleMarker = null
         lastVehicleAvatarKey = null
@@ -2602,6 +2829,9 @@ internal class RadarNavSurfaceController(
         screen.heatmapOverlay.setRouteOverviewDimmed(dimmed = false)
         screen.sabreHeatmapOverlay.setRouteOverviewDimmed(dimmed = false)
         circleDrawableCache.clear()
+        synchronized(enlargedRoutePillBitmapCache) {
+            enlargedRoutePillBitmapCache.clear()
+        }
         MachEVehicleDrawable.clearCache()
         WzSabreMarkerDrawables.clearCache()
         screen.clusterPolygons.clear()
@@ -2610,6 +2840,10 @@ internal class RadarNavSurfaceController(
         screen.lastRenderedLockoutZoneSig = null
         screen.zoneBadgeOverlay.updateBadges(emptyList())
         screen.zoneBadgeOverlay.updateExclusionRects(emptyList())
+        sabreMarkerPool.clear()
+        incidentMarkerPool.clear()
+        lastSabreMapRef = null
+        lastIncidentMapRef = null
         screen.sabreMarkers.clear()
         screen.incidentMarkers.clear()
         screen.poiMarkers.clear()
@@ -2637,6 +2871,9 @@ internal class RadarNavSurfaceController(
         clearRouteOverviewMapOverlays()
         screen.interpolatedAvatarPoint = null
         screen.lastLiveTrailAnchorPoint = null
+        lastLiveTrailSamplePoint = null
+        lastLiveTrailSampleAtMs = 0L
+        lastObservedBreadcrumbSessionStartedAtMs = 0L
         runCatching { screen.presentation?.dismiss() }
         screen.presentation = null
         runCatching { screen.virtualDisplay?.release() }
@@ -2645,13 +2882,47 @@ internal class RadarNavSurfaceController(
 
     internal fun updateLiveBreadcrumbTailForPoint(map: MapView, avatarPoint: LatLngPoint?): Boolean {
         val currentSettings = RadarAppState.settings.value
-        val showBreadcrumbs = screen.completedTripSummary == null && currentSettings.showBreadcrumbs7Day
+        val hasCompletedTripSummary = screen.completedTripSummary != null
+        val currentSessionStartedAtMs = screen.activeTripTelemetry.startedAtMs
+        val shouldClearTail = shouldClearLiveTailHistoryOnStateChange(
+            showBreadcrumbs7Day = currentSettings.showBreadcrumbs7Day,
+            hasCompletedTripSummary = hasCompletedTripSummary,
+            previousSessionStartedAtMs = lastObservedBreadcrumbSessionStartedAtMs,
+            currentSessionStartedAtMs = currentSessionStartedAtMs
+        )
+        if (currentSessionStartedAtMs > 0L) {
+            lastObservedBreadcrumbSessionStartedAtMs = currentSessionStartedAtMs
+        }
+        val showBreadcrumbs = !hasCompletedTripSummary && currentSettings.showBreadcrumbs7Day
         val isSatelliteOrHybrid = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
         val density = screen.carContext.resources.displayMetrics.density
+        if (shouldClearTail) {
+            screen.lastLiveTrailAnchorPoint = null
+            lastLiveTrailSamplePoint = null
+            lastLiveTrailSampleAtMs = 0L
+            screen.overlayRenderer.clearLiveTailHistory()
+        }
+        if (!showBreadcrumbs) {
+            return screen.overlayRenderer.updateLiveBreadcrumbTail(
+                map = map,
+                showBreadcrumbs = false,
+                liveAvatarPoint = null,
+                segments = screen.breadcrumbs7Day,
+                density = density,
+                activeRoutePoints = emptyList(),
+                sessionAnchorPoint = null,
+                isDeadReckoningActive = false,
+                isSatelliteOrHybrid = isSatelliteOrHybrid
+            )
+        }
+        // Retain live tail history intact across transient dead-reckoning pauses or null-fix redraws.
+        if (screen.deadReckoningState.isActive || avatarPoint == null) {
+            return false
+        }
         val activeRouteMask = if (
             RadarAppState.activeDestination.value != null &&
             !screen.isRouteOverviewMode &&
-            screen.completedTripSummary == null &&
+            !hasCompletedTripSummary &&
             screen.routePoints.size >= 2
         ) {
             screen.routePoints
@@ -2660,13 +2931,13 @@ internal class RadarNavSurfaceController(
         }
         return screen.overlayRenderer.updateLiveBreadcrumbTail(
             map = map,
-            showBreadcrumbs = showBreadcrumbs,
+            showBreadcrumbs = true,
             liveAvatarPoint = avatarPoint,
             segments = screen.breadcrumbs7Day,
             density = density,
             activeRoutePoints = activeRouteMask,
             sessionAnchorPoint = screen.lastLiveTrailAnchorPoint,
-            isDeadReckoningActive = screen.deadReckoningState.isActive,
+            isDeadReckoningActive = false,
             isSatelliteOrHybrid = isSatelliteOrHybrid
         )
     }
@@ -3179,37 +3450,29 @@ internal class RadarNavSurfaceController(
         val loc = RadarAppState.currentLocation.value
         val activeHeadingDeg = resolveGuardedAvatarHeadingDeg(location = loc)?.toDouble()
         val activeCueId = screen.activeStandaloneLockoutCue?.zoneId
-        if (!uiPolicy.showAmbientMapLockoutRings) {
-            return if (activeCueId != null) {
-                screen.enabledAutoMuteZones.filter { it.id == activeCueId }
-            } else {
-                emptyList()
-            }
-        }
-        if (loc == null) return screen.enabledAutoMuteZones
-        return screen.enabledAutoMuteZones.filter { zone ->
-            if (!zone.enabled) return@filter false
-            val approachEnvelopeMeters = maxOf(zone.radiusMeters.coerceIn(60.0, 600.0), 350.0)
-            LockoutEngine.isLockoutActiveForVehiclePositionAndHeading(
-                carLat = loc.latitude,
-                carLng = loc.longitude,
-                zoneLat = zone.lat,
-                zoneLng = zone.lng,
-                radiusMeters = approachEnvelopeMeters,
-                zoneBearingDeg = zone.bearingDeg,
-                headingToleranceDeg = zone.headingToleranceDeg,
-                vehicleHeadingDeg = activeHeadingDeg
-            )
-        }
+        return CarMapOverlayRenderer.filterVisibleLockoutZoneRings(
+            zones = screen.enabledAutoMuteZones,
+            carLat = loc?.latitude,
+            carLng = loc?.longitude,
+            vehicleHeadingDeg = activeHeadingDeg,
+            showAmbientRings = uiPolicy.showAmbientMapLockoutRings,
+            activeCueZoneId = activeCueId,
+            minApproachEnvelopeMeters = 350.0
+        )
     }
 
     internal fun renderSabreMarkers(forceRefresh: Boolean = false) {
         val map = screen.osmMapView ?: return
+        if (lastSabreMapRef?.get() !== map) {
+            sabreMarkerPool.clear()
+            lastSabreMapRef = WeakReference(map)
+        }
         if (screen.completedTripSummary != null) {
             if (screen.sabreMarkers.isNotEmpty() ||
                 screen.lastRenderedAheadAlerts != null ||
                 screen.lastRenderedRawAlerts != null
             ) {
+                // Pass C AUD-07 / [OPUS-01]: Remove cleanly without marker.onDetach(map) or icon = null.
                 map.overlays.removeAll(screen.sabreMarkers)
                 screen.sabreMarkers.clear()
                 screen.lastRenderedAheadAlerts = null
@@ -3247,32 +3510,50 @@ internal class RadarNavSurfaceController(
         val aheadIds = activeAhead.map { it.id }.toSet()
         val activeOffCorridor = activeRaw.filterNot { it.id in aheadIds }
         val dismissedIds = RadarAppState.dismissedSabreAlertIds.value
+
+        val desiredAlerts = ArrayList<RoadAlert>(activeAhead.size + activeOffCorridor.size)
+        val desiredOffCorridor = ArrayList<Boolean>(activeAhead.size + activeOffCorridor.size)
+        val desiredDismissed = ArrayList<Boolean>(activeAhead.size + activeOffCorridor.size)
+        val desiredAlphas = ArrayList<Float>(activeAhead.size + activeOffCorridor.size)
+
         val fadeSig = buildString {
             activeAhead.forEach { alert ->
                 val isDismissed = alert.id in dismissedIds
                 val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-                val alphaPct = (WzSabreMarkerDrawables.computePassedEventOpacity(
+                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = alert.lat,
                     eventLng = alert.lng,
                     carPoint = carPt,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = screen.routePoints,
                     baseAlpha = baseAlpha
-                ) * 100f).roundToInt()
-                append(alert.id).append(':').append(alphaPct).append(':').append(if (isDismissed) 'D' else 'A').append('|')
+                )
+                append(alert.id).append(':').append((fadeAlpha * 100f).roundToInt()).append(':').append(if (isDismissed) 'D' else 'A').append('|')
+                if (fadeAlpha > 0f) {
+                    desiredAlerts.add(alert)
+                    desiredOffCorridor.add(false)
+                    desiredDismissed.add(isDismissed)
+                    desiredAlphas.add(fadeAlpha)
+                }
             }
             activeOffCorridor.forEach { alert ->
                 val isDismissed = alert.id in dismissedIds
                 val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 0.62f
-                val alphaPct = (WzSabreMarkerDrawables.computePassedEventOpacity(
+                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = alert.lat,
                     eventLng = alert.lng,
                     carPoint = carPt,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = screen.routePoints,
                     baseAlpha = baseAlpha
-                ) * 100f).roundToInt()
-                append(alert.id).append(':').append(alphaPct).append(':').append(if (isDismissed) 'D' else 'A').append('|')
+                )
+                append(alert.id).append(':').append((fadeAlpha * 100f).roundToInt()).append(':').append(if (isDismissed) 'D' else 'A').append('|')
+                if (fadeAlpha > 0f) {
+                    desiredAlerts.add(alert)
+                    desiredOffCorridor.add(true)
+                    desiredDismissed.add(isDismissed)
+                    desiredAlphas.add(fadeAlpha)
+                }
             }
         }
 
@@ -3291,79 +3572,80 @@ internal class RadarNavSurfaceController(
         screen.lastRenderedRawAlerts = activeRaw
         screen.lastRenderedSabreHazardScale = hazardScale
         screen.lastRenderedSabreFadeSig = fadeSig
-        map.overlays.removeAll(screen.sabreMarkers)
-        screen.sabreMarkers.clear()
-        activeAhead.forEach { alert ->
-            val isDismissed = alert.id in dismissedIds
-            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                eventLat = alert.lat,
-                eventLng = alert.lng,
-                carPoint = carPt,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = screen.routePoints,
-                baseAlpha = baseAlpha
-            )
-            if (fadeAlpha <= 0f) return@forEach
-            val m = Marker(map).apply {
-                position = GeoPoint(alert.lat, alert.lng)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                isFlat = false
-                rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                alpha = fadeAlpha
-                title = if (isDismissed) "${alert.label} (Dismissed)" else alert.label
-                snippet = "${WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)} ahead"
-                icon = WzSabreMarkerDrawables.createMarkerDrawable(
-                    context = screen.carContext,
-                    alertType = alert.type,
-                    sizeDp = WzSabreMarkerDrawables.recommendedSizeDpFor(
-                        type = alert.type,
-                        offCorridor = false,
-                        hazardIconScale = hazardScale
-                    ),
-                    dimmed = false,
-                    hazardIconScale = hazardScale,
-                    dismissed = isDismissed
-                )
+
+        // Pass C AUD-10: Reuse pooled Marker instances in place when the attached set matches.
+        var canUpdateInPlace = screen.sabreMarkers.size == desiredAlerts.size
+        if (canUpdateInPlace) {
+            for (i in 0 until desiredAlerts.size) {
+                val pooled = sabreMarkerPool[desiredAlerts[i].id]
+                if (pooled == null || screen.sabreMarkers[i] !== pooled || !map.overlays.contains(pooled)) {
+                    canUpdateInPlace = false
+                    break
+                }
             }
-            screen.sabreMarkers.add(m)
-            map.overlays.add(m)
         }
-        activeOffCorridor.forEach { alert ->
-            val isDismissed = alert.id in dismissedIds
-            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 0.62f
-            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                eventLat = alert.lat,
-                eventLng = alert.lng,
-                carPoint = carPt,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = screen.routePoints,
-                baseAlpha = baseAlpha
-            )
-            if (fadeAlpha <= 0f) return@forEach
-            val m = Marker(map).apply {
-                position = GeoPoint(alert.lat, alert.lng)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                isFlat = false
-                rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                title = if (isDismissed) "${alert.label} (Dismissed)" else "${alert.label} (Off Corridor)"
-                snippet = WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)
-                alpha = fadeAlpha
-                icon = WzSabreMarkerDrawables.createMarkerDrawable(
+        if (!canUpdateInPlace && screen.sabreMarkers.isNotEmpty()) {
+            map.overlays.removeAll(screen.sabreMarkers)
+            screen.sabreMarkers.clear()
+        }
+
+        val scaleKey = (hazardScale * 100f).roundToInt()
+        for (i in 0 until desiredAlerts.size) {
+            val alert = desiredAlerts[i]
+            val offCorridor = desiredOffCorridor[i]
+            val isDismissed = desiredDismissed[i]
+            val fadeAlpha = desiredAlphas[i]
+            val existing = sabreMarkerPool[alert.id]
+            val m = existing ?: Marker(map).also { created ->
+                created.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                created.isFlat = false
+                created.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                sabreMarkerPool[alert.id] = created
+            }
+            val pos = m.position
+            if (pos == null) {
+                m.position = GeoPoint(alert.lat, alert.lng)
+            } else if (pos.latitude != alert.lat || pos.longitude != alert.lng) {
+                pos.setCoords(alert.lat, alert.lng)
+            }
+            m.alpha = fadeAlpha
+            m.title = if (offCorridor) {
+                if (isDismissed) "${alert.label} (Dismissed)" else "${alert.label} (Off Corridor)"
+            } else {
+                if (isDismissed) "${alert.label} (Dismissed)" else alert.label
+            }
+            m.snippet = if (offCorridor) {
+                WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)
+            } else {
+                "${WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)} ahead"
+            }
+            val iconStyleKey = "${alert.type.ordinal}|$offCorridor|$isDismissed|$scaleKey"
+            if (existing == null || m.relatedObject != iconStyleKey) {
+                m.icon = WzSabreMarkerDrawables.createMarkerDrawable(
                     context = screen.carContext,
                     alertType = alert.type,
                     sizeDp = WzSabreMarkerDrawables.recommendedSizeDpFor(
                         type = alert.type,
-                        offCorridor = true,
+                        offCorridor = offCorridor,
                         hazardIconScale = hazardScale
                     ),
-                    dimmed = true,
+                    dimmed = offCorridor,
                     hazardIconScale = hazardScale,
                     dismissed = isDismissed
                 )
+                m.relatedObject = iconStyleKey
             }
-            screen.sabreMarkers.add(m)
-            map.overlays.add(m)
+            if (!canUpdateInPlace) {
+                screen.sabreMarkers.add(m)
+                map.overlays.add(m)
+            }
+        }
+        if (sabreMarkerPool.size > MAX_POOLED_SABRE_MARKERS) {
+            val activeKeys = HashSet<String>(desiredAlerts.size * 2)
+            for (i in 0 until desiredAlerts.size) {
+                activeKeys.add(desiredAlerts[i].id)
+            }
+            sabreMarkerPool.keys.retainAll(activeKeys)
         }
         screen.bringVehicleToFront(map)
         map.invalidate()
@@ -3371,8 +3653,13 @@ internal class RadarNavSurfaceController(
 
     internal fun renderIncidentMarkers(forceRefresh: Boolean = false) {
         val map = screen.osmMapView ?: return
+        if (lastIncidentMapRef?.get() !== map) {
+            incidentMarkerPool.clear()
+            lastIncidentMapRef = WeakReference(map)
+        }
         if (screen.completedTripSummary != null) {
             if (screen.incidentMarkers.isNotEmpty() || screen.lastRenderedIncidents != null) {
+                // Pass C AUD-07 / [OPUS-01]: Remove cleanly without marker.onDetach(map) or icon = null.
                 map.overlays.removeAll(screen.incidentMarkers)
                 screen.incidentMarkers.clear()
                 screen.lastRenderedIncidents = null
@@ -3397,19 +3684,28 @@ internal class RadarNavSurfaceController(
                 routePoints = screen.routePoints
             )
         }
+        val cappedIncidents = visibleIncidents.take(12)
+        val desiredIncidents = ArrayList<com.example.state.TrafficIncident>(cappedIncidents.size)
+        val desiredDismissed = ArrayList<Boolean>(cappedIncidents.size)
+        val desiredAlphas = ArrayList<Float>(cappedIncidents.size)
         val fadeSig = buildString {
-            visibleIncidents.take(12).forEach { incident ->
+            cappedIncidents.forEach { incident ->
                 val isDismissed = incident.id in dismissedIds
                 val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-                val alphaPct = (WzSabreMarkerDrawables.computePassedEventOpacity(
+                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = incident.lat,
                     eventLng = incident.lng,
                     carPoint = carPt,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = screen.routePoints,
                     baseAlpha = baseAlpha
-                ) * 100f).roundToInt()
-                append(incident.id).append(':').append(alphaPct).append(':').append(if (isDismissed) 'D' else 'A').append('|')
+                )
+                append(incident.id).append(':').append((fadeAlpha * 100f).roundToInt()).append(':').append(if (isDismissed) 'D' else 'A').append('|')
+                if (fadeAlpha > 0f) {
+                    desiredIncidents.add(incident)
+                    desiredDismissed.add(isDismissed)
+                    desiredAlphas.add(fadeAlpha)
+                }
             }
         }
         val scaleChanged = screen.lastRenderedIncidentHazardScale != hazardScale
@@ -3421,42 +3717,71 @@ internal class RadarNavSurfaceController(
         screen.lastRenderedIncidents = visibleIncidents
         screen.lastRenderedIncidentHazardScale = hazardScale
         screen.lastRenderedIncidentFadeSig = fadeSig
-        map.overlays.removeAll(screen.incidentMarkers)
-        screen.incidentMarkers.clear()
+
+        // Pass C AUD-10: Reuse pooled Marker instances in place when the attached set matches.
+        var canUpdateInPlace = screen.incidentMarkers.size == desiredIncidents.size
+        if (canUpdateInPlace) {
+            for (i in 0 until desiredIncidents.size) {
+                val pooled = incidentMarkerPool[desiredIncidents[i].id]
+                if (pooled == null || screen.incidentMarkers[i] !== pooled || !map.overlays.contains(pooled)) {
+                    canUpdateInPlace = false
+                    break
+                }
+            }
+        }
+        if (!canUpdateInPlace && screen.incidentMarkers.isNotEmpty()) {
+            map.overlays.removeAll(screen.incidentMarkers)
+            screen.incidentMarkers.clear()
+        }
+
         val scaledHazardSizeDp = WzSabreMarkerDrawables.recommendedInlineHazardSizeDp(
             hazardIconScale = hazardScale,
             offCorridor = false
         )
-        visibleIncidents.take(12).forEach { incident ->
-            val isDismissed = incident.id in dismissedIds
-            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                eventLat = incident.lat,
-                eventLng = incident.lng,
-                carPoint = carPt,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = screen.routePoints,
-                baseAlpha = baseAlpha
-            )
-            if (fadeAlpha <= 0f) return@forEach
-            val m = Marker(map).apply {
-                position = GeoPoint(incident.lat, incident.lng)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                isFlat = false
-                rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                alpha = fadeAlpha
-                title = if (isDismissed) "${incident.category.label} (Dismissed)" else incident.category.label
-                snippet = incident.formattedSummary()
-                icon = WzSabreMarkerDrawables.createHazardBadgeDrawable(
+        val scaleKey = (hazardScale * 100f).roundToInt()
+        val sizeKey = (scaledHazardSizeDp * 10f).roundToInt()
+        for (i in 0 until desiredIncidents.size) {
+            val incident = desiredIncidents[i]
+            val isDismissed = desiredDismissed[i]
+            val fadeAlpha = desiredAlphas[i]
+            val existing = incidentMarkerPool[incident.id]
+            val m = existing ?: Marker(map).also { created ->
+                created.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                created.isFlat = false
+                created.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                incidentMarkerPool[incident.id] = created
+            }
+            val pos = m.position
+            if (pos == null) {
+                m.position = GeoPoint(incident.lat, incident.lng)
+            } else if (pos.latitude != incident.lat || pos.longitude != incident.lng) {
+                pos.setCoords(incident.lat, incident.lng)
+            }
+            m.alpha = fadeAlpha
+            m.title = if (isDismissed) "${incident.category.label} (Dismissed)" else incident.category.label
+            m.snippet = incident.formattedSummary()
+            val iconStyleKey = "$sizeKey|$isDismissed|$scaleKey"
+            if (existing == null || m.relatedObject != iconStyleKey) {
+                m.icon = WzSabreMarkerDrawables.createHazardBadgeDrawable(
                     context = screen.carContext,
                     sizeDp = scaledHazardSizeDp,
                     dimmed = false,
                     hazardIconScale = hazardScale,
                     dismissed = isDismissed
                 )
+                m.relatedObject = iconStyleKey
             }
-            screen.incidentMarkers.add(m)
-            map.overlays.add(m)
+            if (!canUpdateInPlace) {
+                screen.incidentMarkers.add(m)
+                map.overlays.add(m)
+            }
+        }
+        if (incidentMarkerPool.size > MAX_POOLED_INCIDENT_MARKERS) {
+            val activeKeys = HashSet<String>(desiredIncidents.size * 2)
+            for (i in 0 until desiredIncidents.size) {
+                activeKeys.add(desiredIncidents[i].id)
+            }
+            incidentMarkerPool.keys.retainAll(activeKeys)
         }
         screen.bringVehicleToFront(map)
         map.invalidate()

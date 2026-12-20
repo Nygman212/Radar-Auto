@@ -12,6 +12,7 @@ import com.example.state.RadarAppState
 import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.ThreatSummaryStatus
 import com.example.state.UnidenConnectionState
+import com.example.state.UpcomingHotspotAlert
 import com.example.state.VehicleAvatarModel
 import com.example.voice.VoiceListeningState
 import kotlinx.coroutines.Dispatchers
@@ -499,11 +500,6 @@ internal class RadarNavStateObserver(
             screen.invalidateTemplateIfChanged()
             screen.invalidate()
         }
-        RadarAppState.ambientWeatherLiveData.observe(screen) { weather ->
-            screen.ambientWeatherSnapshot = weather
-            screen.surfaceController.refreshVehicleMarkerHeadlights()
-            screen.hudBinder.updateTurnManeuverOverlay()
-        }
         RadarAppState.activeStandaloneLockoutCueLiveData.observe(screen) { cue ->
             screen.activeStandaloneLockoutCue = cue
             screen.hudBinder.updateDrivingSessionOverlay()
@@ -546,8 +542,10 @@ internal class RadarNavStateObserver(
             screen.surfaceController.refreshVehicleMarkerHeadlights()
         }
         RadarAppState.activeHotspotAlertLiveData.observe(screen) { alert ->
-            screen.activeHotspotAlert = alert
-            screen.hudBinder.updateTopRightAlertOverlay()
+            screen.activeHotspotAlert = alert?.takeUnless {
+                isHotspotAlertDismissed(it, RadarAppState.dismissedHotspotIds.value)
+            }
+            screen.hudBinder.updateHotspotCountdownOverlay()
             screen.hudBinder.updateHudOverlay()
         }
         RadarAppState.currentRoadNameLiveData.observe(screen) { road ->
@@ -718,6 +716,16 @@ internal class RadarNavStateObserver(
                 screen.surfaceController.renderSabreMarkers()
                 screen.surfaceController.renderIncidentMarkers()
                 screen.hudBinder.updateTopRightAlertOverlay()
+            }
+        }
+        screen.screenScope.launch {
+            RadarAppState.dismissedHotspotIds.collect { dismissedIds ->
+                val upstreamSpot = RadarAppState.activeHotspotAlert.value
+                screen.activeHotspotAlert = upstreamSpot?.takeUnless {
+                    isHotspotAlertDismissed(it, dismissedIds)
+                }
+                screen.hudBinder.updateHotspotCountdownOverlay()
+                screen.hudBinder.updateHudOverlay()
             }
         }
         screen.screenScope.launch {
@@ -1023,5 +1031,20 @@ internal class RadarNavStateObserver(
             return locked ?: 25
         }
         return rawLimitMph
+    }
+
+    companion object {
+        /**
+         * Returns `true` when [alert] is suppressed by [dismissedHotspotIds], matching either the
+         * canonical `"hotspot_<clusterId>"` threat-item key or raw `cluster.id`.
+         */
+        fun isHotspotAlertDismissed(
+            alert: UpcomingHotspotAlert,
+            dismissedHotspotIds: Set<String>
+        ): Boolean {
+            if (dismissedHotspotIds.isEmpty()) return false
+            val clusterId = alert.cluster.id
+            return "hotspot_$clusterId" in dismissedHotspotIds || clusterId in dismissedHotspotIds
+        }
     }
 }

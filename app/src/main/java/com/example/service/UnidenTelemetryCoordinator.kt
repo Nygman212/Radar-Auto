@@ -14,6 +14,7 @@ import com.example.state.DetectorCapabilities
 import com.example.state.DetectorCommand
 import com.example.state.DriverModeSilo
 import com.example.state.GeoLockoutRule
+import com.example.state.GpsLossMuteState
 import com.example.state.LaserJammerState
 import com.example.state.LowLevelAlertPolicy
 import com.example.state.RadarAppState
@@ -352,6 +353,28 @@ class UnidenTelemetryCoordinator(
                     onHardwareMuteTransition(true)
                 }
             }
+        }
+
+        /**
+         * Pure-JVM decision helper (`AUD-01`) returning `true` only when an expiring timed mute
+         * should emit an automated BLE unmute TX: GPS-loss / Saved Garage Mute does NOT apply to
+         * [band] (honoring Work Garage / Ka / Laser / POP opt-in rules in [settings]), no other
+         * non-exempt mute reason remains active, and [dispatchFallbackUnmute] is `true`.
+         */
+        fun shouldReleaseTimedMuteToUnmute(
+            band: RadarBand,
+            gpsLossState: GpsLossMuteState,
+            settings: RadarHudSettings,
+            otherNonExemptMuteReasonActive: Boolean = false,
+            dispatchFallbackUnmute: Boolean = true
+        ): Boolean {
+            if (!dispatchFallbackUnmute) return false
+            if (otherNonExemptMuteReasonActive) return false
+            return !GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                state = gpsLossState,
+                band = band,
+                settings = settings
+            )
         }
     }
 
@@ -3481,11 +3504,14 @@ class UnidenTelemetryCoordinator(
     fun handleTimedMuteExpired(
         cachedAutoMuteZones: List<AutoMuteZoneEntity>,
         cachedLockoutRules: List<GeoLockoutRule>,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        gpsLossState: GpsLossMuteState = RadarAppState.gpsLossMuteState.value,
+        settings: RadarHudSettings = RadarAppState.settings.value,
+        dispatchFallbackUnmute: Boolean = true
     ): Boolean {
         val activeAlert = RadarAppState.activeRadarAlert.value ?: return false
         if (activeAlert.isGhostTail) return false
-        RadarAppState.enforceMuteExpirations(nowMs)
+        RadarAppState.enforceMuteExpirations(nowMs = nowMs, dispatchFallbackUnmute = false)
         if (RadarAppState.isInstantMuteActive(nowMs) ||
             RadarAppState.isManualMuteActive(nowMs) ||
             RadarAppState.isAlertMuted(activeAlert.id, nowMs)
@@ -3497,7 +3523,6 @@ class UnidenTelemetryCoordinator(
         val loc = RadarAppState.currentLocation.value
         val speedMph = RadarAppState.currentSpeedMph.value
         val speedLimitMph = RadarAppState.speedLimitMph.value
-        val settings = RadarAppState.settings.value
         val isProtectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(activeAlert.band) ||
             activeAlert.isCorrelatedThreat
         val matchedZone = if (settings.autoLockoutsEnabled && !isProtectedBand) {
@@ -3561,7 +3586,7 @@ class UnidenTelemetryCoordinator(
             }
         }
         val gpsLossMutedForBand = GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
-            state = RadarAppState.gpsLossMuteState.value,
+            state = gpsLossState,
             band = activeAlert.band,
             settings = settings
         )
@@ -3574,6 +3599,13 @@ class UnidenTelemetryCoordinator(
             speedQuietReason = if (isProtectedTimedBand) null else speedLimitDecision.reason,
             speedThresholdMuted = !isProtectedTimedBand && speedThresholdMuted,
             userMuteActive = com.example.uniden.RadarAdapterCoordinator.isManualMuteLatched()
+        )
+        val shouldDispatchUnmuteTx = shouldReleaseTimedMuteToUnmute(
+            band = activeAlert.band,
+            gpsLossState = gpsLossState,
+            settings = settings,
+            otherNonExemptMuteReasonActive = stillRequiresMute,
+            dispatchFallbackUnmute = dispatchFallbackUnmute
         )
 
         RadarAppState.clearManualAlertSuppressionReason()
@@ -3601,7 +3633,7 @@ class UnidenTelemetryCoordinator(
                     preserveLaserMetadata(activeAlert.copy(isMuted = false), activeAlert)
                 )
             }
-            if (isConnected) {
+            if (isConnected && shouldDispatchUnmuteTx) {
                 val sent = dispatchAutomatedUnmuteIfAllowed(
                     capabilities = capabilities,
                     signatureKey = activeSignatureKey,

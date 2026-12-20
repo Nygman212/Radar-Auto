@@ -75,7 +75,8 @@ class Step11194VerificationTest {
         val monitor = GpsSignalLossMonitor()
         val normalizedCarAcc = RadarForegroundService.normalizeCarLocAccuracyMeters(true, 0f)
 
-        val (entered, triggered) = monitor.onCoordinatesUpdate(
+        // Crisp normalized CAR_LOC outdoor fix inside saved zone stays unmuted under GPS-loss-only Garage Mode
+        val (crispEntered, crispTriggered) = monitor.onCoordinatesUpdate(
             lat = 41.0502,
             lng = -73.8500,
             accuracyMeters = normalizedCarAcc,
@@ -85,8 +86,25 @@ class Step11194VerificationTest {
             speedMph = 10.0,
             carHardwareSpeedMph = 10.0
         )
+        assertFalse(crispEntered.isMutedForGpsLoss)
+        assertFalse(crispEntered.isGpsLost)
+        assertNull(crispEntered.matchedZoneId)
+        assertNull(crispTriggered)
+
+        // Degraded indoor GPS (> 85 m) at low speed activates Saved Garage Mute
+        val degradedAcc = GpsSignalLossMonitor.DEGRADED_ACCURACY_METERS + 35f
+        val (entered, triggered) = monitor.onCoordinatesUpdate(
+            lat = 41.0502,
+            lng = -73.8500,
+            accuracyMeters = degradedAcc,
+            roadName = "Vermont Ave",
+            savedZones = zones,
+            nowMs = 10_500L,
+            speedMph = 3.0,
+            carHardwareSpeedMph = 3.0
+        )
         assertTrue(entered.isMutedForGpsLoss)
-        assertFalse(entered.isGpsLost)
+        assertTrue(entered.isGpsLost)
         assertEquals("fav_garage_home", entered.matchedZoneId)
         assertEquals("fav_garage_home", triggered?.id)
 
@@ -94,7 +112,7 @@ class Step11194VerificationTest {
         val (hysteresisState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0503,
             lng = -73.8500,
-            accuracyMeters = normalizedCarAcc,
+            accuracyMeters = degradedAcc,
             roadName = "Vermont Ave",
             savedZones = zones,
             nowMs = 12_000L,
@@ -110,7 +128,7 @@ class Step11194VerificationTest {
             carHardwareSpeedMph = 16.5
         )
         assertTrue(watchdogRetained.isMutedForGpsLoss)
-        assertFalse(watchdogRetained.isGpsLost)
+        assertTrue(watchdogRetained.isGpsLost)
 
         assertTrue(
             GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
@@ -454,14 +472,23 @@ class Step11194VerificationTest {
         assertEquals(41.0506, snappedLowSpeed.lat, 1e-6)
         assertEquals(-73.8495, snappedLowSpeed.lng, 1e-6)
 
-        // Active Garage Mute also enables origin snap
-        val snappedGarageMute = NavigatorHolder.resolveOriginWithFavoriteEntrancePin(
+        // Active Garage Mute snaps at <= 12.0 mph, while > 12.0 mph (AUD-02 ceiling) stays strictly live GNSS
+        val snappedGarageMuteAtCeiling = NavigatorHolder.resolveOriginWithFavoriteEntrancePin(
+            rawOrigin = parkedOrigin,
+            speedMph = 12.0,
+            isGarageMuteActive = true,
+            favorites = favorites
+        )
+        assertEquals(41.0506, snappedGarageMuteAtCeiling.lat, 1e-6)
+        assertEquals(-73.8495, snappedGarageMuteAtCeiling.lng, 1e-6)
+
+        val blockedGarageMuteAboveCeiling = NavigatorHolder.resolveOriginWithFavoriteEntrancePin(
             rawOrigin = parkedOrigin,
             speedMph = 13.5,
             isGarageMuteActive = true,
             favorites = favorites
         )
-        assertEquals(41.0506, snappedGarageMute.lat, 1e-6)
+        assertEquals(parkedOrigin, blockedGarageMuteAboveCeiling)
 
         // Active driving (> 12 mph, no Garage Mute) stays strictly live GNSS
         val drivingOrigin = NavigatorHolder.resolveOriginWithFavoriteEntrancePin(

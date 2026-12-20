@@ -17,6 +17,7 @@ import com.example.state.RadarAppState
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.SabreStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -382,6 +383,16 @@ class SabreClient(private val context: Context) {
         private val sessionHandshakeConfirmedPackages = ConcurrentHashMap.newKeySet<String>()
 
         internal fun activeHandshakeAttemptCountForTest(): Int = activeHandshakeAttempts.size
+
+        internal suspend fun awaitCoalescedHandshakeReply(
+            deferred: CompletableDeferred<String?>
+        ): String? = try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
 
         internal fun formatIntentFlags(flags: Int): String {
             val hex = String.format(java.util.Locale.US, "0x%08x", flags)
@@ -1777,7 +1788,7 @@ class SabreClient(private val context: Context) {
 
         when (gate) {
             is HandshakeDispatchGate.CoalesceInFlight -> {
-                val coalescedReply = runCatching { gate.existing.deferred.await() }.getOrNull()
+                val coalescedReply = awaitCoalescedHandshakeReply(gate.existing.deferred)
                 val coalescedError = coalescedReply?.let { extractErrorMessage(it) }
                 return@withContext (coalescedReply != null && coalescedError == null) || isHandshakeCached(pluginPkg)
             }
@@ -1830,7 +1841,13 @@ class SabreClient(private val context: Context) {
                 }
             }
 
-            runCatching { context.sendBroadcast(primaryIntent) }
+            try {
+                context.sendBroadcast(primaryIntent)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Ignore broadcast dispatch failure; timeout/ACK handling continues cleanly.
+            }
 
             val reply = attempt.deferred.await()
             attempt.timeoutJob?.cancel()
@@ -1902,6 +1919,9 @@ class SabreClient(private val context: Context) {
             attempt.timeoutJob?.cancel()
             attempt.timeoutJob = null
             activeHandshakeAttempts.remove(attemptToken, attempt)
+            if (!attempt.deferred.isCompleted) {
+                attempt.deferred.complete(null)
+            }
             // Unified BroadcastReceiver stays persistently registered across the session.
         }
     }
@@ -2227,6 +2247,8 @@ class SabreClient(private val context: Context) {
                 )
             }
             finalSnapshot
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w("SabreClient", "Plugin IPC failed: ${e.message}")
             RadarAppState.appendSabreIpcTrace(

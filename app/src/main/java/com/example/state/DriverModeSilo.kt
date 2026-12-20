@@ -631,6 +631,7 @@ object DriverModeSilo {
             roadControlDownloadRadiusMi = currentGlobal.clampedRoadControlDownloadRadiusMi,
             roadControlWeeklyWifiAutoRefreshEnabled = currentGlobal.roadControlWeeklyWifiAutoRefreshEnabled,
             overpassEndpointUrl = currentGlobal.overpassEndpointUrl,
+            showWazeHeatmapEnabled = currentGlobal.showWazeHeatmapEnabled,
             garageMuteAllowKa = currentGlobal.garageMuteAllowKa,
             garageMuteAllowLaser = currentGlobal.garageMuteAllowLaser,
             garageMuteAllowPop = currentGlobal.garageMuteAllowPop,
@@ -814,6 +815,7 @@ object DriverModeSilo {
         json.put("roadControlLearningEnabled", settings.roadControlLearningEnabled)
         json.put("roadControlDownloadRadiusMi", settings.clampedRoadControlDownloadRadiusMi)
         json.put("roadControlWeeklyWifiAutoRefreshEnabled", settings.roadControlWeeklyWifiAutoRefreshEnabled)
+        json.put("showWazeHeatmapEnabled", settings.showWazeHeatmapEnabled)
         json.put("garageMuteAllowKa", settings.garageMuteAllowKa)
         json.put("garageMuteAllowLaser", settings.garageMuteAllowLaser)
         json.put("garageMuteAllowPop", settings.garageMuteAllowPop)
@@ -1083,6 +1085,10 @@ object DriverModeSilo {
                 roadControlWeeklyWifiAutoRefreshEnabled = json.optBoolean(
                     "roadControlWeeklyWifiAutoRefreshEnabled",
                     fallback.roadControlWeeklyWifiAutoRefreshEnabled
+                ),
+                showWazeHeatmapEnabled = json.optBoolean(
+                    "showWazeHeatmapEnabled",
+                    fallback.showWazeHeatmapEnabled
                 ),
                 garageMuteAllowKa = json.optBoolean("garageMuteAllowKa", fallback.garageMuteAllowKa),
                 garageMuteAllowLaser = json.optBoolean("garageMuteAllowLaser", fallback.garageMuteAllowLaser),

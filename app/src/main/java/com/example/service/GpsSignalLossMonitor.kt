@@ -38,6 +38,10 @@ class GpsSignalLossMonitor {
         const val GARAGE_UNMUTE_SPIKE_MAX_TICK_GAP_MS: Long = 2_000L
         /** Spatial exit buffer beyond `zone.radiusMeters` to prevent driveway-edge GPS jitter chattering. */
         const val GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS: Double = 15.0
+        /** Horizontal accuracy ceiling (meters) qualifying a live non-DR GNSS fix as a crisp outdoor lock. */
+        const val GARAGE_CRISP_LOCK_RELEASE_ACCURACY_METERS: Float = 25.0f
+        /** Consecutive crisp outdoor GNSS fixes required to auto-release an active Saved Garage Mute. */
+        const val GARAGE_CRISP_LOCK_RELEASE_CONSECUTIVE_FIXES: Int = 2
         private const val MPS_TO_MPH: Double = 2.23693629
 
         data class GeofenceGarageEvaluation(
@@ -196,22 +200,67 @@ class GpsSignalLossMonitor {
         }
 
         /**
-         * Returns true when [state] represents an active geofence-triggered Garage Mute
-         * (saved zone matched directly without requiring GNSS signal loss).
+         * Returns true when [accuracyMeters] represents a valid, live, non-dead-reckoned crisp
+         * outdoor GNSS fix (`0 < accuracy <= [crispAccuracyMeters]`, default `25.0 m`).
+         */
+        fun isCrispOutdoorGpsFix(
+            accuracyMeters: Float?,
+            isDeadReckoning: Boolean = false,
+            crispAccuracyMeters: Float = GARAGE_CRISP_LOCK_RELEASE_ACCURACY_METERS
+        ): Boolean = !isDeadReckoning &&
+            accuracyMeters != null &&
+            accuracyMeters.isFinite() &&
+            accuracyMeters > 0f &&
+            accuracyMeters <= crispAccuracyMeters
+
+        /**
+         * Returns true when [accuracyMeters] is missing, invalid (`<= 0` / non-finite), or exceeds
+         * [degradedAccuracyMeters] (`85.0 m`), indicating degraded indoor/garage GNSS reception.
+         */
+        fun isGpsAccuracyDegraded(
+            accuracyMeters: Float?,
+            degradedAccuracyMeters: Float = DEGRADED_ACCURACY_METERS
+        ): Boolean = accuracyMeters == null ||
+            !accuracyMeters.isFinite() ||
+            accuracyMeters <= 0f ||
+            accuracyMeters > degradedAccuracyMeters
+
+        /**
+         * Returns true when [state] represents an active Saved Garage Mute Zone (matched zone ID
+         * present with `isMutedForGpsLoss == true`).
+         */
+        fun isSavedGarageMuteActive(state: GpsLossMuteState): Boolean =
+            state.isMutedForGpsLoss && !state.matchedZoneId.isNullOrBlank()
+
+        /**
+         * Returns true when an active Saved Garage Mute should auto-release because at least
+         * [requiredCrispFixes] consecutive crisp outdoor GNSS fixes have locked.
+         */
+        fun shouldAutoReleaseGarageMuteForCrispLock(
+            state: GpsLossMuteState,
+            consecutiveCrispFixes: Int,
+            requiredCrispFixes: Int = GARAGE_CRISP_LOCK_RELEASE_CONSECUTIVE_FIXES
+        ): Boolean = isSavedGarageMuteActive(state) &&
+            consecutiveCrispFixes >= requiredCrispFixes.coerceAtLeast(1)
+
+        /**
+         * Legacy predicate for an active geofence-only Garage Mute state (`isGpsLost == false`).
+         * Under GPS-loss-only Garage Mode, Saved Garage Mutes activate only when GPS is lost or
+         * degraded (`isGpsLost == true`).
          */
         fun isGeofenceGarageMuteState(state: GpsLossMuteState): Boolean =
             state.isMutedForGpsLoss && !state.isGpsLost && !state.matchedZoneId.isNullOrBlank()
 
         /**
-         * Pure, JVM-testable evaluator for direct geofence Garage / Mute Zone containment.
+         * Pure, JVM-testable evaluator for saved Garage / Mute Zone containment.
          *
-         * - Activates immediately when inside an enabled zone (`distance <= zone.radiusMeters`)
-         *   and vehicle/GNSS speed is `<= [maxSpeedMph]` (`15.0 mph`), without waiting for GNSS
-         *   accuracy degradation (`> 35 m` / `> 85 m`) or signal-loss timeout.
-         * - When already active in [activeZoneId], holds active geofence mute across driveway-edge
-         *   jitter up to `zone.radiusMeters + [exitHysteresisMeters]` (`+15 m`) and up to
-         *   `[exitSpeedMph]` (`17.0 mph`), exiting cleanly above `[exitSpeedMph]` or outside
-         *   `zone.radiusMeters + [exitHysteresisMeters]`.
+         * - **GPS-Loss-Only Activation:** Returns inactive (`false`) whenever
+         *   `[isGpsSignalDegradedOrLost]` is `false` so crisp outdoor GPS fixes inside a saved
+         *   garage radius NEVER activate Garage Mute.
+         * - When GPS is actually lost or degraded (`isGpsSignalDegradedOrLost == true`), activates
+         *   inside an enabled zone (`distance <= zone.radiusMeters`) at `<= [maxSpeedMph]`
+         *   (`15.0 mph`), and retains across driveway-edge jitter up to
+         *   `zone.radiusMeters + [exitHysteresisMeters]` (`+15 m`) and `[exitSpeedMph]` (`17.0 mph`).
          */
         fun evaluateGeofenceGarageZone(
             lat: Double,
@@ -221,8 +270,12 @@ class GpsSignalLossMonitor {
             activeZoneId: String? = null,
             maxSpeedMph: Double = GARAGE_GEOFENCE_MAX_SPEED_MPH,
             exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS,
-            exitSpeedMph: Double = GARAGE_GEOFENCE_EXIT_SPEED_MPH
+            exitSpeedMph: Double = GARAGE_GEOFENCE_EXIT_SPEED_MPH,
+            isGpsSignalDegradedOrLost: Boolean = false
         ): GeofenceGarageEvaluation {
+            if (!isGpsSignalDegradedOrLost) {
+                return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
+            }
             if (!lat.isFinite() || !lng.isFinite()) {
                 return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
             }
@@ -293,9 +346,11 @@ class GpsSignalLossMonitor {
 
         /**
          * Hook for state/service callers (e.g. `RadarAppState` / `RadarForegroundService`) to check
-         * whether an active saved-zone Garage Mute (with `isGpsLost` either `false` or `true`)
-         * should be retained inside the zone within exit hysteresis and `<= [exitSpeedMph]`.
+         * whether an active saved-zone Garage Mute should be retained while GPS is lost or degraded
+         * inside the zone within exit hysteresis and `<= [exitSpeedMph]`.
          *
+         * - Returns `false` immediately when `[isGpsSignalDegradedOrLost]` is `false` (defaulting to
+         *   `state.isGpsLost`), ensuring crisp outdoor GPS fixes never retain Garage Mute.
          * - Stateless calls (`nowMs == null`) preserve immediate exit above `[exitSpeedMph]`.
          * - Stateful calls (`nowMs != null`) honor the `[spikeDelayMs]` (`2,500 ms`) continuous
          *   speed-spike hold while spatially inside `zone.radiusMeters + [exitHysteresisMeters]`.
@@ -310,9 +365,11 @@ class GpsSignalLossMonitor {
             exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS,
             exitSpeedMph: Double = GARAGE_GEOFENCE_EXIT_SPEED_MPH,
             nowMs: Long? = null,
-            spikeDelayMs: Long = GARAGE_UNMUTE_SPIKE_DELAY_MS
+            spikeDelayMs: Long = GARAGE_UNMUTE_SPIKE_DELAY_MS,
+            isGpsSignalDegradedOrLost: Boolean = state.isGpsLost
         ): Boolean {
             if (!state.isMutedForGpsLoss || state.matchedZoneId.isNullOrBlank()) return false
+            if (!isGpsSignalDegradedOrLost) return false
             val effectiveExitSpeedMph = maxOf(maxSpeedMph, exitSpeedMph)
             if (nowMs == null) {
                 if (lat == null || lng == null) {
@@ -326,7 +383,8 @@ class GpsSignalLossMonitor {
                     activeZoneId = state.matchedZoneId,
                     maxSpeedMph = maxSpeedMph,
                     exitHysteresisMeters = exitHysteresisMeters,
-                    exitSpeedMph = effectiveExitSpeedMph
+                    exitSpeedMph = effectiveExitSpeedMph,
+                    isGpsSignalDegradedOrLost = true
                 ).isGeofenceGarageMuteActive
             }
             if (lat != null && lng != null) {
@@ -346,7 +404,8 @@ class GpsSignalLossMonitor {
                         activeZoneId = state.matchedZoneId,
                         maxSpeedMph = maxSpeedMph,
                         exitHysteresisMeters = exitHysteresisMeters,
-                        exitSpeedMph = effectiveExitSpeedMph
+                        exitSpeedMph = effectiveExitSpeedMph,
+                        isGpsSignalDegradedOrLost = true
                     ).isGeofenceGarageMuteActive
                 }
             }
@@ -361,11 +420,16 @@ class GpsSignalLossMonitor {
         }
 
         /**
-         * Pure-JVM stateful speed transition helper for `RadarAppState` callers holding an active
-         * saved-zone Garage Mute. Updates `speedExitPendingSinceMs` and `lastValidSpeedExitTickMs`
-         * while spatially inside `zone.radiusMeters + [exitHysteresisMeters]`, and releases to a
-         * cleared [GpsLossMuteState] on spatial departure or sustained speed above `[exitSpeedMph]`
-         * for `>= [spikeDelayMs]`.
+         * Pure-JVM stateful speed transition helper for `RadarAppState` / service callers holding an
+         * active saved-zone Garage Mute.
+         *
+         * - Releases immediately to a cleared [GpsLossMuteState] when `[isGpsSignalDegradedOrLost]`
+         *   is `false` (defaulting to `state.isGpsLost`), preventing crisp outdoor fixes from holding
+         *   or re-activating Garage Mute.
+         * - While GPS is lost/degraded (`isGpsSignalDegradedOrLost == true`), updates
+         *   `speedExitPendingSinceMs` and `lastValidSpeedExitTickMs` inside
+         *   `zone.radiusMeters + [exitHysteresisMeters]`, releasing on spatial departure or sustained
+         *   speed above `[exitSpeedMph]` (`17.0 mph`) for `>= [spikeDelayMs]` (`2,500 ms`).
          */
         fun advanceGeofenceGarageMuteStateForSpeed(
             state: GpsLossMuteState,
@@ -378,10 +442,14 @@ class GpsSignalLossMonitor {
             exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS,
             exitSpeedMph: Double = GARAGE_GEOFENCE_EXIT_SPEED_MPH,
             spikeDelayMs: Long = GARAGE_UNMUTE_SPIKE_DELAY_MS,
-            maxTickGapMs: Long = GARAGE_UNMUTE_SPIKE_MAX_TICK_GAP_MS
+            maxTickGapMs: Long = GARAGE_UNMUTE_SPIKE_MAX_TICK_GAP_MS,
+            isGpsSignalDegradedOrLost: Boolean = state.isGpsLost
         ): GpsLossMuteState {
             if (!state.isMutedForGpsLoss || state.matchedZoneId.isNullOrBlank()) {
                 return state
+            }
+            if (!isGpsSignalDegradedOrLost) {
+                return GpsLossMuteState()
             }
             val effectiveExitSpeedMph = maxOf(maxSpeedMph, exitSpeedMph)
             if (lat != null && lng != null) {
@@ -401,7 +469,8 @@ class GpsSignalLossMonitor {
                         activeZoneId = state.matchedZoneId,
                         maxSpeedMph = maxSpeedMph,
                         exitHysteresisMeters = exitHysteresisMeters,
-                        exitSpeedMph = effectiveExitSpeedMph
+                        exitSpeedMph = effectiveExitSpeedMph,
+                        isGpsSignalDegradedOrLost = true
                     )
                     val fallbackZone = fallbackEval.matchedZone
                     return if (fallbackEval.isGeofenceGarageMuteActive && fallbackZone != null) {
@@ -516,12 +585,15 @@ class GpsSignalLossMonitor {
     private var lastGoodRoadName: String = ""
     private var lastGoodFixAtMs: Long = 0L
     private var activeGeofenceZoneId: String? = null
+    private var consecutiveCrispOutdoorFixes: Int = 0
     private var state: GpsLossMuteState = GpsLossMuteState()
     private var dismissedPromptForCurrentOutage: Boolean = false
 
     fun currentState(): GpsLossMuteState = state
 
     fun isGeofenceGarageMuteActive(): Boolean = isGeofenceGarageMuteState(state)
+
+    fun consecutiveCrispOutdoorFixCount(): Int = consecutiveCrispOutdoorFixes
 
     fun onLocationUpdate(
         location: Location,
@@ -567,11 +639,15 @@ class GpsSignalLossMonitor {
     }
 
     /**
-     * Pure, JVM-testable location update evaluator supporting BOTH:
-     * 1. Direct geofence Garage Mute inside enabled [savedZones] at `<= 15.0 mph` (without waiting
-     *    for GNSS accuracy degradation `> 35 m` / `> 85 m` or timeout), with clean exit hysteresis
-     *    (`17.0 mph`) and a continuous `2,500 ms` speed-spike hold while spatially inside the zone.
-     * 2. Existing degraded-GPS / signal-loss garage detection and moving false-garage guard.
+     * Pure, JVM-testable location update evaluator enforcing GPS-loss-only Saved Garage Mode:
+     * 1. Saved Garage Mute Zones NEVER activate on crisp outdoor GPS fixes (even inside the zone
+     *    radius at `<= 15.0 mph`).
+     * 2. Consecutive crisp outdoor fixes (`<= 25.0 m` for `>= 2` consecutive non-DR fixes)
+     *    auto-release any active Saved Garage Mute immediately, even while spatially inside the
+     *    saved zone radius or stopped at a nearby street.
+     * 3. While GPS is actually lost or degraded (`> 85.0 m`, invalid accuracy, or watchdog timeout),
+     *    activates/holds Saved Garage Mute with the existing `15.0` / `17.0 mph` + `2,500 ms`
+     *    continuous speed-spike hold cushion.
      */
     fun onCoordinatesUpdate(
         lat: Double,
@@ -587,7 +663,8 @@ class GpsSignalLossMonitor {
         if (isDeadReckoning) {
             return state to null
         }
-        val isDegraded = !accuracyMeters.isFinite() || accuracyMeters <= 0f || accuracyMeters > DEGRADED_ACCURACY_METERS
+        val isDegraded = isGpsAccuracyDegraded(accuracyMeters)
+        val isCrispOutdoorFix = isCrispOutdoorGpsFix(accuracyMeters, isDeadReckoning = false)
         val resolvedGnssSpeedMph = if (!isDegraded && speedMph != null && speedMph.isFinite()) {
             speedMph
         } else {
@@ -608,50 +685,38 @@ class GpsSignalLossMonitor {
             if (roadName.isNotBlank()) lastGoodRoadName = roadName
             lastGoodFixAtMs = nowMs
 
-            // Direct geofence Garage / Mute Zone containment (enter <= 15.0 mph, retain <= 17.0 mph)
-            val currentActiveZoneId = activeGeofenceZoneId ?: state.matchedZoneId.takeIf { state.isMutedForGpsLoss }
-            val geofenceEval = evaluateGeofenceGarageZone(
-                lat = lat,
-                lng = lng,
-                speedMph = effectiveVehicleSpeedMph,
-                savedZones = savedZones,
-                activeZoneId = currentActiveZoneId
-            )
-            if (geofenceEval.isGeofenceGarageMuteActive && geofenceEval.matchedZone != null) {
-                val zone = geofenceEval.matchedZone
-                val wasAlreadyMutedForSameZone = state.isMutedForGpsLoss && state.matchedZoneId == zone.id
-                activeGeofenceZoneId = zone.id
-                dismissedPromptForCurrentOutage = false
-                state = GpsLossMuteState(
-                    isGpsLost = false,
-                    isMutedForGpsLoss = true,
-                    entryLat = lat,
-                    entryLng = lng,
-                    entryRoadName = roadName.ifBlank { lastGoodRoadName },
-                    matchedZoneId = zone.id,
-                    matchedZoneLabel = zone.label,
-                    shouldPromptSaveZone = false,
-                    lostSinceMs = if (wasAlreadyMutedForSameZone && state.lostSinceMs > 0L) state.lostSinceMs else nowMs,
-                    speedExitPendingSinceMs = null,
-                    lastValidSpeedExitTickMs = 0L
+            if (isCrispOutdoorFix) {
+                consecutiveCrispOutdoorFixes = (consecutiveCrispOutdoorFixes + 1).coerceAtMost(
+                    GARAGE_CRISP_LOCK_RELEASE_CONSECUTIVE_FIXES
                 )
-                return state to (if (wasAlreadyMutedForSameZone) null else zone)
+            } else {
+                consecutiveCrispOutdoorFixes = 0
             }
 
-            // While already muted and still spatially inside zone.radiusMeters + exit hysteresis,
-            // apply the 2,500 ms continuous speed-spike hold before unmuting.
-            val spatialActiveZone = if (state.isMutedForGpsLoss && !state.matchedZoneId.isNullOrBlank()) {
-                findSpatiallyInsideActiveZone(
+            // GPS-loss-only Garage Mode: NEVER activate a new Saved Garage Mute on non-degraded fixes.
+            // If a Saved Garage Mute is already active from prior GPS loss/degradation:
+            // - Auto-release immediately once consecutive crisp outdoor fixes lock (even inside zone).
+            // - Otherwise retain only while spatially inside zone and passing the 2,500 ms spike hold.
+            if (isSavedGarageMuteActive(state)) {
+                if (shouldAutoReleaseGarageMuteForCrispLock(state, consecutiveCrispOutdoorFixes)) {
+                    activeGeofenceZoneId = null
+                    dismissedPromptForCurrentOutage = false
+                    state = GpsLossMuteState()
+                    return state to null
+                }
+                val spatialActiveZone = findSpatiallyInsideActiveZone(
                     lat = lat,
                     lng = lng,
                     activeZoneId = state.matchedZoneId,
                     savedZones = savedZones,
                     exitHysteresisMeters = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS
                 )
-            } else {
-                null
-            }
-            if (spatialActiveZone != null) {
+                if (spatialActiveZone == null) {
+                    activeGeofenceZoneId = null
+                    dismissedPromptForCurrentOutage = false
+                    state = GpsLossMuteState()
+                    return state to null
+                }
                 val hold = evaluateGarageSpeedSpikeHold(
                     speedMph = effectiveVehicleSpeedMph,
                     nowMs = nowMs,
@@ -662,15 +727,12 @@ class GpsSignalLossMonitor {
                     activeGeofenceZoneId = spatialActiveZone.id
                     dismissedPromptForCurrentOutage = false
                     state = state.copy(
-                        isGpsLost = false,
-                        isMutedForGpsLoss = true,
                         entryLat = lat,
                         entryLng = lng,
                         entryRoadName = roadName.ifBlank { lastGoodRoadName },
                         matchedZoneId = spatialActiveZone.id,
                         matchedZoneLabel = spatialActiveZone.label,
                         shouldPromptSaveZone = false,
-                        lostSinceMs = if (state.lostSinceMs > 0L) state.lostSinceMs else nowMs,
                         speedExitPendingSinceMs = hold.nextPendingSinceMs,
                         lastValidSpeedExitTickMs = hold.nextLastValidTickMs
                     )
@@ -682,13 +744,7 @@ class GpsSignalLossMonitor {
                 return state to null
             }
 
-            // Outside enabled garage geofence spatial radius: immediately release any active geofence-only Garage Mute
             activeGeofenceZoneId = null
-            if (isGeofenceGarageMuteState(state)) {
-                dismissedPromptForCurrentOutage = false
-                state = GpsLossMuteState()
-                return state to null
-            }
 
             // Immediate auto-dismiss on crisp GNSS lock (< 20m, > 3 mph) or moving false-garage guard (>= 5 mph)
             if (shouldAutoDismissGpsLossValues(accuracyMeters, speedMph, carHardwareSpeedMph, isDeadReckoning = false)) {
@@ -699,7 +755,7 @@ class GpsSignalLossMonitor {
                 return state to null
             }
 
-            // GPS lock recovered (or moving pocket GNSS continuity) — release any active GPS-loss mute cleanly
+            // GPS lock recovered (or moving pocket GNSS continuity) — release any active GPS-loss prompt/mute cleanly
             if (state.isGpsLost && (accuracyMeters <= RECOVERY_ACCURACY_METERS || movingGuardActive)) {
                 dismissedPromptForCurrentOutage = false
                 state = GpsLossMuteState()
@@ -707,9 +763,12 @@ class GpsSignalLossMonitor {
             return state to null
         }
 
-        // During degraded fix, apply the continuous 2,500 ms speed-spike hold for active geofence-only Garage Mute
-        // while spatially inside the zone; release immediately if last known location is outside spatial radius.
-        if (isGeofenceGarageMuteState(state)) {
+        // Degraded GPS fix resets consecutive crisp outdoor confirmation count
+        consecutiveCrispOutdoorFixes = 0
+
+        // During degraded fix inside an already-active Saved Garage Mute, apply spatial exit and
+        // the continuous 2,500 ms speed-spike hold (> 17.0 mph) before releasing.
+        if (isSavedGarageMuteActive(state)) {
             val checkLat = lastGoodLat ?: state.entryLat
             val checkLng = lastGoodLng ?: state.entryLng
             val spatiallyInside = if (checkLat != null && checkLng != null && savedZones.isNotEmpty()) {
@@ -727,24 +786,26 @@ class GpsSignalLossMonitor {
                 activeGeofenceZoneId = null
                 dismissedPromptForCurrentOutage = false
                 state = GpsLossMuteState()
-            } else {
-                val hold = evaluateGarageSpeedSpikeHold(
-                    speedMph = effectiveVehicleSpeedMph,
-                    nowMs = nowMs,
-                    currentPendingSinceMs = state.speedExitPendingSinceMs,
-                    currentLastValidTickMs = state.lastValidSpeedExitTickMs
-                )
-                if (hold.shouldRetainMute) {
-                    state = state.copy(
-                        speedExitPendingSinceMs = hold.nextPendingSinceMs,
-                        lastValidSpeedExitTickMs = hold.nextLastValidTickMs
-                    )
-                } else {
-                    activeGeofenceZoneId = null
-                    dismissedPromptForCurrentOutage = false
-                    state = GpsLossMuteState()
-                }
+                return state to null
             }
+            val hold = evaluateGarageSpeedSpikeHold(
+                speedMph = effectiveVehicleSpeedMph,
+                nowMs = nowMs,
+                currentPendingSinceMs = state.speedExitPendingSinceMs,
+                currentLastValidTickMs = state.lastValidSpeedExitTickMs
+            )
+            if (hold.shouldRetainMute) {
+                state = state.copy(
+                    isGpsLost = true,
+                    speedExitPendingSinceMs = hold.nextPendingSinceMs,
+                    lastValidSpeedExitTickMs = hold.nextLastValidTickMs
+                )
+            } else {
+                activeGeofenceZoneId = null
+                dismissedPromptForCurrentOutage = false
+                state = GpsLossMuteState()
+            }
+            return state to null
         }
 
         // Moving false-garage guard: when wheel speed >= 5 mph, suppress unconfirmed parking-garage prompts
@@ -771,7 +832,7 @@ class GpsSignalLossMonitor {
             liveGnssSpeedMph?.takeIf { it.isFinite() },
             carHardwareSpeedMph?.takeIf { it.isFinite() }
         ).maxOrNull()
-        if (isGeofenceGarageMuteState(state)) {
+        if (isSavedGarageMuteActive(state)) {
             val checkLat = lastGoodLat ?: state.entryLat
             val checkLng = lastGoodLng ?: state.entryLng
             val spatiallyInside = if (checkLat != null && checkLng != null && savedZones.isNotEmpty()) {
@@ -787,6 +848,7 @@ class GpsSignalLossMonitor {
             }
             if (!spatiallyInside) {
                 activeGeofenceZoneId = null
+                consecutiveCrispOutdoorFixes = 0
                 dismissedPromptForCurrentOutage = false
                 state = GpsLossMuteState()
                 return state to null
@@ -804,6 +866,7 @@ class GpsSignalLossMonitor {
                 )
             } else {
                 activeGeofenceZoneId = null
+                consecutiveCrispOutdoorFixes = 0
                 dismissedPromptForCurrentOutage = false
                 state = GpsLossMuteState()
             }
@@ -819,6 +882,7 @@ class GpsSignalLossMonitor {
         if (lastGoodFixAtMs <= 0L) return state to null
         val elapsed = nowMs - lastGoodFixAtMs
         if (elapsed < GPS_LOSS_TIMEOUT_MS) return state to null
+        consecutiveCrispOutdoorFixes = 0
         return evaluateSignalLoss(savedZones, nowMs)
     }
 
@@ -832,7 +896,8 @@ class GpsSignalLossMonitor {
             liveGnssSpeedMph?.takeIf { it.isFinite() },
             carHardwareSpeedMph?.takeIf { it.isFinite() }
         ).maxOrNull()
-        if (isGeofenceGarageMuteState(state)) {
+        if (isSavedGarageMuteActive(state)) {
+            if (inExplicitTunnel) return state
             val hold = evaluateGarageSpeedSpikeHold(
                 speedMph = maxKnownSpeedMph,
                 nowMs = nowMs,
@@ -846,6 +911,7 @@ class GpsSignalLossMonitor {
                 )
             } else {
                 activeGeofenceZoneId = null
+                consecutiveCrispOutdoorFixes = 0
                 dismissedPromptForCurrentOutage = false
                 state = GpsLossMuteState()
             }
@@ -940,6 +1006,7 @@ class GpsSignalLossMonitor {
             lastTriggeredAtMs = nowMs
         )
         activeGeofenceZoneId = zone.id
+        consecutiveCrispOutdoorFixes = 0
         state = state.copy(
             isGpsLost = true,
             isMutedForGpsLoss = true,
@@ -964,6 +1031,7 @@ class GpsSignalLossMonitor {
         lastGoodRoadName = ""
         lastGoodFixAtMs = 0L
         activeGeofenceZoneId = null
+        consecutiveCrispOutdoorFixes = 0
         dismissedPromptForCurrentOutage = false
         state = GpsLossMuteState()
     }

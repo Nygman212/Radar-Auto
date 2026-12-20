@@ -913,13 +913,16 @@ object RadarAppState {
     }
 
     // Thread-safe typed command bus collected by RadarForegroundService & RadarCarAppService
-    private val _commands = MutableSharedFlow<RadarCommand>(extraBufferCapacity = 32)
+    const val COMMAND_BUS_EXTRA_BUFFER_CAPACITY: Int = 128
+    private val _commands = MutableSharedFlow<RadarCommand>(extraBufferCapacity = COMMAND_BUS_EXTRA_BUFFER_CAPACITY)
     val commands: SharedFlow<RadarCommand> = _commands.asSharedFlow()
 
     private const val MAX_COLD_START_COMMANDS: Int = 32
     private val pendingNavCommandLock = Any()
     @Volatile
     private var commandCollectorAttached: Boolean = false
+    @Volatile
+    private var consecutiveCrispGpsFixesForGarageRelease: Int = 0
     private val pendingColdStartCommands = ArrayDeque<RadarCommand>()
 
     fun setCommandCollectorAttached(attached: Boolean) {
@@ -987,7 +990,13 @@ object RadarAppState {
             }
             return true
         }
-        return _commands.tryEmit(command)
+        val emitted = _commands.tryEmit(command)
+        if (!emitted) {
+            val cmdName = command::class.simpleName ?: "UnknownCommand"
+            runCatching { android.util.Log.w("RadarAppState", "Command bus buffer full; dropped $cmdName") }
+            appendLog("CMD", "WARN: Command bus buffer full — dropped $cmdName")
+        }
+        return emitted
     }
 
     private fun enqueueColdStartCommandLocked(command: RadarCommand) {
@@ -1972,6 +1981,35 @@ object RadarAppState {
         _activeRadarAlertLiveData.setOrPost(updated)
     }
 
+    /**
+     * Maps a reported [RadarBand] (and optional RF frequency in MHz or GHz) to the physical
+     * dashboard meter band (`X`, `K`, `KA`, `LASER`, or `UNKNOWN`):
+     * - `MRCD` and `GATSO` always map to `K`.
+     * - `POP` maps to `KA` when its frequency falls inside the Ka police radar window
+     *   (`KA_BAND_MIN_MHZ..KA_BAND_MAX_MHZ`), and to `K` for K-band or `null`/unknown frequencies.
+     */
+    fun resolveBandDashboardMeterBand(
+        band: RadarBand,
+        frequencyMhz: Int? = null,
+        frequencyGhz: Double? = null
+    ): RadarBand {
+        return when (band) {
+            RadarBand.MRCD, RadarBand.GATSO -> RadarBand.K
+            RadarBand.POP -> {
+                val resolvedMhz = frequencyMhz?.takeIf { it > 0 }
+                    ?: frequencyGhz?.takeIf { it.isFinite() && it > 0.0 }?.let {
+                        kotlin.math.round(it * 1_000.0).toInt()
+                    }
+                if (resolvedMhz != null && resolvedMhz in KA_BAND_MIN_MHZ..KA_BAND_MAX_MHZ) {
+                    RadarBand.KA
+                } else {
+                    RadarBand.K
+                }
+            }
+            else -> band
+        }
+    }
+
     private fun updateBandDashboardForAlert(alert: UnidenAlert, nowMs: Long = alert.timestampMs) {
         val current = _bandDashboardState.value
         val staleWindowMs = 4_500L
@@ -1983,10 +2021,11 @@ object RadarAppState {
             }
         }
 
-        val normalizedBand = when (alert.band) {
-            RadarBand.MRCD, RadarBand.POP -> RadarBand.K
-            else -> alert.band
-        }
+        val normalizedBand = resolveBandDashboardMeterBand(
+            band = alert.band,
+            frequencyMhz = alert.frequencyMhz,
+            frequencyGhz = alert.frequencyGhz
+        )
 
         fun updateSnap(existing: BandIntensitySnapshot): BandIntensitySnapshot {
             return if (existing.band == normalizedBand) {
@@ -2570,7 +2609,46 @@ object RadarAppState {
         return ((rem + 999L) / 1000L).toInt().coerceAtLeast(1)
     }
 
-    fun enforceMuteExpirations(nowMs: Long = System.currentTimeMillis()) {
+    enum class TimedMuteExpiryDispatchAction {
+        NONE,
+        SUPPRESSED_BY_CALLER,
+        DISPATCH_COORDINATOR_EVALUATION,
+        FALLBACK_DIRECT_UNMUTE
+    }
+
+    /**
+     * Pure-JVM decision helper for timed-mute expiry routing:
+     * - Returns [TimedMuteExpiryDispatchAction.SUPPRESSED_BY_CALLER] when called with
+     *   `dispatchFallbackUnmute = false` (e.g., from `UnidenTelemetryCoordinator.handleTimedMuteExpired`).
+     * - Returns [TimedMuteExpiryDispatchAction.DISPATCH_COORDINATOR_EVALUATION] when the foreground
+     *   service command collector is attached so mute-reason policy (Garage Mute, lockouts, speed
+     *   quiet) is evaluated before emitting hardware unmute.
+     * - Returns [TimedMuteExpiryDispatchAction.FALLBACK_DIRECT_UNMUTE] only when detached.
+     */
+    fun resolveTimedMuteExpiryDispatchAction(
+        anyTimedMuteExpired: Boolean,
+        hasLiveNonGhostAlert: Boolean,
+        stillIndividuallyMuted: Boolean,
+        dispatchFallbackUnmute: Boolean,
+        serviceCollectorAttached: Boolean
+    ): TimedMuteExpiryDispatchAction {
+        if (!anyTimedMuteExpired || !hasLiveNonGhostAlert || stillIndividuallyMuted) {
+            return TimedMuteExpiryDispatchAction.NONE
+        }
+        if (!dispatchFallbackUnmute) {
+            return TimedMuteExpiryDispatchAction.SUPPRESSED_BY_CALLER
+        }
+        return if (serviceCollectorAttached) {
+            TimedMuteExpiryDispatchAction.DISPATCH_COORDINATOR_EVALUATION
+        } else {
+            TimedMuteExpiryDispatchAction.FALLBACK_DIRECT_UNMUTE
+        }
+    }
+
+    fun enforceMuteExpirations(
+        nowMs: Long = System.currentTimeMillis(),
+        dispatchFallbackUnmute: Boolean = true
+    ): Boolean {
         val instantDeadline = _instantMuteUntilMs.value
         val instantExpired = instantDeadline != null && nowMs >= instantDeadline &&
             _instantMuteUntilMs.compareAndSet(instantDeadline, null)
@@ -2597,20 +2675,45 @@ object RadarAppState {
             }
             _mutedAlertDeadlines.update { current -> current.filterValues { it > nowMs } }
         }
-        if ((instantExpired || manualExpired || activeTapExpired) &&
-            activeAlert != null &&
-            !activeAlert.isGhostTail &&
-            !isInstantMuteActive(nowMs) &&
-            !isManualMuteActive(nowMs) &&
-            !isAlertMuted(activeAlert.id, nowMs)
-        ) {
-            clearManualAlertSuppressionReason()
-            val conn = _unidenConnectionState.value
-            val caps = _activeDetectorCapabilities.value
-            if (conn is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
-                RadarAdapterCoordinator.openUnmuteHardwareGraceWindow(nowMs)
-                RadarAdapterCoordinator.openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = false, nowMs = nowMs)
-                dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
+        val anyTimedMuteExpired = instantExpired || manualExpired || activeTapExpired
+        val hasLiveNonGhostAlert = activeAlert != null && !activeAlert.isGhostTail
+        val stillIndividuallyMuted = activeAlert != null && (
+            isInstantMuteActive(nowMs) ||
+                isManualMuteActive(nowMs) ||
+                isAlertMuted(activeAlert.id, nowMs)
+            )
+        val action = resolveTimedMuteExpiryDispatchAction(
+            anyTimedMuteExpired = anyTimedMuteExpired,
+            hasLiveNonGhostAlert = hasLiveNonGhostAlert,
+            stillIndividuallyMuted = stillIndividuallyMuted,
+            dispatchFallbackUnmute = dispatchFallbackUnmute,
+            serviceCollectorAttached = _serviceRunning.value && commandCollectorAttached
+        )
+        return when (action) {
+            TimedMuteExpiryDispatchAction.NONE -> false
+            TimedMuteExpiryDispatchAction.SUPPRESSED_BY_CALLER -> true
+            TimedMuteExpiryDispatchAction.DISPATCH_COORDINATOR_EVALUATION -> {
+                dispatch(RadarCommand.EvaluateTimedMuteExpiry(nowMs))
+                true
+            }
+            TimedMuteExpiryDispatchAction.FALLBACK_DIRECT_UNMUTE -> {
+                val alert = activeAlert ?: return false
+                val heldByGarageMute = com.example.service.GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                    state = _gpsLossMuteState.value,
+                    band = alert.band,
+                    settings = _settings.value
+                )
+                if (!heldByGarageMute) {
+                    clearManualAlertSuppressionReason()
+                    val conn = _unidenConnectionState.value
+                    val caps = _activeDetectorCapabilities.value
+                    if (conn is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
+                        RadarAdapterCoordinator.openUnmuteHardwareGraceWindow(nowMs)
+                        RadarAdapterCoordinator.openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = false, nowMs = nowMs)
+                        dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
+                    }
+                }
+                true
             }
         }
     }
@@ -2618,7 +2721,17 @@ object RadarAppState {
     private fun expireManualMute(nowMs: Long) {
         _manualMuteUntilMs.value = null
         RadarAdapterCoordinator.clearManualMuteLatch()
-        if (_r8Muted.value) {
+        val activeAlert = _activeRadarAlert.value
+        val heldByGarageMute = if (activeAlert != null) {
+            com.example.service.GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                state = _gpsLossMuteState.value,
+                band = activeAlert.band,
+                settings = _settings.value
+            )
+        } else {
+            _gpsLossMuteState.value.isMutedForGpsLoss
+        }
+        if (_r8Muted.value && !heldByGarageMute) {
             updateR8MutedValue(false)
             syncConnectedMuteFlag(false)
             appendLog("MUTE", "30s mute window elapsed — audio restored")
@@ -3254,8 +3367,29 @@ object RadarAppState {
             _currentSpeedMph.value
         }
         val currentLoss = _gpsLossMuteState.value
+        val isDeadReckoning = location.provider == com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING
+        val fixAccuracyMeters: Float? = if (isDeadReckoning) {
+            null
+        } else if (location.hasAccuracy()) {
+            location.accuracy
+        } else {
+            12f
+        }
+        val isCrispOutdoorFix = !isSimActive && com.example.service.GpsSignalLossMonitor.isCrispOutdoorGpsFix(
+            accuracyMeters = fixAccuracyMeters,
+            isDeadReckoning = isDeadReckoning
+        )
+        if (!isDeadReckoning && !isSimActive) {
+            if (isCrispOutdoorFix) {
+                consecutiveCrispGpsFixesForGarageRelease = (consecutiveCrispGpsFixesForGarageRelease + 1).coerceAtMost(
+                    com.example.service.GpsSignalLossMonitor.GARAGE_CRISP_LOCK_RELEASE_CONSECUTIVE_FIXES
+                )
+            } else {
+                consecutiveCrispGpsFixesForGarageRelease = 0
+            }
+        }
         val isLivePhoneRecoveryFix = !isSimActive &&
-            location.provider != com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+            !isDeadReckoning &&
             (!location.hasAccuracy() ||
                 (location.accuracy.isFinite() &&
                     location.accuracy > 0f &&
@@ -3271,26 +3405,23 @@ object RadarAppState {
                 speedMph = resolvedSpeedMph,
                 carHardwareSpeedMph = freshWheelMph
             )
-        val isActiveSavedZoneMute = currentLoss.isMutedForGpsLoss && !currentLoss.matchedZoneId.isNullOrBlank()
+        val isActiveSavedZoneMute = com.example.service.GpsSignalLossMonitor.isSavedGarageMuteActive(currentLoss)
         if (isActiveSavedZoneMute) {
+            val crispLockAutoRelease = com.example.service.GpsSignalLossMonitor.shouldAutoReleaseGarageMuteForCrispLock(
+                state = currentLoss,
+                consecutiveCrispFixes = consecutiveCrispGpsFixesForGarageRelease
+            )
+            val isGpsDegradedOrLost = currentLoss.isGpsLost && !crispLockAutoRelease
             val advancedState = com.example.service.GpsSignalLossMonitor.advanceGeofenceGarageMuteStateForSpeed(
                 state = currentLoss,
                 lat = location.latitude,
                 lng = location.longitude,
                 speedMph = geofenceSpeedMph,
                 savedZones = _gpsLossZones.value,
-                nowMs = nowMs
+                nowMs = nowMs,
+                isGpsSignalDegradedOrLost = isGpsDegradedOrLost
             )
-            if (advancedState.isMutedForGpsLoss) {
-                val nextState = if (advancedState.isGpsLost && hasRecoveryTrigger) {
-                    advancedState.copy(isGpsLost = false)
-                } else {
-                    advancedState
-                }
-                if (nextState != currentLoss) {
-                    updateGpsLossMuteState(nextState)
-                }
-            } else {
+            if (advancedState != currentLoss) {
                 updateGpsLossMuteState(advancedState)
             }
         } else if (
@@ -3856,6 +3987,7 @@ object RadarAppState {
             _dismissedSabreIds.value = emptySet()
             _dismissedSabreSignatures.value = emptySet()
         }
+        _dismissedHotspotIds.value = emptySet()
     }
 
     fun updateActiveSabreBannerQueue(queue: List<ThreatBanner>) {
@@ -4465,6 +4597,7 @@ object RadarAppState {
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
         resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
+        clearDismissedSabreTracking()
         dispatch(RadarCommand.StopGuidance)
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         appendLog("NAV", "Ended active route early — radar monitoring active")
@@ -4494,6 +4627,7 @@ object RadarAppState {
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
         resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
+        clearDismissedSabreTracking()
         _performanceSummary.update { perf ->
             if (perf.tripBests.isNotEmpty() && !perf.isHoldingLastTrip) {
                 perf.copy(isHoldingLastTrip = true)
@@ -4836,6 +4970,7 @@ object RadarAppState {
         _activePersistentSabreBanner.value = null
         _activePersistentSabreBannerLiveData.setOrPost(null)
         clearDismissedSabreTracking()
+        consecutiveCrispGpsFixesForGarageRelease = 0
         _dismissedHotspotIds.value = emptySet()
         _activeThreatUiState.value = ActiveThreatUiState()
         _activeThreatUiStateLiveData.setOrPost(ActiveThreatUiState())
@@ -5146,7 +5281,11 @@ object RadarAppState {
         } else {
             state
         }
-        if (_gpsLossMuteState.value == gatedState) return
+        val prevState = _gpsLossMuteState.value
+        if (prevState == gatedState) return
+        if (gatedState.isMutedForGpsLoss && !prevState.isMutedForGpsLoss) {
+            consecutiveCrispGpsFixesForGarageRelease = 0
+        }
         _gpsLossMuteState.value = gatedState
         _gpsLossMuteStateLiveData.setOrPost(gatedState)
     }
@@ -5380,26 +5519,23 @@ object RadarAppState {
             speedMph = speedMph,
             carHardwareSpeedMph = freshWheelMph
         )
-        val isActiveSavedZoneMute = currentLoss.isMutedForGpsLoss && !currentLoss.matchedZoneId.isNullOrBlank()
+        val isActiveSavedZoneMute = com.example.service.GpsSignalLossMonitor.isSavedGarageMuteActive(currentLoss)
         if (isActiveSavedZoneMute) {
+            val crispLockAutoRelease = com.example.service.GpsSignalLossMonitor.shouldAutoReleaseGarageMuteForCrispLock(
+                state = currentLoss,
+                consecutiveCrispFixes = consecutiveCrispGpsFixesForGarageRelease
+            )
+            val isGpsDegradedOrLost = currentLoss.isGpsLost && !crispLockAutoRelease
             val advancedState = com.example.service.GpsSignalLossMonitor.advanceGeofenceGarageMuteStateForSpeed(
                 state = currentLoss,
                 lat = currentLoc?.latitude,
                 lng = currentLoc?.longitude,
                 speedMph = geofenceSpeedMph,
                 savedZones = _gpsLossZones.value,
-                nowMs = nowMs
+                nowMs = nowMs,
+                isGpsSignalDegradedOrLost = isGpsDegradedOrLost
             )
-            if (advancedState.isMutedForGpsLoss) {
-                val nextState = if (advancedState.isGpsLost && hasRecoveryTrigger) {
-                    advancedState.copy(isGpsLost = false)
-                } else {
-                    advancedState
-                }
-                if (nextState != currentLoss) {
-                    updateGpsLossMuteState(nextState)
-                }
-            } else {
+            if (advancedState != currentLoss) {
                 updateGpsLossMuteState(advancedState)
             }
         } else if (

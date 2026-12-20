@@ -66,6 +66,25 @@ class VehicleProfileMonitor(
             )
             return candidate.takeIf { it.hasVehicleSignal }
         }
+
+        internal fun resolveEffectiveConnectedIdentity(
+            identity: VehicleIdentity?,
+            profiles: Map<String, VehicleProfile>
+        ): VehicleIdentity? {
+            if (identity == null) return null
+            val isWhitelistedMatch = identity.bluetoothAddress?.let { mac ->
+                VehicleProfileClassifier.isWhitelistedBluetoothMac(mac, profiles)
+            } == true
+            val hasCarInfo = !identity.carMake.isNullOrBlank() || !identity.carModel.isNullOrBlank()
+            return when {
+                isWhitelistedMatch -> identity
+                hasCarInfo -> identity.copy(
+                    bluetoothAddress = null,
+                    bluetoothName = null
+                )
+                else -> null
+            }
+        }
     }
 
     private var headsetProxy: BluetoothHeadset? = null
@@ -330,13 +349,12 @@ class VehicleProfileMonitor(
             VehicleProfileClassifier.isWhitelistedBluetoothMac(mac, currentProfiles)
         } == true
 
-        // Only surface connected vehicle identity when a whitelisted BT MAC or CarInfo is present
-        val effectiveConnectedIdentity = when {
-            identity == null -> null
-            isWhitelistedMatch -> identity
-            identity.bluetoothAddress == null && (!identity.carMake.isNullOrBlank() || !identity.carModel.isNullOrBlank()) -> identity
-            else -> null
-        }
+        // Only surface connected vehicle identity when a whitelisted BT MAC or CarInfo is present;
+        // strip unwhitelisted Bluetooth fields whenever CarInfo is present alongside untrusted BT.
+        val effectiveConnectedIdentity = resolveEffectiveConnectedIdentity(
+            identity = identity,
+            profiles = currentProfiles
+        )
         val previousConnectedIdentity = RadarAppState.connectedVehicleIdentity.value
         val hadTrustedBtConnection = previousConnectedIdentity?.bluetoothAddress != null
         val hasTrustedBtConnection = effectiveConnectedIdentity?.bluetoothAddress != null && isWhitelistedMatch

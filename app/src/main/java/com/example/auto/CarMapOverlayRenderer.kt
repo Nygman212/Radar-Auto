@@ -9,10 +9,13 @@ import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import com.example.db.AutoMuteZoneEntity
 import com.example.heatmap.HeatmapOsmdroidOverlay
+import com.example.lockout.LockoutEngine
 import com.example.overlays.ProximityRingStyle
 import com.example.overlays.TomTomVectorLabelOverlay
 import com.example.overlays.WzSabreMarkerDrawables
@@ -92,6 +95,8 @@ class CarMapOverlayRenderer {
     private val scratchPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val scratchPath = Path()
     private val scratchRect = RectF()
+    private val scratchSrcRect = Rect()
+    private val scratchDstRect = Rect()
     private val scratchMatrix = Matrix()
 
     // Bounded multi-vertex live trail scratch state (zero per-tick heap allocations)
@@ -99,6 +104,7 @@ class CarMapOverlayRenderer {
     private val liveTailHistoryLngs = DoubleArray(MAX_LIVE_TAIL_VERTICES)
     private val liveTailHistoryHeadings = FloatArray(MAX_LIVE_TAIL_VERTICES) { Float.NaN }
     private var liveTailHistoryCount: Int = 0
+    private var liveTailLastSampleAtMs: Long = 0L
     private val liveTailRawLatsScratch = DoubleArray(MAX_LIVE_TAIL_VERTICES + 2)
     private val liveTailRawLngsScratch = DoubleArray(MAX_LIVE_TAIL_VERTICES + 2)
     private val liveTailGeoPool = ArrayList<GeoPoint>(MAX_LIVE_TAIL_VERTICES * 4 + 8).apply {
@@ -148,6 +154,7 @@ class CarMapOverlayRenderer {
     private var lastRoadControlMapRef: WeakReference<MapView>? = null
     private val roadControlMarkerPool = HashMap<String, Marker>(48)
     private val roadControlBitmapCache = HashMap<String, Bitmap>(16)
+    private val routeGeometryCleanCache = PlannedRouteGeometryCleanCache(maxEntries = 16)
 
     fun routeOverlayList(): List<Overlay> = readOnlyRouteOverlays
 
@@ -170,18 +177,31 @@ class CarMapOverlayRenderer {
         lat: Double,
         lng: Double,
         headingDeg: Float?,
-        isDeadReckoningActive: Boolean = false
+        isDeadReckoningActive: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
     ) {
         if (isDeadReckoningActive || !lat.isFinite() || !lng.isFinite()) {
             clearLiveTailHistory()
             return
         }
         val cleanHeading = headingDeg?.takeIf { it.isFinite() } ?: Float.NaN
+        if (liveTailHistoryCount > 0 && liveTailLastSampleAtMs > 0L) {
+            val elapsedMs = nowMs - liveTailLastSampleAtMs
+            if (elapsedMs < 0L || elapsedMs >= RouteBreadcrumbRepository.MAX_GAP_DURATION_MS) {
+                liveTailHistoryLats[0] = lat
+                liveTailHistoryLngs[0] = lng
+                liveTailHistoryHeadings[0] = cleanHeading
+                liveTailHistoryCount = 1
+                liveTailLastSampleAtMs = nowMs
+                return
+            }
+        }
         if (liveTailHistoryCount == 0) {
             liveTailHistoryLats[0] = lat
             liveTailHistoryLngs[0] = lng
             liveTailHistoryHeadings[0] = cleanHeading
             liveTailHistoryCount = 1
+            liveTailLastSampleAtMs = nowMs
             return
         }
         val lastIdx = liveTailHistoryCount - 1
@@ -193,8 +213,10 @@ class CarMapOverlayRenderer {
             liveTailHistoryLngs[0] = lng
             liveTailHistoryHeadings[0] = cleanHeading
             liveTailHistoryCount = 1
+            liveTailLastSampleAtMs = nowMs
             return
         }
+        liveTailLastSampleAtMs = nowMs
         val effectiveHeading = if (!cleanHeading.isNaN()) {
             cleanHeading
         } else if (movedMeters >= LIVE_TAIL_TURN_MIN_DIST_METERS) {
@@ -246,6 +268,7 @@ class CarMapOverlayRenderer {
 
     fun clearLiveTailHistory() {
         liveTailHistoryCount = 0
+        liveTailLastSampleAtMs = 0L
         lastLiveTailHash = Int.MIN_VALUE
     }
 
@@ -368,36 +391,50 @@ class CarMapOverlayRenderer {
             }.takeIf { it >= minInsertIndex }
             val insertIndex = beforeTailOrGeofencesOrRoutes ?: map.overlays.size.coerceAtLeast(minInsertIndex)
             val casingColorArgb = breadcrumbCasingColor(isSatelliteOrHybrid)
-            val chainGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
+            val subSegmentTiers = ArrayList<Int>(chains.size)
+            val subSegmentGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
             for (cIdx in 0 until chains.size) {
                 val chain = chains[cIdx]
-                val rawPts = chain.points
-                val rawCount = rawPts.size.coerceAtMost(MAX_CHAIKIN_SCRATCH_VERTICES)
-                for (pIdx in 0 until rawCount) {
-                    val pt = rawPts[pIdx]
-                    chaikinSrcLatsScratch[pIdx] = pt.lat
-                    chaikinSrcLngsScratch[pIdx] = pt.lng
-                }
-                val smoothedCount = smoothVerticesChaikinToScratch(
-                    rawLats = chaikinSrcLatsScratch,
-                    rawLngs = chaikinSrcLngsScratch,
-                    rawCount = rawCount,
-                    passes = CHAIKIN_SMOOTHING_PASSES
+                // Break strictly into separate contiguous sub-segments whenever a gap exceeds
+                // RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS (250 m), and smooth each
+                // sub-segment independently so Chaikin never bridges or draws a diagonal chord.
+                val contiguousParts = splitPolylineOnGaps(
+                    points = chain.points,
+                    maxGapMeters = RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS
                 )
-                val geoPoints = ArrayList<GeoPoint>(smoothedCount)
-                for (pIdx in 0 until smoothedCount) {
-                    geoPoints.add(GeoPoint(chaikinPass2LatsScratch[pIdx], chaikinPass2LngsScratch[pIdx]))
+                for (partIdx in 0 until contiguousParts.size) {
+                    val rawPts = contiguousParts[partIdx]
+                    val rawCount = rawPts.size.coerceAtMost(MAX_CHAIKIN_SCRATCH_VERTICES)
+                    if (rawCount < 2) continue
+                    for (pIdx in 0 until rawCount) {
+                        val pt = rawPts[pIdx]
+                        chaikinSrcLatsScratch[pIdx] = pt.lat
+                        chaikinSrcLngsScratch[pIdx] = pt.lng
+                    }
+                    val smoothedCount = smoothVerticesChaikinToScratch(
+                        rawLats = chaikinSrcLatsScratch,
+                        rawLngs = chaikinSrcLngsScratch,
+                        rawCount = rawCount,
+                        passes = CHAIKIN_SMOOTHING_PASSES,
+                        maxBridgeMeters = RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS
+                    )
+                    if (smoothedCount < 2) continue
+                    val geoPoints = ArrayList<GeoPoint>(smoothedCount)
+                    for (pIdx in 0 until smoothedCount) {
+                        geoPoints.add(GeoPoint(chaikinPass2LatsScratch[pIdx], chaikinPass2LngsScratch[pIdx]))
+                    }
+                    subSegmentTiers.add(chain.tier)
+                    subSegmentGeoLists.add(geoPoints)
                 }
-                chainGeoLists.add(geoPoints)
             }
             var cursor = insertIndex
             // Render all dark outer contrast casings first, then inner trail strokes above them so
             // intersecting breadcrumb chains blend cleanly without casing bars slicing across cores.
-            for (cIdx in 0 until chains.size) {
-                val chain = chains[cIdx]
-                val casingWidthDp = breadcrumbCasingWidthDpForTier(chain.tier, isSatelliteOrHybrid)
+            for (sIdx in 0 until subSegmentGeoLists.size) {
+                val tier = subSegmentTiers[sIdx]
+                val casingWidthDp = breadcrumbCasingWidthDpForTier(tier, isSatelliteOrHybrid)
                 val casingPoly = Polyline(map).apply {
-                    setPoints(chainGeoLists[cIdx])
+                    setPoints(subSegmentGeoLists[sIdx])
                     outlinePaint.color = casingColorArgb
                     outlinePaint.strokeWidth = casingWidthDp * density
                     outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -407,12 +444,12 @@ class CarMapOverlayRenderer {
                 map.overlays.add(cursor.coerceIn(minInsertIndex, map.overlays.size), casingPoly)
                 cursor++
             }
-            for (cIdx in 0 until chains.size) {
-                val chain = chains[cIdx]
-                val colorArgb = breadcrumbColorForTier(chain.tier, isSatelliteOrHybrid)
-                val widthDp = breadcrumbWidthDpForTier(chain.tier, isSatelliteOrHybrid)
+            for (sIdx in 0 until subSegmentGeoLists.size) {
+                val tier = subSegmentTiers[sIdx]
+                val colorArgb = breadcrumbColorForTier(tier, isSatelliteOrHybrid)
+                val widthDp = breadcrumbWidthDpForTier(tier, isSatelliteOrHybrid)
                 val poly = Polyline(map).apply {
-                    setPoints(chainGeoLists[cIdx])
+                    setPoints(subSegmentGeoLists[sIdx])
                     outlinePaint.color = colorArgb
                     outlinePaint.strokeWidth = widthDp * density
                     outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -459,8 +496,15 @@ class CarMapOverlayRenderer {
         activeRoutePoints: List<LatLngPoint> = emptyList(),
         sessionAnchorPoint: LatLngPoint? = null,
         isDeadReckoningActive: Boolean = false,
-        isSatelliteOrHybrid: Boolean = false
+        isSatelliteOrHybrid: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
     ): Boolean {
+        if (liveTailHistoryCount > 0 && liveTailLastSampleAtMs > 0L) {
+            val elapsedMs = nowMs - liveTailLastSampleAtMs
+            if (elapsedMs < 0L || elapsedMs >= RouteBreadcrumbRepository.MAX_GAP_DURATION_MS) {
+                clearLiveTailHistory()
+            }
+        }
         val hasTail = if (showBreadcrumbs && !isDeadReckoningActive && liveAvatarPoint != null) {
             resolveLiveTailIntoScratch(
                 liveAvatarPoint = liveAvatarPoint,
@@ -685,9 +729,13 @@ class CarMapOverlayRenderer {
         }
 
         // Continuously append the vehicle avatar's live interpolated coordinate as the dynamic
-        // leading vertex on every render tick whenever within 150.0 m so there is zero gap.
+        // leading vertex on every render tick whenever within 150.0 m so there is zero gap;
+        // never emit a disconnected chord if the anchor/last vertex exceeds 150.0 m.
         val finalGap = haversineMeters(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng)
-        if (finalGap.isFinite() && finalGap <= LIVE_TAIL_MAX_AVATAR_GAP_METERS && (finalGap >= 0.05 || rawCount >= 2)) {
+        if (!finalGap.isFinite() || finalGap > LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
+            return 0
+        }
+        if (finalGap >= 0.05 || rawCount >= 2) {
             appendRawVertex(avatarLat, avatarLng)
         }
         if (rawCount < 2) return 0
@@ -756,7 +804,7 @@ class CarMapOverlayRenderer {
                 continue
             }
             if (newestSegmentAtMs > 0L && seg.lastRecordedAtMs > 0L &&
-                newestSegmentAtMs - seg.lastRecordedAtMs > CHAIN_MAX_TIME_GAP_MS
+                newestSegmentAtMs - seg.lastRecordedAtMs >= RouteBreadcrumbRepository.MAX_GAP_DURATION_MS
             ) {
                 continue
             }
@@ -775,7 +823,13 @@ class CarMapOverlayRenderer {
             val candLat = if (useEnd) seg.endLat else seg.startLat
             val candLng = if (useEnd) seg.endLng else seg.startLng
             val candDist = if (useEnd) dEnd else dStart
-            if (!candDist.isFinite() || candDist > LIVE_TAIL_MAX_AVATAR_GAP_METERS) continue
+            if (!isLiveTailAnchorBridgeValid(
+                    anchorLat = candLat,
+                    anchorLng = candLng,
+                    avatarLat = avatarLat,
+                    avatarLng = avatarLng
+                )
+            ) continue
 
             // Guard only against distant opposite-direction parallel road snaps (> 135° at > 20 m
             // when no live turn history exists), so normal 45°-115° intersection turns always stay connected.
@@ -816,8 +870,12 @@ class CarMapOverlayRenderer {
                 return false
             }
             val sessionDist = haversineMeters(avatarLat, avatarLng, sessionAnchorPoint.lat, sessionAnchorPoint.lng)
-            if (sessionDist.isFinite() && sessionDist <= LIVE_TAIL_MAX_AVATAR_GAP_METERS &&
-                (sessionDist >= 0.05 || liveTailHistoryCount > 0)
+            if (isLiveTailAnchorBridgeValid(
+                    anchorLat = sessionAnchorPoint.lat,
+                    anchorLng = sessionAnchorPoint.lng,
+                    avatarLat = avatarLat,
+                    avatarLng = avatarLng
+                ) && (sessionDist >= 0.05 || liveTailHistoryCount > 0)
             ) {
                 scratchLiveTailAnchorLat = sessionAnchorPoint.lat
                 scratchLiveTailAnchorLng = sessionAnchorPoint.lng
@@ -831,7 +889,13 @@ class CarMapOverlayRenderer {
             val oldestLat = liveTailHistoryLats[0]
             val oldestLng = liveTailHistoryLngs[0]
             val oldestDist = haversineMeters(avatarLat, avatarLng, oldestLat, oldestLng)
-            if (oldestDist.isFinite() && oldestDist in 0.05..LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
+            if (isLiveTailAnchorBridgeValid(
+                    anchorLat = oldestLat,
+                    anchorLng = oldestLng,
+                    avatarLat = avatarLat,
+                    avatarLng = avatarLng
+                ) && oldestDist >= 0.05
+            ) {
                 scratchLiveTailAnchorLat = oldestLat
                 scratchLiveTailAnchorLng = oldestLng
                 scratchLiveTailTier = 1
@@ -962,7 +1026,7 @@ class CarMapOverlayRenderer {
         }
 
         val cleanedRoutePts = if (routePoints.size >= 2) {
-            TomTomRoadSnapper.cleanPlannedRouteGeometry(routePoints)
+            routeGeometryCleanCache.getOrClean(routePoints, minSizeToClean = 2)
         } else {
             emptyList()
         }
@@ -1025,7 +1089,7 @@ class CarMapOverlayRenderer {
             val forwardAnchor = splitRoute?.splitPoint
             for (sIdx in 0 until threatSegments.size) {
                 val seg = threatSegments[sIdx]
-                val rawSegPts = TomTomRoadSnapper.cleanPlannedRouteGeometry(seg.points)
+                val rawSegPts = routeGeometryCleanCache.getOrClean(seg.points, minSizeToClean = 2)
                 val forwardSegPts = if (splitRoute != null && forwardAnchor != null && cleanedRoutePts.size >= 2) {
                     trimThreatSegmentToForwardRoute(
                         segmentPoints = rawSegPts,
@@ -1795,15 +1859,28 @@ class CarMapOverlayRenderer {
         scratchPaint.color = AA_ROAD_CONTROL_OUTER_RING_COLOR_ARGB
         canvas.drawCircle(cx, cy, haloRadius - ringStrokeWidth * 0.5f, scratchPaint)
 
-        // Centered Traffic Light / Stop Sign vector glyph inside the dark contrast halo
-        val innerSizePx = (s * 0.74f).roundToInt().coerceIn(20, totalSizePx)
+        // Mathematically centered ~70% Traffic Light / Stop Sign vector glyph inside the dark halo.
+        // Draw via explicit pixel src->dst Rect so Android's Bitmap.density vs Canvas.density
+        // implicit scaling can never shrink or shift the inner glyph into the top-left corner on
+        // SYNC 3 / SYNC 4A virtual displays.
+        val innerBounds = computeAaRoadControlInnerBoundsPx(
+            totalSizePx = totalSizePx,
+            fillRatio = AA_ROAD_CONTROL_INNER_GLYPH_RATIO
+        )
+        val innerSizePx = (innerBounds[2] - innerBounds[0]).coerceIn(16, totalSizePx)
         val innerBmp = WzSabreMarkerDrawables.createRoadControlBitmap(
             controlType = controlType,
             sizePx = innerSizePx,
             isLearned = isLearned
-        )
-        val inset = ((totalSizePx - innerSizePx) * 0.5f).roundToInt()
-        canvas.drawBitmap(innerBmp, inset.toFloat(), inset.toFloat(), null)
+        ).apply {
+            this.density = bmp.density
+        }
+        scratchSrcRect.set(0, 0, innerBmp.width, innerBmp.height)
+        scratchDstRect.set(innerBounds[0], innerBounds[1], innerBounds[2], innerBounds[3])
+        scratchPaint.reset()
+        scratchPaint.isAntiAlias = true
+        scratchPaint.isFilterBitmap = true
+        canvas.drawBitmap(innerBmp, scratchSrcRect, scratchDstRect, scratchPaint)
 
         if (roadControlBitmapCache.size >= 32) {
             roadControlBitmapCache.clear()
@@ -1830,6 +1907,7 @@ class CarMapOverlayRenderer {
         aircraftMarkerPool.clear()
         roadControlMarkerPool.clear()
         roadControlBitmapCache.clear()
+        routeGeometryCleanCache.clear()
         lastCameraMapRef = null
         lastUserMarkMapRef = null
         lastAircraftMapRef = null
@@ -1843,6 +1921,7 @@ class CarMapOverlayRenderer {
         visibleCamerasScratch.clear()
         visibleUserMarksScratch.clear()
         liveTailHistoryCount = 0
+        liveTailLastSampleAtMs = 0L
         liveTailPointsScratch.clear()
         lastLiveTailHash = Int.MIN_VALUE
         lastLiveTailTier = -1
@@ -1859,7 +1938,45 @@ class CarMapOverlayRenderer {
         scratchPaint.reset()
         scratchPath.rewind()
         scratchRect.setEmpty()
+        scratchSrcRect.setEmpty()
+        scratchDstRect.setEmpty()
         scratchMatrix.reset()
+    }
+
+    /**
+     * Pass C `AUD-10`: Reference-identity (`===`) and size-keyed cache for
+     * [TomTomRoadSnapper.cleanPlannedRouteGeometry] so steady-state redraws skip redundant O(N)
+     * geometry cleaning when the source route point list instance has not changed.
+     */
+    class PlannedRouteGeometryCleanCache(private val maxEntries: Int = 16) {
+        private val entries = IdentityHashMap<List<LatLngPoint>, Pair<Int, List<LatLngPoint>>>()
+
+        fun getOrClean(
+            rawPoints: List<LatLngPoint>,
+            minSizeToClean: Int = 2,
+            cleaner: (List<LatLngPoint>) -> List<LatLngPoint> = {
+                TomTomRoadSnapper.cleanPlannedRouteGeometry(it)
+            }
+        ): List<LatLngPoint> {
+            val size = rawPoints.size
+            if (size < minSizeToClean) return rawPoints
+            val cached = entries[rawPoints]
+            if (cached != null && cached.first == size) {
+                return cached.second
+            }
+            val cleaned = cleaner(rawPoints)
+            if (entries.size >= maxEntries) {
+                entries.clear()
+            }
+            entries[rawPoints] = size to cleaned
+            return cleaned
+        }
+
+        fun clear() {
+            entries.clear()
+        }
+
+        fun size(): Int = entries.size
     }
 
     data class BatchedBreadcrumbChain(
@@ -1895,16 +2012,231 @@ class CarMapOverlayRenderer {
         const val ROAD_CONTROL_MARKER_TAG: String = "ROAD_CONTROL_MARKER"
         const val AA_ROAD_CONTROL_TARGET_SIZE_DP: Float = 42f
         const val AA_ROAD_CONTROL_COMPACT_TARGET_SIZE_DP: Float = 38f
+        const val AA_ROAD_CONTROL_INNER_GLYPH_RATIO: Float = 0.70f
         const val AA_ROAD_CONTROL_HALO_COLOR_ARGB: Int = 0xCC0F172A.toInt()
         const val AA_ROAD_CONTROL_OUTER_RING_COLOR_ARGB: Int = 0xFFFFFFFF.toInt()
         const val AA_ROAD_CONTROL_BASE_ALPHA: Float = 0.92f
         const val AA_ROAD_CONTROL_ICON_ROTATE_DEG: Float = ProximityRingStyle.ICON_ROTATE_DEG
+        const val BREADCRUMB_TIGHT_CORNER_PRESERVE_DEG: Float = 65.0f
+        const val LIVE_TAIL_MAX_ANCHOR_AGE_MS: Long = RouteBreadcrumbRepository.MAX_GAP_DURATION_MS
         const val AA_OVERVIEW_VEHICLE_TARGET_DP: Float = 36f
         const val AA_OVERVIEW_VEHICLE_MAX_DP: Float = 44f
         const val AA_OVERVIEW_VEHICLE_HARD_MAX_PX: Int = 96
         const val USER_MARK_MARKER_TAG: String = "USER_MARK_MARKER"
         private const val DIRECTION_TICK_STEP_DEG: Float = 15f
         private const val DETECTOR_GPS_LEARNED_SOURCE: String = "DETECTOR_GPS_LEARNED"
+
+        /**
+         * Morning Drive #2 (Part 2): Computes the mathematically centered pixel bounds
+         * `[left, top, right, bottom]` for the inner Stop Sign / Traffic Light glyph inside the
+         * `42 dp` dark contrast halo + white outer ring (~70% diameter fill, immune to density scaling).
+         */
+        fun computeAaRoadControlInnerBoundsPx(
+            totalSizePx: Int,
+            fillRatio: Float = AA_ROAD_CONTROL_INNER_GLYPH_RATIO
+        ): IntArray {
+            val safeTotal = totalSizePx.coerceAtLeast(1)
+            val clampedRatio = if (fillRatio.isFinite()) {
+                fillRatio.coerceIn(0.40f, 0.90f)
+            } else {
+                AA_ROAD_CONTROL_INNER_GLYPH_RATIO
+            }
+            val innerSize = (safeTotal * clampedRatio).roundToInt().coerceIn(1, safeTotal)
+            val left = ((safeTotal - innerSize) * 0.5f).roundToInt().coerceIn(0, safeTotal - innerSize)
+            val top = left
+            return intArrayOf(left, top, left + innerSize, top + innerSize)
+        }
+
+        /**
+         * Pass C `AUD-08` (Part 1): Resolves the effective directional bearing for an AA lockout
+         * ring. When [AutoMuteZoneEntity.matchHeading] is `false` (360° omnidirectional zone),
+         * returns `null` so the ring renders from every approach direction.
+         */
+        fun resolveEffectiveLockoutRingBearingDeg(zone: AutoMuteZoneEntity): Double? =
+            if (zone.matchHeading) zone.bearingDeg?.takeIf { it.isFinite() } else null
+
+        /**
+         * Pass C `AUD-08` (Part 1): Evaluates whether an AA lockout zone ring is visible for the
+         * current vehicle position and heading while honoring [AutoMuteZoneEntity.matchHeading].
+         */
+        fun isLockoutZoneRingVisible(
+            zone: AutoMuteZoneEntity,
+            carLat: Double,
+            carLng: Double,
+            vehicleHeadingDeg: Double?,
+            minApproachEnvelopeMeters: Double = 350.0
+        ): Boolean {
+            if (!zone.enabled) return false
+            val approachEnvelopeMeters = maxOf(
+                zone.radiusMeters.coerceIn(60.0, 600.0),
+                minApproachEnvelopeMeters
+            )
+            return LockoutEngine.isLockoutActiveForVehiclePositionAndHeading(
+                carLat = carLat,
+                carLng = carLng,
+                vehicleHeadingDeg = vehicleHeadingDeg,
+                zoneLat = zone.lat,
+                zoneLng = zone.lng,
+                radiusMeters = approachEnvelopeMeters,
+                zoneBearingDeg = resolveEffectiveLockoutRingBearingDeg(zone),
+                headingToleranceDeg = zone.headingToleranceDeg,
+                omnidirectionalFallback = !zone.matchHeading
+            )
+        }
+
+        /**
+         * Pass C `AUD-08` (Part 1): Filters enabled lockout zones for AA map ring rendering,
+         * keeping 360° omnidirectional zones (`matchHeading == false`) visible from every approach
+         * heading while preserving directional heading filtering when `matchHeading == true`.
+         */
+        fun filterVisibleLockoutZoneRings(
+            zones: List<AutoMuteZoneEntity>,
+            carLat: Double?,
+            carLng: Double?,
+            vehicleHeadingDeg: Double?,
+            showAmbientRings: Boolean = true,
+            activeCueZoneId: String? = null,
+            minApproachEnvelopeMeters: Double = 350.0
+        ): List<AutoMuteZoneEntity> {
+            if (!showAmbientRings) {
+                return if (activeCueZoneId != null) {
+                    zones.filter { it.id == activeCueZoneId }
+                } else {
+                    emptyList()
+                }
+            }
+            if (carLat == null || carLng == null || !carLat.isFinite() || !carLng.isFinite()) {
+                return zones.filter { it.enabled }
+            }
+            return zones.filter { zone ->
+                isLockoutZoneRingVisible(
+                    zone = zone,
+                    carLat = carLat,
+                    carLng = carLng,
+                    vehicleHeadingDeg = vehicleHeadingDeg,
+                    minApproachEnvelopeMeters = minApproachEnvelopeMeters
+                )
+            }
+        }
+
+        /**
+         * Morning Drive #4 (Part 3): Splits a point sequence into separate contiguous sub-segments
+         * whenever consecutive finite points exceed [maxGapMeters] (default `250.0 m`) so sparse
+         * or jumped breadcrumbs never render as straight diagonal chords across blocks.
+         */
+        fun splitPolylineOnGaps(
+            points: List<LatLngPoint>,
+            maxGapMeters: Double = RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS
+        ): List<List<LatLngPoint>> {
+            if (points.size < 2) return emptyList()
+            val safeMaxGap = if (maxGapMeters.isFinite() && maxGapMeters > 0.0) {
+                maxGapMeters
+            } else {
+                RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS
+            }
+            val segments = ArrayList<List<LatLngPoint>>(2)
+            var current = ArrayList<LatLngPoint>()
+            for (i in 0 until points.size) {
+                val pt = points[i]
+                if (!pt.lat.isFinite() || !pt.lng.isFinite()) {
+                    if (current.size >= 2) {
+                        segments.add(current)
+                    }
+                    current = ArrayList()
+                    continue
+                }
+                val prev = current.lastOrNull()
+                if (prev != null) {
+                    val dist = haversineMeters(prev.lat, prev.lng, pt.lat, pt.lng)
+                    if (!dist.isFinite() || dist > safeMaxGap) {
+                        if (current.size >= 2) {
+                            segments.add(current)
+                        }
+                        current = ArrayList()
+                    }
+                }
+                current.add(pt)
+            }
+            if (current.size >= 2) {
+                segments.add(current)
+            }
+            return segments
+        }
+
+        /**
+         * Morning Drive #4 (Part 3): Splits [points] on gaps exceeding [maxGapMeters] into
+         * separate contiguous sub-segments and runs Chaikin smoothing strictly per contiguous
+         * sub-segment (never smoothing across a gap and preserving tight corner vertices).
+         */
+        fun smoothBreadcrumbSubSegments(
+            points: List<LatLngPoint>,
+            maxGapMeters: Double = RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS,
+            passes: Int = CHAIKIN_SMOOTHING_PASSES
+        ): List<List<LatLngPoint>> {
+            val parts = splitPolylineOnGaps(points = points, maxGapMeters = maxGapMeters)
+            if (parts.isEmpty()) return emptyList()
+            val result = ArrayList<List<LatLngPoint>>(parts.size)
+            for (pIdx in 0 until parts.size) {
+                val part = parts[pIdx]
+                if (part.size < 3 || passes <= 0) {
+                    result.add(part)
+                    continue
+                }
+                val count = part.size.coerceAtMost(MAX_CHAIKIN_SCRATCH_VERTICES)
+                var inLats = DoubleArray(count) { part[it].lat }
+                var inLngs = DoubleArray(count) { part[it].lng }
+                var curCount = count
+                val safePasses = passes.coerceIn(1, 3)
+                for (pass in 0 until safePasses) {
+                    val capacity = (curCount * 2 + 2).coerceAtMost(MAX_CHAIKIN_SCRATCH_VERTICES)
+                    val outLats = DoubleArray(capacity)
+                    val outLngs = DoubleArray(capacity)
+                    curCount = runChaikinPassInto(
+                        inLats = inLats,
+                        inLngs = inLngs,
+                        inCount = curCount,
+                        outLats = outLats,
+                        outLngs = outLngs,
+                        maxBridgeMeters = maxGapMeters
+                    )
+                    inLats = outLats
+                    inLngs = outLngs
+                    if (curCount < 3) break
+                }
+                val smoothed = ArrayList<LatLngPoint>(curCount)
+                for (i in 0 until curCount) {
+                    smoothed.add(LatLngPoint(inLats[i], inLngs[i]))
+                }
+                if (smoothed.size >= 2) {
+                    result.add(smoothed)
+                }
+            }
+            return result
+        }
+
+        /**
+         * Morning Drive #4 (Part 3): Validates that a live-tail anchor bridge lies within both
+         * the `150.0 m` spatial cap ([maxGapMeters]) and the `120_000L ms` temporal cap
+         * ([maxGapDurationMs]).
+         */
+        fun isLiveTailAnchorBridgeValid(
+            anchorLat: Double,
+            anchorLng: Double,
+            avatarLat: Double,
+            avatarLng: Double,
+            elapsedMs: Long? = null,
+            maxGapMeters: Double = LIVE_TAIL_MAX_AVATAR_GAP_METERS,
+            maxGapDurationMs: Long = RouteBreadcrumbRepository.MAX_GAP_DURATION_MS
+        ): Boolean {
+            if (!anchorLat.isFinite() || !anchorLng.isFinite() || !avatarLat.isFinite() || !avatarLng.isFinite()) {
+                return false
+            }
+            if (elapsedMs != null && (elapsedMs < 0L || elapsedMs >= maxGapDurationMs)) {
+                return false
+            }
+            val dist = haversineMeters(anchorLat, anchorLng, avatarLat, avatarLng)
+            return dist.isFinite() && dist <= maxGapMeters
+        }
 
         /**
          * Enlarged Android Auto road-control marker footprint (`42.dp` default within `40..44.dp`,
@@ -2089,6 +2421,34 @@ class CarMapOverlayRenderer {
                     if (i < inCount - 2 && writeIdx < maxOut - 1) {
                         outLats[writeIdx] = p1Lat
                         outLngs[writeIdx] = p1Lng
+                        writeIdx++
+                    }
+                    continue
+                }
+                // Preserve tight corner vertices (>= 65° turn) so city-grid right angles stay crisp
+                // while gently curving gradual highway/arterial bends.
+                val preserveCornerAtP0 = if (i > 0) {
+                    val prevDist = haversineMeters(inLats[i - 1], inLngs[i - 1], p0Lat, p0Lng)
+                    if (prevDist.isFinite() && prevDist >= 1.5) {
+                        val inBearing = bearingDegrees(inLats[i - 1], inLngs[i - 1], p0Lat, p0Lng).toFloat()
+                        val outBearing = bearingDegrees(p0Lat, p0Lng, p1Lat, p1Lng).toFloat()
+                        kotlin.math.abs(shortestHeadingDeltaDeg(inBearing, outBearing)) >= BREADCRUMB_TIGHT_CORNER_PRESERVE_DEG
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if (preserveCornerAtP0) {
+                    if (writeIdx + 2 >= maxOut) break
+                    outLats[writeIdx] = p0Lat
+                    outLngs[writeIdx] = p0Lng
+                    writeIdx++
+                    if (i < inCount - 2) {
+                        val rLat = 0.25 * p0Lat + 0.75 * p1Lat
+                        val rLng = 0.25 * p0Lng + 0.75 * p1Lng
+                        outLats[writeIdx] = rLat
+                        outLngs[writeIdx] = rLng
                         writeIdx++
                     }
                     continue
@@ -2292,19 +2652,30 @@ class CarMapOverlayRenderer {
                     tailStart.lat,
                     tailStart.lng
                 ) <= MERGED_TAIL_OVERLAP_MATCH_METERS
-                if (sharesOriginStem) {
-                    var bestMatchIdx = -1
-                    var bestMatchDist = Double.MAX_VALUE
-                    for (i in 0 until currentPassedPoints.size) {
-                        val p = currentPassedPoints[i]
-                        val d = haversineMeters(p.lat, p.lng, tailEnd.lat, tailEnd.lng)
-                        if (d < bestMatchDist) {
-                            bestMatchDist = d
-                            bestMatchIdx = i
-                        }
+                var bestMatchIdx = -1
+                var bestMatchDist = Double.MAX_VALUE
+                for (i in 0 until currentPassedPoints.size) {
+                    val p = currentPassedPoints[i]
+                    val d = haversineMeters(p.lat, p.lng, tailEnd.lat, tailEnd.lng)
+                    if (d < bestMatchDist) {
+                        bestMatchDist = d
+                        bestMatchIdx = i
                     }
-                    if (bestMatchIdx >= 0 && bestMatchDist <= MERGED_TAIL_OVERLAP_MATCH_METERS) {
+                }
+                if (bestMatchIdx >= 0 && bestMatchDist <= MERGED_TAIL_OVERLAP_MATCH_METERS) {
+                    if (sharesOriginStem) {
                         startIdx = bestMatchIdx + 1
+                    } else if (bestMatchIdx > 0) {
+                        // Pass C AUD-01 seam guard: if a mid-route reroute starts slightly behind
+                        // tailEnd along the preserved tail stem, advance past tailEnd so the
+                        // passed polyline never backtracks/overlaps the preserved tail.
+                        val firstPassed = currentPassedPoints.first()
+                        val startsOnPreservedTail = merged.any { tailPt ->
+                            haversineMeters(firstPassed.lat, firstPassed.lng, tailPt.lat, tailPt.lng) <= MERGED_TAIL_OVERLAP_MATCH_METERS
+                        }
+                        if (startsOnPreservedTail) {
+                            startIdx = bestMatchIdx + 1
+                        }
                     }
                 }
                 for (i in startIdx until currentPassedPoints.size) {

@@ -51,6 +51,7 @@ import com.example.state.RadarAppState
 import com.example.state.RadarAppState.R8CommandFeedback
 import com.example.state.RadarBand
 import com.example.state.RadarCommand
+import com.example.state.RadarHudSettings
 import com.example.state.RecentDestinationsStore
 import com.example.state.RoadAlert
 import com.example.state.RoadControlType
@@ -209,6 +210,65 @@ class RadarForegroundService : Service() {
                 return true
             }
             return false
+        }
+
+        /**
+         * Pure-JVM GPS-loss-only gate for Garage Mute BLE `BTreqMUTE:1` TX:
+         * - Crisp outdoor GPS (`!state.isGpsLost` or `!state.isMutedForGpsLoss`) NEVER emits
+         *   `BTreqMUTE:1`.
+         * - Actual indoor/garage GPS loss honors `GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand`
+         *   for any active radar band and enforces the per-episode cooldown via
+         *   [shouldEmitGarageMuteBleTx].
+         */
+        fun shouldAllowGarageMuteBleTxForState(
+            state: com.example.state.GpsLossMuteState,
+            activeBand: com.example.state.RadarBand?,
+            settings: RadarHudSettings,
+            lastTxMs: Long,
+            lastZoneId: String?,
+            nextZoneId: String?,
+            nowMs: Long,
+            cooldownMs: Long = GARAGE_MUTE_BLE_TX_COOLDOWN_MS
+        ): Boolean {
+            if (!state.isMutedForGpsLoss || !state.isGpsLost) return false
+            val policyState = if (state.matchedZoneId.isNullOrBlank() && !nextZoneId.isNullOrBlank()) {
+                state.copy(matchedZoneId = nextZoneId)
+            } else {
+                state
+            }
+            val shouldMuteActiveAlert = activeBand == null ||
+                GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                    state = policyState,
+                    band = activeBand,
+                    settings = settings
+                )
+            if (!shouldMuteActiveAlert) return false
+            return shouldEmitGarageMuteBleTx(
+                lastTxMs = lastTxMs,
+                lastZoneId = lastZoneId,
+                nextZoneId = nextZoneId,
+                nowMs = nowMs,
+                cooldownMs = cooldownMs
+            )
+        }
+
+        /**
+         * Pure-JVM guard (`AUD-06`) ensuring an async cold-start parked-pin IO hydration only
+         * applies when the session is still open, has not yet acquired a solid GPS lock, and the
+         * currently active vehicle profile ID still matches [requestedVehicleId].
+         */
+        fun shouldApplyHydratedColdStartPin(
+            requestedVehicleId: String,
+            activeVehicleId: String,
+            activeVehicleSessionOpen: Boolean,
+            sessionHadSolidGpsLock: Boolean
+        ): Boolean {
+            val reqId = requestedVehicleId.trim()
+            val activeId = activeVehicleId.trim()
+            return activeVehicleSessionOpen &&
+                !sessionHadSolidGpsLock &&
+                reqId.isNotEmpty() &&
+                reqId == activeId
         }
 
         internal fun looksLikeStreetOrAddress(text: String): Boolean {
@@ -2123,6 +2183,7 @@ class RadarForegroundService : Service() {
             }
         }
         if (hwSpeedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH &&
+            RadarAppState.gpsLossMuteState.value.isGpsLost &&
             !RadarAppState.isGpsLossRadarMuteActive() &&
             cachedGpsLossZones.any { it.enabled }
         ) {
@@ -2262,12 +2323,22 @@ class RadarForegroundService : Service() {
         val existingPin = RadarAppState.getParkedVehiclePin(vehicleId)
         if (existingPin == null && !RadarAppState.isParkedVehiclePinsHydrated()) {
             serviceScope.launch(Dispatchers.IO) {
-                val hydratedPin = runCatching { settingsStore.getParkedVehiclePin(vehicleId) }.getOrNull()
-                if (hydratedPin != null) {
-                    withContext(Dispatchers.Main.immediate) {
-                        if (activeVehicleSessionOpen && !sessionHadSolidGpsLock) {
-                            applyColdStartParkedPinEntry(profile, hydratedPin, System.currentTimeMillis())
-                        }
+                val hydratedPin = runCatching { settingsStore.getParkedVehiclePin(vehicleId) }
+                    .onFailure { err -> if (err is CancellationException) throw err }
+                    .getOrNull()
+                withContext(Dispatchers.Main.immediate) {
+                    if (!shouldApplyHydratedColdStartPin(
+                            requestedVehicleId = vehicleId,
+                            activeVehicleId = RadarAppState.activeVehicleProfile.value.id,
+                            activeVehicleSessionOpen = activeVehicleSessionOpen,
+                            sessionHadSolidGpsLock = sessionHadSolidGpsLock
+                        )
+                    ) {
+                        return@withContext
+                    }
+                    coldStartEvaluatedForSessionVehicleId = vehicleId
+                    if (hydratedPin != null) {
+                        applyColdStartParkedPinEntry(profile, hydratedPin, System.currentTimeMillis())
                     }
                 }
             }
@@ -2284,6 +2355,7 @@ class RadarForegroundService : Service() {
         pin: ParkedVehiclePin,
         nowMs: Long
     ) {
+        if (RadarAppState.activeVehicleProfile.value.id.trim() != profile.id.trim()) return
         if (!TunnelDeadReckoningEngine.isParkedPinFresh(pin, nowMs)) return
         coldStartEvaluatedForSessionVehicleId = profile.id
         val tickResult = deadReckoningEngine.enterColdStartParkedPinMode(
@@ -2550,6 +2622,16 @@ class RadarForegroundService : Service() {
             return
         }
         when (command) {
+            is RadarCommand.EvaluateTimedMuteExpiry -> {
+                unidenCoordinator.handleTimedMuteExpired(
+                    cachedAutoMuteZones = cachedAutoMuteZones,
+                    cachedLockoutRules = cachedLockoutRules,
+                    nowMs = command.nowMs,
+                    gpsLossState = RadarAppState.gpsLossMuteState.value,
+                    settings = RadarAppState.settings.value
+                )
+                syncCoordinatorMuteReasonLatch(command.nowMs)
+            }
             is RadarCommand.NavigateToDestination -> {
                 val dest = command.destination
                 // Starting a new navigated trip resets held last-trip Performance and trip metrics cleanly
@@ -3228,12 +3310,16 @@ class RadarForegroundService : Service() {
                         delay(waitMs)
                     }
                     if (RadarAppState.instantMuteUntilMs.value == deadlineMs) {
+                        val expiryNowMs = System.currentTimeMillis()
                         RadarAppState.cancelInstantMute()
                         unidenCoordinator.handleTimedMuteExpired(
                             cachedAutoMuteZones = cachedAutoMuteZones,
-                            cachedLockoutRules = cachedLockoutRules
+                            cachedLockoutRules = cachedLockoutRules,
+                            nowMs = expiryNowMs,
+                            gpsLossState = RadarAppState.gpsLossMuteState.value,
+                            settings = RadarAppState.settings.value
                         )
-                        syncCoordinatorMuteReasonLatch()
+                        syncCoordinatorMuteReasonLatch(expiryNowMs)
                     }
                 }
             }
@@ -4019,7 +4105,11 @@ class RadarForegroundService : Service() {
         val activeRoadName = RadarAppState.currentRoadName.value
             ?: RadarAppState.navStepPreview.value?.roadName
             ?: lastKnownStreet
-        if (loc != null && loc.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+        val hasLivePhoneGnss = RadarAppState.hasLivePhoneGnssFix(nowMs)
+        if (loc != null &&
+            loc.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+            hasLivePhoneGnss
+        ) {
             val accuracy = if (loc.hasAccuracy() && loc.accuracy.isFinite() && loc.accuracy > 0f) {
                 loc.accuracy
             } else {
@@ -4042,26 +4132,30 @@ class RadarForegroundService : Service() {
             if (currentLoss.isMutedForGpsLoss && !currentLoss.matchedZoneId.isNullOrBlank()) {
                 val entryLat = currentLoss.entryLat
                 val entryLng = currentLoss.entryLng
-                val hasValidCoords = entryLat != null && entryLng != null &&
-                    entryLat.isFinite() && entryLng.isFinite()
                 val advanced = GpsSignalLossMonitor.advanceGeofenceGarageMuteStateForSpeed(
                     state = currentLoss,
                     lat = entryLat,
                     lng = entryLng,
                     speedMph = effectiveSpeedMph,
                     savedZones = cachedGpsLossZones,
-                    nowMs = nowMs
+                    nowMs = nowMs,
+                    isGpsSignalDegradedOrLost = currentLoss.isGpsLost
                 )
-                if (!advanced.isMutedForGpsLoss &&
-                    hasValidCoords &&
-                    effectiveSpeedMph != null &&
-                    effectiveSpeedMph > GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_SPEED_MPH
-                ) {
+                if (!advanced.isMutedForGpsLoss) {
                     gpsSignalLossMonitor.reset()
                     handleGpsLossStateTransition(com.example.state.GpsLossMuteState(), null, nowMs)
                 } else if (advanced != currentLoss) {
                     RadarAppState.updateGpsLossMuteState(advanced)
                 }
+            } else if (currentLoss.isGpsLost && !currentLoss.isMutedForGpsLoss) {
+                val (nextState, matchedZone) = gpsSignalLossMonitor.onWatchdogTick(
+                    savedZones = cachedGpsLossZones,
+                    nowMs = nowMs,
+                    liveGnssSpeedMph = liveGnssMph,
+                    carHardwareSpeedMph = carHwMph,
+                    inExplicitTunnel = isInExplicitSavedTunnel(nowMs)
+                )
+                handleGpsLossStateTransition(nextState, matchedZone, nowMs)
             }
         }
     }
@@ -4081,13 +4175,20 @@ class RadarForegroundService : Service() {
             RadarAppState.currentSpeedMph.value.takeIf { it.isFinite() }
         ).maxOrNull()
         val isNextGeofenceGarage = GpsSignalLossMonitor.isGeofenceGarageMuteState(nextState)
+        val isNextSavedGarage = GpsSignalLossMonitor.isSavedGarageMuteActive(nextState)
+        val effectiveZones = if (matchedZone != null && cachedGpsLossZones.none { it.id == matchedZone.id }) {
+            cachedGpsLossZones + matchedZone
+        } else {
+            cachedGpsLossZones
+        }
         val retainNextSavedZoneMute = GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
             state = nextState,
             lat = currentLoc?.latitude ?: nextState.entryLat,
             lng = currentLoc?.longitude ?: nextState.entryLng,
             speedMph = effectiveSpeedMph,
-            savedZones = cachedGpsLossZones,
-            nowMs = nowMs
+            savedZones = effectiveZones,
+            nowMs = nowMs,
+            isGpsSignalDegradedOrLost = nextState.isGpsLost
         )
         val movingFalseGarageGuarded = !isInExplicitSavedTunnel(nowMs) &&
             GpsSignalLossMonitor.isMovingFalseGarageGuarded(
@@ -4096,6 +4197,7 @@ class RadarForegroundService : Service() {
             )
         val effectiveState = when {
             isNextGeofenceGarage && !retainNextSavedZoneMute -> com.example.state.GpsLossMuteState()
+            isNextSavedGarage && !nextState.isGpsLost -> com.example.state.GpsLossMuteState()
             !isSimulationIsolationActive() &&
                 !retainNextSavedZoneMute &&
                 (nextState.shouldPromptSaveZone || (nextState.isGpsLost && !nextState.isMutedForGpsLoss)) &&
@@ -4113,14 +4215,20 @@ class RadarForegroundService : Service() {
             } else {
                 effectiveState
             }
-            val shouldMuteActiveAlert = activeBand == null ||
-                GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
-                    state = policyState,
-                    band = activeBand,
-                    settings = RadarAppState.settings.value
+            val currentSettings = RadarAppState.settings.value
+            val shouldMuteActiveAlert = effectiveState.isGpsLost && (
+                activeBand == null ||
+                    GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                        state = policyState,
+                        band = activeBand,
+                        settings = currentSettings
+                    )
                 )
             if (shouldMuteActiveAlert) {
-                if (shouldEmitGarageMuteBleTx(
+                if (shouldAllowGarageMuteBleTxForState(
+                        state = policyState,
+                        activeBand = activeBand,
+                        settings = currentSettings,
                         lastTxMs = lastGarageMuteBleTxAtMs,
                         lastZoneId = lastGarageMuteBleTxZoneId,
                         nextZoneId = nextZoneId,
@@ -4141,10 +4249,10 @@ class RadarForegroundService : Service() {
                     runCatching { radarDb.gpsLossMuteZoneDao().touchZoneTriggered(matchedZone.id, nowMs) }
                 }
             }
-            if (GpsSignalLossMonitor.isGeofenceGarageMuteState(effectiveState)) {
+            if (GpsSignalLossMonitor.isSavedGarageMuteActive(effectiveState)) {
                 RadarAppState.appendLog(
                     "GARAGE MUTE",
-                    "Entered saved garage zone '$zoneLabel' (<= ${GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH.toInt()} mph) — radar alerts muted"
+                    "GPS lost/degraded in saved garage zone '$zoneLabel' (<= ${GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH.toInt()} mph) — radar alerts muted"
                 )
             } else {
                 RadarAppState.appendLog(
@@ -4162,14 +4270,28 @@ class RadarForegroundService : Service() {
         } else if (!effectiveState.isMutedForGpsLoss && prevState.isMutedForGpsLoss) {
             lastGpsLossMuteAnnouncedZoneId = null
             unidenCoordinator.resetMuteReasonLatch()
+            unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+                speedMph = effectiveSpeedMph ?: RadarAppState.currentSpeedMph.value,
+                speedLimitMph = RadarAppState.speedLimitMph.value,
+                cachedAutoMuteZones = cachedAutoMuteZones,
+                cachedLockoutRules = cachedLockoutRules,
+                nowMs = nowMs
+            )
             syncCoordinatorMuteReasonLatch(nowMs)
-            val wasGeofenceGarage = GpsSignalLossMonitor.isGeofenceGarageMuteState(prevState)
+            val wasSavedGarage = GpsSignalLossMonitor.isSavedGarageMuteActive(prevState)
+            val wasCrispLockRelease = GpsSignalLossMonitor.shouldAutoReleaseGarageMuteForCrispLock(
+                state = prevState,
+                consecutiveCrispFixes = gpsSignalLossMonitor.consecutiveCrispOutdoorFixCount()
+            )
             RadarAppState.appendLog(
-                if (wasGeofenceGarage) "GARAGE MUTE" else "GPS-LOSS MUTE",
-                if (wasGeofenceGarage) {
-                    "Exited garage mute zone — radar alerts restored"
-                } else {
-                    "GPS lock recovered — radar alerts restored"
+                if (wasSavedGarage) "GARAGE MUTE" else "GPS-LOSS MUTE",
+                when {
+                    wasSavedGarage && wasCrispLockRelease ->
+                        "Crisp outdoor GPS lock confirmed — garage mute auto-released, radar alerts restored"
+                    wasSavedGarage ->
+                        "Exited garage mute zone / GPS lock recovered — radar alerts restored"
+                    else ->
+                        "GPS lock recovered — radar alerts restored"
                 }
             )
         }
@@ -5164,6 +5286,8 @@ class RadarForegroundService : Service() {
                         isWarning = true
                     )
                 }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
             }
         }
     }
@@ -5266,6 +5390,7 @@ class RadarForegroundService : Service() {
                     )
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 val safeErr = ApiKeyVault.redactSecrets(err.localizedMessage ?: "Error")
                 OsmCameraSyncLogger.logSyncFailure(
                     context = applicationContext,
@@ -6819,6 +6944,16 @@ class RadarForegroundService : Service() {
         breadcrumbRefreshJob?.cancel()
         clearPendingBreadcrumbQueue()
         cameraRefreshJob?.cancel()
+        cameraRefreshJob = null
+        roadControlTickJob?.cancel()
+        roadControlTickJob = null
+        roadControlRecomputeJob?.cancel()
+        roadControlRecomputeJob = null
+        roadControlOsmRefreshJob?.cancel()
+        roadControlOsmRefreshJob = null
+        if (SettingsStore.roadControlCacheSyncState.value.isSyncing) {
+            SettingsStore.updateRoadControlCacheSyncState { it.copy(isSyncing = false) }
+        }
         residentialGeocodeJob?.cancel()
         residentialGeocodeJob = null
         instantMuteTimerJob?.cancel()

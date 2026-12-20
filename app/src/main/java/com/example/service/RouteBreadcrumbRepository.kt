@@ -29,11 +29,16 @@ class RouteBreadcrumbRepository(
         const val ESTIMATED_BYTES_PER_SEGMENT: Long = 160L
         const val MIN_SEGMENT_METERS: Double = 25.0
         const val CURVE_MIN_SEGMENT_METERS: Double = 10.0
+        const val TURN_CORNER_MIN_SEGMENT_METERS: Double = 8.0
+        const val SHARP_TURN_HEADING_DELTA_DEG: Double = 25.0
+        const val SHARP_TURN_MIN_SEGMENT_METERS: Double = 6.0
         const val CURVE_HEADING_DELTA_DEG: Double = 12.0
         const val MIN_CRAWL_DISPLACEMENT_METERS: Double = 10.0
         const val MAX_GAP_DURATION_MS: Long = 120_000L // 120-second time gap split threshold
         const val MAX_CHAIN_DISTANCE_METERS: Double = 40.0 // Road-snap anchor stitch threshold
         const val MAX_CHAIN_HEADING_DELTA_DEG: Double = 45.0 // Road-snap anchor stitch heading threshold
+        const val UNBRIDGED_JUMP_SPLIT_MIN_DISTANCE_METERS: Double = MAX_CHAIN_DISTANCE_METERS
+        const val UNBRIDGED_JUMP_SPLIT_HEADING_DELTA_DEG: Double = MAX_CHAIN_HEADING_DELTA_DEG
         const val MIN_CHAIN_POINTS: Int = 3 // Discard orphan stub chains with < 3 points
         const val MAX_GAP_DISTANCE_METERS: Double = 250.0 // > 250.0-meter spatial teleport jump split threshold
         const val MAX_VALID_ACCURACY_METERS: Float = 35.0f // 35.0-meter horizontal GNSS accuracy threshold for persistent breadcrumbs
@@ -56,7 +61,8 @@ class RouteBreadcrumbRepository(
         const val ARCHIVED_SESSION_CUTOFF_AGE_MS: Long = 20L * 60L * 1_000L
         const val ACTIVE_ROUTE_MASK_RADIUS_METERS: Double = 20.0
         private const val CELL_DEGREES: Double = 0.00032 // ~35m latitude quantization
-        private const val MAX_RENDERED_SEGMENTS: Int = 900
+        private const val MAX_RENDERED_SEGMENTS: Int = 2_400
+        internal const val MAX_ACTIVE_SESSION_RENDERED_SEGMENTS: Int = 1_500
         private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
 
         /**
@@ -363,8 +369,87 @@ class RouteBreadcrumbRepository(
         }
 
         /**
-         * Ramer-Douglas-Peucker polyline simplification for archived 7-day breadcrumb chains
-         * older than the active driving session so a full 7-day history renders at 60 fps on SYNC 4A.
+         * Pure-JVM adaptive capture spacing calculator for turn-aware breadcrumb recording:
+         * - Sharp turns (`>= 25°` heading shift): emit sample at `6.0 m`
+         * - Curves / turns (`>= 12°` heading shift): emit sample at `8.0 m`
+         * - Slow crawl (`< 5.0 mph`, straight): emit sample at `10.0 m`
+         * - Straightaways (`>= 5.0 mph`, `< 12°` shift): emit sample at `25.0 m`
+         */
+        fun computeRequiredSegmentSpacingMeters(
+            speedMph: Double,
+            previousHeadingDeg: Double?,
+            currentHeadingDeg: Double?
+        ): Double {
+            val headingShiftDeg = if (previousHeadingDeg != null && previousHeadingDeg.isFinite() &&
+                currentHeadingDeg != null && currentHeadingDeg.isFinite()
+            ) {
+                AheadFilter.shortestCircularAngleDiffDeg(previousHeadingDeg, currentHeadingDeg)
+            } else {
+                0.0
+            }
+            return when {
+                headingShiftDeg >= SHARP_TURN_HEADING_DELTA_DEG -> SHARP_TURN_MIN_SEGMENT_METERS
+                headingShiftDeg >= CURVE_HEADING_DELTA_DEG -> TURN_CORNER_MIN_SEGMENT_METERS
+                speedMph < STRAIGHT_SPEED_THRESHOLD_MPH -> MIN_CRAWL_DISPLACEMENT_METERS
+                else -> MIN_SEGMENT_METERS
+            }
+        }
+
+        /**
+         * Pure-JVM gap/jump polyline split guard preventing straight diagonal chords across blocks.
+         * Returns `true` when consecutive points must split into separate polylines because of:
+         * - A time gap `< 0` or `>= MAX_GAP_DURATION_MS` (`120_000L ms`),
+         * - A spatial jump `> MAX_GAP_DISTANCE_METERS` (`250.0 m`) or non-finite distance,
+         * - Degraded horizontal accuracy `> MAX_VALID_ACCURACY_METERS` (`35.0f m`),
+         * - A non-stationary session restart (`distanceMeters > 25.0 m`), OR
+         * - An unbridged sharp jump (`distanceMeters > 40.0 m`) without intermediate turn samples
+         *   where heading or chord bearing shifts by `>= 45.0°`.
+         */
+        fun shouldSplitPolylineSegment(
+            previousTripSessionId: String?,
+            currentTripSessionId: String,
+            elapsedMs: Long,
+            distanceMeters: Double,
+            horizontalAccuracyMeters: Float? = null,
+            previousHeadingDeg: Double? = null,
+            currentHeadingDeg: Double? = null,
+            chordBearingDeg: Double? = null
+        ): Boolean {
+            if (!shouldConnectGap(
+                    previousTripSessionId = previousTripSessionId,
+                    currentTripSessionId = currentTripSessionId,
+                    elapsedMs = elapsedMs,
+                    distanceMeters = distanceMeters,
+                    horizontalAccuracyMeters = horizontalAccuracyMeters,
+                    previousHeadingDeg = previousHeadingDeg,
+                    currentHeadingDeg = currentHeadingDeg
+                )
+            ) {
+                return true
+            }
+            if (distanceMeters > UNBRIDGED_JUMP_SPLIT_MIN_DISTANCE_METERS) {
+                if (previousHeadingDeg != null && previousHeadingDeg.isFinite() &&
+                    currentHeadingDeg != null && currentHeadingDeg.isFinite() &&
+                    AheadFilter.shortestCircularAngleDiffDeg(previousHeadingDeg, currentHeadingDeg) >=
+                    UNBRIDGED_JUMP_SPLIT_HEADING_DELTA_DEG
+                ) {
+                    return true
+                }
+                if (previousHeadingDeg != null && previousHeadingDeg.isFinite() &&
+                    chordBearingDeg != null && chordBearingDeg.isFinite() &&
+                    AheadFilter.shortestCircularAngleDiffDeg(previousHeadingDeg, chordBearingDeg) >=
+                    UNBRIDGED_JUMP_SPLIT_HEADING_DELTA_DEG
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Turn-preserving Ramer-Douglas-Peucker polyline simplification for archived 7-day
+         * breadcrumb chains older than the active driving session so a full 7-day history renders
+         * at 60 fps on SYNC 4A without flattening genuine turns (`>= 12°`) into diagonal chords.
          */
         fun simplifyDouglasPeucker(
             points: List<LatLngPoint>,
@@ -375,8 +460,32 @@ class RouteBreadcrumbRepository(
             keep[0] = true
             keep[points.lastIndex] = true
 
+            // Pin genuine interior turn vertices so Douglas-Peucker never cuts diagonal chords across corners.
+            for (i in 1 until points.lastIndex) {
+                val dPrev = AheadFilter.haversineMeters(points[i - 1], points[i])
+                val dNext = AheadFilter.haversineMeters(points[i], points[i + 1])
+                if (dPrev.isFinite() && dNext.isFinite() && dPrev >= 4.0 && dNext >= 4.0) {
+                    val b1 = AheadFilter.bearingDegrees(points[i - 1], points[i])
+                    val b2 = AheadFilter.bearingDegrees(points[i], points[i + 1])
+                    val turnDeg = AheadFilter.shortestCircularAngleDiffDeg(b1, b2)
+                    if (turnDeg >= CURVE_HEADING_DELTA_DEG &&
+                        perpendicularDistanceMeters(points[i], points[i - 1], points[i + 1]) >= 1.5
+                    ) {
+                        keep[i] = true
+                    }
+                }
+            }
+
             val stack = ArrayDeque<IntRange>()
-            stack.addLast(0..points.lastIndex)
+            var spanStart = 0
+            for (i in 1 until points.size) {
+                if (keep[i]) {
+                    if (i - spanStart > 1) {
+                        stack.addLast(spanStart..i)
+                    }
+                    spanStart = i
+                }
+            }
 
             while (stack.isNotEmpty()) {
                 val range = stack.removeLast()
@@ -504,39 +613,97 @@ class RouteBreadcrumbRepository(
         }
 
         /**
-         * Aggregates raw 7-day segments by corridor key, preserving representative geometry and
-         * computing repeat trip density (capped to [MAX_RENDERED_SEGMENTS] newest/heaviest segments).
+         * Aggregates raw 7-day segments by corridor key while reserving dedicated continuous
+         * capacity for the active driving session so earlier segments of an in-progress drive
+         * never disappear behind historical repeat corridors and tight corner sub-segments inside
+         * a ~35 m corridor cell are never collapsed away mid-drive.
          */
         fun aggregateSegments(
             entities: List<RouteBreadcrumbEntity>,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            activeTripSessionId: String? = null
         ): List<RenderedBreadcrumbSegment> {
             val cutoff = nowMs - RETENTION_MS
             val valid = entities.filter { it.recordedAtMs >= cutoff }
             if (valid.isEmpty()) return emptyList()
 
             val grouped = valid.groupBy { it.corridorKey }
-            return grouped.values.map { bucket ->
-                val newest = bucket.maxBy { it.recordedAtMs }
+            val corridorTripCounts = HashMap<String, Int>(grouped.size)
+            grouped.forEach { (key, bucket) ->
                 val distinctTrips = bucket.map { it.tripSessionId.ifBlank { it.recordedAtMs.toString() } }
                     .distinct()
                     .size
                 // Count both distinct trips and repeat passes (at least 1)
-                val effectiveCount = maxOf(distinctTrips, bucket.size)
-                RenderedBreadcrumbSegment(
-                    startLat = newest.startLat,
-                    startLng = newest.startLng,
-                    endLat = newest.endLat,
-                    endLng = newest.endLng,
-                    tripCount = effectiveCount,
-                    lastRecordedAtMs = newest.recordedAtMs
+                corridorTripCounts[key] = maxOf(distinctTrips, bucket.size)
+            }
+
+            val resolvedActiveSessionId = activeTripSessionId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: valid.maxByOrNull { it.recordedAtMs }
+                    ?.takeIf { (nowMs - it.recordedAtMs) in 0L..ARCHIVED_SESSION_CUTOFF_AGE_MS }
+                    ?.tripSessionId
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+
+            val activeSessionSegments = if (resolvedActiveSessionId != null) {
+                valid.asSequence()
+                    .filter { it.tripSessionId == resolvedActiveSessionId }
+                    .sortedWith(compareBy<RouteBreadcrumbEntity> { it.recordedAtMs }.thenBy { it.id })
+                    .toList()
+                    .takeLast(MAX_ACTIVE_SESSION_RENDERED_SEGMENTS)
+            } else {
+                emptyList()
+            }
+
+            val activeRendered = ArrayList<RenderedBreadcrumbSegment>(activeSessionSegments.size)
+            val activeCorridorKeys = HashSet<String>(activeSessionSegments.size)
+            for (entity in activeSessionSegments) {
+                activeCorridorKeys.add(entity.corridorKey)
+                activeRendered.add(
+                    RenderedBreadcrumbSegment(
+                        startLat = entity.startLat,
+                        startLng = entity.startLng,
+                        endLat = entity.endLat,
+                        endLng = entity.endLng,
+                        tripCount = corridorTripCounts[entity.corridorKey] ?: 1,
+                        lastRecordedAtMs = entity.recordedAtMs
+                    )
                 )
             }
+
+            val remainingBudget = (MAX_RENDERED_SEGMENTS - activeRendered.size).coerceAtLeast(0)
+            if (remainingBudget == 0) {
+                return activeRendered
+            }
+
+            val historicalRendered = grouped.entries
+                .asSequence()
+                .filter { (key, _) -> key !in activeCorridorKeys }
+                .map { (key, bucket) ->
+                    val newest = bucket.maxBy { it.recordedAtMs }
+                    RenderedBreadcrumbSegment(
+                        startLat = newest.startLat,
+                        startLng = newest.startLng,
+                        endLat = newest.endLat,
+                        endLng = newest.endLng,
+                        tripCount = corridorTripCounts[key] ?: 1,
+                        lastRecordedAtMs = newest.recordedAtMs
+                    )
+                }
                 .sortedWith(
                     compareByDescending<RenderedBreadcrumbSegment> { it.tripCount }
                         .thenByDescending { it.lastRecordedAtMs }
                 )
-                .take(MAX_RENDERED_SEGMENTS)
+                .take(remainingBudget)
+                .toList()
+
+            return if (activeRendered.isEmpty()) {
+                historicalRendered
+            } else {
+                ArrayList<RenderedBreadcrumbSegment>(activeRendered.size + historicalRendered.size).apply {
+                    addAll(activeRendered)
+                    addAll(historicalRendered)
+                }
+            }
         }
     }
 
@@ -756,15 +923,22 @@ class RouteBreadcrumbRepository(
             prevHeading
         }
 
-        // Start a fresh track segment only on genuine session restart, time gap >= 120s, or teleport jump > 250m
-        if (!shouldConnectGap(
+        // Start a fresh track segment on genuine session restart, time gap >= 120s, teleport jump > 250m,
+        // or an unbridged sharp jump (> 40m with >= 45° heading/chord shift) without intermediate samples.
+        val chordBearing = if (distMeters >= 2.0) {
+            AheadFilter.bearingDegrees(prev, rawCurrent)
+        } else {
+            null
+        }
+        if (shouldSplitPolylineSegment(
                 previousTripSessionId = lastAnchorTripSessionId,
                 currentTripSessionId = tripSessionId,
                 elapsedMs = elapsedMs,
                 distanceMeters = distMeters,
                 horizontalAccuracyMeters = accuracyMeters,
                 previousHeadingDeg = prevHeading,
-                currentHeadingDeg = effectiveHeading
+                currentHeadingDeg = effectiveHeading,
+                chordBearingDeg = chordBearing
             )
         ) {
             lastAnchor = rawCurrent
@@ -779,10 +953,11 @@ class RouteBreadcrumbRepository(
             return@withContext false
         }
 
-        // Adaptive curve & crawl spacing:
-        // - Curves (heading shift > 12°): emit vertex at 10m
+        // Adaptive turn-aware curve & crawl spacing:
+        // - Sharp turns (heading shift >= 25°): emit vertex at 6m
+        // - Curves / turns (heading shift >= 12°): emit vertex at 8m
         // - Slow crawl (2.5–5.0 mph): gate by >= 10m displacement to eliminate crawl gaps without parked jitter
-        // - Straightaways (>= 5.0 mph, heading shift <= 12°): keep 25m spacing
+        // - Straightaways (>= 5.0 mph, heading shift < 12°): keep 25m spacing
         val headingShiftDeg = if (prevHeading != null && prevHeading.isFinite() &&
             effectiveHeading != null && effectiveHeading.isFinite()
         ) {
@@ -790,11 +965,11 @@ class RouteBreadcrumbRepository(
         } else {
             0.0
         }
-        val requiredSpacingMeters = when {
-            headingShiftDeg > CURVE_HEADING_DELTA_DEG -> CURVE_MIN_SEGMENT_METERS
-            speedMph < STRAIGHT_SPEED_THRESHOLD_MPH -> MIN_CRAWL_DISPLACEMENT_METERS
-            else -> MIN_SEGMENT_METERS
-        }
+        val requiredSpacingMeters = computeRequiredSegmentSpacingMeters(
+            speedMph = speedMph,
+            previousHeadingDeg = prevHeading,
+            currentHeadingDeg = effectiveHeading
+        )
         if (distMeters < requiredSpacingMeters) return@withContext false
 
         // Tier 1: Active Navigation — locally snap segment onto TomTom active route curve (zero API cost)
@@ -883,9 +1058,15 @@ class RouteBreadcrumbRepository(
             persistedAny = insertPolylineSegments(continuousPath, prevTs, nowMs, tripSessionId)
             lastAnchor = continuousPath.last()
         } else {
-            // Immediately commit the smoothed live GNSS segment when Free-Drive road-snapping is
+            // Immediately commit the live GNSS segment when Free-Drive road-snapping is
             // throttled, offline, disabled, or spike-filtered so no segment is ever dropped.
-            val targetEnd = smoothedCurrent
+            // On turns (>= 12°), pin the exact raw corner coordinate to avoid cutting corners inward.
+            val targetEnd = if (headingShiftDeg >= CURVE_HEADING_DELTA_DEG) {
+                lastSmoothedGnss = rawCurrent
+                rawCurrent
+            } else {
+                smoothedCurrent
+            }
             val safeDistMeters = AheadFilter.haversineMeters(prev, targetEnd)
             val hops = kotlin.math.ceil(safeDistMeters / SUBDIVIDE_STEP_METERS).toInt().coerceIn(1, 16)
             val subdividedPath = buildList(hops + 1) {
@@ -987,7 +1168,7 @@ class RouteBreadcrumbRepository(
             dao.pruneBefore(cutoff)
             enforceFifoStorageCap()
             val rows = dao.getRecentSince(cutoff)
-            aggregateSegments(rows, nowMs)
+            aggregateSegments(rows, nowMs, activeTripSessionId = lastAnchorTripSessionId)
         }
 
     suspend fun getBreadcrumbsSince(cutoffMs: Long): List<RouteBreadcrumbEntity> =

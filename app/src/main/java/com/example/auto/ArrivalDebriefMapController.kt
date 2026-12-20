@@ -172,6 +172,36 @@ class ArrivalDebriefMapController {
     private var lastRenderedSignature: Int? = null
     private var cameraAnimator: ValueAnimator? = null
     private var radarPinDrawableCache: Drawable? = null
+    private var cachedRawRoutePointsRef: List<LatLngPoint>? = null
+    private var cachedRawRoutePointsSize: Int = -1
+    private var cachedCleanedRoutePoints: List<LatLngPoint>? = null
+
+    /**
+     * Pass C `AUD-10`: Caches `TomTomRoadSnapper.cleanPlannedRouteGeometry` keyed by reference
+     * identity (`===`) and list size so repeated debrief redraws do not re-run geometry cleaning
+     * on the UI thread.
+     */
+    internal fun getOrCleanCompletedRouteGeometry(
+        rawPoints: List<LatLngPoint>,
+        cleaner: (List<LatLngPoint>) -> List<LatLngPoint> = TomTomRoadSnapper::cleanPlannedRouteGeometry
+    ): List<LatLngPoint> {
+        val cached = cachedCleanedRoutePoints
+        if (cached != null &&
+            cachedRawRoutePointsRef === rawPoints &&
+            cachedRawRoutePointsSize == rawPoints.size
+        ) {
+            return cached
+        }
+        val cleaned = if (rawPoints.size >= 4) {
+            cleaner(rawPoints)
+        } else {
+            rawPoints
+        }
+        cachedRawRoutePointsRef = rawPoints
+        cachedRawRoutePointsSize = rawPoints.size
+        cachedCleanedRoutePoints = cleaned
+        return cleaned
+    }
 
     fun renderArrivalOverlays(
         map: MapView,
@@ -179,11 +209,7 @@ class ArrivalDebriefMapController {
         summary: TripSummary,
         density: Float
     ): Boolean {
-        val cleanedRoute = if (summary.completedRoutePoints.size >= 4) {
-            TomTomRoadSnapper.cleanPlannedRouteGeometry(summary.completedRoutePoints)
-        } else {
-            summary.completedRoutePoints
-        }
+        val cleanedRoute = getOrCleanCompletedRouteGeometry(summary.completedRoutePoints)
         val sig = buildSignature(summary, cleanedRoute)
         if (lastRenderedSignature == sig && arrivalOverlays.isNotEmpty()) return false
 
@@ -347,6 +373,9 @@ class ArrivalDebriefMapController {
         cancelCameraAnimation()
         clearArrivalOverlays(map)
         radarPinDrawableCache = null
+        cachedRawRoutePointsRef = null
+        cachedRawRoutePointsSize = -1
+        cachedCleanedRoutePoints = null
     }
 
     private fun buildSignature(summary: TripSummary, cleanedRoute: List<LatLngPoint>): Int {

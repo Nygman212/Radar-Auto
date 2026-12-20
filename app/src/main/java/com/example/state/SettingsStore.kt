@@ -1707,6 +1707,22 @@ class SettingsStore(private val context: Context) {
                 prefs[Keys.GARAGE_INITIALIZED] = true
                 initialized = true
             }
+            if (removedGuestIds.isNotEmpty()) {
+                val existingPins = ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+                val prunedPins = pruneParkedPinsForRemovedIds(existingPins, removedGuestIds)
+                if (prunedPins.size != existingPins.size) {
+                    if (prunedPins.isEmpty()) {
+                        prefs.remove(Keys.PARKED_VEHICLE_PINS_JSON)
+                    } else {
+                        prefs[Keys.PARKED_VEHICLE_PINS_JSON] = ParkedVehiclePinJsonCodec.encode(prunedPins)
+                    }
+                }
+            }
+        }
+        if (removedGuestIds.isNotEmpty()) {
+            removedGuestIds.forEach { removedId ->
+                RadarAppState.clearParkedVehiclePin(removedId)
+            }
         }
         RadarAppState.updateVehicleProfiles(
             profiles = updatedMap,
@@ -2737,6 +2753,24 @@ class SettingsStore(private val context: Context) {
                 migratedEnthusiastProfileJson = rewriteProfileSnapshotHighwayZoomToTight(enthusiastProfileJson),
                 migratedStandardProfileJson = rewriteProfileSnapshotHighwayZoomToTight(standardProfileJson)
             )
+        }
+
+        /**
+         * Pure-JVM helper removing parked-vehicle pin entries for any vehicle IDs in
+         * [removedVehicleIds] while preserving insertion order for surviving pins.
+         */
+        fun pruneParkedPinsForRemovedIds(
+            existingPins: Map<String, ParkedVehiclePin>,
+            removedVehicleIds: Set<String>
+        ): Map<String, ParkedVehiclePin> {
+            if (existingPins.isEmpty() || removedVehicleIds.isEmpty()) return existingPins
+            val pruned = LinkedHashMap<String, ParkedVehiclePin>(existingPins.size)
+            existingPins.forEach { (vehicleId, pin) ->
+                if (vehicleId !in removedVehicleIds) {
+                    pruned[vehicleId] = pin
+                }
+            }
+            return pruned
         }
     }
 }

@@ -116,6 +116,36 @@ object StartupDestinationChipSelector {
         return haversineMeters(currentLat, currentLng, targetLat, targetLng) <= radiusMeters
     }
 
+    fun isWithinFavoriteGeofence(
+        currentLat: Double?,
+        currentLng: Double?,
+        favorite: FavoriteDestination,
+        radiusMeters: Double = GEOFENCE_SUPPRESSION_RADIUS_METERS
+    ): Boolean {
+        if (isWithinGeofenceRadius(
+                currentLat = currentLat,
+                currentLng = currentLng,
+                targetLat = favorite.destination.lat,
+                targetLng = favorite.destination.lng,
+                radiusMeters = radiusMeters
+            )
+        ) {
+            return true
+        }
+        val pinLat = favorite.entranceLat
+        val pinLon = favorite.entranceLon
+        return favorite.hasEntrancePin &&
+            pinLat != null &&
+            pinLon != null &&
+            isWithinGeofenceRadius(
+                currentLat = currentLat,
+                currentLng = currentLng,
+                targetLat = pinLat,
+                targetLng = pinLon,
+                radiusMeters = radiusMeters
+            )
+    }
+
     fun isSameDestination(a: RouteDestination, b: RouteDestination): Boolean {
         if (a.placeId.isNotBlank() && b.placeId.isNotBlank() && a.placeId == b.placeId) {
             return true
@@ -127,6 +157,24 @@ object StartupDestinationChipSelector {
         }
         return a.name.trim().equals(b.name.trim(), ignoreCase = true) &&
             a.address.trim().equals(b.address.trim(), ignoreCase = true)
+    }
+
+    fun isSameDestinationAsFavorite(
+        candidate: RouteDestination,
+        favorite: FavoriteDestination
+    ): Boolean {
+        if (isSameDestination(candidate, favorite.destination)) {
+            return true
+        }
+        return favorite.hasEntrancePin &&
+            isSameDestination(candidate, favorite.toRoutingDestination())
+    }
+
+    fun isSameFavorite(a: FavoriteDestination, b: FavoriteDestination): Boolean {
+        if (isSameDestinationAsFavorite(a.destination, b)) {
+            return true
+        }
+        return a.hasEntrancePin && isSameDestinationAsFavorite(a.toRoutingDestination(), b)
     }
 
     fun compactDestinationName(rawName: String, maxChars: Int = 14): String {
@@ -151,18 +199,18 @@ object StartupDestinationChipSelector {
     ): List<StartupDestinationChip> {
         val selected = ArrayList<StartupDestinationChip>(MAX_DESTINATION_CHIPS)
 
-        // 1. Check saved HOME destination
+        // 1. Check saved HOME destination (geofence checks both rooftop and entrance pin;
+        //    emits entrance-pin routing destination when configured).
         val homeFav = favorites.firstOrNull {
             it.slotType == FavoriteSlotType.HOME &&
                 isValidCoordinate(it.destination.lat, it.destination.lng) &&
                 (it.destination.name.isNotBlank() || it.destination.address.isNotBlank())
         }
         if (homeFav != null &&
-            !isWithinGeofenceRadius(
+            !isWithinFavoriteGeofence(
                 currentLat = currentLat,
                 currentLng = currentLng,
-                targetLat = homeFav.destination.lat,
-                targetLng = homeFav.destination.lng,
+                favorite = homeFav,
                 radiusMeters = geofenceRadiusMeters
             )
         ) {
@@ -173,27 +221,29 @@ object StartupDestinationChipSelector {
                     slotType = FavoriteSlotType.HOME,
                     label = "Home",
                     etaLabel = eta,
-                    destination = homeFav.destination
+                    destination = homeFav.toRoutingDestination()
                 )
             )
         }
 
-        // 2. Check saved WORK destination
+        // 2. Check saved WORK destination (geofence & Home dedup check both rooftop and entrance pin;
+        //    emits entrance-pin routing destination when configured).
         val workFav = favorites.firstOrNull {
             it.slotType == FavoriteSlotType.WORK &&
                 isValidCoordinate(it.destination.lat, it.destination.lng) &&
                 (it.destination.name.isNotBlank() || it.destination.address.isNotBlank())
         }
+        val homeSelected = selected.any { it.slotType == FavoriteSlotType.HOME }
         if (workFav != null &&
             selected.size < MAX_DESTINATION_CHIPS &&
-            !isWithinGeofenceRadius(
+            !isWithinFavoriteGeofence(
                 currentLat = currentLat,
                 currentLng = currentLng,
-                targetLat = workFav.destination.lat,
-                targetLng = workFav.destination.lng,
+                favorite = workFav,
                 radiusMeters = geofenceRadiusMeters
             ) &&
-            selected.none { isSameDestination(it.destination, workFav.destination) }
+            selected.none { isSameDestinationAsFavorite(it.destination, workFav) } &&
+            (!homeSelected || homeFav == null || !isSameFavorite(homeFav, workFav))
         ) {
             val eta = favoriteEtas[workFav.id]?.formattedDuration()
             selected.add(
@@ -202,16 +252,21 @@ object StartupDestinationChipSelector {
                     slotType = FavoriteSlotType.WORK,
                     label = "Work",
                     etaLabel = eta,
-                    destination = workFav.destination
+                    destination = workFav.toRoutingDestination()
                 )
             )
         }
 
         // 3. If only 0–1 of Home/Work qualifies, optionally fill 1 top recent destination
         //    (capped so total destination chips never exceed MAX_DESTINATION_CHIPS = 2).
+        //    Deduplicates against both rooftop and entrance-pin coordinates of saved Home/Work.
         if (selected.size < MAX_DESTINATION_CHIPS && recentDestinations.isNotEmpty()) {
-            val allSavedHomeWork = listOfNotNull(homeFav?.destination, workFav?.destination)
+            val allSavedHomeWork = listOfNotNull(homeFav, workFav)
+            val customFavorites = favorites.filter { it.slotType == FavoriteSlotType.CUSTOM }
             val qualifyingRecent = recentDestinations.firstOrNull { recent ->
+                val matchingCustomFav = customFavorites.firstOrNull { fav ->
+                    isSameDestinationAsFavorite(recent, fav)
+                }
                 isValidCoordinate(recent.lat, recent.lng) &&
                     recent.name.isNotBlank() &&
                     !isWithinGeofenceRadius(
@@ -221,17 +276,31 @@ object StartupDestinationChipSelector {
                         targetLng = recent.lng,
                         radiusMeters = geofenceRadiusMeters
                     ) &&
+                    (matchingCustomFav == null || !isWithinFavoriteGeofence(
+                        currentLat = currentLat,
+                        currentLng = currentLng,
+                        favorite = matchingCustomFav,
+                        radiusMeters = geofenceRadiusMeters
+                    )) &&
                     selected.none { isSameDestination(it.destination, recent) } &&
-                    allSavedHomeWork.none { isSameDestination(it, recent) }
+                    allSavedHomeWork.none { isSameDestinationAsFavorite(recent, it) }
             }
             if (qualifyingRecent != null) {
+                val matchingCustomFav = customFavorites.firstOrNull { fav ->
+                    isSameDestinationAsFavorite(qualifyingRecent, fav)
+                }
+                val effectiveDestination = if (matchingCustomFav != null && matchingCustomFav.hasEntrancePin) {
+                    matchingCustomFav.toRoutingDestination()
+                } else {
+                    qualifyingRecent
+                }
                 selected.add(
                     StartupDestinationChip(
                         id = qualifyingRecent.placeId.ifBlank { "recent_${qualifyingRecent.name}" },
                         slotType = null,
                         label = compactDestinationName(qualifyingRecent.name),
                         etaLabel = null,
-                        destination = qualifyingRecent
+                        destination = effectiveDestination
                     )
                 )
             }

@@ -199,11 +199,16 @@ class UnidenThreatSummaryService : Service() {
         }
         withTimeoutOrNull(TTS_WAIT_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
-                audio.speak(spokenText, queueFlush = queueFlush, isThreatAlert = true) {
-                    if (cont.isActive) {
-                        cont.resume(Unit)
+                audio.speak(
+                    spokenText,
+                    queueFlush = queueFlush,
+                    isThreatAlert = true,
+                    onComplete = {
+                        if (cont.isActive) {
+                            cont.resume(Unit)
+                        }
                     }
-                }
+                )
             }
         }
     }

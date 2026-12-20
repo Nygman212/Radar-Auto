@@ -131,8 +131,8 @@ class Step11193VerificationTest {
         )
         val monitor = GpsSignalLossMonitor()
 
-        // Inside 150 m with crisp GPS (8 m accuracy) at <= 15 mph -> activates immediately
-        val (insideState, triggeredZone) = monitor.onCoordinatesUpdate(
+        // Crisp outdoor GPS (8 m accuracy) inside 150 m at <= 15 mph NEVER activates Garage Mute
+        val (crispInsideState, crispTriggeredZone) = monitor.onCoordinatesUpdate(
             lat = 41.0505,
             lng = -73.8500,
             accuracyMeters = 8f,
@@ -141,12 +141,28 @@ class Step11193VerificationTest {
             nowMs = 10_000L,
             speedMph = 14.0
         )
+        assertFalse(crispInsideState.isMutedForGpsLoss)
+        assertFalse(crispInsideState.isGpsLost)
+        assertNull(crispInsideState.matchedZoneId)
+        assertNull(crispTriggeredZone)
+
+        // Indoor degraded GPS (> 85 m accuracy) at <= 4 mph activates Garage Mute
+        val degradedAccuracy = GpsSignalLossMonitor.DEGRADED_ACCURACY_METERS + 35f
+        val (insideState, triggeredZone) = monitor.onCoordinatesUpdate(
+            lat = 41.0505,
+            lng = -73.8500,
+            accuracyMeters = degradedAccuracy,
+            roadName = "Vermont Ave",
+            savedZones = listOf(homeZone),
+            nowMs = 10_500L,
+            speedMph = 3.0
+        )
         assertTrue(insideState.isMutedForGpsLoss)
-        assertFalse(insideState.isGpsLost)
+        assertTrue(insideState.isGpsLost)
         assertEquals("fav_garage_home", insideState.matchedZoneId)
         assertEquals("fav_garage_home", triggeredZone?.id)
 
-        // Inside 150 m + 15 m exit hysteresis (~155.7 m) at <= 15 mph -> retained
+        // Single non-crisp/mid fix inside 150 m + 15 m exit hysteresis (~155.7 m) at <= 15 mph -> retained
         val hysteresisDist = AheadFilter.haversineMeters(
             LatLngPoint(41.0500, -73.8500),
             LatLngPoint(41.0514, -73.8500)
@@ -155,7 +171,7 @@ class Step11193VerificationTest {
         val (hysteresisState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0514,
             lng = -73.8500,
-            accuracyMeters = 8f,
+            accuracyMeters = 45f,
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
             nowMs = 11_000L,
@@ -168,18 +184,18 @@ class Step11193VerificationTest {
         val (spikeHeldState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0505,
             lng = -73.8500,
-            accuracyMeters = 8f,
+            accuracyMeters = degradedAccuracy,
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
             nowMs = 12_000L,
             speedMph = 18.0
         )
         assertTrue(spikeHeldState.isMutedForGpsLoss)
-        monitor.onCoordinatesUpdate(41.0505, -73.8500, 8f, "Vermont Ave", listOf(homeZone), 13_500L, 18.5)
+        monitor.onCoordinatesUpdate(41.0505, -73.8500, degradedAccuracy, "Vermont Ave", listOf(homeZone), 13_500L, 18.5)
         val (fastState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0505,
             lng = -73.8500,
-            accuracyMeters = 8f,
+            accuracyMeters = degradedAccuracy,
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
             nowMs = 14_600L,
@@ -187,15 +203,15 @@ class Step11193VerificationTest {
         )
         assertFalse(fastState.isMutedForGpsLoss)
 
-        // Re-enter at low speed then clear beyond 165 m -> releases
-        monitor.onCoordinatesUpdate(41.0505, -73.8500, 8f, "Vermont Ave", listOf(homeZone), 13_000L, 4.0)
+        // Re-enter on degraded indoor GPS at low speed then clear beyond 165 m -> releases
+        monitor.onCoordinatesUpdate(41.0505, -73.8500, degradedAccuracy, "Vermont Ave", listOf(homeZone), 15_000L, 3.0)
         val (exitedState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0517,
             lng = -73.8500,
-            accuracyMeters = 8f,
+            accuracyMeters = 45f,
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
-            nowMs = 14_000L,
+            nowMs = 16_000L,
             speedMph = 9.0
         )
         assertFalse(exitedState.isMutedForGpsLoss)

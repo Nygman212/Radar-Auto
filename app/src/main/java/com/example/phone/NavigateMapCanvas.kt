@@ -79,8 +79,10 @@ import com.example.overlays.WzSabreMarkerDrawables
 import com.example.overlays.ZoneLabelBadgeOverlay
 import com.example.sabre.AheadFilter
 import com.example.service.MapsConfig
+import com.example.service.RouteBreadcrumbRepository
 import com.example.service.TomTomRoadSnapper
 import com.example.service.WzSabreBannerManager
+import java.util.WeakHashMap
 import com.example.state.DeadReckoningState
 import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
@@ -473,7 +475,6 @@ internal class PooledRoadControlLayerState {
             marker.setInfoWindow(null)
             marker.relatedObject = null
             overlays.remove(marker)
-            runCatching { marker.onDetach(mapView) }
         }
         pool.clear()
         drawableCache.clear()
@@ -558,7 +559,6 @@ internal class PooledSabreLayerState {
             marker.setInfoWindow(null)
             marker.relatedObject = null
             overlays.remove(marker)
-            runCatching { marker.onDetach(mapView) }
         }
         pool.clear()
         drawableCache.clear()
@@ -740,6 +740,9 @@ internal fun RouteOverviewMapCanvas(
     val breadcrumbOverlays = remember { mutableListOf<Polyline>() }
     var lastBreadcrumbSignature by remember { mutableStateOf<Int?>(null) }
     val routeOverlays = remember { mutableListOf<Overlay>() }
+    val routeGeometryCleanCache = remember {
+        CarMapOverlayRenderer.PlannedRouteGeometryCleanCache(maxEntries = 12)
+    }
     val sabrePoolState = remember { PooledSabreLayerState() }
     val roadControlPoolState = remember { PooledRoadControlLayerState() }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
@@ -867,23 +870,31 @@ internal fun RouteOverviewMapCanvas(
                 marker.setInfoWindow(null)
                 marker.relatedObject = null
                 mapView.overlays.remove(marker)
-                runCatching { marker.onDetach(mapView) }
             }
             parkedPinMarker = null
+            parkedPinDrawableCache = null
             carMarker?.let { marker ->
                 runCatching { marker.closeInfoWindow() }
                 marker.setOnMarkerClickListener(null)
                 marker.setInfoWindow(null)
                 marker.relatedObject = null
                 mapView.overlays.remove(marker)
-                runCatching { marker.onDetach(mapView) }
             }
             carMarker = null
+            routeOverlays.forEach { mapView.overlays.remove(it) }
+            routeOverlays.clear()
+            routeGeometryCleanCache.clear()
             breadcrumbOverlays.forEach { mapView.overlays.remove(it) }
             breadcrumbOverlays.clear()
             lastBreadcrumbSignature = null
             roadControlPoolState.dispose(mapView)
             sabrePoolState.dispose(mapView)
+            labelsTileOverlay?.let { existing ->
+                runCatching { existing.onDetach(mapView) }
+                mapView.overlays.remove(existing)
+            }
+            labelsTileOverlay = null
+            mapView.overlays.clear()
             runCatching { mapView.setUseDataConnection(false) }
             runCatching { mapView.onPause() }
             runCatching { mapView.onDetach() }
@@ -1492,23 +1503,35 @@ internal fun RouteOverviewMapCanvas(
 
         val minInsertIndex = labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
         val casingColorArgb = CarMapOverlayRenderer.breadcrumbCasingColor(isSatelliteOrHybrid)
-        val chainGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
+        val subSegmentTiers = ArrayList<Int>(chains.size)
+        val subSegmentGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
         for (chain in chains) {
-            val geoPoints = ArrayList<GeoPoint>(chain.points.size)
-            for (pt in chain.points) {
-                geoPoints.add(GeoPoint(pt.lat, pt.lng))
+            // Split strictly into separate contiguous sub-segments whenever a gap exceeds
+            // RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS (250 m) and smooth strictly
+            // per sub-segment so no diagonal chords ever connect across blocks.
+            val smoothedParts = CarMapOverlayRenderer.smoothBreadcrumbSubSegments(
+                points = chain.points,
+                maxGapMeters = RouteBreadcrumbRepository.MAX_GAP_DISTANCE_METERS
+            )
+            for (part in smoothedParts) {
+                if (part.size < 2) continue
+                val geoPoints = ArrayList<GeoPoint>(part.size)
+                for (pt in part) {
+                    geoPoints.add(GeoPoint(pt.lat, pt.lng))
+                }
+                subSegmentTiers.add(chain.tier)
+                subSegmentGeoLists.add(geoPoints)
             }
-            chainGeoLists.add(geoPoints)
         }
 
         var cursor = minInsertIndex.coerceIn(0, overlays.size)
         // Render dark outer contrast casings first, then #22D3EE / repeat-tier cores above them.
-        for (i in chains.indices) {
-            val geoPts = chainGeoLists[i]
+        for (i in subSegmentGeoLists.indices) {
+            val geoPts = subSegmentGeoLists[i]
             if (geoPts.size < 2) continue
-            val chain = chains[i]
+            val tier = subSegmentTiers[i]
             val casingWidthDp = CarMapOverlayRenderer.breadcrumbCasingWidthDpForTier(
-                tripCount = chain.tier,
+                tripCount = tier,
                 isSatelliteOrHybrid = isSatelliteOrHybrid
             )
             val casingPoly = Polyline(mapView).apply {
@@ -1525,20 +1548,20 @@ internal fun RouteOverviewMapCanvas(
             overlays.add(cursor.coerceIn(0, overlays.size), casingPoly)
             cursor++
         }
-        for (i in chains.indices) {
-            val geoPts = chainGeoLists[i]
+        for (i in subSegmentGeoLists.indices) {
+            val geoPts = subSegmentGeoLists[i]
             if (geoPts.size < 2) continue
-            val chain = chains[i]
-            val colorArgb = if (chain.tier <= 1) {
+            val tier = subSegmentTiers[i]
+            val colorArgb = if (tier <= 1) {
                 PHONE_BREADCRUMB_PRIMARY_COLOR_ARGB
             } else {
                 CarMapOverlayRenderer.breadcrumbColorForTier(
-                    tripCount = chain.tier,
+                    tripCount = tier,
                     isSatelliteOrHybrid = isSatelliteOrHybrid
                 )
             }
             val widthDp = CarMapOverlayRenderer.breadcrumbWidthDpForTier(
-                tripCount = chain.tier,
+                tripCount = tier,
                 isSatelliteOrHybrid = isSatelliteOrHybrid
             )
             val corePoly = Polyline(mapView).apply {
@@ -2076,11 +2099,10 @@ internal fun RouteOverviewMapCanvas(
         }
         val activePlan = routeAlternatives.getOrNull(clampedSelectedIdx)
         val rawActivePts = activePlan?.points?.takeIf { it.size >= 2 } ?: routePoints
-        val activePts = if (rawActivePts.size >= 4) {
-            TomTomRoadSnapper.cleanPlannedRouteGeometry(rawActivePts)
-        } else {
-            rawActivePts
-        }
+        val activePts = routeGeometryCleanCache.getOrClean(
+            rawPoints = rawActivePts,
+            minSizeToClean = 4
+        )
 
         // 1) Muted translucent alternative routes rendered underneath the active route
         if (routeAlternatives.size > 1) {
@@ -2097,11 +2119,10 @@ internal fun RouteOverviewMapCanvas(
 
             routeAlternatives.forEachIndexed { idx, altPlan ->
                 if (idx == clampedSelectedIdx || altPlan.points.size < 2) return@forEachIndexed
-                val cleanedAltPts = if (altPlan.points.size >= 4) {
-                    TomTomRoadSnapper.cleanPlannedRouteGeometry(altPlan.points)
-                } else {
-                    altPlan.points
-                }
+                val cleanedAltPts = routeGeometryCleanCache.getOrClean(
+                    rawPoints = altPlan.points,
+                    minSizeToClean = 4
+                )
                 val altGeoPts = cleanedAltPts.map { GeoPoint(it.lat, it.lng) }
 
                 val altCasing = Polyline(mapView).apply {
@@ -2582,9 +2603,33 @@ internal fun applyTileStackToMapView(
         context = context,
         stack = stack,
         existingOverlay = existingLabelsOverlay,
+        forceKeyRefresh = forceTileSourceRefresh,
         onUpdated = onLabelsOverlayUpdated
     )
     mapView.invalidate()
+}
+
+private val phoneVectorLabelOverlayMeta =
+    WeakHashMap<TomTomVectorLabelOverlay, Pair<String?, Float>>()
+
+/**
+ * Pass C `AUD-12`: Determines whether an existing attached [TomTomVectorLabelOverlay] can be
+ * reused across Phone map style/recomposition refreshes without detaching and discarding its
+ * decoded `.pbf` tile cache and coroutine scope.
+ */
+internal fun canReusePhoneVectorLabelOverlay(
+    hasExistingOverlay: Boolean,
+    useUprightVectorLabels: Boolean,
+    existingApiKey: String?,
+    targetApiKey: String?,
+    existingDensity: Float,
+    targetDensity: Float,
+    forceKeyRefresh: Boolean = false
+): Boolean {
+    if (!hasExistingOverlay || !useUprightVectorLabels || forceKeyRefresh) return false
+    if (existingApiKey != targetApiKey) return false
+    if (!existingDensity.isFinite() || !targetDensity.isFinite()) return false
+    return kotlin.math.abs(existingDensity - targetDensity) < 0.05f
 }
 
 private fun syncLabelTileOverlay(
@@ -2592,21 +2637,50 @@ private fun syncLabelTileOverlay(
     context: Context,
     stack: MapThemeResolver.TileStackSpec,
     existingOverlay: Overlay?,
+    forceKeyRefresh: Boolean = false,
     onUpdated: (Overlay?) -> Unit
 ) {
-    existingOverlay?.let { existing ->
-        runCatching { existing.onDetach(mapView) }
-        mapView.overlays.remove(existing)
-    }
     if (stack.useUprightVectorLabels) {
         val density = context.resources.displayMetrics.density
+        val targetKey = MapsConfig.sanitizeApiKey(stack.vectorLabelApiKey)
+        val existingVector = existingOverlay as? TomTomVectorLabelOverlay
+        val cachedMeta = existingVector?.let { overlay ->
+            synchronized(phoneVectorLabelOverlayMeta) { phoneVectorLabelOverlayMeta[overlay] }
+        }
+        val reusable = canReusePhoneVectorLabelOverlay(
+            hasExistingOverlay = existingVector != null && cachedMeta != null,
+            useUprightVectorLabels = true,
+            existingApiKey = cachedMeta?.first,
+            targetApiKey = targetKey,
+            existingDensity = cachedMeta?.second ?: Float.NaN,
+            targetDensity = density,
+            forceKeyRefresh = forceKeyRefresh
+        )
+        if (reusable && existingVector != null) {
+            if (!mapView.overlays.contains(existingVector)) {
+                mapView.overlays.add(0, existingVector)
+            }
+            onUpdated(existingVector)
+            return
+        }
+        existingOverlay?.let { existing ->
+            runCatching { existing.onDetach(mapView) }
+            mapView.overlays.remove(existing)
+        }
         val vectorOverlay = TomTomVectorLabelOverlay(
             apiKey = stack.vectorLabelApiKey,
             density = density
         )
+        synchronized(phoneVectorLabelOverlayMeta) {
+            phoneVectorLabelOverlayMeta[vectorOverlay] = targetKey to density
+        }
         mapView.overlays.add(0, vectorOverlay)
         onUpdated(vectorOverlay)
         return
+    }
+    existingOverlay?.let { existing ->
+        runCatching { existing.onDetach(mapView) }
+        mapView.overlays.remove(existing)
     }
     val labelSource = stack.overlayTileSource
     if (labelSource == null) {

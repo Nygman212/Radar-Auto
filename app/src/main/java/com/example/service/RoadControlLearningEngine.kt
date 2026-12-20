@@ -175,6 +175,8 @@ class RoadControlLearningEngine(
         const val STOP_SIGN_ROUTE_CORRIDOR_MAX_LATERAL_METERS: Double = 10.0
         const val TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS: Double = 18.0
         const val STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG: Double = 35.0
+        const val ACTIVE_ROUTE_TRAFFIC_LIGHT_CLUSTER_METERS: Double = 50.0
+        const val ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS: Double = 22.0
         const val CRUISE_CONE_HALF_ANGLE_DEG: Double = 40.0
         const val MAX_UPCOMING_CONTROLS: Int = 12
 
@@ -949,6 +951,87 @@ class RoadControlLearningEngine(
             return true
         }
 
+        /**
+         * Pure-JVM display-only clustering helper for active-route upcoming road controls
+         * (Morning Drive #2 Part 1):
+         * Collapses multi-node OSM intersections (e.g., 4-corner stacks or 2-corner opposite
+         * doubles) into one clean representative `TRAFFIC_LIGHT` icon per intersection within
+         * [trafficLightClusterMeters] (`50.0 m`) while keeping `STOP_SIGN` dedupe tight at
+         * [stopSignClusterMeters] (`22.0 m`).
+         *
+         * Representative precedence per cluster:
+         * 1. Source priority: [RoadControlSource.USER_LOCKED] > [RoadControlSource.LEARNED] > [RoadControlSource.OSM]
+         * 2. Nearest along-route distance (`distanceMeters` ascending)
+         * 3. Non-blank `roadName`, then deterministic `id` tie-breaker
+         *
+         * Display-only: never mutates Room overrides, tombstones, RLC corroboration, or the OSM disk cache.
+         */
+        fun clusterActiveRouteUpcomingRoadControls(
+            controls: List<UpcomingRoadControl>,
+            trafficLightClusterMeters: Double = ACTIVE_ROUTE_TRAFFIC_LIGHT_CLUSTER_METERS,
+            stopSignClusterMeters: Double = ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS
+        ): List<UpcomingRoadControl> {
+            if (controls.size <= 1) return controls.sortedBy { it.distanceMeters }
+            val safeTrafficLightRadius = if (trafficLightClusterMeters.isFinite()) {
+                trafficLightClusterMeters.coerceAtLeast(0.0)
+            } else {
+                ACTIVE_ROUTE_TRAFFIC_LIGHT_CLUSTER_METERS
+            }
+            val safeStopSignRadius = if (stopSignClusterMeters.isFinite()) {
+                stopSignClusterMeters.coerceAtLeast(0.0)
+            } else {
+                ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS
+            }
+
+            val prioritized = controls.sortedWith(
+                compareBy<UpcomingRoadControl>(
+                    { roadControlSourcePriority(it.source) },
+                    { it.distanceMeters },
+                    { it.roadName.isBlank() },
+                    { it.id }
+                )
+            )
+
+            val representatives = ArrayList<UpcomingRoadControl>(prioritized.size)
+            for (i in prioritized.indices) {
+                val candidate = prioritized[i]
+                val radiusMeters = when (candidate.controlType) {
+                    RoadControlType.TRAFFIC_LIGHT -> safeTrafficLightRadius
+                    RoadControlType.STOP_SIGN -> safeStopSignRadius
+                }
+                if (radiusMeters <= 0.0 || !candidate.latitude.isFinite() || !candidate.longitude.isFinite()) {
+                    representatives.add(candidate)
+                    continue
+                }
+                val candidatePt = LatLngPoint(candidate.latitude, candidate.longitude)
+                var mergedIntoExisting = false
+                for (j in representatives.indices) {
+                    val existing = representatives[j]
+                    if (existing.controlType != candidate.controlType) continue
+                    if (!existing.latitude.isFinite() || !existing.longitude.isFinite()) continue
+                    val dist = AheadFilter.haversineMeters(
+                        candidatePt,
+                        LatLngPoint(existing.latitude, existing.longitude)
+                    )
+                    if (dist.isFinite() && dist <= radiusMeters) {
+                        mergedIntoExisting = true
+                        break
+                    }
+                }
+                if (!mergedIntoExisting) {
+                    representatives.add(candidate)
+                }
+            }
+
+            return representatives.sortedBy { it.distanceMeters }
+        }
+
+        private fun roadControlSourcePriority(source: RoadControlSource): Int = when (source) {
+            RoadControlSource.USER_LOCKED -> 0
+            RoadControlSource.LEARNED -> 1
+            RoadControlSource.OSM -> 2
+        }
+
         private fun angularDifferenceDeg(a: Double, b: Double): Double {
             val diff = abs((a - b + 540.0) % 360.0 - 180.0)
             return diff.coerceIn(0.0, 180.0)
@@ -1229,9 +1312,13 @@ class RoadControlLearningEngine(
             )
         }
 
-        return upcoming
-            .sortedBy { it.distanceMeters }
-            .take(MAX_UPCOMING_CONTROLS)
+        val displayControls = if (routePoints.size >= 2) {
+            clusterActiveRouteUpcomingRoadControls(upcoming)
+        } else {
+            upcoming.sortedBy { it.distanceMeters }
+        }
+
+        return displayControls.take(MAX_UPCOMING_CONTROLS)
     }
 
     private fun isAheadInCorridorOrCone(

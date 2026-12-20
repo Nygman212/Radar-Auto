@@ -81,7 +81,8 @@ class TunnelDeadReckoningEngine(
         val timestampMs: Long,
         val accuracyMeters: Float,
         val speedMph: Double,
-        val headingDeg: Double?
+        val headingDeg: Double?,
+        val isCarHardwareLoc: Boolean = false
     )
 
     private data class RouteCursor(
@@ -303,6 +304,12 @@ class TunnelDeadReckoningEngine(
         if (coldStartActive) LatLngPoint(coldStartPinLat, coldStartPinLng) else null
 
     @Synchronized
+    internal fun solidLockCandidateCountForTest(): Int = solidLockCandidates.size
+
+    @Synchronized
+    internal fun lastSolidLockCandidateHeadingForTest(): Double? = solidLockCandidates.lastOrNull()?.headingDeg
+
+    @Synchronized
     fun currentColdStartAnchorLocation(nowMs: Long = System.currentTimeMillis()): Location? {
         if (!coldStartActive) return null
         val liveCarSpeedMps = resolveFreshCarHardwareSpeedMps(nowMs) ?: 0.0
@@ -465,17 +472,17 @@ class TunnelDeadReckoningEngine(
             }
         }
 
-        val resolvedHeadingDeg: Double? = when {
-            bearingDeg != null && bearingDeg.isFinite() &&
-                (effectiveSpeedMph >= COLD_START_MIN_HEADING_SPEED_MPH || stepMetersFromPrev >= 2.0) ->
-                normalizeBearing(bearingDeg)
-            prevCandidate != null && stepMetersFromPrev >= 2.0 ->
-                AheadFilter.bearingDegrees(
-                    LatLngPoint(prevCandidate.lat, prevCandidate.lng),
-                    LatLngPoint(lat, lng)
-                )
-            else -> null
-        }
+        val resolvedHeadingDeg: Double? = resolveColdStartCandidateHeadingDeg(
+            bearingDeg = bearingDeg,
+            effectiveSpeedMph = effectiveSpeedMph,
+            stepMetersFromPrev = stepMetersFromPrev,
+            prevLat = prevCandidate?.lat,
+            prevLng = prevCandidate?.lng,
+            currLat = lat,
+            currLng = lng,
+            prevIsCarHardwareLoc = prevCandidate?.isCarHardwareLoc,
+            currIsCarHardwareLoc = isCarHardwareLoc
+        )
 
         solidLockCandidates.addLast(
             SolidLockCandidate(
@@ -484,7 +491,8 @@ class TunnelDeadReckoningEngine(
                 timestampMs = nowMs,
                 accuracyMeters = effectiveAccuracyMeters!!,
                 speedMph = effectiveSpeedMph,
-                headingDeg = resolvedHeadingDeg
+                headingDeg = resolvedHeadingDeg,
+                isCarHardwareLoc = isCarHardwareLoc
             )
         )
         while (solidLockCandidates.size > COLD_START_MAX_BUFFERED_CANDIDATES) {
@@ -1986,6 +1994,37 @@ class TunnelDeadReckoningEngine(
             var delta = (b - a + 540.0) % 360.0 - 180.0
             if (delta < -180.0) delta += 360.0
             return normalizeBearing(a + delta * t)
+        }
+
+        /**
+         * Pure-JVM cold-start heading resolver: uses explicit finite bearing when moving or
+         * displaced `>= 2.0 m`; otherwise computes synthetic bearing from the previous candidate
+         * ONLY when both samples come from the same location source (`prevIsCarHardwareLoc ==
+         * currIsCarHardwareLoc`). Cross-source (`CAR_LOC` <-> Phone GNSS) transitions suppress
+         * synthetic bearing (`null`) without clearing the solid-lock deque.
+         */
+        internal fun resolveColdStartCandidateHeadingDeg(
+            bearingDeg: Double?,
+            effectiveSpeedMph: Double,
+            stepMetersFromPrev: Double,
+            prevLat: Double?,
+            prevLng: Double?,
+            currLat: Double,
+            currLng: Double,
+            prevIsCarHardwareLoc: Boolean?,
+            currIsCarHardwareLoc: Boolean
+        ): Double? = when {
+            bearingDeg != null && bearingDeg.isFinite() &&
+                (effectiveSpeedMph >= COLD_START_MIN_HEADING_SPEED_MPH || stepMetersFromPrev >= 2.0) ->
+                normalizeBearing(bearingDeg)
+            prevLat != null && prevLng != null &&
+                stepMetersFromPrev >= 2.0 &&
+                (prevIsCarHardwareLoc == null || prevIsCarHardwareLoc == currIsCarHardwareLoc) ->
+                AheadFilter.bearingDegrees(
+                    LatLngPoint(prevLat, prevLng),
+                    LatLngPoint(currLat, currLng)
+                )
+            else -> null
         }
     }
 }

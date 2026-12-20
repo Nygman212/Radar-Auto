@@ -312,6 +312,39 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             return effectiveMph > RouteOverviewAutoStartController.MOTION_THRESHOLD_MPH
         }
 
+        /**
+         * Resolves the routing [RouteDestination] for a saved [FavoriteDestination], routing to
+         * `(entranceLat, entranceLon)` whenever an Entrance Pin is configured while keeping the
+         * Favorite display title/subtitle intact.
+         */
+        fun resolveFavoriteRoutingDestination(favorite: FavoriteDestination): RouteDestination =
+            favorite.toRoutingDestination()
+
+        /**
+         * Returns `true` when [candidate] matches [favorite] by `placeId`, rooftop coordinate,
+         * or Entrance Pin coordinate (when [FavoriteDestination.hasEntrancePin] is true).
+         */
+        fun matchesFavoriteDestination(
+            candidate: RouteDestination,
+            favorite: FavoriteDestination
+        ): Boolean = StartupDestinationChipSelector.isSameDestinationAsFavorite(candidate, favorite)
+
+        /**
+         * Returns `true` when `(currentLat, currentLng)` is within [radiusMeters] of EITHER
+         * [favorite]'s rooftop coordinate OR its Entrance Pin coordinate (when present).
+         */
+        fun isAtFavoriteDestination(
+            currentLat: Double?,
+            currentLng: Double?,
+            favorite: FavoriteDestination,
+            radiusMeters: Double = StartupDestinationChipSelector.GEOFENCE_SUPPRESSION_RADIUS_METERS
+        ): Boolean = StartupDestinationChipSelector.isWithinFavoriteGeofence(
+            currentLat = currentLat,
+            currentLng = currentLng,
+            favorite = favorite,
+            radiusMeters = radiusMeters
+        )
+
         internal fun buildSearchTemplate(
             context: android.content.Context,
             currentQuery: String,
@@ -326,7 +359,9 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             onRecentClick: (RouteDestination) -> Unit,
             onSuggestionClick: (DestinationSuggestion) -> Unit,
             favoriteDestinations: List<FavoriteDestination> = emptyList(),
-            onFavoriteClick: (FavoriteDestination) -> Unit = { onRecentClick(it.destination) },
+            onFavoriteClick: (FavoriteDestination) -> Unit = {
+                onRecentClick(resolveFavoriteRoutingDestination(it))
+            },
             favoriteEtas: Map<String, FavoriteEtaSummary> = emptyMap(),
             maxListItems: Int = MAX_AUTO_LIST_ITEMS,
             isKeyboardRestricted: Boolean = false
@@ -380,9 +415,6 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
 
                 if (showingSpeedDials) {
                     var addedCount = 0
-                    val favoritePlaceIds = favoriteDestinations
-                        .mapNotNull { it.destination.placeId.takeIf { pid -> pid.isNotBlank() } }
-                        .toSet()
 
                     favoriteDestinations.take(safeMaxRows).forEach { fav ->
                         val eta = favoriteEtas[fav.id]
@@ -419,11 +451,9 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                     if (remainingSlots > 0) {
                         recentDestinations
                             .filterNot { rec ->
-                                (rec.placeId.isNotBlank() && rec.placeId in favoritePlaceIds) ||
-                                    favoriteDestinations.any { fav ->
-                                        kotlin.math.abs(fav.destination.lat - rec.lat) < 0.0005 &&
-                                            kotlin.math.abs(fav.destination.lng - rec.lng) < 0.0005
-                                    }
+                                favoriteDestinations.any { fav ->
+                                    matchesFavoriteDestination(rec, fav)
+                                }
                             }
                             .take(remainingSlots)
                             .forEach { dest ->
@@ -493,7 +523,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             onRecentClick = { openRouteOverviewAndClose(it) },
             onSuggestionClick = { selectSuggestion(it) },
             favoriteDestinations = favoriteDestinations,
-            onFavoriteClick = { openRouteOverviewAndClose(it.destination) },
+            onFavoriteClick = { openRouteOverviewAndClose(resolveFavoriteRoutingDestination(it)) },
             favoriteEtas = favoriteEtas,
             maxListItems = resolveListRowLimit(carContext),
             isKeyboardRestricted = latchedKeyboardRestricted

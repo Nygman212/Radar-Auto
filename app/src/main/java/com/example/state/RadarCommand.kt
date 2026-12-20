@@ -24,6 +24,7 @@ sealed interface RadarCommand {
     data class SetAdapterType(val adapterType: AdapterType) : RadarCommand
     data class SetUnidenDetectorModel(val model: UnidenDetectorModel, val autoDetect: Boolean = false) : RadarCommand
     data class SendDetectorCommand(val command: DetectorCommand) : RadarCommand
+    data class EvaluateTimedMuteExpiry(val nowMs: Long = System.currentTimeMillis()) : RadarCommand
 
     // Navigation & Routing
     data class NavigateToDestination(val destination: RouteDestination) : RadarCommand
