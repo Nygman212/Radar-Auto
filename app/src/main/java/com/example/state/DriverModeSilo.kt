@@ -630,7 +630,11 @@ object DriverModeSilo {
             cameraWeeklyWifiAutoRefreshEnabled = currentGlobal.cameraWeeklyWifiAutoRefreshEnabled,
             roadControlDownloadRadiusMi = currentGlobal.clampedRoadControlDownloadRadiusMi,
             roadControlWeeklyWifiAutoRefreshEnabled = currentGlobal.roadControlWeeklyWifiAutoRefreshEnabled,
-            overpassEndpointUrl = currentGlobal.overpassEndpointUrl
+            overpassEndpointUrl = currentGlobal.overpassEndpointUrl,
+            garageMuteAllowKa = currentGlobal.garageMuteAllowKa,
+            garageMuteAllowLaser = currentGlobal.garageMuteAllowLaser,
+            garageMuteAllowPop = currentGlobal.garageMuteAllowPop,
+            garagePriorityExemptZoneIds = currentGlobal.garagePriorityExemptZoneIds
         )
     }
 
@@ -810,6 +814,13 @@ object DriverModeSilo {
         json.put("roadControlLearningEnabled", settings.roadControlLearningEnabled)
         json.put("roadControlDownloadRadiusMi", settings.clampedRoadControlDownloadRadiusMi)
         json.put("roadControlWeeklyWifiAutoRefreshEnabled", settings.roadControlWeeklyWifiAutoRefreshEnabled)
+        json.put("garageMuteAllowKa", settings.garageMuteAllowKa)
+        json.put("garageMuteAllowLaser", settings.garageMuteAllowLaser)
+        json.put("garageMuteAllowPop", settings.garageMuteAllowPop)
+        json.put(
+            "garagePriorityExemptZoneIds",
+            JSONArray(settings.garagePriorityExemptZoneIds.filter { it.isNotBlank() }.sorted())
+        )
         return json.toString()
     }
 
@@ -854,6 +865,22 @@ object DriverModeSilo {
                 }
             } else {
                 fallback.enabledPoiCategories
+            }
+
+            val garageExemptZoneIds = if (json.has("garagePriorityExemptZoneIds")) {
+                val arr = json.optJSONArray("garagePriorityExemptZoneIds")
+                if (arr != null) {
+                    buildSet {
+                        for (i in 0 until arr.length()) {
+                            val zoneId = arr.optString(i).trim()
+                            if (zoneId.isNotEmpty()) add(zoneId)
+                        }
+                    }
+                } else {
+                    fallback.garagePriorityExemptZoneIds
+                }
+            } else {
+                fallback.garagePriorityExemptZoneIds
             }
 
             val cityMax = json.optInt("cityMaxMph", fallback.cityMaxMph).coerceIn(15, 50)
@@ -1056,7 +1083,11 @@ object DriverModeSilo {
                 roadControlWeeklyWifiAutoRefreshEnabled = json.optBoolean(
                     "roadControlWeeklyWifiAutoRefreshEnabled",
                     fallback.roadControlWeeklyWifiAutoRefreshEnabled
-                )
+                ),
+                garageMuteAllowKa = json.optBoolean("garageMuteAllowKa", fallback.garageMuteAllowKa),
+                garageMuteAllowLaser = json.optBoolean("garageMuteAllowLaser", fallback.garageMuteAllowLaser),
+                garageMuteAllowPop = json.optBoolean("garageMuteAllowPop", fallback.garageMuteAllowPop),
+                garagePriorityExemptZoneIds = garageExemptZoneIds
             )
         } catch (_: Exception) {
             fallback

@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Map
@@ -106,14 +107,14 @@ import com.example.ui.theme.RadarTheme
 import java.util.Locale
 
 /**
- * Consolidated 8-Accordion Settings coordinator.
+ * Consolidated 9-Accordion Settings coordinator.
  *
  * - Keeps ONLY the top Active Vehicle Context + Driver Mode (`Standard` / `Enthusiast`) cards
  *   expanded by default (stacked vertically on `< 600dp`, side-by-side full-width row on `>= 600dp`).
- * - Groups all remaining settings into 8 collapsed-by-default expandable accordions with crisp
+ * - Groups all remaining settings into 9 collapsed-by-default expandable accordions with crisp
  *   1-line live summaries and `Modifier.animateContentSize()`.
- * - On unfolded screens (`>= 600dp`), arranges the 8 accordions in two balanced vertical columns
- *   (Left: 1–4, Right: 5–8) with `16.dp` spacing so expanding one column never leaves blank gaps
+ * - On unfolded screens (`>= 600dp`), arranges the 9 accordions in two balanced vertical columns
+ *   (Left: 5, Right: 4) with `16.dp` spacing so expanding one column never leaves blank gaps
  *   in the opposite column.
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -136,6 +137,8 @@ fun SettingsScreen(
     val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
     val unidenConnectionState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val ambientWeather by viewModel.ambientWeather.collectAsStateWithLifecycle()
+    val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
+    val gpsLossZones by viewModel.gpsLossZones.collectAsStateWithLifecycle()
 
     val isMovingAboveLockSpeed = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH
     val isDriverModeMotionLocked = isMovingAboveLockSpeed && !passengerOverrideConfirmed
@@ -143,9 +146,10 @@ fun SettingsScreen(
     var showPassengerConfirmDialog by rememberSaveable { mutableStateOf(false) }
     var showSetupWizardRerun by rememberSaveable { mutableStateOf(false) }
 
-    // All 8 top-level accordions collapsed by default
+    // All 9 top-level accordions collapsed by default
     var generalExpanded by rememberSaveable { mutableStateOf(false) }
     var radarExpanded by rememberSaveable { mutableStateOf(false) }
+    var lockoutsGarageExpanded by rememberSaveable { mutableStateOf(false) }
     var audioExpanded by rememberSaveable { mutableStateOf(false) }
     var navigationMapExpanded by rememberSaveable { mutableStateOf(false) }
     var camerasWzSabreExpanded by rememberSaveable { mutableStateOf(false) }
@@ -233,6 +237,41 @@ fun SettingsScreen(
             expanded = radarExpanded,
             onToggleExpanded = { radarExpanded = !radarExpanded }
         )
+    }
+
+    val renderLockoutsGarageAccordion: @Composable () -> Unit = {
+        val lockoutsGarageSummary = formatLockoutsAndGarageSummary(
+            lockoutCount = lockoutRules.size,
+            garageZoneCount = gpsLossZones.size,
+            allowKa = settings.garageMuteAllowKa,
+            allowLaser = settings.garageMuteAllowLaser,
+            allowPop = settings.garageMuteAllowPop
+        )
+        SettingsAccordionCard(
+            title = "Lockouts & Garage Zones",
+            summary = lockoutsGarageSummary,
+            icon = Icons.Default.GpsOff,
+            expanded = lockoutsGarageExpanded,
+            onToggleExpanded = { lockoutsGarageExpanded = !lockoutsGarageExpanded },
+            testTag = "settings_accordion_lockouts_garage"
+        ) {
+            SettingsLockoutsAndGarageContent(
+                settings = settings,
+                lockoutRules = lockoutRules,
+                gpsLossZones = gpsLossZones,
+                isMovingAboveLockSpeed = isDriverModeMotionLocked,
+                onBlockedByMotionLock = onRequirePassengerConfirm,
+                onSetGarageMuteAllowKa = viewModel::setGarageMuteAllowKa,
+                onSetGarageMuteAllowLaser = viewModel::setGarageMuteAllowLaser,
+                onSetGarageMuteAllowPop = viewModel::setGarageMuteAllowPop,
+                onSetGarageZonePriorityExempt = viewModel::setGarageZonePriorityExempt,
+                onToggleGpsLossZone = viewModel::toggleGpsLossZone,
+                onDeleteGpsLossZone = viewModel::deleteGpsLossZone,
+                onClearAllLockoutRules = viewModel::clearAllLockoutRules,
+                onToggleLockoutRule = viewModel::toggleLockoutRule,
+                onDeleteLockoutRule = viewModel::deleteLockoutRule
+            )
+        }
     }
 
     val renderAudioAccordion: @Composable () -> Unit = {
@@ -355,7 +394,7 @@ fun SettingsScreen(
                 )
             }
 
-            // Two balanced vertical accordion columns (Left: 1-4, Right: 5-8)
+            // Two balanced vertical accordion columns (Left: 5, Right: 4)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -369,6 +408,7 @@ fun SettingsScreen(
                 ) {
                     renderGeneralAccordion()
                     renderRadarAccordion()
+                    renderLockoutsGarageAccordion()
                     renderAudioAccordion()
                     renderNavigationMapAccordion()
                 }
@@ -401,6 +441,7 @@ fun SettingsScreen(
 
             renderGeneralAccordion()
             renderRadarAccordion()
+            renderLockoutsGarageAccordion()
             renderAudioAccordion()
             renderNavigationMapAccordion()
             renderCamerasWzSabreAccordion()
@@ -596,14 +637,13 @@ private fun SettingsRadarAccordion(
     expanded: Boolean,
     onToggleExpanded: () -> Unit
 ) {
-    val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
     val quietText = if (settings.lowSpeedQuietMph > 0) "Quiet <${settings.lowSpeedQuietMph} mph" else "Quiet Off"
     val bsmText = if (settings.bsmFilterEnabled) "BSM Lvl ${settings.bsmSuppressionThreshold}" else "BSM Off"
-    val lockoutText = if (lockoutRules.isEmpty()) "Lockouts" else "${lockoutRules.size} Lockouts"
+    val autoLockoutText = if (settings.autoLockoutsEnabled) "Auto-Lockout On" else "Auto-Lockout Off"
 
     SettingsAccordionCard(
         title = "Radar & Quiet Ride",
-        summary = "$quietText • $bsmText • $lockoutText",
+        summary = "$quietText • $bsmText • $autoLockoutText",
         icon = Icons.Default.Radar,
         expanded = expanded,
         onToggleExpanded = onToggleExpanded,

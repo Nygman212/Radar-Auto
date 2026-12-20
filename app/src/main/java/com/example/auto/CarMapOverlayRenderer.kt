@@ -1639,28 +1639,28 @@ class CarMapOverlayRenderer {
         hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE,
         carPoint: LatLngPoint? = null,
         carHeadingDeg: Double? = null,
-        activeRoutePoints: List<LatLngPoint> = emptyList()
+        activeRoutePoints: List<LatLngPoint> = emptyList(),
+        surfaceDensity: Float? = null,
+        isCompact: Boolean = false
     ): Boolean {
         val normalizedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale)
-        val density = map.context?.resources?.displayMetrics?.density?.coerceAtLeast(1f) ?: 1.5f
+        val density = (surfaceDensity ?: map.context?.resources?.displayMetrics?.density ?: 1.5f)
+            .coerceAtLeast(1f)
+        val effectiveCompact = isCompact || (map.width in 1..850 && density <= 1.25f)
         val targetSizePx = resolveAaRoadControlSizePx(
             hazardIconScale = normalizedScale,
-            density = density
+            density = density,
+            isCompact = effectiveCompact
         )
-        var sig = if (showRoadControls) 1 else 0
-        if (showRoadControls) {
-            sig = 31 * sig + (normalizedScale * 100f).roundToInt()
-            sig = 31 * sig + targetSizePx
-            val limit = minOf(controls.size, 32)
-            for (i in 0 until limit) {
-                val rc = controls[i]
-                sig = 31 * sig + rc.id.hashCode()
-                sig = 31 * sig + rc.controlType.ordinal
-                sig = 31 * sig + rc.source.ordinal
-                sig = 31 * sig + (rc.latitude * 10_000).roundToInt()
-                sig = 31 * sig + (rc.longitude * 10_000).roundToInt()
-            }
-        }
+        val sig = computeRoadControlLayerSignature(
+            showRoadControls = showRoadControls,
+            normalizedHazardScale = normalizedScale,
+            targetSizePx = targetSizePx,
+            controls = controls,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg,
+            activeRoutePoints = activeRoutePoints
+        )
         if (lastRoadControlSig == sig) return false
         lastRoadControlSig = sig
 
@@ -1695,7 +1695,7 @@ class CarMapOverlayRenderer {
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = activeRoutePoints,
-                    baseAlpha = 0.92f
+                    baseAlpha = AA_ROAD_CONTROL_BASE_ALPHA
                 )
                 if (fadeAlpha <= 0.01f) continue
                 val existing = roadControlMarkerPool[rc.id]
@@ -1717,14 +1717,16 @@ class CarMapOverlayRenderer {
                 }
                 marker.alpha = fadeAlpha
                 val isLearned = rc.source == RoadControlSource.LEARNED || rc.source == RoadControlSource.USER_LOCKED
-                val styleTag = "${rc.controlType.name}_${isLearned}_${targetSizePx}"
+                val styleTag = "${rc.controlType.name}_${isLearned}_${targetSizePx}_${effectiveCompact}"
                 if (existing == null || marker.relatedObject != styleTag) {
                     if (ctx != null) {
                         marker.icon = createAaRoadControlDrawable(
                             context = ctx,
                             controlType = rc.controlType,
                             hazardIconScale = normalizedScale,
-                            isLearned = isLearned
+                            isLearned = isLearned,
+                            surfaceDensity = density,
+                            isCompact = effectiveCompact
                         )
                     }
                     marker.title = rc.controlType.label
@@ -1732,9 +1734,18 @@ class CarMapOverlayRenderer {
                     marker.snippet = "${rc.source.label}$roadSuffix"
                     marker.relatedObject = styleTag
                 }
-                // Insert ahead of active threat markers so road controls stay below threat pins
+                // Enforce Z-order strictly above the active route polyline and below hazard/vehicle markers
+                val afterRouteIdx = routePolylines.lastOrNull()
+                    ?.let { lastRoute -> map.overlays.indexOf(lastRoute).takeIf { it >= 0 }?.plus(1) }
+                val beforeHazardIdx = map.overlays.indexOfFirst { ov ->
+                    ov is Marker &&
+                        ov.subDescription != ROAD_CONTROL_MARKER_TAG &&
+                        ov.subDescription != USER_MARK_MARKER_TAG
+                }.takeIf { it >= (afterRouteIdx ?: 0) }
+                val insertIdx = (beforeHazardIdx ?: afterRouteIdx ?: map.overlays.size)
+                    .coerceIn(afterRouteIdx ?: 0, map.overlays.size)
                 roadControlMarkers.add(marker)
-                map.overlays.add(marker)
+                map.overlays.add(insertIdx, marker)
             }
         }
         return true
@@ -1744,40 +1755,48 @@ class CarMapOverlayRenderer {
         context: android.content.Context,
         controlType: RoadControlType,
         hazardIconScale: Float,
-        isLearned: Boolean
+        isLearned: Boolean,
+        surfaceDensity: Float? = null,
+        isCompact: Boolean = false
     ): Drawable {
-        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val density = (surfaceDensity ?: context.resources.displayMetrics.density).coerceAtLeast(1f)
         val totalSizePx = resolveAaRoadControlSizePx(
             hazardIconScale = hazardIconScale,
-            density = density
+            density = density,
+            isCompact = isCompact
         )
         val cacheKey = "${controlType.ordinal}|$totalSizePx|$isLearned"
         val cached = roadControlBitmapCache[cacheKey]
         if (cached != null && !cached.isRecycled) {
+            cached.density = context.resources.displayMetrics.densityDpi
             return BitmapDrawable(context.resources, cached)
         }
 
-        val bmp = Bitmap.createBitmap(totalSizePx, totalSizePx, Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(totalSizePx, totalSizePx, Bitmap.Config.ARGB_8888).apply {
+            this.density = context.resources.displayMetrics.densityDpi
+        }
         val canvas = Canvas(bmp)
         val s = totalSizePx.toFloat()
         val cx = s * 0.5f
         val cy = s * 0.5f
 
-        // Crisp dark contrast halo (#CC0F172A) with subtle light rim for Satellite/Hybrid & Street pop
+        // Crisp dark contrast halo (#CC0F172A) + clean white outer ring for instant Street & Satellite legibility
+        val ringStrokeWidth = (s * 0.055f).coerceAtLeast(1.8f * density)
+        val haloRadius = (s * 0.485f - ringStrokeWidth * 0.35f).coerceAtLeast(s * 0.42f)
+
         scratchPaint.reset()
         scratchPaint.isAntiAlias = true
         scratchPaint.style = Paint.Style.FILL
         scratchPaint.color = AA_ROAD_CONTROL_HALO_COLOR_ARGB
-        val haloRadius = s * 0.485f
         canvas.drawCircle(cx, cy, haloRadius, scratchPaint)
 
         scratchPaint.style = Paint.Style.STROKE
-        scratchPaint.strokeWidth = (s * 0.04f).coerceAtLeast(1.2f)
-        scratchPaint.color = Color.argb(185, 226, 232, 240)
-        canvas.drawCircle(cx, cy, haloRadius - scratchPaint.strokeWidth * 0.5f, scratchPaint)
+        scratchPaint.strokeWidth = ringStrokeWidth
+        scratchPaint.color = AA_ROAD_CONTROL_OUTER_RING_COLOR_ARGB
+        canvas.drawCircle(cx, cy, haloRadius - ringStrokeWidth * 0.5f, scratchPaint)
 
         // Centered Traffic Light / Stop Sign vector glyph inside the dark contrast halo
-        val innerSizePx = (s * 0.78f).roundToInt().coerceIn(16, totalSizePx)
+        val innerSizePx = (s * 0.74f).roundToInt().coerceIn(20, totalSizePx)
         val innerBmp = WzSabreMarkerDrawables.createRoadControlBitmap(
             controlType = controlType,
             sizePx = innerSizePx,
@@ -1874,56 +1893,165 @@ class CarMapOverlayRenderer {
         const val LIVE_TAIL_TURN_HEADING_DELTA_DEG: Float = 15.0f
         private const val LIVE_TAIL_TRIM_SNAP_METERS: Double = 30.0
         const val ROAD_CONTROL_MARKER_TAG: String = "ROAD_CONTROL_MARKER"
-        const val AA_ROAD_CONTROL_TARGET_SIZE_DP: Float = 28f
+        const val AA_ROAD_CONTROL_TARGET_SIZE_DP: Float = 42f
+        const val AA_ROAD_CONTROL_COMPACT_TARGET_SIZE_DP: Float = 38f
         const val AA_ROAD_CONTROL_HALO_COLOR_ARGB: Int = 0xCC0F172A.toInt()
+        const val AA_ROAD_CONTROL_OUTER_RING_COLOR_ARGB: Int = 0xFFFFFFFF.toInt()
+        const val AA_ROAD_CONTROL_BASE_ALPHA: Float = 0.92f
         const val AA_ROAD_CONTROL_ICON_ROTATE_DEG: Float = ProximityRingStyle.ICON_ROTATE_DEG
+        const val AA_OVERVIEW_VEHICLE_TARGET_DP: Float = 36f
+        const val AA_OVERVIEW_VEHICLE_MAX_DP: Float = 44f
+        const val AA_OVERVIEW_VEHICLE_HARD_MAX_PX: Int = 96
         const val USER_MARK_MARKER_TAG: String = "USER_MARK_MARKER"
         private const val DIRECTION_TICK_STEP_DEG: Float = 15f
         private const val DETECTOR_GPS_LEARNED_SOURCE: String = "DETECTOR_GPS_LEARNED"
 
         /**
-         * Enlarged ~1.5x Android Auto road-control marker footprint (`28.dp` at default
-         * [VehicleProfile.DEFAULT_HAZARD_ICON_SCALE] = `2.0x`) so Traffic Lights and Stop Signs
-         * remain clearly legible over Satellite/Hybrid and Street tiles.
+         * Enlarged Android Auto road-control marker footprint (`42.dp` default within `40..44.dp`,
+         * or `38.dp` within `36..40.dp` on compact/low-DPI SYNC 3 viewports) so Stop Signs and
+         * Traffic Lights remain instantly glanceable over Street and Satellite tiles.
          */
         fun resolveAaRoadControlSizeDp(
-            hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE
+            hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE,
+            isCompact: Boolean = false
         ): Float {
             val clampedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale).coerceIn(1.0f, 2.5f)
-            return (AA_ROAD_CONTROL_TARGET_SIZE_DP * (0.75f + 0.125f * clampedScale)).coerceIn(24f, 38f)
+            val baseDp = if (isCompact) AA_ROAD_CONTROL_COMPACT_TARGET_SIZE_DP else AA_ROAD_CONTROL_TARGET_SIZE_DP
+            val minDp = if (isCompact) 36f else 40f
+            val maxDp = if (isCompact) 40f else 44f
+            return (baseDp + (clampedScale - VehicleProfile.DEFAULT_HAZARD_ICON_SCALE) * 2.0f)
+                .coerceIn(minDp, maxDp)
         }
 
         /**
-         * Density-scaled pixel size for enlarged Android Auto road-control markers (`28.dp * density`
-         * at default scale).
+         * Surface-density-scaled pixel size for enlarged Android Auto road-control markers
+         * (`resolveAaRoadControlSizeDp(...) * surfaceDensity`, never raw unscaled pixels).
          */
         fun resolveAaRoadControlSizePx(
             hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE,
-            density: Float = 1.5f
+            density: Float = 1.5f,
+            isCompact: Boolean = false
         ): Int {
-            val safeDensity = density.coerceAtLeast(1f)
-            val sizeDp = resolveAaRoadControlSizeDp(hazardIconScale)
-            return (sizeDp * safeDensity).roundToInt().coerceIn(24, 160)
+            val safeDensity = if (density.isFinite()) density.coerceAtLeast(1f) else 1.5f
+            val sizeDp = resolveAaRoadControlSizeDp(
+                hazardIconScale = hazardIconScale,
+                isCompact = isCompact
+            )
+            return (sizeDp * safeDensity).roundToInt().coerceIn(36, 220)
+        }
+
+        /**
+         * Pure-JVM fade/cull quantizer (`AUD-10`) mapping a road control's visibility & `fadeAlpha`
+         * into a discrete `0..100` bucket (`0` when culled or invisible) for 1 Hz diff signatures.
+         */
+        fun quantizeRoadControlFadeBucket(
+            fadeAlpha: Float,
+            isCulled: Boolean
+        ): Int {
+            if (isCulled || !fadeAlpha.isFinite() || fadeAlpha <= 0.01f) return 0
+            return (fadeAlpha.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(1, 100)
+        }
+
+        /**
+         * Pure-JVM marker-layer diff signature (`AUD-10`) including each rendered road control's
+         * quantized fade/cull visibility state so passed controls fade and cull reliably on 1 s ticks.
+         */
+        fun computeRoadControlLayerSignature(
+            showRoadControls: Boolean,
+            normalizedHazardScale: Float,
+            targetSizePx: Int,
+            controls: List<UpcomingRoadControl>,
+            carPoint: LatLngPoint? = null,
+            carHeadingDeg: Double? = null,
+            activeRoutePoints: List<LatLngPoint> = emptyList()
+        ): Int {
+            var sig = if (showRoadControls) 1 else 0
+            if (showRoadControls) {
+                sig = 31 * sig + (normalizedHazardScale * 100f).roundToInt()
+                sig = 31 * sig + targetSizePx
+                val limit = minOf(controls.size, 32)
+                for (i in 0 until limit) {
+                    val rc = controls[i]
+                    val isCulled = WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                        eventLat = rc.latitude,
+                        eventLng = rc.longitude,
+                        carPoint = carPoint,
+                        carHeadingDeg = carHeadingDeg,
+                        routePoints = activeRoutePoints
+                    )
+                    val fadeAlpha = if (isCulled) {
+                        0f
+                    } else {
+                        WzSabreMarkerDrawables.computePassedEventOpacity(
+                            eventLat = rc.latitude,
+                            eventLng = rc.longitude,
+                            carPoint = carPoint,
+                            carHeadingDeg = carHeadingDeg,
+                            routePoints = activeRoutePoints,
+                            baseAlpha = AA_ROAD_CONTROL_BASE_ALPHA
+                        )
+                    }
+                    val fadeBucket = quantizeRoadControlFadeBucket(
+                        fadeAlpha = fadeAlpha,
+                        isCulled = isCulled
+                    )
+                    sig = 31 * sig + rc.id.hashCode()
+                    sig = 31 * sig + rc.controlType.ordinal
+                    sig = 31 * sig + rc.source.ordinal
+                    sig = 31 * sig + (rc.latitude * 10_000).roundToInt()
+                    sig = 31 * sig + (rc.longitude * 10_000).roundToInt()
+                    sig = 31 * sig + fadeBucket
+                }
+            }
+            return sig
+        }
+
+        /**
+         * Pure-JVM strict dp target and hard max-pixel cap for vehicle avatars rendered on Android
+         * Auto Route Overview so custom theme vehicles never blow up 3–4x and bury nearby hazard pins.
+         */
+        fun resolveAaOverviewVehicleMaxSizePx(
+            surfaceDensity: Float,
+            targetDp: Float = AA_OVERVIEW_VEHICLE_TARGET_DP,
+            maxDp: Float = AA_OVERVIEW_VEHICLE_MAX_DP,
+            hardMaxPx: Int = AA_OVERVIEW_VEHICLE_HARD_MAX_PX
+        ): Int {
+            val safeDensity = if (surfaceDensity.isFinite()) surfaceDensity.coerceAtLeast(1f) else 1.5f
+            val safeHardMaxPx = hardMaxPx.coerceAtLeast(28)
+            val safeMaxDp = (if (maxDp.isFinite()) maxDp else AA_OVERVIEW_VEHICLE_MAX_DP).coerceAtLeast(24f)
+            val safeTargetDp = (if (targetDp.isFinite()) targetDp else AA_OVERVIEW_VEHICLE_TARGET_DP)
+                .coerceIn(24f, safeMaxDp)
+            val desiredPx = (safeTargetDp * safeDensity).roundToInt()
+            val maxByDpPx = (safeMaxDp * safeDensity).roundToInt()
+            return minOf(desiredPx, maxByDpPx, safeHardMaxPx).coerceAtLeast(28)
         }
 
         /**
          * Canonical vehicle avatar target canvas pixel size shared across Android Auto and Phone Map,
          * applying [mapIconScale] (`1.0x`–`2.5x`) exactly once to the standard Garage vehicle avatar
-         * base dp footprint.
+         * base dp footprint and enforcing [resolveAaOverviewVehicleMaxSizePx] in Route Overview.
          */
         fun resolveVehicleAvatarTargetSizePx(
             baseSizeDp: Float,
             density: Float,
             mapIconScale: Float,
             minDp: Float = 28f,
-            maxDp: Float = 180f
-        ): Int = com.example.theme.ThemeVehicleOverlayCompositor.resolveNormalizedAvatarTargetSizePx(
-            baseSizeDp = baseSizeDp,
-            density = density,
-            mapIconScale = mapIconScale,
-            minDp = minDp,
-            maxDp = maxDp
-        )
+            maxDp: Float = 180f,
+            isRouteOverview: Boolean = false
+        ): Int {
+            val normalizedPx = com.example.theme.ThemeVehicleOverlayCompositor.resolveNormalizedAvatarTargetSizePx(
+                baseSizeDp = baseSizeDp,
+                density = density,
+                mapIconScale = mapIconScale,
+                minDp = minDp,
+                maxDp = maxDp
+            )
+            return if (isRouteOverview) {
+                normalizedPx.coerceAtMost(resolveAaOverviewVehicleMaxSizePx(surfaceDensity = density))
+            } else {
+                normalizedPx
+            }
+        }
 
         /**
          * Executes one zero-allocation pass of Chaikin corner-cutting (`0.75/0.25` & `0.25/0.75`)
@@ -2305,10 +2433,19 @@ class CarMapOverlayRenderer {
         val DEAD_RECKONING_PREVIEW_COLOR_ARGB: Int = 0xAF7DD3FC.toInt()
         const val DEAD_RECKONING_PREVIEW_WIDTH_DP: Float = 2.6f
 
-        /** Heatmap opacity tiers: vivid in Free Drive, balanced in active nav, and dimmed (~28%) in route overview. */
+        /** Heatmap opacity tiers: vivid in Free Drive, balanced in active nav, and softened (~19% = 48/255) in route overview. */
         const val HEATMAP_FREE_DRIVE_ALPHA: Int = 245
         const val HEATMAP_ACTIVE_NAV_ALPHA: Int = 168
-        const val HEATMAP_ROUTE_OVERVIEW_ALPHA: Int = HeatmapOsmdroidOverlay.ROUTE_OVERVIEW_DIMMED_ALPHA
+        const val HEATMAP_ROUTE_OVERVIEW_ALPHA: Int = 48
+
+        fun resolveHeatmapOverlayAlpha(
+            isNavigating: Boolean,
+            isRouteOverview: Boolean
+        ): Int = when {
+            isRouteOverview -> HEATMAP_ROUTE_OVERVIEW_ALPHA
+            isNavigating -> HEATMAP_ACTIVE_NAV_ALPHA
+            else -> HEATMAP_FREE_DRIVE_ALPHA
+        }
 
         fun applyActiveNavigationHeatmapAlpha(
             rfHeatmapOverlay: HeatmapOsmdroidOverlay?,
@@ -2316,16 +2453,19 @@ class CarMapOverlayRenderer {
             isNavigating: Boolean,
             isRouteOverview: Boolean? = null
         ): Int {
-            val baseAlpha = if (isNavigating) HEATMAP_ACTIVE_NAV_ALPHA else HEATMAP_FREE_DRIVE_ALPHA
-            setHeatmapOverlayAlpha(rfHeatmapOverlay, baseAlpha)
-            setHeatmapOverlayAlpha(sabreHeatmapOverlay, baseAlpha)
+            val effectiveDimmed = isRouteOverview
+                ?: (rfHeatmapOverlay?.isRouteOverviewDimmed == true || sabreHeatmapOverlay?.isRouteOverviewDimmed == true)
+            val targetAlpha = resolveHeatmapOverlayAlpha(
+                isNavigating = isNavigating,
+                isRouteOverview = effectiveDimmed
+            )
+            setHeatmapOverlayAlpha(rfHeatmapOverlay, targetAlpha)
+            setHeatmapOverlayAlpha(sabreHeatmapOverlay, targetAlpha)
             if (isRouteOverview != null) {
                 rfHeatmapOverlay?.setRouteOverviewDimmed(dimmed = isRouteOverview)
                 sabreHeatmapOverlay?.setRouteOverviewDimmed(dimmed = isRouteOverview)
             }
-            val effectiveDimmed = isRouteOverview
-                ?: (rfHeatmapOverlay?.isRouteOverviewDimmed == true || sabreHeatmapOverlay?.isRouteOverviewDimmed == true)
-            return if (effectiveDimmed) HEATMAP_ROUTE_OVERVIEW_ALPHA else baseAlpha
+            return targetAlpha
         }
 
         private val heatmapBitmapPaintField: Field? by lazy(LazyThreadSafetyMode.PUBLICATION) {

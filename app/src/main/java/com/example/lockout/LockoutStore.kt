@@ -37,6 +37,7 @@ class LockoutStore(private val context: Context) {
                     r.frequencyGhz?.let { put("frequencyGhz", it) }
                     put("frequencyToleranceGhz", r.frequencyToleranceGhz)
                     r.bearingDeg?.let { put("bearingDeg", it) }
+                    put("matchHeading", r.matchHeading)
                     put("roadName", r.roadName)
                     put("isAutoLearned", r.isAutoLearned)
                     put("passCount", r.passCount)
@@ -72,6 +73,7 @@ class LockoutStore(private val context: Context) {
                                 frequencyGhz = obj.optDouble("frequencyGhz", Double.NaN).takeIf { !it.isNaN() },
                                 frequencyToleranceGhz = obj.optDouble("frequencyToleranceGhz", 0.008),
                                 bearingDeg = obj.optDouble("bearingDeg", Double.NaN).takeIf { !it.isNaN() },
+                                matchHeading = obj.optBoolean("matchHeading", !obj.isNull("bearingDeg")),
                                 roadName = obj.optString("roadName", ""),
                                 isAutoLearned = obj.optBoolean("isAutoLearned", false),
                                 passCount = obj.optInt("passCount", 1),

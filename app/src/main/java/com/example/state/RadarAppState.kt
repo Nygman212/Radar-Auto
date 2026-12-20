@@ -3231,7 +3231,10 @@ object RadarAppState {
         _lastSabrePollMs.value = System.currentTimeMillis()
     }
 
-    fun updateLocation(location: Location) {
+    fun updateLocation(
+        location: Location,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
         val isSimActive = _isSimulationLoopActive.value ||
             com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
             com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
@@ -3257,32 +3260,38 @@ object RadarAppState {
                 (location.accuracy.isFinite() &&
                     location.accuracy > 0f &&
                     location.accuracy <= com.example.service.GpsSignalLossMonitor.RECOVERY_ACCURACY_METERS))
-        val freshWheelMph = freshCarHardwareSpeedMph()
+        val freshWheelMph = freshCarHardwareSpeedMph(nowMs)
         val geofenceSpeedMph = listOfNotNull(
             freshWheelMph?.takeIf { it.isFinite() },
             resolvedSpeedMph.takeIf { it.isFinite() }
         ).maxOrNull()
-        val retainGeofenceGarageMute =
-            com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
-                state = currentLoss,
-                lat = location.latitude,
-                lng = location.longitude,
-                speedMph = geofenceSpeedMph,
-                savedZones = _gpsLossZones.value
-            )
         val hasRecoveryTrigger = isLivePhoneRecoveryFix ||
             com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
                 location = location,
                 speedMph = resolvedSpeedMph,
                 carHardwareSpeedMph = freshWheelMph
             )
-        if (retainGeofenceGarageMute) {
-            if (currentLoss.isMutedForGpsLoss &&
-                !currentLoss.matchedZoneId.isNullOrBlank() &&
-                currentLoss.isGpsLost &&
-                hasRecoveryTrigger
-            ) {
-                updateGpsLossMuteState(currentLoss.copy(isGpsLost = false))
+        val isActiveSavedZoneMute = currentLoss.isMutedForGpsLoss && !currentLoss.matchedZoneId.isNullOrBlank()
+        if (isActiveSavedZoneMute) {
+            val advancedState = com.example.service.GpsSignalLossMonitor.advanceGeofenceGarageMuteStateForSpeed(
+                state = currentLoss,
+                lat = location.latitude,
+                lng = location.longitude,
+                speedMph = geofenceSpeedMph,
+                savedZones = _gpsLossZones.value,
+                nowMs = nowMs
+            )
+            if (advancedState.isMutedForGpsLoss) {
+                val nextState = if (advancedState.isGpsLost && hasRecoveryTrigger) {
+                    advancedState.copy(isGpsLost = false)
+                } else {
+                    advancedState
+                }
+                if (nextState != currentLoss) {
+                    updateGpsLossMuteState(nextState)
+                }
+            } else {
+                updateGpsLossMuteState(advancedState)
             }
         } else if (
             (currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
@@ -5343,7 +5352,8 @@ object RadarAppState {
     fun updateResolvedSpeedAndLimit(
         speedMph: Double,
         speedLimitMph: Int?,
-        snapshot: SpeedSourceSnapshot
+        snapshot: SpeedSourceSnapshot,
+        nowMs: Long = System.currentTimeMillis()
     ) {
         if (_isSimulationLoopActive.value ||
             com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
@@ -5359,32 +5369,38 @@ object RadarAppState {
         }
         updateSpeedSourceSnapshot(snapshot)
         val currentLoss = _gpsLossMuteState.value
-        val freshWheelMph = freshCarHardwareSpeedMph()
+        val freshWheelMph = freshCarHardwareSpeedMph(nowMs)
         val currentLoc = _currentLocation.value
         val geofenceSpeedMph = listOfNotNull(
             freshWheelMph?.takeIf { it.isFinite() },
             speedMph.takeIf { it.isFinite() }
         ).maxOrNull()
-        val retainGeofenceGarageMute =
-            com.example.service.GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
-                state = currentLoss,
-                lat = currentLoc?.latitude,
-                lng = currentLoc?.longitude,
-                speedMph = geofenceSpeedMph,
-                savedZones = _gpsLossZones.value
-            )
         val hasRecoveryTrigger = com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
             location = currentLoc,
             speedMph = speedMph,
             carHardwareSpeedMph = freshWheelMph
         )
-        if (retainGeofenceGarageMute) {
-            if (currentLoss.isMutedForGpsLoss &&
-                !currentLoss.matchedZoneId.isNullOrBlank() &&
-                currentLoss.isGpsLost &&
-                hasRecoveryTrigger
-            ) {
-                updateGpsLossMuteState(currentLoss.copy(isGpsLost = false))
+        val isActiveSavedZoneMute = currentLoss.isMutedForGpsLoss && !currentLoss.matchedZoneId.isNullOrBlank()
+        if (isActiveSavedZoneMute) {
+            val advancedState = com.example.service.GpsSignalLossMonitor.advanceGeofenceGarageMuteStateForSpeed(
+                state = currentLoss,
+                lat = currentLoc?.latitude,
+                lng = currentLoc?.longitude,
+                speedMph = geofenceSpeedMph,
+                savedZones = _gpsLossZones.value,
+                nowMs = nowMs
+            )
+            if (advancedState.isMutedForGpsLoss) {
+                val nextState = if (advancedState.isGpsLost && hasRecoveryTrigger) {
+                    advancedState.copy(isGpsLost = false)
+                } else {
+                    advancedState
+                }
+                if (nextState != currentLoss) {
+                    updateGpsLossMuteState(nextState)
+                }
+            } else {
+                updateGpsLossMuteState(advancedState)
             }
         } else if (
             (currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&

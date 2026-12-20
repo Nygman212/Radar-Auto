@@ -90,7 +90,7 @@ class Step11194VerificationTest {
         assertEquals("fav_garage_home", entered.matchedZoneId)
         assertEquals("fav_garage_home", triggered?.id)
 
-        // Hysteresis retains active Garage Mute between 12.0 and 15.0 mph and across watchdog ticks
+        // Hysteresis retains active Garage Mute between 15.0 and 17.0 mph and across watchdog ticks
         val (hysteresisState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0503,
             lng = -73.8500,
@@ -98,8 +98,8 @@ class Step11194VerificationTest {
             roadName = "Vermont Ave",
             savedZones = zones,
             nowMs = 12_000L,
-            speedMph = 13.5,
-            carHardwareSpeedMph = 13.5
+            speedMph = 16.0,
+            carHardwareSpeedMph = 16.0
         )
         assertTrue(hysteresisState.isMutedForGpsLoss)
         assertEquals("fav_garage_home", hysteresisState.matchedZoneId)
@@ -107,7 +107,7 @@ class Step11194VerificationTest {
         val (watchdogRetained, _) = monitor.onWatchdogTick(
             savedZones = zones,
             nowMs = 20_000L,
-            carHardwareSpeedMph = 14.5
+            carHardwareSpeedMph = 16.5
         )
         assertTrue(watchdogRetained.isMutedForGpsLoss)
         assertFalse(watchdogRetained.isGpsLost)
@@ -121,17 +121,29 @@ class Step11194VerificationTest {
                 ),
                 lat = 41.0503,
                 lng = -73.8500,
-                speedMph = 14.5,
+                speedMph = 16.5,
                 savedZones = zones
             )
         )
 
-        // Exceeding 15.0 mph exit ceiling releases geofence Garage Mute cleanly
-        assertEquals(15.0, GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_SPEED_MPH, 0.0)
-        val (watchdogExited, _) = monitor.onWatchdogTick(
+        // Exceeding 17.0 mph exit ceiling holds during < 2,500 ms spike, then releases cleanly
+        assertEquals(17.0, GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_SPEED_MPH, 0.0)
+        assertEquals(2_500L, GpsSignalLossMonitor.GARAGE_UNMUTE_SPIKE_DELAY_MS)
+        val (watchdogSpikeHeld, _) = monitor.onWatchdogTick(
             savedZones = zones,
             nowMs = 22_000L,
-            carHardwareSpeedMph = 16.0
+            carHardwareSpeedMph = 18.0
+        )
+        assertTrue(watchdogSpikeHeld.isMutedForGpsLoss)
+        monitor.onWatchdogTick(
+            savedZones = zones,
+            nowMs = 23_500L,
+            carHardwareSpeedMph = 18.5
+        )
+        val (watchdogExited, _) = monitor.onWatchdogTick(
+            savedZones = zones,
+            nowMs = 24_600L,
+            carHardwareSpeedMph = 19.0
         )
         assertFalse(watchdogExited.isMutedForGpsLoss)
         assertNull(watchdogExited.matchedZoneId)
@@ -538,7 +550,7 @@ class Step11194VerificationTest {
             formatSavedTripDetailTimestamp(eveningMs, use24HourTime = true, zoneId = ZoneOffset.UTC, locale = Locale.US)
         )
 
-        assertEquals(28f, CarMapOverlayRenderer.AA_ROAD_CONTROL_TARGET_SIZE_DP, 0.01f)
+        assertEquals(42f, CarMapOverlayRenderer.AA_ROAD_CONTROL_TARGET_SIZE_DP, 0.01f)
         assertEquals(0xCC0F172A.toInt(), CarMapOverlayRenderer.AA_ROAD_CONTROL_HALO_COLOR_ARGB)
         assertEquals(0f, CarMapOverlayRenderer.AA_ROAD_CONTROL_ICON_ROTATE_DEG, 0.0f)
 

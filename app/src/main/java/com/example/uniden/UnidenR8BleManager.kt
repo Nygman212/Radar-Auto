@@ -342,6 +342,26 @@ class UnidenR8BleManager(
             BluetoothProfile.STATE_DISCONNECTING -> "DISCONNECTING"
             else -> "STATE_$newState"
         }
+
+        enum class ManualScanEntryAction {
+            START_FRESH_MANUAL_SCAN,
+            RESTART_AS_MANUAL_WITH_TIMEOUT,
+            KEEP_RUNNING_MANUAL_SCAN
+        }
+
+        fun resolveManualScanEntryAction(
+            isCurrentlyScanning: Boolean,
+            isPassiveSessionDiscovery: Boolean
+        ): ManualScanEntryAction = when {
+            !isCurrentlyScanning -> ManualScanEntryAction.START_FRESH_MANUAL_SCAN
+            isPassiveSessionDiscovery -> ManualScanEntryAction.RESTART_AS_MANUAL_WITH_TIMEOUT
+            else -> ManualScanEntryAction.KEEP_RUNNING_MANUAL_SCAN
+        }
+
+        fun hasActiveOrExternalInFlightConnect(
+            hasUnidenInFlightGatt: Boolean,
+            isExternalAdapterConnecting: Boolean
+        ): Boolean = hasUnidenInFlightGatt || isExternalAdapterConnecting
     }
 
     private data class PendingTxCommand(
@@ -428,6 +448,13 @@ class UnidenR8BleManager(
      * detector connection, preventing passive discovery scans from interrupting it.
      */
     var isExternalAdapterConnected: (() -> Boolean)? = null
+
+    /**
+     * Returns `true` when a non-Uniden adapter (e.g. [V1Gen2Adapter]) currently has an in-flight
+     * GATT connect/handshake, preventing passive discovery scans from interrupting it.
+     */
+    @Volatile
+    var isExternalAdapterConnecting: (() -> Boolean)? = null
 
     /**
      * Supplies the user's selected [AdapterType] (`AUTO`, `UNIDEN`, `V1_GEN2`) from
@@ -555,8 +582,11 @@ class UnidenR8BleManager(
         get() = bluetoothAdapter?.bluetoothLeScanner
 
     private val bogeyFrameListener: (List<Bogey>) -> Unit = { bogeys ->
-        RadarAppState.updateActiveNormalizedBogeys(bogeys)
-        onBogeyFrameReceived?.invoke(bogeys)
+        if (onBogeyFrameReceived == null) {
+            RadarAppState.updateActiveNormalizedBogeys(bogeys)
+        } else {
+            onBogeyFrameReceived.invoke(bogeys)
+        }
     }
 
     private var externalAdapterStateListener: ((DetectorAdapterState) -> Unit)? = null
@@ -708,7 +738,7 @@ class UnidenR8BleManager(
         // handshake (covering connectGatt -> discoverServices -> CCCD -> MTU -> ready) or
         // an already-running passive scan when ForegroundService.onStartCommand and Android Auto
         // bind fire back-to-back.
-        val hasInFlightGattConnect = synchronized(gattLifecycleLock) {
+        val hasUnidenInFlightGatt = synchronized(gattLifecycleLock) {
             gatt != null && (
                 isConnectingGatt ||
                     isGattHandshakeActive ||
@@ -716,10 +746,16 @@ class UnidenR8BleManager(
                     currentState is UnidenConnectionState.Connecting
                 )
         }
-        if (hasInFlightGattConnect) {
+        val externalConnecting = isExternalAdapterConnecting?.invoke() == true
+        if (hasActiveOrExternalInFlightConnect(hasUnidenInFlightGatt, externalConnecting)) {
+            val detail = if (externalConnecting && !hasUnidenInFlightGatt) {
+                "external adapter handshake already active"
+            } else {
+                "GATT handshake already active (${connectingDeviceAddress ?: targetDevice?.address ?: "--"})"
+            }
             RadarAppState.appendLog(
                 "R8 BLE",
-                "Startup discovery deduplicated — GATT handshake already active (${connectingDeviceAddress ?: targetDevice?.address ?: "--"})"
+                "Startup discovery deduplicated — $detail"
             )
             return
         }
@@ -1034,6 +1070,10 @@ class UnidenR8BleManager(
         durationMs: Long,
         isCode1Recovery: Boolean
     ) {
+        val entryAction = resolveManualScanEntryAction(isScanning, isPassiveSessionDiscovery)
+        if (entryAction == ManualScanEntryAction.KEEP_RUNNING_MANUAL_SCAN) {
+            return
+        }
         isPassiveSessionDiscovery = false
         sessionDiscoveryDeadlineJob?.cancel()
         sessionDiscoveryDeadlineJob = null
@@ -1045,6 +1085,12 @@ class UnidenR8BleManager(
             scanCode1RecoveryJob?.cancel()
             scanCode1RecoveryJob = null
             lastManualScanDurationMs = durationMs
+        }
+        if (entryAction == ManualScanEntryAction.RESTART_AS_MANUAL_WITH_TIMEOUT) {
+            stopBleScanInternal(
+                updateStandaloneIfIdle = false,
+                cancelRecoveryRetry = !isCode1Recovery
+            )
         }
         if (!hasBluetoothPermissions()) {
             RadarAppState.updateUnidenConnectionState(
@@ -1066,7 +1112,6 @@ class UnidenR8BleManager(
             )
             return
         }
-        if (isScanning) return
 
         scannedEntries.clear()
         RadarAppState.updateScannedBleDevices(emptyList())
@@ -1768,6 +1813,9 @@ class UnidenR8BleManager(
         band: RadarBand = RadarBand.K
     ): Boolean {
         unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        if (!UnidenPacketParser.isBandEligibleForMuteMemory(band)) {
+            return false
+        }
         if (!unidenAdapter.capabilities.supportsRemoteMute) return false
         val frames = UnidenPacketParser.buildRemoveMuteMemoryCommandsForProfile(
             activeProfileLabel,
@@ -1813,6 +1861,7 @@ class UnidenR8BleManager(
     @SuppressLint("MissingPermission")
     private fun enqueueCommandFrames(frames: List<ByteArray>, label: String): Boolean {
         if (frames.isEmpty()) return true
+        if (RadarAppState.isSimulationLoopActive.value) return true
         if (!hasBluetoothPermissions()) {
             RadarAppState.appendLog("R8 CMD", "$label blocked: Bluetooth permission not granted", isWarning = true)
             return false
@@ -2397,6 +2446,65 @@ class UnidenR8BleManager(
                 return
             }
 
+            if (g.getService(V1Gen2Adapter.ESP_SERVICE_UUID) != null) {
+                val device = g.device
+                val addr = device?.address.orEmpty()
+                val deviceName = runCatching { device?.name }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: scannedEntries[addr]?.name?.takeIf { it.isNotBlank() }
+                    ?: "Valentine One V1 Gen2"
+                val discoveredUuids = (
+                    discoveredServiceUuids[addr].orEmpty() +
+                        g.services.map { it.uuid } +
+                        V1Gen2Adapter.ESP_SERVICE_UUID
+                    ).distinct()
+                if (addr.isNotBlank()) {
+                    discoveredServiceUuids[addr] = discoveredUuids
+                }
+                val selectedAdapterType = currentSelectedAdapterType()
+                val wasPassive = isPassiveSessionDiscovery
+                isGattHandshakeActive = false
+                if (selectedAdapterType == AdapterType.UNIDEN) {
+                    closeGattOnly()
+                    targetDevice = null
+                    RadarAppState.appendLog(
+                        "R8 BLE",
+                        "Blocked post-discovery V1/ESP peripheral $deviceName ($addr) — AdapterType.UNIDEN active"
+                    )
+                    if (!wasDetectorConnectedThisSession) {
+                        transitionToStandaloneGps("Blocked V1/ESP peripheral in Uniden-only mode — Standalone GPS mode")
+                    } else {
+                        RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
+                    }
+                    return
+                }
+                cancelDiscoveryAndCloseUnidenGatt()
+                if (selectedAdapterType == AdapterType.AUTO && device != null) {
+                    val handedOff = onExternalAdapterDeviceSelected?.invoke(
+                        device,
+                        deviceName,
+                        discoveredUuids,
+                        wasPassive
+                    ) == true
+                    RadarAppState.appendLog(
+                        "R8 BLE",
+                        if (handedOff) {
+                            "Post-discovery V1/ESP service detected on $deviceName ($addr) — handed off to V1 adapter"
+                        } else {
+                            "Post-discovery V1/ESP service detected on $deviceName ($addr) — closed Uniden GATT"
+                        }
+                    )
+                } else {
+                    if (selectedAdapterType == AdapterType.V1_GEN2 && device != null) {
+                        onExternalAdapterDeviceSelected?.invoke(device, deviceName, discoveredUuids, wasPassive)
+                    }
+                    RadarAppState.appendLog(
+                        "R8 BLE",
+                        "Post-discovery V1/ESP service detected on $deviceName ($addr) — closed Uniden GATT"
+                    )
+                }
+                return
+            }
+
             cccdCompleted = false
             mtuCompleted = false
             isGattReady = false
@@ -2774,7 +2882,7 @@ class UnidenR8BleManager(
             return
         }
 
-        // 2. R8w ASCII Telemetry Heartbeat channel (6C290D2E): battery, mute, compass, speed, altitude, GPS lock (C/D)
+        // 2. R8w ASCII Telemetry Heartbeat channel (6C290D2E): battery, compass, speed, altitude, GPS lock (C/D)
         if (UnidenPacketParser.isR8wTelemetryCharacteristic(characteristic.uuid)) {
             packetCounter++
             unidenAdapter.onExternalValidHeartbeat(nowMs)
@@ -2783,7 +2891,6 @@ class UnidenR8BleManager(
                 val filtered = r8wGpsColdLockFilter.filter(rawTelem, nowMs)
                 val telem = filtered.heartbeat
                 RadarAppState.updateDetectorGpsLocked(telem.isGpsLocked)
-                onMuteStateUpdated(telem.isMuted)
                 if (telem.speedMph != null) {
                     onR8SpeedTelemetry(telem.speedMph, null)
                 }
@@ -2850,7 +2957,7 @@ class UnidenR8BleManager(
                 direction = BlePacketDirection.RX_NOTIFY,
                 characteristicUuid = characteristic.uuid,
                 bytes = value,
-                parseSummary = "R8w POI/Status (${value.size}B$poiNote$telemNote): ${BlePacketLogger.formatHex(value)}",
+                parseSummary = "R8w POI/Status (${value.size}B$poiNote$telemNote)",
                 isParserMatch = true
             )
             RadarAppState.recordTelemetryPacket(isAlert = false)
@@ -2918,9 +3025,6 @@ class UnidenR8BleManager(
         }
 
         packetCounter++
-        if (packetCounter % 15L == 0L) {
-            runCatching { g?.readRemoteRssi() }
-        }
 
         // Delegate frame checksum validation, model capability normalization (R4/R8/R9),
         // detector internal GPS speed/altitude extraction, raw hex logging, and bogey emission to UnidenAdapter.

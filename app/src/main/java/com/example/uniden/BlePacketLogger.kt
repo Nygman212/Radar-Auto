@@ -48,7 +48,13 @@ data class BleHexPacketEntry(
     val hexBytes: String,
     val asciiPreview: String,
     val parseSummary: String,
-    val isParserMatch: Boolean = true
+    val isParserMatch: Boolean = true,
+    val estimatedBytes: Long = (72L + (
+        characteristicUuid.length +
+            hexBytes.length +
+            asciiPreview.length +
+            parseSummary.length
+        ) * 2L).coerceAtLeast(64L)
 )
 
 /**
@@ -76,9 +82,13 @@ object BlePacketLogger {
     const val POI_STATUS_DEDUP_INTERVAL_MS: Long = 30_000L
     const val TELEMETRY_HEARTBEAT_THROTTLE_MS: Long = 10_000L
     const val TELEMETRY_SPEED_SHIFT_THRESHOLD_MPH: Double = 10.0
+    const val V1_IDLE_DISPLAY_DEDUP_INTERVAL_MS: Long = 10_000L
 
     private const val UUID_POI_STATUS: String = "15005991"
     private const val UUID_TELEMETRY_HEARTBEAT: String = "6C290D2E"
+    private const val UUID_V1_SHORT_NOTIFY: String = "92A0B2CE"
+    private const val UUID_V1_LONG_NOTIFY: String = "92A0B4E0"
+    private val HEX_DIGITS: CharArray = "0123456789ABCDEF".toCharArray()
     private val NEVER_SUPPRESS_SHORT_UUIDS: Set<String> = setOf(
         "6EB675AB",
         "2C86686A",
@@ -92,7 +102,9 @@ object BlePacketLogger {
         var lastTelemetryPersistedMs: Long = Long.MIN_VALUE,
         var lastTelemetryGpsLocked: Boolean? = null,
         var lastTelemetryGpsLockCode: String? = null,
-        var lastTelemetrySpeedMph: Double? = null
+        var lastTelemetrySpeedMph: Double? = null,
+        var lastV1IdleDisplayHex: String? = null,
+        var lastV1IdleDisplayPersistedMs: Long = Long.MIN_VALUE
     ) {
         fun reset() {
             lastPoiStatusHex = null
@@ -101,6 +113,8 @@ object BlePacketLogger {
             lastTelemetryGpsLocked = null
             lastTelemetryGpsLockCode = null
             lastTelemetrySpeedMph = null
+            lastV1IdleDisplayHex = null
+            lastV1IdleDisplayPersistedMs = Long.MIN_VALUE
         }
     }
 
@@ -235,7 +249,7 @@ object BlePacketLogger {
         state: BleHeartbeatPruningState = heartbeatPruningState
     ): Boolean {
         if (verboseRaw) return true
-        if (direction == BlePacketDirection.GATT_EVENT) return true
+        if (direction == BlePacketDirection.GATT_EVENT || direction == BlePacketDirection.TX_WRITE) return true
 
         val normalizedChar = normalizeShortCharLabel(characteristicLabel)
         if (normalizedChar in NEVER_SUPPRESS_SHORT_UUIDS) return true
@@ -293,11 +307,49 @@ object BlePacketLogger {
                     false
                 }
             }
+            UUID_V1_SHORT_NOTIFY, UUID_V1_LONG_NOTIFY -> {
+                val frame = V1EspPacketCodec.parseFrame(payloadBytes) ?: return true
+                if (frame.packetId == V1EspPacketCodec.PACKET_INF_ALERT_DATA) {
+                    val alertRow = V1EspPacketCodec.parseInfAlertDataRow(frame.payload)
+                    if (alertRow != null && alertRow.count > 0) {
+                        state.lastV1IdleDisplayHex = null
+                        state.lastV1IdleDisplayPersistedMs = Long.MIN_VALUE
+                    }
+                    return true
+                }
+                if (frame.packetId != V1EspPacketCodec.PACKET_INF_DISPLAY_DATA) {
+                    return true
+                }
+                val display = V1EspPacketCodec.parseInfDisplayData(frame.payload) ?: return true
+                val isIdle = !display.isLaserActive && (display.signalStrengthBarMask and 0xFF) == 0
+                if (!isIdle) {
+                    state.lastV1IdleDisplayHex = null
+                    state.lastV1IdleDisplayPersistedMs = Long.MIN_VALUE
+                    return true
+                }
+                val hex = formatHex(payloadBytes)
+                val isFirst = state.lastV1IdleDisplayPersistedMs == Long.MIN_VALUE
+                val elapsedMs = if (isFirst) {
+                    Long.MAX_VALUE
+                } else {
+                    timestampMs - state.lastV1IdleDisplayPersistedMs
+                }
+                val payloadChanged = state.lastV1IdleDisplayHex == null || state.lastV1IdleDisplayHex != hex
+                val intervalElapsed = elapsedMs < 0L || elapsedMs >= V1_IDLE_DISPLAY_DEDUP_INTERVAL_MS
+                if (payloadChanged || intervalElapsed) {
+                    state.lastV1IdleDisplayHex = hex
+                    state.lastV1IdleDisplayPersistedMs = timestampMs
+                    true
+                } else {
+                    false
+                }
+            }
             else -> true
         }
     }
 
     fun estimateEntryBytes(entry: BleHexPacketEntry): Long {
+        if (entry.estimatedBytes > 0L) return entry.estimatedBytes
         val chars = entry.characteristicUuid.length +
             entry.hexBytes.length +
             entry.asciiPreview.length +
@@ -331,7 +383,7 @@ object BlePacketLogger {
     private fun prependAndEnforceFifoCap(
         current: List<BleHexPacketEntry>,
         newest: BleHexPacketEntry
-    ): List<BleHexPacketEntry> {
+    ): Pair<List<BleHexPacketEntry>, Long> {
         val result = ArrayList<BleHexPacketEntry>(minOf(current.size + 1, MAX_ENTRIES))
         var accumulatedBytes = 0L
 
@@ -351,15 +403,35 @@ object BlePacketLogger {
             result.add(item)
             accumulatedBytes += itemBytes
         }
-        _bufferUsedBytes.value = accumulatedBytes
-        return result
+        return result to accumulatedBytes
+    }
+
+    private fun appendEntryToMemoryBuffer(entry: BleHexPacketEntry) {
+        var publishedBytes = 0L
+        while (true) {
+            val current = _entries.value
+            val (updated, usedBytes) = prependAndEnforceFifoCap(current, entry)
+            if (_entries.compareAndSet(current, updated)) {
+                publishedBytes = usedBytes
+                break
+            }
+        }
+        _bufferUsedBytes.value = publishedBytes
     }
 
     fun formatHex(bytes: ByteArray): String {
         if (bytes.isEmpty()) return "<empty>"
-        return bytes.joinToString(" ") { b ->
-            String.format(Locale.US, "%02X", b.toInt() and 0xFF)
+        val out = CharArray(bytes.size * 3 - 1)
+        var pos = 0
+        for (i in bytes.indices) {
+            if (i > 0) {
+                out[pos++] = ' '
+            }
+            val v = bytes[i].toInt() and 0xFF
+            out[pos++] = HEX_DIGITS[v ushr 4]
+            out[pos++] = HEX_DIGITS[v and 0x0F]
         }
+        return String(out)
     }
 
     fun formatAsciiPreview(bytes: ByteArray): String {
@@ -653,9 +725,7 @@ object BlePacketLogger {
             parseSummary = parseSummary,
             isParserMatch = isParserMatch
         )
-        _entries.update { current ->
-            prependAndEnforceFifoCap(current, entry)
-        }
+        appendEntryToMemoryBuffer(entry)
         enqueueLineForDisk(entry, flushImmediately = false)
     }
 
@@ -673,9 +743,7 @@ object BlePacketLogger {
             parseSummary = summary,
             isParserMatch = true
         )
-        _entries.update { current ->
-            prependAndEnforceFifoCap(current, entry)
-        }
+        appendEntryToMemoryBuffer(entry)
         enqueueLineForDisk(entry, flushImmediately = false)
     }
 
@@ -704,9 +772,7 @@ object BlePacketLogger {
             isParserMatch = true
         )
         if (!_isPaused.value) {
-            _entries.update { current ->
-                prependAndEnforceFifoCap(current, entry)
-            }
+            appendEntryToMemoryBuffer(entry)
         }
         enqueueLineForDisk(entry, flushImmediately = flushImmediately)
     }

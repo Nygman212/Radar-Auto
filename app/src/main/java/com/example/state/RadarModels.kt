@@ -996,7 +996,11 @@ data class RadarHudSettings(
     val roadControlDownloadRadiusMi: Int = com.example.service.DEFAULT_ROAD_CONTROL_RADIUS_MI,
     val roadControlWeeklyWifiAutoRefreshEnabled: Boolean = true,
     val showWazeHeatmapEnabled: Boolean = false,
-    val use24HourTime: Boolean = false
+    val use24HourTime: Boolean = false,
+    val garageMuteAllowKa: Boolean = true,
+    val garageMuteAllowLaser: Boolean = true,
+    val garageMuteAllowPop: Boolean = true,
+    val garagePriorityExemptZoneIds: Set<String> = emptySet()
 ) {
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)
@@ -2367,7 +2371,9 @@ data class GpsLossMuteState(
     val matchedZoneId: String? = null,
     val matchedZoneLabel: String? = null,
     val shouldPromptSaveZone: Boolean = false,
-    val lostSinceMs: Long = 0L
+    val lostSinceMs: Long = 0L,
+    val speedExitPendingSinceMs: Long? = null,
+    val lastValidSpeedExitTickMs: Long = 0L
 )
 
 enum class PerformanceBenchmarkCategory {

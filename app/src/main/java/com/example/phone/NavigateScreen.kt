@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -130,7 +131,6 @@ fun NavigateScreen(
     val filteredSabreAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
     val tripCompleted by viewModel.tripCompleted.collectAsStateWithLifecycle()
     val isSimulationLoopActive by viewModel.isSimulationLoopActive.collectAsStateWithLifecycle()
-    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val routingFallbackNotice by viewModel.routingFallbackNotice.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
@@ -294,12 +294,14 @@ fun NavigateScreen(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .clipToBounds()
             .testTag("navigate_screen_root")
     ) {
+        val isCompactCoverWidth = isCompactSlabCoverWidth(maxWidth.value.toInt())
+
         // 1) Full-bleed high-level route overview map
         RouteOverviewMapCanvas(
             currentLocation = currentLocation,
@@ -315,7 +317,7 @@ fun NavigateScreen(
             deadReckoningState = deadReckoningState,
             sabreAlerts = mapSabreAlerts,
             tripCompleted = tripCompleted,
-            parkedVehiclePin = activeVehicleParkedPin,
+            parkedVehiclePin = visiblePhoneParkedPin,
             focusParkedPinTrigger = focusParkedPinTrigger,
             recenterBottomPadding = floatingBottomClearance,
             breadcrumbs7Day = breadcrumbs7Day,
@@ -414,6 +416,7 @@ fun NavigateScreen(
                                     vehicleName = activeVehicleProfile.displayName,
                                     distanceMeters = parkedPinDistanceMeters,
                                     useMetricUnits = settings.useMetricUnits,
+                                    isCompactWidth = isCompactCoverWidth,
                                     onSetPinHere = handleSetParkedPinHere,
                                     onFocusPin = { focusParkedPinTrigger++ },
                                     onClearPin = { viewModel.clearParkedPin(activeVehicleProfile.id) }
@@ -428,6 +431,7 @@ fun NavigateScreen(
                         ) {
                             PhoneMapRecenterButton(
                                 hasActiveRoute = isRouteInProgress,
+                                isCompactWidth = isCompactCoverWidth,
                                 onClick = { recenterMapTrigger++ }
                             )
                         }
@@ -623,7 +627,7 @@ fun NavigateScreen(
                                 },
                                 onEditEntrancePin = { fav ->
                                     val isMovingAboveLockSpeed =
-                                        currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH
+                                        viewModel.currentSpeedMph.value > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH
                                     if (isMovingAboveLockSpeed && !passengerOverrideConfirmed) {
                                         pendingPinFavoriteAfterPassengerConfirm = fav
                                         showPassengerConfirmForPin = true
@@ -1172,7 +1176,8 @@ private fun ParkedPinTopStartControl(
     onSetPinHere: () -> Unit,
     onFocusPin: () -> Unit,
     onClearPin: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isCompactWidth: Boolean = false
 ) {
     val tc = RadarTheme.colors
     val hasSavedPin = savedPin != null
@@ -1228,13 +1233,14 @@ private fun ParkedPinTopStartControl(
 
     val statusTitle = if (isHomeGaragePin) "Home Pin" else "Parked Pin"
     val statusLine = if (distanceSuffix != null) "$statusTitle · $distanceSuffix" else statusTitle
+    val compactStatusLabel = if (isHomeGaragePin) "Home" else "Parked"
 
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = tc.cardElevated.copy(alpha = 0.95f),
         border = BorderStroke(1.dp, pinAccent.copy(alpha = 0.65f)),
         shadowElevation = 4.dp,
-        modifier = modifier.widthIn(max = 264.dp)
+        modifier = modifier.widthIn(max = if (isCompactWidth) 232.dp else 264.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically
@@ -1249,10 +1255,15 @@ private fun ParkedPinTopStartControl(
                     .semantics {
                         contentDescription = "$statusLine saved for $vehicleName. Tap to locate on map"
                     }
-                    .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+                    .padding(
+                        start = if (isCompactWidth) 8.dp else 10.dp,
+                        end = if (isCompactWidth) 6.dp else 8.dp,
+                        top = 6.dp,
+                        bottom = 6.dp
+                    )
                     .testTag("parked_pin_saved_badge"),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 6.dp else 7.dp)
             ) {
                 Box(
                     modifier = Modifier
@@ -1268,12 +1279,9 @@ private fun ParkedPinTopStartControl(
                         modifier = Modifier.size(14.dp)
                     )
                 }
-                Column(
-                    modifier = Modifier.widthIn(max = 112.dp),
-                    verticalArrangement = Arrangement.spacedBy(1.dp)
-                ) {
+                if (isCompactWidth) {
                     Text(
-                        text = statusLine,
+                        text = compactStatusLabel,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                         color = pinAccent,
@@ -1281,13 +1289,28 @@ private fun ParkedPinTopStartControl(
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "Tap to locate",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tc.textSecondary,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                } else {
+                    Column(
+                        modifier = Modifier.widthIn(max = 112.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = statusLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = pinAccent,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Tap to locate",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tc.textSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
 
@@ -1391,9 +1414,40 @@ private fun BreadcrumbsTogglePill(
 private fun PhoneMapRecenterButton(
     hasActiveRoute: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isCompactWidth: Boolean = false
 ) {
     val tc = RadarTheme.colors
+    val actionLabel = stringResource(
+        if (hasActiveRoute) R.string.overview_fit_route else R.string.overview_recenter
+    )
+    val iconVector = if (hasActiveRoute) Icons.Default.CenterFocusStrong else Icons.Default.MyLocation
+
+    if (isCompactWidth) {
+        Surface(
+            onClick = onClick,
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+            contentColor = tc.accent,
+            border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.55f)),
+            shadowElevation = 6.dp,
+            modifier = modifier
+                .size(48.dp)
+                .semantics { contentDescription = actionLabel }
+                .testTag("map_recenter_button")
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = iconVector,
+                    contentDescription = actionLabel,
+                    tint = tc.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        return
+    }
+
     Button(
         onClick = onClick,
         shape = RoundedCornerShape(24.dp),
@@ -1409,14 +1463,12 @@ private fun PhoneMapRecenterButton(
             .testTag("map_recenter_button")
     ) {
         Icon(
-            imageVector = if (hasActiveRoute) Icons.Default.CenterFocusStrong else Icons.Default.MyLocation,
+            imageVector = iconVector,
             contentDescription = null,
             modifier = Modifier.size(18.dp)
         )
         Text(
-            text = stringResource(
-                if (hasActiveRoute) R.string.overview_fit_route else R.string.overview_recenter
-            ),
+            text = actionLabel,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,

@@ -1,5 +1,6 @@
 package com.example.uniden
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.location.Location
@@ -130,24 +131,28 @@ class RadarAdapterCoordinator(
             }
         }
 
+        private fun isQuietRideMutedBogey(bogey: Bogey): Boolean =
+            bogey.band != RadarBand.LASER && bogey.hardwareMuteCode == 6
+
         /**
          * Returns true when active bogeys exist and either all active bogeys are Quiet-Ride muted
-         * (`hardwareMuteCode == 6`) or the highest-priority bogey has `hardwareMuteCode == 6`
-         * without a conflicting unmuted higher/equal-priority threat (e.g. unmuted `Ka`, `Laser`,
-         * or `POP`). Used to skip outbound `BTreqMUTE:1` writes that trigger `BTdnGDEND:1=0`.
+         * (`hardwareMuteCode == 6`, never counting `RadarBand.LASER`) or the highest-priority bogey
+         * is Quiet-Ride muted without a conflicting unmuted higher/equal-priority threat (e.g.
+         * unmuted `Ka`, `Laser`, or `POP`). Used to skip outbound `BTreqMUTE:1` writes that trigger
+         * `BTdnGDEND:1=0`.
          */
         fun isPriorityAlertQuietRideMuted(
             bogeys: List<Bogey> = RadarAppState.activeNormalizedBogeys.value
         ): Boolean {
             val valid = bogeys.filterNot { it.isJunked }
             if (valid.isEmpty()) return false
-            if (valid.all { it.hardwareMuteCode == 6 }) return true
+            if (valid.all { isQuietRideMutedBogey(it) }) return true
             val highestPriority = selectHighestPriorityBogey(valid) ?: return false
-            if (highestPriority.hardwareMuteCode != 6) return false
+            if (!isQuietRideMutedBogey(highestPriority)) return false
             val highestRank = bandMutePriorityRank(highestPriority.band)
             val hasConflictingUnmutedThreat = valid.any { bogey ->
                 !bogey.isMuted &&
-                    bogey.hardwareMuteCode != 6 &&
+                    !isQuietRideMutedBogey(bogey) &&
                     bandMutePriorityRank(bogey.band) >= highestRank
             }
             return !hasConflictingUnmutedThreat
@@ -302,20 +307,46 @@ class RadarAdapterCoordinator(
             )?.value
         }
 
+        internal fun resolveUnidenPairedBleUuid(
+            serviceOrCharUuid: String? = null,
+            discoveredUuids: List<UUID> = emptyList()
+        ): String {
+            val explicit = serviceOrCharUuid?.trim()
+                ?.takeIf {
+                    it.isNotEmpty() &&
+                        !it.equals(V1Gen2Adapter.ESP_SERVICE_UUID.toString(), ignoreCase = true)
+                }
+            if (explicit != null) return explicit
+            val discoveredUniden = discoveredUuids
+                .firstOrNull { UnidenPacketParser.isKnownUnidenServiceUuid(it) }
+                ?.toString()
+            return discoveredUniden ?: UnidenPacketParser.R8W_SERVICE_UUID.toString()
+        }
+
         /**
-         * Promotes the highest-priority unmuted threat (e.g. unmuted 8-bar `K`, `Ka`, `Laser`,
-         * or `POP`) over any muted priority bogey (e.g. fading muted 2-bar `Ka` or muted `K`)
-         * BEFORE alert promotion or hardware mute synchronization runs.
+         * Normalizes any `RadarBand.LASER` bogey carrying `hardwareMuteCode == 6` (Quiet Ride) to
+         * unmuted before ranking, and promotes the highest-priority unmuted threat (e.g. unmuted
+         * 8-bar `K`, `Ka`, `Laser`, or `POP`) over any muted priority bogey BEFORE alert promotion
+         * or hardware mute synchronization runs.
          */
         internal fun reconcileMixedMutePriorityOrder(bogeys: List<Bogey>): List<Bogey> {
-            val valid = bogeys.filterNot { it.isJunked }
-            if (valid.size < 2) return bogeys
+            var normalizedLaserQuietRide = false
+            val normalized = bogeys.map { bogey ->
+                if (bogey.band == RadarBand.LASER && bogey.hardwareMuteCode == 6) {
+                    normalizedLaserQuietRide = true
+                    bogey.copy(isMuted = false, hardwareMuteCode = null)
+                } else {
+                    bogey
+                }
+            }
+            val valid = normalized.filterNot { it.isJunked }
+            if (valid.size < 2) return normalized
             val flagged = valid.firstOrNull { it.isPriority } ?: valid.first()
-            if (!flagged.isMuted) return bogeys
+            if (!flagged.isMuted && !normalizedLaserQuietRide) return normalized
             val bestUnmuted = selectHighestPriorityBogey(valid)
                 ?.takeIf { !it.isMuted }
-                ?: return bogeys
-            return bogeys.map { bogey ->
+                ?: return normalized
+            return normalized.map { bogey ->
                 val shouldBePriority = bogey === bestUnmuted
                 if (bogey.isPriority == shouldBePriority) bogey else bogey.copy(isPriority = shouldBePriority)
             }
@@ -418,9 +449,11 @@ class RadarAdapterCoordinator(
             RadarAppState.syncConnectedMuteFlag(true)
             RadarAppState.syncActiveAlertMuteFlag(true)
 
+            val simulationActive = RadarAppState.isSimulationLoopActive.value
             val conn = RadarAppState.unidenConnectionState.value
             val isConnected = conn is UnidenConnectionState.Connected
-            val canDispatchHardwareMute = isConnected &&
+            val canDispatchHardwareMute = !simulationActive &&
+                isConnected &&
                 caps.supportsRemoteMute &&
                 (isV1Gen2 || (!alreadyHwMuted && !quietRideMuted))
             val dispatchedToHardware = if (canDispatchHardwareMute) {
@@ -428,7 +461,7 @@ class RadarAdapterCoordinator(
                 RadarAppState.dispatch(RadarCommand.MuteR8(targetMuted = true))
                 RadarAppState.serviceRunning.value
             } else {
-                if (quietRideMuted) {
+                if (quietRideMuted && !simulationActive) {
                     RadarAppState.appendLog(
                         "R8 CMD",
                         "App audio silenced • skipped BTreqMUTE:1 (Quiet-Ride field[7]==6 active)"
@@ -448,17 +481,22 @@ class RadarAdapterCoordinator(
                     message = "$shortLabel & App Audio Muted"
                 )
             } else {
-                if (!isConnected) {
+                if (!isConnected && !simulationActive) {
                     RadarAppState.dispatch(RadarCommand.AutoConnectR8)
                 }
                 val msg = when {
+                    simulationActive -> "Audio muted locally (simulation active)"
                     !isConnected -> "Audio muted locally • Linking Radar BLE..."
                     !caps.supportsRemoteMute -> "App audio muted • $shortLabel remote mute unsupported"
                     quietRideMuted -> "App audio muted • $shortLabel already Quiet-Ride muted"
                     alreadyHwMuted -> "App audio muted • $shortLabel already hardware muted"
                     else -> "App muted • $shortLabel BLE service inactive"
                 }
-                RadarAppState.appendLog("R8 CMD", msg, isWarning = !quietRideMuted && !alreadyHwMuted)
+                RadarAppState.appendLog(
+                    "R8 CMD",
+                    msg,
+                    isWarning = !simulationActive && !quietRideMuted && !alreadyHwMuted
+                )
                 R8CommandFeedback(
                     command = "MUTE",
                     deliveredToHardware = false,
@@ -489,11 +527,12 @@ class RadarAdapterCoordinator(
             RadarAppState.syncActiveAlertMuteFlag(false)
             RadarAppState.setR8Muted(muted = false, dispatchHardwareCommand = false)
 
+            val simulationActive = RadarAppState.isSimulationLoopActive.value
             val conn = RadarAppState.unidenConnectionState.value
             val isConnected = conn is UnidenConnectionState.Connected
             val caps = RadarAppState.activeDetectorCapabilities.value
             val shortLabel = if (isConnected) caps.shortName.ifBlank { "Radar" } else "Radar"
-            val canDispatchHardwareUnmute = isConnected && caps.supportsRemoteMute
+            val canDispatchHardwareUnmute = !simulationActive && isConnected && caps.supportsRemoteMute
             val dispatchedToHardware = if (canDispatchHardwareUnmute) {
                 openPostMuteTxSilenceHoldoverIfAlertActive(expectedMuted = false, nowMs = nowMs)
                 RadarAppState.dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
@@ -510,6 +549,7 @@ class RadarAdapterCoordinator(
                 )
             } else {
                 val msg = when {
+                    simulationActive -> "Audio unmuted locally (simulation active)"
                     !isConnected -> "Audio unmuted locally"
                     !caps.supportsRemoteMute -> "App audio unmuted • $shortLabel remote mute unsupported"
                     else -> "App unmuted • $shortLabel BLE service inactive"
@@ -817,8 +857,22 @@ class RadarAdapterCoordinator(
                 (v1Gen2Adapter.isGattConnected() ||
                     RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected)
         }
+        bleManager.isExternalAdapterConnecting = {
+            selectedAdapterType != AdapterType.UNIDEN &&
+                activeAdapter === v1Gen2Adapter &&
+                v1Gen2Adapter.state == DetectorAdapterState.RECONNECTING &&
+                RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connecting
+        }
         bleManager.onExternalAdapterDeviceSelected = { device, deviceName, serviceUuids, _ ->
             routeDiscoveredDeviceToActiveAdapter(device, deviceName, serviceUuids)
+        }
+        bleManager.unidenAdapter.onPairedEndpointDiscovered = { macAddress, serviceOrCharUuid ->
+            if (selectedAdapterType != AdapterType.V1_GEN2) {
+                persistUnidenPairedEndpoint(
+                    macAddress = macAddress,
+                    serviceOrCharUuid = serviceOrCharUuid
+                )
+            }
         }
         bindActiveAdapter(resolveAdapterForType(selectedAdapterType), teardownPrevious = false)
     }
@@ -1091,13 +1145,18 @@ class RadarAdapterCoordinator(
         }
     }
 
-    private fun handleLaserJammerModeReport(
+    internal fun handleLaserJammerModeReport(
         jammerMode: LaserJammerState?,
         isHardwareRearmed: Boolean
     ) {
         val clearedByRearm = isHardwareRearmed || jammerMode == LaserJammerState.NONE
         when {
-            jammerMode == LaserJammerState.RECEIVE_ONLY -> latchedReceiveOnlyMode = true
+            jammerMode == LaserJammerState.RECEIVE_ONLY -> {
+                latchedReceiveOnlyMode = true
+                if (liveLaserBogeyJammerState == LaserJammerState.JAMMING) {
+                    liveLaserBogeyJammerState = LaserJammerState.RECEIVE_ONLY
+                }
+            }
             clearedByRearm -> {
                 latchedReceiveOnlyMode = false
                 if (liveLaserBogeyJammerState == LaserJammerState.RECEIVE_ONLY) {
@@ -1108,7 +1167,7 @@ class RadarAdapterCoordinator(
         recomputeAndPublishLaserJammerState(forceClearReceiveOnly = clearedByRearm)
     }
 
-    private fun reconcileLaserJammerStateFromBogeys(bogeys: List<Bogey>) {
+    internal fun reconcileLaserJammerStateFromBogeys(bogeys: List<Bogey>) {
         val bestLiveState = bogeys
             .asSequence()
             .filter { !it.isJunked && it.band == RadarBand.LASER }
@@ -1121,12 +1180,20 @@ class RadarAdapterCoordinator(
             }
             .maxByOrNull { jammerSeverityRank(it) }
             ?: LaserJammerState.NONE
-        when (bestLiveState) {
-            LaserJammerState.RECEIVE_ONLY -> latchedReceiveOnlyMode = true
-            LaserJammerState.JAMMING -> latchedReceiveOnlyMode = false
-            LaserJammerState.DISARMED, LaserJammerState.NONE -> Unit
+        val receiveOnlyLatched = latchedReceiveOnlyMode || RadarAppState.isLaserJammerReceiveOnlyLatched()
+        val effectiveLiveState = when (bestLiveState) {
+            LaserJammerState.RECEIVE_ONLY -> {
+                latchedReceiveOnlyMode = true
+                LaserJammerState.RECEIVE_ONLY
+            }
+            LaserJammerState.JAMMING -> {
+                // Preserve RECEIVE_ONLY latch against lingering 7/8-field JAMMING frames that lack
+                // a 9th field until Laser clears or hardware 3=1 re-arm arrives.
+                if (receiveOnlyLatched) LaserJammerState.RECEIVE_ONLY else LaserJammerState.JAMMING
+            }
+            LaserJammerState.DISARMED, LaserJammerState.NONE -> LaserJammerState.NONE
         }
-        liveLaserBogeyJammerState = bestLiveState
+        liveLaserBogeyJammerState = effectiveLiveState
         recomputeAndPublishLaserJammerState()
     }
 
@@ -1254,6 +1321,82 @@ class RadarAdapterCoordinator(
         return settings.preferredR8Address.trim()
             .ifBlank { DetectorAdapterPrefs.getLastPairedBleMac(context).trim() }
             .ifBlank { null }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun safeBluetoothDeviceName(device: BluetoothDevice): String? =
+        runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun isExplicitTargetV1Peripheral(
+        targetAddr: String,
+        deviceName: String?,
+        discoveredUuids: List<UUID>
+    ): Boolean {
+        if (selectedAdapterType == AdapterType.UNIDEN) return false
+        val matchesV1 = DetectorBleUuidRegistry.matchesAdapterType(
+            adapterType = AdapterType.V1_GEN2,
+            deviceName = deviceName,
+            serviceUuids = discoveredUuids
+        )
+        if (matchesV1) return true
+        val matchesUniden = DetectorBleUuidRegistry.matchesAdapterType(
+            adapterType = AdapterType.UNIDEN,
+            deviceName = deviceName,
+            serviceUuids = discoveredUuids
+        )
+        if (matchesUniden) return false
+        if (selectedAdapterType == AdapterType.V1_GEN2) return true
+        val settings = RadarAppState.settings.value
+        val savedMac = settings.preferredR8Address.trim()
+            .ifBlank { DetectorAdapterPrefs.getLastPairedBleMac(context).trim() }
+        val savedUuid = settings.lastPairedBleUuid
+            .ifBlank { DetectorAdapterPrefs.getLastPairedBleUuid(context) }
+        return savedMac.isNotBlank() &&
+            targetAddr.equals(savedMac, ignoreCase = true) &&
+            savedUuid.equals(V1Gen2Adapter.ESP_SERVICE_UUID.toString(), ignoreCase = true)
+    }
+
+    /**
+     * Explicitly overwrites `KEY_LAST_PAIRED_BLE_UUID` (in both [DetectorAdapterPrefs] and
+     * [SettingsStore]) with a non-blank Uniden service/characteristic UUID so a stale
+     * `V1Gen2Adapter.ESP_SERVICE_UUID` never lingers alongside a Uniden MAC, while passing
+     * `adapterType = null` so `AdapterType.AUTO` stays `AUTO` and explicit `UNIDEN` stays `UNIDEN`.
+     */
+    private fun persistUnidenPairedEndpoint(
+        macAddress: String,
+        serviceOrCharUuid: String? = null,
+        discoveredUuids: List<UUID> = emptyList()
+    ) {
+        val cleanMac = macAddress.trim()
+        if (cleanMac.isEmpty()) return
+        val resolvedUuid = resolveUnidenPairedBleUuid(
+            serviceOrCharUuid = serviceOrCharUuid,
+            discoveredUuids = discoveredUuids
+        )
+        DetectorAdapterPrefs.saveLastPairedBleEndpoint(
+            context = context,
+            macAddress = cleanMac,
+            serviceOrCharUuid = resolvedUuid,
+            adapterType = null
+        )
+        val cur = RadarAppState.settings.value
+        if (!cur.preferredR8Address.equals(cleanMac, ignoreCase = true) ||
+            !cur.lastPairedBleUuid.equals(resolvedUuid, ignoreCase = true)
+        ) {
+            RadarAppState.updateSettings(
+                cur.copy(
+                    preferredR8Address = cleanMac,
+                    lastPairedBleUuid = resolvedUuid
+                )
+            )
+        }
+        scope.launch {
+            settingsStore.savePreferredR8Address(
+                address = cleanMac,
+                serviceOrCharUuid = resolvedUuid,
+                adapterType = null
+            )
+        }
     }
 
     /**
@@ -1491,6 +1634,7 @@ class RadarAdapterCoordinator(
                 true
             }
             RadarCommand.AutoConnectR8 -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 if (selectedAdapterType == AdapterType.V1_GEN2) {
                     bleManager.cancelDiscoveryAndCloseUnidenGatt()
                     bleManager.unidenAdapter.onGattDisconnected(unexpected = false)
@@ -1512,6 +1656,7 @@ class RadarAdapterCoordinator(
                 true
             }
             RadarCommand.StartSessionDetectorScan -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 if (selectedAdapterType == AdapterType.UNIDEN) {
                     v1Gen2Adapter.disconnect()
                 } else if (selectedAdapterType == AdapterType.V1_GEN2) {
@@ -1526,6 +1671,7 @@ class RadarAdapterCoordinator(
                 true
             }
             RadarCommand.StartBleScan -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 bleManager.startBleScan()
                 true
             }
@@ -1534,8 +1680,25 @@ class RadarAdapterCoordinator(
                 true
             }
             is RadarCommand.ConnectR8Device -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 val targetAddr = command.device.address
-                scope.launch { settingsStore.savePreferredR8Address(targetAddr) }
+                val targetName = safeBluetoothDeviceName(command.device)
+                    ?: bleManager.getScannedDeviceName(targetAddr)
+                val targetUuids = bleManager.getDiscoveredServiceUuids(targetAddr)
+                if (isExplicitTargetV1Peripheral(targetAddr, targetName, targetUuids)) {
+                    scope.launch {
+                        settingsStore.savePreferredR8Address(
+                            address = targetAddr,
+                            serviceOrCharUuid = V1Gen2Adapter.ESP_SERVICE_UUID.toString(),
+                            adapterType = null
+                        )
+                    }
+                } else {
+                    persistUnidenPairedEndpoint(
+                        macAddress = targetAddr,
+                        discoveredUuids = targetUuids
+                    )
+                }
                 if (selectedAdapterType == AdapterType.UNIDEN ||
                     !v1Gen2Adapter.getActiveDeviceAddress().equals(targetAddr, ignoreCase = true)
                 ) {
@@ -1546,8 +1709,28 @@ class RadarAdapterCoordinator(
                 true
             }
             is RadarCommand.ConnectR8Address -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 val targetAddr = command.address.trim()
-                scope.launch { settingsStore.savePreferredR8Address(targetAddr) }
+                val targetName = bleManager.getScannedDeviceName(targetAddr)
+                    ?: RadarAppState.scannedBleDevices.value
+                        .firstOrNull { it.address.equals(targetAddr, ignoreCase = true) }?.name
+                    ?: RadarAppState.pairedDevices.value
+                        .firstOrNull { it.address.equals(targetAddr, ignoreCase = true) }?.name
+                val targetUuids = bleManager.getDiscoveredServiceUuids(targetAddr)
+                if (isExplicitTargetV1Peripheral(targetAddr, targetName, targetUuids)) {
+                    scope.launch {
+                        settingsStore.savePreferredR8Address(
+                            address = targetAddr,
+                            serviceOrCharUuid = V1Gen2Adapter.ESP_SERVICE_UUID.toString(),
+                            adapterType = null
+                        )
+                    }
+                } else {
+                    persistUnidenPairedEndpoint(
+                        macAddress = targetAddr,
+                        discoveredUuids = targetUuids
+                    )
+                }
                 if (selectedAdapterType == AdapterType.UNIDEN ||
                     !v1Gen2Adapter.getActiveDeviceAddress().equals(targetAddr, ignoreCase = true)
                 ) {
@@ -1562,6 +1745,7 @@ class RadarAdapterCoordinator(
                 true
             }
             is RadarCommand.SetR8SensitivityMode -> {
+                if (RadarAppState.isSimulationLoopActive.value) return true
                 if (activeAdapter.capabilities.adapterType == AdapterType.UNIDEN) {
                     telemetryCoordinator.setManualSensitivityMode(command.mode)
                 }
@@ -1710,6 +1894,8 @@ class RadarAdapterCoordinator(
         bleManager.selectedAdapterTypeProvider = null
         bleManager.onExternalAdapterDeviceSelected = null
         bleManager.isExternalAdapterConnected = null
+        bleManager.isExternalAdapterConnecting = null
+        bleManager.unidenAdapter.onPairedEndpointDiscovered = null
         onLaserJammerStateChanged = null
         clearUnidenLaserJammerCallbacks()
         bleManager.stopBleScan()

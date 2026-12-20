@@ -303,7 +303,9 @@ object UnidenPacketParser {
             )
         }
 
-        val vendorChars = descriptors.filterNot { isStandardSystemService(it.serviceUuid) }
+        val vendorChars = descriptors.filterNot {
+            isStandardSystemService(it.serviceUuid) || it.serviceUuid == V1Gen2Adapter.ESP_SERVICE_UUID
+        }
         val namedWrite = vendorChars.firstOrNull { d ->
             FALLBACK_WRITE_SHORTS.any { matchesShortUuid(d.characteristicUuid, it) } &&
                 isWritableProperty(d.properties)
@@ -371,11 +373,14 @@ object UnidenPacketParser {
     private fun isBandProtectedFromMuteMemory(band: RadarBand): Boolean =
         band == RadarBand.KA || band == RadarBand.LASER || band == RadarBand.POP
 
-    private fun encodeMmemFrequencyMhz(frequencyGhz: Double, band: RadarBand): Int? {
-        if (isBandProtectedFromMuteMemory(band)) return null
+    internal fun isBandEligibleForMuteMemory(band: RadarBand): Boolean =
+        band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD || band == RadarBand.GATSO
+
+    internal fun encodeMmemFrequencyMhz(frequencyGhz: Double, band: RadarBand): Int? {
+        if (isBandProtectedFromMuteMemory(band) || !isBandEligibleForMuteMemory(band)) return null
         if (!frequencyGhz.isFinite() || frequencyGhz <= 0.0) return null
         val baseMhz = (frequencyGhz * 1_000.0).roundToInt()
-        if (baseMhz <= 0) return null
+        if (!isValidFrequencyForBand(band, baseMhz)) return null
         return if (band == RadarBand.MRCD) baseMhz + R8W_MRCD_MMEM_OFFSET_MHZ else baseMhz
     }
 
@@ -1200,9 +1205,16 @@ object UnidenPacketParser {
             }
         }
 
+        val isArrowlessSevenFieldLaser = parsedBand == RadarBand.LASER &&
+            isStandardR8wLayout &&
+            tokens.size == 7 &&
+            parseDirectionLetterToken(tokens[6]) == null
+
         var direction: RadarDirection? = null
         var dirTokenIdx = -1
-        if (isStandardR8wLayout && tokens.size > 6) {
+        if (isArrowlessSevenFieldLaser) {
+            direction = RadarDirection.UNKNOWN
+        } else if (isStandardR8wLayout && tokens.size > 6) {
             direction = parseDirectionFieldToken(tokens[6])
             dirTokenIdx = 6
         } else {
@@ -1292,7 +1304,11 @@ object UnidenPacketParser {
             }
         }
 
-        val field8StateCode = if (isStandardR8wLayout) tokens.getOrNull(7)?.toIntOrNull() else null
+        val field8StateCode = when {
+            isArrowlessSevenFieldLaser -> tokens[6].toIntOrNull()
+            isStandardR8wLayout -> tokens.getOrNull(7)?.toIntOrNull()
+            else -> null
+        }
         val hardwareMuteCode = field8StateCode?.takeIf { it in 1..6 }
         // R8w/R9w 6EB675AB field[7] live hardware mute/status state (codes 1..6):
         // `1` -> unmuted (active),
@@ -2064,20 +2080,46 @@ object UnidenPacketParser {
 
     private const val KPH_TO_MPH = 0.62137119
     private const val FEET_TO_METERS = 0.3048
+    private val SPEED_KEY_REGEX =
+        Regex("""(?i)\b(?:SPD|SPEED)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(KPH|KMH|KM/H|MPH)?""")
+    private val LIMIT_KEY_REGEX =
+        Regex("""(?i)\b(?:LIM|LIMIT|SL|SPEEDLIMIT|SPD_LIM)\s*[:=]\s*(\d+)\s*(KPH|KMH|KM/H|MPH)?""")
+    private val ALT_KEY_REGEX =
+        Regex("""(?i)\b(?:ALT|ALTITUDE|ELEV)\s*[:=]\s*(-?\d+(?:\.\d+)?)\s*(FT|FEET|M|METERS)?""")
 
     fun parseSpeedAndLimitTelemetry(raw: ByteArray): R8SpeedLimitTelemetry? {
-        if (raw.isEmpty()) return null
+        if (raw.isEmpty() || isR8wAlertClearFrame(raw)) return null
         val text = String(raw, StandardCharsets.US_ASCII)
             .replace("\u0000", "")
             .trim()
         if (text.isEmpty()) return null
+
+        // Fast-fail standard unannotated Uniden alert CSV frames (e.g. `1,00,KA,...` or `0&1,00,K,...`)
+        // to skip regex scanning on hot-path radar alert notifications.
+        if (!text.contains('=') && !text.contains(':')) {
+            val slotStart = when {
+                text.startsWith("1,00,") -> 0
+                text.contains("&1,00,") -> text.indexOf("&1,00,") + 1
+                else -> -1
+            }
+            if (slotStart >= 0) {
+                val bandStart = slotStart + 5
+                val bandEnd = text.indexOf(',', bandStart)
+                val bandToken = if (bandEnd > bandStart) {
+                    text.substring(bandStart, bandEnd).trim()
+                } else {
+                    text.substring(bandStart).trim()
+                }
+                if (parseAsciiBandToken(bandToken) != null) return null
+            }
+        }
 
         var speedMph: Double? = null
         var limitMph: Int? = null
         var altitudeMeters: Double? = null
 
         // Key-value / labeled format (e.g., SPD=62,LIM=55,ALT=420FT or SPEED:62MPH,LIMIT:55)
-        val speedKeyMatch = Regex("""(?i)\b(?:SPD|SPEED)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(KPH|KMH|KM/H|MPH)?""").find(text)
+        val speedKeyMatch = SPEED_KEY_REGEX.find(text)
         if (speedKeyMatch != null) {
             val rawVal = speedKeyMatch.groupValues[1].toDoubleOrNull()
             val unit = speedKeyMatch.groupValues[2].uppercase(Locale.US)
@@ -2086,7 +2128,7 @@ object UnidenPacketParser {
             }
         }
 
-        val limitKeyMatch = Regex("""(?i)\b(?:LIM|LIMIT|SL|SPEEDLIMIT|SPD_LIM)\s*[:=]\s*(\d+)\s*(KPH|KMH|KM/H|MPH)?""").find(text)
+        val limitKeyMatch = LIMIT_KEY_REGEX.find(text)
         if (limitKeyMatch != null) {
             val rawVal = limitKeyMatch.groupValues[1].toDoubleOrNull()
             val unit = limitKeyMatch.groupValues[2].uppercase(Locale.US)
@@ -2096,7 +2138,7 @@ object UnidenPacketParser {
             }
         }
 
-        val altKeyMatch = Regex("""(?i)\b(?:ALT|ALTITUDE|ELEV)\s*[:=]\s*(-?\d+(?:\.\d+)?)\s*(FT|FEET|M|METERS)?""").find(text)
+        val altKeyMatch = ALT_KEY_REGEX.find(text)
         if (altKeyMatch != null) {
             val rawAlt = altKeyMatch.groupValues[1].toDoubleOrNull()
             val unit = altKeyMatch.groupValues[2].uppercase(Locale.US)

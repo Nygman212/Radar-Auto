@@ -1032,6 +1032,77 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setGarageMuteAllowKa(enabled: Boolean) {
+        val current = settings.value
+        if (current.garageMuteAllowKa != enabled) {
+            RadarAppState.updateSettings(current.copy(garageMuteAllowKa = enabled))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setGarageMuteAllowKa(enabled)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference write failure; in-memory value remains applied.
+            }
+        }
+    }
+
+    fun setGarageMuteAllowLaser(enabled: Boolean) {
+        val current = settings.value
+        if (current.garageMuteAllowLaser != enabled) {
+            RadarAppState.updateSettings(current.copy(garageMuteAllowLaser = enabled))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setGarageMuteAllowLaser(enabled)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference write failure; in-memory value remains applied.
+            }
+        }
+    }
+
+    fun setGarageMuteAllowPop(enabled: Boolean) {
+        val current = settings.value
+        if (current.garageMuteAllowPop != enabled) {
+            RadarAppState.updateSettings(current.copy(garageMuteAllowPop = enabled))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setGarageMuteAllowPop(enabled)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference write failure; in-memory value remains applied.
+            }
+        }
+    }
+
+    fun setGarageZonePriorityExempt(zoneId: String, exempt: Boolean) {
+        val cleanZoneId = zoneId.trim()
+        if (cleanZoneId.isEmpty()) return
+        val current = settings.value
+        val nextIds = if (exempt) {
+            current.garagePriorityExemptZoneIds + cleanZoneId
+        } else {
+            current.garagePriorityExemptZoneIds - cleanZoneId
+        }
+        if (current.garagePriorityExemptZoneIds != nextIds) {
+            RadarAppState.updateSettings(current.copy(garagePriorityExemptZoneIds = nextIds))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setGarageZonePriorityExempt(cleanZoneId, exempt)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference write failure; in-memory value remains applied.
+            }
+        }
+    }
+
     fun syncOsmRoadControlsNow(forceRefresh: Boolean = true) {
         if (serviceRunning.value) {
             RadarAppState.requestSyncOsmRoadControlsNow(forceRefresh = forceRefresh)

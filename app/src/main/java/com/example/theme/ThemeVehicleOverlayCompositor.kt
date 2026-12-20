@@ -55,13 +55,131 @@ object ThemeVehicleOverlayCompositor {
     const val STANDARD_GARAGE_BODY_WIDTH_FRACTION: Float = 0.465f
     const val CUSTOM_SPRITE_MAX_PARITY_SCALE: Float =
         STANDARD_GARAGE_BODY_HEIGHT_FRACTION / NORMALIZED_THEME_SPRITE_FILL_FRACTION // ~0.7214f
+    const val VISIBLE_ALPHA_THRESHOLD: Int = 8
     private const val CUSTOM_SPRITE_MIN_PARITY_SCALE: Float = 0.48f
+
+    /**
+     * Pure-JVM half-open pixel bounding box `[left, right) x [top, bottom)` representing the
+     * tight visible non-transparent region of a custom vehicle sprite.
+     */
+    data class VisiblePixelBounds(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int
+    ) {
+        val width: Int get() = (right - left).coerceAtLeast(0)
+        val height: Int get() = (bottom - top).coerceAtLeast(0)
+        val isEmpty: Boolean get() = width <= 0 || height <= 0
+    }
+
+    /**
+     * Pure-JVM placement mapping a trimmed visible sprite bounding box uniformly centered into
+     * the target avatar canvas to match built-in Garage vehicle body proportions.
+     */
+    data class NormalizedSpritePlacement(
+        val sourceBounds: VisiblePixelBounds,
+        val destLeft: Float,
+        val destTop: Float,
+        val destRight: Float,
+        val destBottom: Float,
+        val uniformScale: Float
+    ) {
+        val destWidth: Float get() = (destRight - destLeft).coerceAtLeast(0f)
+        val destHeight: Float get() = (destBottom - destTop).coerceAtLeast(0f)
+    }
 
     private val cacheLock = Any()
 
     private val rawLayerCache = object : LruCache<String, Bitmap>(RAW_CACHE_MAX_ENTRIES) {}
     private val layerOpaqueBoundsCache = object : LruCache<String, Rect>(RAW_CACHE_MAX_ENTRIES) {}
     private val compositeCache = object : LruCache<String, Bitmap>(COMPOSITE_CACHE_MAX_ENTRIES) {}
+
+    /**
+     * Pure-JVM scanner computing the tight bounding box of pixels whose alpha strictly exceeds
+     * [alphaThreshold] (default `8`), returning `null` when the sprite is empty or fully transparent.
+     */
+    fun computeVisibleAlphaBounds(
+        width: Int,
+        height: Int,
+        alphaAt: (x: Int, y: Int) -> Int,
+        alphaThreshold: Int = VISIBLE_ALPHA_THRESHOLD
+    ): VisiblePixelBounds? {
+        if (width <= 0 || height <= 0) return null
+        val threshold = alphaThreshold.coerceIn(0, 254)
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val alpha = alphaAt(x, y) and 0xFF
+                if (alpha > threshold) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return null
+        return VisiblePixelBounds(
+            left = minX,
+            top = minY,
+            right = maxX + 1,
+            bottom = maxY + 1
+        )
+    }
+
+    /**
+     * Pure-JVM helper computing the centered uniform destination rect for a trimmed visible
+     * silhouette inside a [targetSizePx]×[targetSizePx] avatar box. Falls back safely to full
+     * source bounds `(0, 0, sourceWidth, sourceHeight)` when [visibleBounds] is null or empty.
+     */
+    fun resolveNormalizedTrimmedPlacement(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        visibleBounds: VisiblePixelBounds?,
+        targetSizePx: Int,
+        targetWidthFraction: Float = STANDARD_GARAGE_BODY_WIDTH_FRACTION,
+        targetHeightFraction: Float = STANDARD_GARAGE_BODY_HEIGHT_FRACTION
+    ): NormalizedSpritePlacement {
+        val safeSrcW = sourceWidth.coerceAtLeast(1)
+        val safeSrcH = sourceHeight.coerceAtLeast(1)
+        val safeTargetPx = targetSizePx.coerceAtLeast(1).toFloat()
+        val safeWidthFrac = (if (targetWidthFraction.isFinite()) targetWidthFraction else STANDARD_GARAGE_BODY_WIDTH_FRACTION)
+            .coerceIn(0.1f, 1.0f)
+        val safeHeightFrac = (if (targetHeightFraction.isFinite()) targetHeightFraction else STANDARD_GARAGE_BODY_HEIGHT_FRACTION)
+            .coerceIn(0.1f, 1.0f)
+
+        val clampedBounds = visibleBounds
+            ?.let { b ->
+                val l = b.left.coerceIn(0, safeSrcW)
+                val t = b.top.coerceIn(0, safeSrcH)
+                val r = b.right.coerceIn(l, safeSrcW)
+                val bt = b.bottom.coerceIn(t, safeSrcH)
+                VisiblePixelBounds(l, t, r, bt).takeUnless { it.isEmpty }
+            }
+            ?: VisiblePixelBounds(0, 0, safeSrcW, safeSrcH)
+
+        val maxBodyW = safeTargetPx * safeWidthFrac
+        val maxBodyH = safeTargetPx * safeHeightFrac
+        val scaleX = maxBodyW / clampedBounds.width.toFloat()
+        val scaleY = maxBodyH / clampedBounds.height.toFloat()
+        val uniformScale = minOf(scaleX, scaleY)
+        val outW = clampedBounds.width.toFloat() * uniformScale
+        val outH = clampedBounds.height.toFloat() * uniformScale
+        val destLeft = (safeTargetPx - outW) * 0.5f
+        val destTop = (safeTargetPx - outH) * 0.5f
+        return NormalizedSpritePlacement(
+            sourceBounds = clampedBounds,
+            destLeft = destLeft,
+            destTop = destTop,
+            destRight = destLeft + outW,
+            destBottom = destTop + outH,
+            uniformScale = uniformScale
+        )
+    }
 
     /**
      * Computes the canonical target canvas pixel size for a map vehicle avatar so that
@@ -253,13 +371,18 @@ object ThemeVehicleOverlayCompositor {
             null
         }
 
-        val parityScale = computeCanonicalBodyParityScale(
-            themeId = spec.id,
-            canonicalBaseAsset = canonicalBaseAsset,
-            canonicalBaseBitmap = canonicalBaseBitmap
+        if (baseBitmap.isRecycled || canonicalBaseBitmap.isRecycled) return null
+
+        val canonicalBounds = loadOpaqueBounds(spec.id, canonicalBaseAsset, canonicalBaseBitmap)
+        val canonicalVisible = canonicalBounds?.let {
+            VisiblePixelBounds(it.left, it.top, it.right, it.bottom)
+        }
+        val canonicalPlacement = resolveNormalizedTrimmedPlacement(
+            sourceWidth = canonicalBaseBitmap.width,
+            sourceHeight = canonicalBaseBitmap.height,
+            visibleBounds = canonicalVisible,
+            targetSizePx = targetPx
         )
-        val scaledSpanPx = (targetPx.toFloat() * parityScale).coerceIn(18f, targetPx.toFloat())
-        val insetPx = (targetPx.toFloat() - scaledSpanPx) * 0.5f
 
         val output = Bitmap.createBitmap(targetPx, targetPx, Bitmap.Config.ARGB_8888).apply {
             density = targetDensityDpi
@@ -267,8 +390,24 @@ object ThemeVehicleOverlayCompositor {
         val canvas = Canvas(output)
         val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-        // Centered normalized destination rect matching standard Garage vehicle silhouette body footprint
-        val destRect = RectF(insetPx, insetPx, insetPx + scaledSpanPx, insetPx + scaledSpanPx)
+        // Trimmed visible car-body rect matching exact built-in Garage silhouette proportions,
+        // plus pixel-locked full-canvas projection for companion overlays (roofDown/stripes/alertFlash).
+        val bodyDestRect = RectF(
+            canonicalPlacement.destLeft,
+            canonicalPlacement.destTop,
+            canonicalPlacement.destRight,
+            canonicalPlacement.destBottom
+        )
+        val layerOriginX = canonicalPlacement.destLeft -
+            canonicalPlacement.sourceBounds.left * canonicalPlacement.uniformScale
+        val layerOriginY = canonicalPlacement.destTop -
+            canonicalPlacement.sourceBounds.top * canonicalPlacement.uniformScale
+        val canonicalLayerDestRect = RectF(
+            layerOriginX,
+            layerOriginY,
+            layerOriginX + canonicalBaseBitmap.width.toFloat() * canonicalPlacement.uniformScale,
+            layerOriginY + canonicalBaseBitmap.height.toFloat() * canonicalPlacement.uniformScale
+        )
 
         // 1. Optional headlight beam cones driven by vehicle.headlightTemp
         if (headlightsOn) {
@@ -279,13 +418,7 @@ object ThemeVehicleOverlayCompositor {
             )
         }
 
-        // 2. Base artwork (or per-swatch PNG).
-        // Locked Artwork Rule: when colorSwatches is empty, draw layers.base untouched.
-        // When a swatch specifies its own asset PNG, draw that PNG aligned to the canonical
-        // base car-body bounding box so every swatch renders at the exact same physical size
-        // and stays pixel-locked with layers.stripes / roofDown / alertFlash (including on
-        // already-imported packs whose secondary swatch PNGs were normalized before pack-wide bounds).
-        // Only when a swatch omits `asset` do we tint layers.base with the swatch hex.
+        // 2. Base artwork (or per-swatch PNG) with outer transparent padding trimmed to tight visible bounds.
         val swatch = runtimeTheme.activeSwatch
         if (swatch != null && swatch.asset == null) {
             val tintColor = ThemeColorUtils.parseArgb(swatch.hex, Color.WHITE)
@@ -293,15 +426,36 @@ object ThemeVehicleOverlayCompositor {
         } else {
             drawPaint.colorFilter = null
         }
-        if (baseBitmap.isRecycled) return null
-        val (baseSrcRect, baseDestRect) = resolveAlignedSwatchTransform(
-            themeId = spec.id,
-            baseAsset = baseAsset,
-            baseBitmap = baseBitmap,
-            canonicalBaseAsset = canonicalBaseAsset,
-            canonicalBaseBitmap = canonicalBaseBitmap,
-            fullDestRect = destRect
+        val basePlacement = if (baseAsset == canonicalBaseAsset) {
+            canonicalPlacement
+        } else {
+            val swatchBounds = loadOpaqueBounds(spec.id, baseAsset, baseBitmap)
+            val swatchVisible = swatchBounds?.let {
+                VisiblePixelBounds(it.left, it.top, it.right, it.bottom)
+            }
+            resolveNormalizedTrimmedPlacement(
+                sourceWidth = baseBitmap.width,
+                sourceHeight = baseBitmap.height,
+                visibleBounds = swatchVisible,
+                targetSizePx = targetPx
+            )
+        }
+        val baseSrcRect = Rect(
+            basePlacement.sourceBounds.left,
+            basePlacement.sourceBounds.top,
+            basePlacement.sourceBounds.right,
+            basePlacement.sourceBounds.bottom
         )
+        val baseDestRect = if (baseAsset == canonicalBaseAsset) {
+            bodyDestRect
+        } else {
+            RectF(
+                basePlacement.destLeft,
+                basePlacement.destTop,
+                basePlacement.destRight,
+                basePlacement.destBottom
+            )
+        }
         canvas.drawBitmap(
             baseBitmap,
             baseSrcRect,
@@ -310,22 +464,22 @@ object ThemeVehicleOverlayCompositor {
         )
         drawPaint.colorFilter = null
 
-        // 3. Weather-gated roofDown / sunroofOpen overlay
+        // 3. Weather-gated roofDown / sunroofOpen overlay (pixel-locked to trimmed canonical body)
         if (roofBitmap != null && !roofBitmap.isRecycled) {
             canvas.drawBitmap(
                 roofBitmap,
                 Rect(0, 0, roofBitmap.width, roofBitmap.height),
-                destRect,
+                canonicalLayerDestRect,
                 drawPaint
             )
         }
 
-        // 4. Optional stripes overlay
+        // 4. Optional stripes overlay (pixel-locked to trimmed canonical body)
         if (stripesBitmap != null && !stripesBitmap.isRecycled) {
             canvas.drawBitmap(
                 stripesBitmap,
                 Rect(0, 0, stripesBitmap.width, stripesBitmap.height),
-                destRect,
+                canonicalLayerDestRect,
                 drawPaint
             )
         }
@@ -336,7 +490,7 @@ object ThemeVehicleOverlayCompositor {
                 canvas.drawBitmap(
                     alertFlashBitmap,
                     Rect(0, 0, alertFlashBitmap.width, alertFlashBitmap.height),
-                    destRect,
+                    canonicalLayerDestRect,
                     drawPaint
                 )
             } else {
@@ -421,10 +575,21 @@ object ThemeVehicleOverlayCompositor {
         bitmap: Bitmap
     ): Rect? {
         if (bitmap.isRecycled) return null
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) return null
         val cacheKey = "$themeId|$relativePath"
         val cached = synchronized(cacheLock) { layerOpaqueBoundsCache.get(cacheKey) }
         if (cached != null) return cached
-        val computed = ThemeAssetNormalizer.findOpaqueBounds(bitmap) ?: return null
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val visible = computeVisibleAlphaBounds(
+            width = width,
+            height = height,
+            alphaAt = { x, y -> (pixels[y * width + x] ushr 24) and 0xFF },
+            alphaThreshold = VISIBLE_ALPHA_THRESHOLD
+        ) ?: return null
+        val computed = Rect(visible.left, visible.top, visible.right, visible.bottom)
         synchronized(cacheLock) {
             layerOpaqueBoundsCache.put(cacheKey, computed)
         }

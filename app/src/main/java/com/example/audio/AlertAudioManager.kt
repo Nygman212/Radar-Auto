@@ -448,6 +448,22 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             }
             return false
         }
+
+        /**
+         * Pure-JVM guard determining whether an active standalone road lockout zone should
+         * suppress alert audio for [band]. Protected priority bands (`KA`, `LASER`, `POP`)
+         * ALWAYS return `false` so standalone road lockouts can never silence live priority threats.
+         */
+        fun isStandaloneLockoutZoneMuted(
+            band: RadarBand? = null,
+            hasActiveStandaloneLockoutCue: Boolean = RadarAppState.activeStandaloneLockoutCue.value != null
+        ): Boolean {
+            if (!hasActiveStandaloneLockoutCue) return false
+            if (band != null && com.example.heatmap.AutoMuteIntelligenceEngine.isRadarBandProtected(band)) {
+                return false
+            }
+            return true
+        }
     }
 
     private data class PendingSpeech(
@@ -456,6 +472,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         val isAlertSpeech: Boolean = false,
         val bypassMute: Boolean = false,
         val allowDucking: Boolean = isAlertSpeech,
+        val radarBand: RadarBand? = null,
         val onComplete: (() -> Unit)? = null
     )
 
@@ -565,8 +582,11 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         speedLimitMph = RadarAppState.speedLimitMph.value
     )
 
-    private fun isStandaloneLockoutZoneMuted(): Boolean =
-        RadarAppState.activeStandaloneLockoutCue.value != null
+    private fun isStandaloneLockoutZoneMuted(band: RadarBand? = null): Boolean =
+        Companion.isStandaloneLockoutZoneMuted(
+            band = band,
+            hasActiveStandaloneLockoutCue = RadarAppState.activeStandaloneLockoutCue.value != null
+        )
 
     private fun isGlobalAudioMuted(nowMs: Long = System.currentTimeMillis()): Boolean {
         RadarAppState.enforceMuteExpirations(nowMs)
@@ -583,7 +603,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         if (alert.isJunked ||
             isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||
-            isStandaloneLockoutZoneMuted() ||
+            isStandaloneLockoutZoneMuted(alert.band) ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
         ) return false
         pruneExpiredEntries(announcedRadarKeys, nowMs, RADAR_CLEAR_REARM_MS * 4L)
@@ -654,7 +674,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             alert.isMuted ||
             isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||
-            isStandaloneLockoutZoneMuted() ||
+            isStandaloneLockoutZoneMuted(alert.band) ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
         ) return
         val settings = RadarAppState.settings.value
@@ -673,7 +693,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 message = conciseSpeech,
                 queueFlush = true,
                 isAlertSpeech = true,
-                isChannel19Prompt = channel19Active
+                isChannel19Prompt = channel19Active,
+                radarBand = alert.band
             )
             return
         }
@@ -692,7 +713,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             if (latestSettings.ttsEnabled &&
                 !isGlobalAudioMuted() &&
                 !RadarAppState.isInstantMuteActive() &&
-                !isStandaloneLockoutZoneMuted()
+                !isStandaloneLockoutZoneMuted(alert.band)
             ) {
                 val latestChannel19 = isChannel19VoiceActive()
                 val speechNow = if (latestChannel19 == channel19Active) {
@@ -710,7 +731,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                     message = speechNow,
                     queueFlush = true,
                     isAlertSpeech = true,
-                    isChannel19Prompt = latestChannel19
+                    isChannel19Prompt = latestChannel19,
+                    radarBand = alert.band
                 )
             }
             releaseCueLease(lease)
@@ -726,7 +748,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             alert.isMuted ||
             isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||
-            isStandaloneLockoutZoneMuted() ||
+            isStandaloneLockoutZoneMuted(alert.band) ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
         ) return
         val settings = RadarAppState.settings.value
@@ -1361,6 +1383,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         bypassMute: Boolean = false,
         allowDucking: Boolean = isAlertSpeech,
         isChannel19Prompt: Boolean = isAlertSpeech && isChannel19VoiceActive(),
+        radarBand: RadarBand? = null,
         onComplete: (() -> Unit)? = null
     ) {
         val clean = message.trim()
@@ -1390,7 +1413,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         if (!bypassMute) {
             val globallyMuted = isGlobalAudioMuted()
             val alertMuted = isAlertSpeech &&
-                (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted())
+                (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted(radarBand))
             if (globallyMuted || alertMuted) {
                 onComplete?.invoke()
                 maybeAbandonFocusIfIdle()
@@ -1415,7 +1438,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 val mutedAfterBeep = !bypassMute && (
                     isGlobalAudioMuted() ||
                         (isAlertSpeech &&
-                            (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted()))
+                            (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted(radarBand)))
                     )
                 if (!latestSettings.ttsEnabled || mutedAfterBeep) {
                     onComplete?.invoke()
@@ -1426,6 +1449,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                         isAlertSpeech = isAlertSpeech,
                         bypassMute = bypassMute,
                         allowDucking = allowDucking,
+                        radarBand = radarBand,
                         onComplete = onComplete
                     )
                 }
@@ -1460,7 +1484,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                     val mutedBeforePost = !bypassMute && (
                         isGlobalAudioMuted() ||
                             RadarAppState.isInstantMuteActive() ||
-                            isStandaloneLockoutZoneMuted()
+                            isStandaloneLockoutZoneMuted(radarBand)
                         )
                     if (mutedBeforePost) {
                         onComplete?.invoke()
@@ -1534,7 +1558,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                     val mutedAfterCue = !bypassMute && (
                         isGlobalAudioMuted() ||
                             RadarAppState.isInstantMuteActive() ||
-                            isStandaloneLockoutZoneMuted()
+                            isStandaloneLockoutZoneMuted(radarBand)
                         )
                     if (!latestSettings.ttsEnabled || mutedAfterCue) {
                         onComplete?.invoke()
@@ -1545,6 +1569,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                             isAlertSpeech = isAlertSpeech,
                             bypassMute = bypassMute,
                             allowDucking = allowDucking,
+                            radarBand = radarBand,
                             onComplete = postCueCompletion,
                             onCancel = onComplete
                         )
@@ -1560,6 +1585,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 isAlertSpeech = isAlertSpeech,
                 bypassMute = bypassMute,
                 allowDucking = allowDucking,
+                radarBand = radarBand,
                 onComplete = postCueCompletion,
                 onCancel = onComplete
             )
@@ -1572,6 +1598,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             isAlertSpeech = isAlertSpeech,
             bypassMute = bypassMute,
             allowDucking = allowDucking,
+            radarBand = radarBand,
             onComplete = onComplete
         )
     }
@@ -1582,6 +1609,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         isAlertSpeech: Boolean,
         bypassMute: Boolean,
         allowDucking: Boolean,
+        radarBand: RadarBand? = null,
         onComplete: (() -> Unit)?,
         onCancel: (() -> Unit)? = onComplete
     ) {
@@ -1602,6 +1630,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                             isAlertSpeech = isAlertSpeech,
                             bypassMute = bypassMute,
                             allowDucking = allowDucking,
+                            radarBand = radarBand,
                             onComplete = onComplete
                         )
                     )
@@ -1632,7 +1661,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             val mutedNow = !item.bypassMute && (
                 isGlobalAudioMuted() ||
                     (item.isAlertSpeech &&
-                        (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted()))
+                        (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted(item.radarBand)))
                 )
             if (settings.ttsEnabled && !mutedNow) {
                 dispatchedAny = true

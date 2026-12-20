@@ -14,9 +14,13 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,6 +35,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -38,6 +44,8 @@ import com.example.service.VoiceAlertPolicy
 import com.example.state.AdapterType
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
+import com.example.state.GeoLockoutRule
+import com.example.state.GpsLossZone
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.ui.theme.RadarTheme
@@ -108,8 +116,6 @@ internal fun SettingsRadarQuietRideContent(
     uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     val colors = RadarTheme.colors
-    val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
-    val gpsLossZones by viewModel.gpsLossZones.collectAsStateWithLifecycle()
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val speedLimitMph by viewModel.speedLimitMph.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
@@ -117,7 +123,7 @@ internal fun SettingsRadarQuietRideContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("section_lockouts"),
+            .testTag("section_radar_quiet_ride"),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // 1. Smart Protection at the top of Radar & Quiet Ride
@@ -514,81 +520,175 @@ internal fun SettingsRadarQuietRideContent(
                     .testTag("caption_io_ka_ghost_tail_duration")
             )
         }
+    }
+}
 
-        if (lockoutRules.isEmpty()) {
-            Text(
-                text = "No saved GPS lockouts yet.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
-            )
+/**
+ * Pure-JVM live 1-line summary formatter for the collapsed **Lockouts & Garage Zones** accordion.
+ */
+internal fun formatLockoutsAndGarageSummary(
+    lockoutCount: Int,
+    garageZoneCount: Int,
+    allowKa: Boolean,
+    allowLaser: Boolean,
+    allowPop: Boolean
+): String {
+    val safeLockouts = lockoutCount.coerceAtLeast(0)
+    val safeGarages = garageZoneCount.coerceAtLeast(0)
+    val lockoutLabel = if (safeLockouts == 1) "1 lockout" else "$safeLockouts lockouts"
+    val garageLabel = if (safeGarages == 1) "1 garage" else "$safeGarages garages"
+    val bandTokens = buildList(3) {
+        if (allowKa) add("Ka")
+        if (allowLaser) add("L")
+        if (allowPop) add("P")
+    }
+    val bandSummary = if (bandTokens.isEmpty()) {
+        "K/X only"
+    } else {
+        "${bandTokens.joinToString("/")} muted"
+    }
+    return "$lockoutLabel • $garageLabel • $bandSummary"
+}
+
+/**
+ * Dedicated **Lockouts & Garage Zones** content with full controls in both Standard and Enthusiast
+ * modes. All mutating controls are gated behind the `> 5 mph` passenger motion lock.
+ */
+@Composable
+internal fun SettingsLockoutsAndGarageContent(
+    settings: RadarHudSettings,
+    lockoutRules: List<GeoLockoutRule>,
+    gpsLossZones: List<GpsLossZone>,
+    isMovingAboveLockSpeed: Boolean,
+    onBlockedByMotionLock: () -> Unit,
+    onSetGarageMuteAllowKa: (Boolean) -> Unit,
+    onSetGarageMuteAllowLaser: (Boolean) -> Unit,
+    onSetGarageMuteAllowPop: (Boolean) -> Unit,
+    onSetGarageZonePriorityExempt: (zoneId: String, exempt: Boolean) -> Unit,
+    onToggleGpsLossZone: (zoneId: String, enabled: Boolean) -> Unit,
+    onDeleteGpsLossZone: (zoneId: String) -> Unit,
+    onClearAllLockoutRules: () -> Unit,
+    onToggleLockoutRule: (ruleId: String) -> Unit,
+    onDeleteLockoutRule: (ruleId: String) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val runIfUnlocked: (() -> Unit) -> Unit = { action ->
+        if (isMovingAboveLockSpeed) {
+            onBlockedByMotionLock()
         } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            action()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_lockouts"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 1. Saved Garage Priority Bands card
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = colors.cardElevated,
+            border = BorderStroke(1.dp, colors.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("section_garage_priority_bands")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "Saved GPS Lockouts (${lockoutRules.size})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.accent,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp)
-                )
-                TextButton(
-                    onClick = { viewModel.clearAllLockoutRules() },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("clear_lockouts_button")
-                ) {
-                    Text(
-                        text = "Clear All",
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-            lockoutRules.take(8).forEach { rule ->
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        val freq = rule.frequencyGhz?.let { String.format(Locale.US, "%.3f GHz", it) } ?: "Any"
-                        Text(
-                            text = "${rule.band.displayName} • $freq",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.textPrimary
-                        )
-                        Text(
-                            text = "${rule.roadName.ifBlank { "Saved spot" }} • ${if (rule.isAutoLearned) "Auto (${rule.passCount}x)" else "Manual"}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary
-                        )
-                    }
-                    Switch(
-                        checked = rule.enabled,
-                        onCheckedChange = { viewModel.toggleLockoutRule(rule.id) }
-                    )
-                    IconButton(
-                        onClick = { viewModel.deleteLockoutRule(rule.id) },
-                        modifier = Modifier.size(48.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            Icons.Default.DeleteOutline,
-                            contentDescription = "Delete lockout",
-                            tint = colors.textSecondary
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Saved Garage Priority Bands",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (isMovingAboveLockSpeed) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Motion locked above 5 mph",
+                            tint = colors.warningAccent,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
+                Text(
+                    text = "Mute priority bands inside saved garages under 15–17 mph (2.5 s exit delay). Open roads & unplanned GPS loss always alert.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.testTag("garage_priority_bands_subtitle")
+                )
+
+                ToggleSettingRow(
+                    icon = Icons.Default.Radar,
+                    title = "Ka",
+                    subtitle = if (settings.garageMuteAllowKa) {
+                        "Muted inside saved garages"
+                    } else {
+                        "Always alerts inside saved garages"
+                    },
+                    checked = settings.garageMuteAllowKa,
+                    onCheckedChange = { enabled ->
+                        runIfUnlocked { onSetGarageMuteAllowKa(enabled) }
+                    },
+                    testTag = "toggle_garage_mute_ka"
+                )
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                ToggleSettingRow(
+                    icon = Icons.Default.Radar,
+                    title = "Laser",
+                    subtitle = if (settings.garageMuteAllowLaser) {
+                        "Muted inside saved garages"
+                    } else {
+                        "Always alerts inside saved garages"
+                    },
+                    checked = settings.garageMuteAllowLaser,
+                    onCheckedChange = { enabled ->
+                        runIfUnlocked { onSetGarageMuteAllowLaser(enabled) }
+                    },
+                    testTag = "toggle_garage_mute_laser"
+                )
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                ToggleSettingRow(
+                    icon = Icons.Default.Radar,
+                    title = "POP",
+                    subtitle = if (settings.garageMuteAllowPop) {
+                        "Muted inside saved garages"
+                    } else {
+                        "Always alerts inside saved garages"
+                    },
+                    checked = settings.garageMuteAllowPop,
+                    onCheckedChange = { enabled ->
+                        runIfUnlocked { onSetGarageMuteAllowPop(enabled) }
+                    },
+                    testTag = "toggle_garage_mute_pop"
+                )
             }
         }
 
-        // 7. GPS-Loss Mute Zones
+        // 2. Garage & GPS-Loss Mute Zones (N)
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -615,6 +715,160 @@ internal fun SettingsRadarQuietRideContent(
             )
         } else {
             gpsLossZones.take(8).forEach { zone ->
+                val isExempt = zone.id in settings.garagePriorityExemptZoneIds
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
+                            Text(
+                                text = zone.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%.4f, %.4f • %dm radius • %dx muted",
+                                    zone.entryLat,
+                                    zone.entryLng,
+                                    zone.radiusMeters.roundToInt(),
+                                    zone.hitCount
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Switch(
+                            checked = zone.enabled,
+                            onCheckedChange = { enabled ->
+                                runIfUnlocked { onToggleGpsLossZone(zone.id, enabled) }
+                            }
+                        )
+                        IconButton(
+                            onClick = {
+                                runIfUnlocked { onDeleteGpsLossZone(zone.id) }
+                            },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = "Delete garage mute zone",
+                                tint = colors.textSecondary
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isExempt) {
+                                "Priority bands override: Always alert"
+                            } else {
+                                "Priority bands follow garage switches"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isExempt) colors.warningAccent else colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        )
+                        FilterChip(
+                            selected = isExempt,
+                            onClick = {
+                                runIfUnlocked {
+                                    onSetGarageZonePriorityExempt(zone.id, !isExempt)
+                                }
+                            },
+                            label = {
+                                Text(
+                                    text = if (isExempt) "Ka/L/P: Alert" else "Ka/L/P: Muted",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = colors.cardElevated,
+                                labelColor = colors.textSecondary,
+                                selectedContainerColor = colors.warningBg,
+                                selectedLabelColor = colors.onWarning
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = isExempt,
+                                borderColor = colors.outline,
+                                selectedBorderColor = colors.warningAccent
+                            ),
+                            modifier = Modifier.testTag("garage_zone_priority_optout_${zone.id}")
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Saved GPS Lockouts (N) + Clear All
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        if (lockoutRules.isEmpty()) {
+            Text(
+                text = "No saved GPS lockouts yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Saved GPS Lockouts (${lockoutRules.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.accent,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                )
+                TextButton(
+                    onClick = {
+                        runIfUnlocked { onClearAllLockoutRules() }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("clear_lockouts_button")
+                ) {
+                    Text(
+                        text = "Clear All",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+            lockoutRules.take(8).forEach { rule ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -622,36 +876,42 @@ internal fun SettingsRadarQuietRideContent(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        val freq = rule.frequencyGhz?.let { String.format(Locale.US, "%.3f GHz", it) } ?: "Any"
                         Text(
-                            text = zone.label,
+                            text = "${rule.band.displayName} • $freq",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = colors.textPrimary
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = String.format(
-                                Locale.US,
-                                "%.4f, %.4f • %dm radius • %dx muted",
-                                zone.entryLat,
-                                zone.entryLng,
-                                zone.radiusMeters.roundToInt(),
-                                zone.hitCount
-                            ),
+                            text = "${rule.roadName.ifBlank { "Saved spot" }} • ${if (rule.isAutoLearned) "Auto (${rule.passCount}x)" else "Manual"}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Switch(
-                        checked = zone.enabled,
-                        onCheckedChange = { viewModel.toggleGpsLossZone(zone.id, it) }
+                        checked = rule.enabled,
+                        onCheckedChange = {
+                            runIfUnlocked { onToggleLockoutRule(rule.id) }
+                        }
                     )
                     IconButton(
-                        onClick = { viewModel.deleteGpsLossZone(zone.id) },
+                        onClick = {
+                            runIfUnlocked { onDeleteLockoutRule(rule.id) }
+                        },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             Icons.Default.DeleteOutline,
-                            contentDescription = "Delete garage mute zone",
+                            contentDescription = "Delete lockout",
                             tint = colors.textSecondary
                         )
                     }

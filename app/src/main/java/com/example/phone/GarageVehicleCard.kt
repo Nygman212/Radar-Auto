@@ -136,6 +136,19 @@ internal const val EDITOR_SECTION_MAP_SCALE_STORAGE = "map_scale_storage"
  */
 private val PreviewInnerAsphaltBackdrop = Color(0xFF0A0E17)
 
+/**
+ * Formats a concise, readable vehicle-card detector line so narrow cover screens (< 400 dp)
+ * display the bound detector name (e.g. `"Detector: Uniden R8w"`) without truncating on the prefix.
+ */
+internal fun formatGarageDetectorSummary(lastDetectorUsed: String?): String {
+    val normalized = lastDetectorUsed?.trim()?.takeIf { it.isNotEmpty() }
+    return if (normalized != null) {
+        "Detector: $normalized"
+    } else {
+        "Detector: None"
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GarageVehicleCard(
@@ -215,37 +228,39 @@ internal fun GarageVehicleCard(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Collapsed header row: body tap expands/collapses; trailing up/down buttons are isolated
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val expandCd = if (allowInlineExpand && isExpanded) {
-                    stringResource(R.string.garage_collapse_cd, profile.displayName)
-                } else {
-                    stringResource(R.string.garage_expand_cd, profile.displayName)
-                }
-
-                // Tappable card body (separate from step buttons & Switch Active pill)
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isCompactCardWidth = isCompactSlabCoverWidth(maxWidth.value.toInt() + 32)
                 Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(role = Role.Button) {
-                            if (editsLocked && allowInlineExpand) {
-                                onRequestPassengerUnlock()
-                            } else {
-                                onToggleExpand()
-                            }
-                        }
-                        .semantics { contentDescription = expandCd }
-                        .padding(vertical = 4.dp, horizontal = 2.dp)
-                        .testTag("garage_vehicle_body_${profile.id}"),
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val expandCd = if (allowInlineExpand && isExpanded) {
+                        stringResource(R.string.garage_collapse_cd, profile.displayName)
+                    } else {
+                        stringResource(R.string.garage_expand_cd, profile.displayName)
+                    }
+
+                    // Tappable card body (separate from step buttons & Switch Active pill)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(role = Role.Button) {
+                                if (editsLocked && allowInlineExpand) {
+                                    onRequestPassengerUnlock()
+                                } else {
+                                    onToggleExpand()
+                                }
+                            }
+                            .semantics { contentDescription = expandCd }
+                            .padding(vertical = 4.dp, horizontal = 2.dp)
+                            .testTag("garage_vehicle_body_${profile.id}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompactCardWidth) 8.dp else 12.dp)
+                    ) {
                     // Theme-aware compact mini-avatar medallion with high-contrast inner asphalt well
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -379,59 +394,116 @@ internal fun GarageVehicleCard(
                             }
                         }
 
-                        // Last detector used line + always-open profile switch button
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        // Concise detector line + always-open profile switch button
+                        val detectorSummaryText = formatGarageDetectorSummary(profile.lastDetectorUsed)
+                        if (isCompactCardWidth) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Radar,
-                                    contentDescription = null,
-                                    tint = colors.textMuted,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = profile.lastDetectorUsed?.takeIf { it.isNotBlank() }?.let { det ->
-                                        stringResource(R.string.garage_last_detector_format, det)
-                                    } ?: stringResource(R.string.garage_last_detector_none),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.testTag("garage_vehicle_detector_${profile.id}")
-                                )
-                            }
-
-                            if (!isActiveVehicle) {
-                                val switchCd = stringResource(R.string.garage_switch_active_cd, profile.displayName)
-                                Surface(
-                                    onClick = onSwitchActive,
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = colors.accent.copy(alpha = 0.16f),
-                                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .semantics { contentDescription = switchCd }
-                                        .testTag("garage_switch_active_${profile.id}")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    Icon(
+                                        imageVector = Icons.Default.Radar,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = detectorSummaryText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("garage_vehicle_detector_${profile.id}")
+                                    )
+                                }
+
+                                if (!isActiveVehicle) {
+                                    val switchCd = stringResource(R.string.garage_switch_active_cd, profile.displayName)
+                                    Surface(
+                                        onClick = onSwitchActive,
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = colors.accent.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .semantics { contentDescription = switchCd }
+                                            .testTag("garage_switch_active_${profile.id}")
                                     ) {
-                                        Text(
-                                            text = stringResource(R.string.garage_switch_active_label),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = colors.accent,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.garage_switch_active_label),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = colors.accent,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Radar,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = detectorSummaryText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("garage_vehicle_detector_${profile.id}")
+                                    )
+                                }
+
+                                if (!isActiveVehicle) {
+                                    val switchCd = stringResource(R.string.garage_switch_active_cd, profile.displayName)
+                                    Surface(
+                                        onClick = onSwitchActive,
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = colors.accent.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .semantics { contentDescription = switchCd }
+                                            .testTag("garage_switch_active_${profile.id}")
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.garage_switch_active_label),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = colors.accent,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -483,6 +555,7 @@ internal fun GarageVehicleCard(
                         )
                     }
                 }
+            }
             }
 
             // Single-car expanded editing studio (compact inline mode only; hidden while motion-locked)

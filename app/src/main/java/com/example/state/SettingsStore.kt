@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -207,6 +208,10 @@ class SettingsStore(private val context: Context) {
             longPreferencesKey("last_overpass_camera_refresh_at_ms")
         val HAS_COMPLETED_FIRST_INSTALL_SETUP = booleanPreferencesKey("has_completed_first_install_setup")
         val PARKED_VEHICLE_PINS_JSON = stringPreferencesKey("parked_vehicle_pins_json")
+        val GARAGE_MUTE_ALLOW_KA = booleanPreferencesKey("garage_mute_allow_ka")
+        val GARAGE_MUTE_ALLOW_LASER = booleanPreferencesKey("garage_mute_allow_laser")
+        val GARAGE_MUTE_ALLOW_POP = booleanPreferencesKey("garage_mute_allow_pop")
+        val GARAGE_PRIORITY_EXEMPT_ZONE_IDS = stringSetPreferencesKey("garage_priority_exempt_zone_ids")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -503,7 +508,14 @@ class SettingsStore(private val context: Context) {
             roadControlWeeklyWifiAutoRefreshEnabled =
                 prefs[Keys.ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH] ?: true,
             showWazeHeatmapEnabled = prefs[Keys.SHOW_WAZE_HEATMAP_ENABLED] ?: false,
-            use24HourTime = prefs[Keys.USE_24_HOUR_TIME] ?: false
+            use24HourTime = prefs[Keys.USE_24_HOUR_TIME] ?: false,
+            garageMuteAllowKa = prefs[Keys.GARAGE_MUTE_ALLOW_KA] ?: true,
+            garageMuteAllowLaser = prefs[Keys.GARAGE_MUTE_ALLOW_LASER] ?: true,
+            garageMuteAllowPop = prefs[Keys.GARAGE_MUTE_ALLOW_POP] ?: true,
+            garagePriorityExemptZoneIds = (prefs[Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS] ?: emptySet())
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
         ).also {
             val persistedLastSync = (prefs[Keys.ROAD_CONTROL_LAST_SYNC_MS] ?: 0L).coerceAtLeast(0L)
             if (persistedLastSync > 0L && _roadControlCacheSyncState.value.lastSyncEpochMs == 0L) {
@@ -580,6 +592,11 @@ class SettingsStore(private val context: Context) {
                 profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawEnthusiastJson, enthusiastFallback),
                 currentGlobal = liveSettings
             )
+        ).copy(
+            garageMuteAllowKa = liveSettings.garageMuteAllowKa,
+            garageMuteAllowLaser = liveSettings.garageMuteAllowLaser,
+            garageMuteAllowPop = liveSettings.garageMuteAllowPop,
+            garagePriorityExemptZoneIds = liveSettings.garagePriorityExemptZoneIds
         )
         val standardDecoded = DriverModeSilo.mergeProfileOntoGlobalState(
             profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawStandardJson, standardFallback),
@@ -588,7 +605,11 @@ class SettingsStore(private val context: Context) {
             highwayPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
             cityPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
             highwayCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-            cityCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
+            cityCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES,
+            garageMuteAllowKa = liveSettings.garageMuteAllowKa,
+            garageMuteAllowLaser = liveSettings.garageMuteAllowLaser,
+            garageMuteAllowPop = liveSettings.garageMuteAllowPop,
+            garagePriorityExemptZoneIds = liveSettings.garagePriorityExemptZoneIds
         )
 
         return when (activeMode) {
@@ -806,6 +827,84 @@ class SettingsStore(private val context: Context) {
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
         updatedSettings?.let { RadarAppState.updateSettings(it) }
         return enabled
+    }
+
+    suspend fun setGarageMuteAllowKa(enabled: Boolean): Boolean {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.GARAGE_MUTE_ALLOW_KA] = enabled
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            updatedSettings = currentLive
+            updatedModeState = currentModeState
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return enabled
+    }
+
+    suspend fun setGarageMuteAllowLaser(enabled: Boolean): Boolean {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.GARAGE_MUTE_ALLOW_LASER] = enabled
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            updatedSettings = currentLive
+            updatedModeState = currentModeState
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return enabled
+    }
+
+    suspend fun setGarageMuteAllowPop(enabled: Boolean): Boolean {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.GARAGE_MUTE_ALLOW_POP] = enabled
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            updatedSettings = currentLive
+            updatedModeState = currentModeState
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return enabled
+    }
+
+    suspend fun setGarageZonePriorityExempt(zoneId: String, exempt: Boolean): Set<String> {
+        val cleanZoneId = zoneId.trim()
+        var updatedExemptIds: Set<String> = emptySet()
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            val existing = (prefs[Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS] ?: emptySet())
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toMutableSet()
+            if (cleanZoneId.isNotEmpty()) {
+                if (exempt) {
+                    existing.add(cleanZoneId)
+                } else {
+                    existing.remove(cleanZoneId)
+                }
+            }
+            updatedExemptIds = existing.toSet()
+            if (updatedExemptIds.isEmpty()) {
+                prefs.remove(Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS)
+            } else {
+                prefs[Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS] = updatedExemptIds
+            }
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            updatedSettings = currentLive
+            updatedModeState = currentModeState
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return updatedExemptIds
     }
 
     val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data
@@ -1033,6 +1132,18 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.ROAD_CONTROL_WEEKLY_WIFI_AUTO_REFRESH] = settings.roadControlWeeklyWifiAutoRefreshEnabled
         prefs[Keys.SHOW_WAZE_HEATMAP_ENABLED] = settings.showWazeHeatmapEnabled
         prefs[Keys.USE_24_HOUR_TIME] = settings.use24HourTime
+        prefs[Keys.GARAGE_MUTE_ALLOW_KA] = settings.garageMuteAllowKa
+        prefs[Keys.GARAGE_MUTE_ALLOW_LASER] = settings.garageMuteAllowLaser
+        prefs[Keys.GARAGE_MUTE_ALLOW_POP] = settings.garageMuteAllowPop
+        val cleanedExemptZoneIds = settings.garagePriorityExemptZoneIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (cleanedExemptZoneIds.isEmpty()) {
+            prefs.remove(Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS)
+        } else {
+            prefs[Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS] = cleanedExemptZoneIds
+        }
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -1121,7 +1232,11 @@ class SettingsStore(private val context: Context) {
                 vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                     model = targetSettings.vehicleAvatarModel,
                     stripe = targetSettings.vehicleStripeStyle
-                )
+                ),
+                garageMuteAllowKa = currentLive.garageMuteAllowKa,
+                garageMuteAllowLaser = currentLive.garageMuteAllowLaser,
+                garageMuteAllowPop = currentLive.garageMuteAllowPop,
+                garagePriorityExemptZoneIds = currentLive.garagePriorityExemptZoneIds
             )
             writeSettingsToPreferences(prefs, normalizedTarget)
             writeEnthusiastTurnTolerancesToPreferences(prefs, nextModeState.enthusiastProfile)

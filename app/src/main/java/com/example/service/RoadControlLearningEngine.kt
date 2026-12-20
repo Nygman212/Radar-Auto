@@ -172,6 +172,9 @@ class RoadControlLearningEngine(
         const val DISMISSED_OSM_SUPPRESSION_METERS: Double = 25.0
         const val TOMBSTONE_SUPPRESSION_RADIUS_METERS: Double = 25.0
         const val EFFECTIVE_DEDUPE_RADIUS_METERS: Double = 18.0
+        const val STOP_SIGN_ROUTE_CORRIDOR_MAX_LATERAL_METERS: Double = 10.0
+        const val TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS: Double = 18.0
+        const val STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG: Double = 35.0
         const val CRUISE_CONE_HALF_ANGLE_DEG: Double = 40.0
         const val MAX_UPCOMING_CONTROLS: Int = 12
 
@@ -824,6 +827,128 @@ class RoadControlLearningEngine(
             else -> null
         }
 
+        /**
+         * Pure-JVM type-aware active-route perpendicular corridor cap:
+         * - [RoadControlType.STOP_SIGN]: capped at `<= 10.0 m` so residential side-street stop bars
+         *   12–25 m off the active route centerline never bleed into active-route lookahead.
+         * - [RoadControlType.TRAFFIC_LIGHT]: allowed up to `18.0 m` since signal poles/heads often
+         *   sit on intersection corners.
+         */
+        fun resolveRouteCorridorMaxLateralMeters(
+            controlType: RoadControlType,
+            requestedCorridorMeters: Double
+        ): Double {
+            val typeCapMeters = when (controlType) {
+                RoadControlType.STOP_SIGN -> STOP_SIGN_ROUTE_CORRIDOR_MAX_LATERAL_METERS
+                RoadControlType.TRAFFIC_LIGHT -> TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
+            }
+            if (!requestedCorridorMeters.isFinite() || requestedCorridorMeters <= 0.0) {
+                return typeCapMeters
+            }
+            return requestedCorridorMeters.coerceAtMost(typeCapMeters)
+        }
+
+        /**
+         * Pure-JVM helper returning the forward tangent bearing (`0..360°`) of the active route
+         * segment nearest to [targetPt], or `null` when [routePoints] has fewer than 2 valid points.
+         */
+        fun resolveNearestRouteTangentBearingDeg(
+            targetPt: LatLngPoint,
+            routePoints: List<LatLngPoint>
+        ): Double? {
+            if (routePoints.size < 2 || !targetPt.lat.isFinite() || !targetPt.lng.isFinite()) {
+                return null
+            }
+            val metersPerDegLat = 111_132.0
+            val metersPerDegLng = (111_320.0 * cos(Math.toRadians(targetPt.lat))).coerceAtLeast(1.0)
+            var bestSegIdx = -1
+            var bestDistSq = Double.POSITIVE_INFINITY
+            for (i in 0 until routePoints.size - 1) {
+                val a = routePoints[i]
+                val b = routePoints[i + 1]
+                if (!a.lat.isFinite() || !a.lng.isFinite() || !b.lat.isFinite() || !b.lng.isFinite()) {
+                    continue
+                }
+                val ax = (a.lng - targetPt.lng) * metersPerDegLng
+                val ay = (a.lat - targetPt.lat) * metersPerDegLat
+                val bx = (b.lng - targetPt.lng) * metersPerDegLng
+                val by = (b.lat - targetPt.lat) * metersPerDegLat
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                if (lenSq <= 1e-6) continue
+                val t = ((-ax * dx - ay * dy) / lenSq).coerceIn(0.0, 1.0)
+                val px = ax + dx * t
+                val py = ay + dy * t
+                val distSq = px * px + py * py
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq
+                    bestSegIdx = i
+                }
+            }
+            if (bestSegIdx < 0) return null
+            return AheadFilter.bearingDegrees(routePoints[bestSegIdx], routePoints[bestSegIdx + 1])
+                .takeIf { it.isFinite() }
+        }
+
+        /**
+         * Pure-JVM active-route road-control matcher enforcing type-aware lateral caps
+         * (`<= 10.0 m` for [RoadControlType.STOP_SIGN], `<= 18.0 m` for [RoadControlType.TRAFFIC_LIGHT])
+         * and directional bearing alignment (`<= 35.0°` against the nearest route leg tangent) when
+         * a stop sign carries directional [controlHeadingDeg] metadata. Untagged (`null` heading)
+         * on-route stop signs within `<= 10.0 m` remain eligible.
+         */
+        fun isRoadControlAlignedWithRoute(
+            controlType: RoadControlType,
+            controlHeadingDeg: Double?,
+            carPt: LatLngPoint,
+            targetPt: LatLngPoint,
+            routePoints: List<LatLngPoint>,
+            requestedCorridorMeters: Double,
+            maxLookaheadMeters: Double = LOOKAHEAD_METERS,
+            maxStopSignHeadingDeltaDeg: Double = STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG
+        ): Boolean {
+            if (routePoints.size < 2) return false
+            if (!carPt.lat.isFinite() || !carPt.lng.isFinite() ||
+                !targetPt.lat.isFinite() || !targetPt.lng.isFinite()
+            ) {
+                return false
+            }
+            val signed = AheadFilter.signedRouteAheadMeters(carPt, targetPt, routePoints) ?: return false
+            val (aheadMeters, crossTrackMeters) = signed
+            if (!aheadMeters.isFinite() || !crossTrackMeters.isFinite()) return false
+            val safeLookahead = if (maxLookaheadMeters.isFinite()) {
+                maxLookaheadMeters.coerceAtLeast(8.0)
+            } else {
+                LOOKAHEAD_METERS
+            }
+            if (aheadMeters !in 8.0..safeLookahead) return false
+
+            val maxLateralMeters = resolveRouteCorridorMaxLateralMeters(
+                controlType = controlType,
+                requestedCorridorMeters = requestedCorridorMeters
+            )
+            if (crossTrackMeters > maxLateralMeters) return false
+
+            if (controlType == RoadControlType.STOP_SIGN &&
+                controlHeadingDeg != null &&
+                controlHeadingDeg.isFinite()
+            ) {
+                val routeTangentDeg = resolveNearestRouteTangentBearingDeg(targetPt, routePoints)
+                if (routeTangentDeg != null && routeTangentDeg.isFinite()) {
+                    val safeTolerance = if (maxStopSignHeadingDeltaDeg.isFinite()) {
+                        maxStopSignHeadingDeltaDeg.coerceIn(5.0, 90.0)
+                    } else {
+                        STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG
+                    }
+                    if (angularDifferenceDeg(controlHeadingDeg, routeTangentDeg) > safeTolerance) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
         private fun angularDifferenceDeg(a: Double, b: Double): Double {
             val diff = abs((a - b + 540.0) % 360.0 - 180.0)
             return diff.coerceIn(0.0, 180.0)
@@ -1077,7 +1202,16 @@ class RoadControlLearningEngine(
             val nodePt = LatLngPoint(item.latitude, item.longitude)
             val dist = AheadFilter.haversineMeters(carPt, nodePt)
             if (!dist.isFinite() || dist > LOOKAHEAD_METERS || dist < 8.0) continue
-            if (!isAheadInCorridorOrCone(carPt, carHeading, nodePt, routePoints, corridorWidthMeters)) {
+            if (!isAheadInCorridorOrCone(
+                    carPt = carPt,
+                    carHeadingDeg = carHeading,
+                    targetPt = nodePt,
+                    controlType = item.controlType,
+                    controlHeadingDeg = item.headingDeg,
+                    routePoints = routePoints,
+                    corridorWidthMeters = corridorWidthMeters
+                )
+            ) {
                 continue
             }
             upcoming.add(
@@ -1104,21 +1238,36 @@ class RoadControlLearningEngine(
         carPt: LatLngPoint,
         carHeadingDeg: Double?,
         targetPt: LatLngPoint,
+        controlType: RoadControlType,
+        controlHeadingDeg: Double?,
         routePoints: List<LatLngPoint>,
         corridorWidthMeters: Double
     ): Boolean {
         if (routePoints.size >= 2) {
-            val signed = AheadFilter.signedRouteAheadMeters(carPt, targetPt, routePoints)
-            if (signed != null) {
-                val (aheadMeters, crossTrackMeters) = signed
-                return aheadMeters in 8.0..LOOKAHEAD_METERS &&
-                    crossTrackMeters <= corridorWidthMeters.coerceAtLeast(35.0)
-            }
+            return isRoadControlAlignedWithRoute(
+                controlType = controlType,
+                controlHeadingDeg = controlHeadingDeg,
+                carPt = carPt,
+                targetPt = targetPt,
+                routePoints = routePoints,
+                requestedCorridorMeters = corridorWidthMeters
+            )
         }
         if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return true
         val forwardMeters = AheadFilter.forwardDotProductMeters(carPt, carHeadingDeg, targetPt)
         if (forwardMeters < 8.0) return false
         val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
-        return angularDifferenceDeg(carHeadingDeg, bearingToTarget) <= CRUISE_CONE_HALF_ANGLE_DEG
+        if (angularDifferenceDeg(carHeadingDeg, bearingToTarget) > CRUISE_CONE_HALF_ANGLE_DEG) {
+            return false
+        }
+        if (controlType == RoadControlType.STOP_SIGN &&
+            controlHeadingDeg != null &&
+            controlHeadingDeg.isFinite()
+        ) {
+            if (angularDifferenceDeg(controlHeadingDeg, carHeadingDeg) > STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG) {
+                return false
+            }
+        }
+        return true
     }
 }

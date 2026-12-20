@@ -116,7 +116,9 @@ class Step11193VerificationTest {
 
     @Test
     fun geofenceGarageMuteAndStatePrefixStripping() {
-        assertEquals(12.0, GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH, 0.0)
+        assertEquals(15.0, GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH, 0.0)
+        assertEquals(17.0, GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_SPEED_MPH, 0.0)
+        assertEquals(2_500L, GpsSignalLossMonitor.GARAGE_UNMUTE_SPIKE_DELAY_MS)
         assertEquals(15.0, GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS, 0.0)
 
         val homeZone = GpsLossZone(
@@ -129,7 +131,7 @@ class Step11193VerificationTest {
         )
         val monitor = GpsSignalLossMonitor()
 
-        // Inside 150 m with crisp GPS (8 m accuracy) at <= 12 mph -> activates immediately
+        // Inside 150 m with crisp GPS (8 m accuracy) at <= 15 mph -> activates immediately
         val (insideState, triggeredZone) = monitor.onCoordinatesUpdate(
             lat = 41.0505,
             lng = -73.8500,
@@ -137,14 +139,14 @@ class Step11193VerificationTest {
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
             nowMs = 10_000L,
-            speedMph = 10.0
+            speedMph = 14.0
         )
         assertTrue(insideState.isMutedForGpsLoss)
         assertFalse(insideState.isGpsLost)
         assertEquals("fav_garage_home", insideState.matchedZoneId)
         assertEquals("fav_garage_home", triggeredZone?.id)
 
-        // Inside 150 m + 15 m exit hysteresis (~155.7 m) at <= 12 mph -> retained
+        // Inside 150 m + 15 m exit hysteresis (~155.7 m) at <= 15 mph -> retained
         val hysteresisDist = AheadFilter.haversineMeters(
             LatLngPoint(41.0500, -73.8500),
             LatLngPoint(41.0514, -73.8500)
@@ -157,20 +159,31 @@ class Step11193VerificationTest {
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
             nowMs = 11_000L,
-            speedMph = 11.5
+            speedMph = 14.5
         )
         assertTrue(hysteresisState.isMutedForGpsLoss)
         assertEquals("fav_garage_home", hysteresisState.matchedZoneId)
 
-        // Speed > 15.0 mph exit hysteresis releases geofence mute even inside zone
-        val (fastState, _) = monitor.onCoordinatesUpdate(
+        // Brief spike > 17.0 mph holds mute until 2,500 ms continuous travel above exit speed
+        val (spikeHeldState, _) = monitor.onCoordinatesUpdate(
             lat = 41.0505,
             lng = -73.8500,
             accuracyMeters = 8f,
             roadName = "Vermont Ave",
             savedZones = listOf(homeZone),
             nowMs = 12_000L,
-            speedMph = 16.0
+            speedMph = 18.0
+        )
+        assertTrue(spikeHeldState.isMutedForGpsLoss)
+        monitor.onCoordinatesUpdate(41.0505, -73.8500, 8f, "Vermont Ave", listOf(homeZone), 13_500L, 18.5)
+        val (fastState, _) = monitor.onCoordinatesUpdate(
+            lat = 41.0505,
+            lng = -73.8500,
+            accuracyMeters = 8f,
+            roadName = "Vermont Ave",
+            savedZones = listOf(homeZone),
+            nowMs = 14_600L,
+            speedMph = 19.0
         )
         assertFalse(fastState.isMutedForGpsLoss)
 

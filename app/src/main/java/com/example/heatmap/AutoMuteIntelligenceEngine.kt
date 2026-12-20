@@ -277,15 +277,28 @@ object AutoMuteIntelligenceEngine {
         return band == RadarBand.K || band == RadarBand.X
     }
 
+    /**
+     * Resets the shared low-speed heading guard fallback for deterministic JVM unit tests.
+     */
+    fun resetLastMovingValidHeadingForTest() {
+        LockoutEngine.resetLastMovingValidHeadingForTest()
+    }
+
     fun findMatchingRadarMuteZone(
         bogey: com.example.state.Bogey,
         location: Location?,
         zones: List<AutoMuteZoneEntity>,
-        capabilities: com.example.state.DetectorCapabilities = com.example.state.RadarAppState.activeDetectorCapabilities.value
+        capabilities: com.example.state.DetectorCapabilities = com.example.state.RadarAppState.activeDetectorCapabilities.value,
+        lastValidHeadingDeg: Double? = null,
+        speedMph: Double? = null
     ): AutoMuteZoneEntity? {
         if (bogey.isJunked || location == null || zones.isEmpty()) return null
         if (!isRadarBandEligibleForGeofenceMute(bogey.band)) return null
-        val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        val bearing = LockoutEngine.resolveHeadingFromLocation(
+            location = location,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
         val omniFallback = !capabilities.supportsArrows || bogey.direction == com.example.state.RadarDirection.UNKNOWN
         return findMatchingRadarZoneInternal(
             lat = location.latitude,
@@ -310,11 +323,17 @@ object AutoMuteIntelligenceEngine {
         alert: UnidenAlert,
         location: Location?,
         zones: List<AutoMuteZoneEntity>,
-        capabilities: com.example.state.DetectorCapabilities = com.example.state.RadarAppState.activeDetectorCapabilities.value
+        capabilities: com.example.state.DetectorCapabilities = com.example.state.RadarAppState.activeDetectorCapabilities.value,
+        lastValidHeadingDeg: Double? = null,
+        speedMph: Double? = null
     ): AutoMuteZoneEntity? {
         if (alert.isJunked || location == null || zones.isEmpty()) return null
         if (!isRadarBandEligibleForGeofenceMute(alert.band)) return null
-        val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        val bearing = LockoutEngine.resolveHeadingFromLocation(
+            location = location,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
         val omniFallback = !capabilities.supportsArrows || alert.direction == com.example.state.RadarDirection.UNKNOWN
         return findMatchingRadarZoneInternal(
             lat = location.latitude,
@@ -398,15 +417,16 @@ object AutoMuteIntelligenceEngine {
                 }
             }
 
+            val effectiveZoneBearing = if (zone.matchHeading) zone.bearingDeg?.takeIf { it.isFinite() } else null
             if (!omnidirectionalFallback) {
-                if (zone.bearingDeg != null && zone.bearingDeg.isFinite()) {
+                if (effectiveZoneBearing != null) {
                     if (bearingDeg == null || !bearingDeg.isFinite()) {
                         // Conservative safety: directional zone does not mute when heading is unavailable
                         continue
                     }
                     val rawTolDeg = if (zone.headingToleranceDeg.isFinite()) zone.headingToleranceDeg else DEFAULT_HEADING_TOLERANCE_DEG
                     val tolDeg = rawTolDeg.coerceIn(15.0, 90.0)
-                    if (circularHeadingDeltaDeg(bearingDeg, zone.bearingDeg) > tolDeg) {
+                    if (circularHeadingDeltaDeg(bearingDeg, effectiveZoneBearing) > tolDeg) {
                         continue
                     }
                 }
@@ -418,7 +438,7 @@ object AutoMuteIntelligenceEngine {
                 }
             }
 
-            val specificity = (if (zone.frequencyGhz != null) 2 else 0) + (if (zone.bearingDeg != null) 1 else 0)
+            val specificity = (if (zone.frequencyGhz != null) 2 else 0) + (if (effectiveZoneBearing != null) 1 else 0)
             if (dist < bestDist - 1.0 || (abs(dist - bestDist) <= 1.0 && specificity > bestSpecificity)) {
                 bestMatch = zone
                 bestDist = dist
@@ -841,7 +861,7 @@ object AutoMuteIntelligenceEngine {
                 if (!dist.isFinite() || dist > maxDist) continue
             }
 
-            val zoneBearing = zone.bearingDeg?.takeIf { it.isFinite() }
+            val zoneBearing = if (zone.matchHeading) zone.bearingDeg?.takeIf { it.isFinite() } else null
             if (zoneBearing != null &&
                 !LockoutEngine.isHeadingAlignedForCameraLockout(
                     vehicleHeadingDeg = vehicleHeadingDeg,

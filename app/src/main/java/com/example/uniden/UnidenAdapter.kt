@@ -21,7 +21,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
-import kotlin.math.roundToInt
 
 /**
  * Hardware adapter for the Uniden BLE radar detector lineup (`R4/R4w`, `R8/R8w`, `R9/R9w`).
@@ -56,7 +55,8 @@ class UnidenAdapter(
     private val onR8AltitudeTelemetry: (Double) -> Unit = {},
     private val onWatchdogStale: ((msSinceLastRawNotify: Long, msSinceLastParsedFrame: Long) -> Unit)? = null,
     watchdogTimeoutMs: Long = HEARTBEAT_WATCHDOG_TIMEOUT_MS,
-    reconnectBackoffMs: Long = RECONNECT_BACKOFF_DELAY_MS
+    reconnectBackoffMs: Long = RECONNECT_BACKOFF_DELAY_MS,
+    onPairedEndpointDiscovered: ((mac: String, uuid: String?) -> Unit)? = null
 ) : RadarDetectorAdapter(
     scope = scope,
     watchdogTimeoutMs = watchdogTimeoutMs,
@@ -122,6 +122,14 @@ class UnidenAdapter(
     @Volatile
     var onLaserJammerModeReport: ((jammerMode: LaserJammerState?, isHardwareRearmed: Boolean) -> Unit)? = null
 
+    /**
+     * Optional callback invoked when [onAdvertisedDeviceName] observes a non-blank Uniden MAC so
+     * [RadarAdapterCoordinator] can persist the Uniden service/characteristic UUID without
+     * overwriting [AdapterType.AUTO].
+     */
+    @Volatile
+    var onPairedEndpointDiscovered: ((mac: String, uuid: String?) -> Unit)? = onPairedEndpointDiscovered
+
     private val gpsColdLockFilter = UnidenPacketParser.R8wGpsColdLockFilter()
 
     private val _commandHistory = CopyOnWriteArrayList<DetectorCommand>()
@@ -149,16 +157,23 @@ class UnidenAdapter(
         )
         activeModel = detected
         customCapabilitiesOverride = null
+        val cleanMac = macAddress?.trim().orEmpty()
+        val resolvedUnidenUuid = serviceOrCharUuid?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals(V1Gen2Adapter.ESP_SERVICE_UUID.toString(), ignoreCase = true) }
+            ?: UnidenPacketParser.R8W_SERVICE_UUID.toString()
         context?.let { ctx ->
             DetectorAdapterPrefs.setPersistedUnidenModel(ctx, detected)
-            if (!macAddress.isNullOrBlank()) {
+            if (cleanMac.isNotEmpty()) {
                 DetectorAdapterPrefs.saveLastPairedBleEndpoint(
                     context = ctx,
-                    macAddress = macAddress,
-                    serviceOrCharUuid = serviceOrCharUuid,
-                    adapterType = AdapterType.UNIDEN
+                    macAddress = cleanMac,
+                    serviceOrCharUuid = resolvedUnidenUuid,
+                    adapterType = null
                 )
             }
+        }
+        if (cleanMac.isNotEmpty()) {
+            onPairedEndpointDiscovered?.invoke(cleanMac, resolvedUnidenUuid)
         }
         val caps = capabilities
         RadarAppState.updateActiveDetectorCapabilities(caps)
@@ -349,24 +364,26 @@ class UnidenAdapter(
             is DetectorCommand.AddMuteMemory -> {
                 if (!caps.supportsRemoteMute) return false
                 if (isBandProtectedFromMuteMemory(cmd.band)) return false
-                _commandHistory.add(cmd)
                 val frames = UnidenPacketParser.buildAddMuteMemoryCommandsForProfile(
                     activeProfileLabel,
                     cmd.frequencyGhz,
                     cmd.band
                 )
+                if (frames.isEmpty()) return false
+                _commandHistory.add(cmd)
                 val freqLabel = formatMmemFrequencyLabel(cmd.frequencyGhz, cmd.band)
                 dispatchCommandFrames(frames, "MMEM_$freqLabel")
             }
             is DetectorCommand.RemoveMuteMemory -> {
                 if (!caps.supportsRemoteMute) return false
                 if (isBandProtectedFromMuteMemory(cmd.band)) return false
-                _commandHistory.add(cmd)
                 val frames = UnidenPacketParser.buildRemoveMuteMemoryCommandsForProfile(
                     activeProfileLabel,
                     cmd.frequencyGhz,
                     cmd.band
                 )
+                if (frames.isEmpty()) return false
+                _commandHistory.add(cmd)
                 val freqLabel = formatMmemFrequencyLabel(cmd.frequencyGhz, cmd.band)
                 dispatchCommandFrames(frames, "MMEM_UNLOCK_$freqLabel")
             }
@@ -396,28 +413,24 @@ class UnidenAdapter(
         band == RadarBand.KA || band == RadarBand.LASER || band == RadarBand.POP
 
     private fun formatMmemFrequencyLabel(frequencyGhz: Double, band: RadarBand): String {
-        if (!frequencyGhz.isFinite() || frequencyGhz <= 0.0) return "INVALID"
-        val baseMhz = (frequencyGhz * 1_000.0).roundToInt()
-        if (baseMhz <= 0) return "INVALID"
-        val encodedMhz = if (band == RadarBand.MRCD) {
-            baseMhz + UnidenPacketParser.R8W_MRCD_MMEM_OFFSET_MHZ
-        } else {
-            baseMhz
-        }
+        val encodedMhz = UnidenPacketParser.encodeMmemFrequencyMhz(frequencyGhz, band) ?: return "INVALID"
         return encodedMhz.toString()
     }
+
+    private fun isQuietRideMutedBogey(bogey: Bogey): Boolean =
+        bogey.band != RadarBand.LASER && bogey.hardwareMuteCode == 6
 
     private fun isActivePriorityQuietRideMuted(bogeys: List<Bogey> = activeBogeys): Boolean {
         val valid = bogeys.filterNot { it.isJunked }
         if (valid.isEmpty()) return false
-        if (valid.all { it.hardwareMuteCode == 6 }) return true
+        if (valid.all { isQuietRideMutedBogey(it) }) return true
         val priorityIndex = selectPriorityBogeyIndex(valid)
         val priorityBogey = valid.getOrNull(priorityIndex) ?: return false
-        if (priorityBogey.hardwareMuteCode != 6) return false
+        if (!isQuietRideMutedBogey(priorityBogey)) return false
         val priorityRank = bandMutePriorityRank(priorityBogey.band)
         val hasConflictingUnmutedThreat = valid.any { bogey ->
             !bogey.isMuted &&
-                bogey.hardwareMuteCode != 6 &&
+                !isQuietRideMutedBogey(bogey) &&
                 bandMutePriorityRank(bogey.band) >= priorityRank
         }
         return !hasConflictingUnmutedThreat
@@ -555,9 +568,6 @@ class UnidenAdapter(
             val telem = filtered.heartbeat
             isDetectorGpsLocked = telem.isGpsLocked
             RadarAppState.updateDetectorGpsLocked(telem.isGpsLocked)
-            if (!telem.isMuted || !hasConflictingUnmutedPriorityThreat(activeBogeys)) {
-                onHardwareMuteReport(telem.isMuted)
-            }
             if (capabilities.supportsDetectorGps) {
                 if (telem.speedMph != null) {
                     lastDetectorGpsSpeedMph = telem.speedMph
@@ -730,6 +740,10 @@ class UnidenAdapter(
                         ?: "any"
                     val baseId = "${caps.shortName.lowercase(Locale.US)}_${slotAlert.band.name}_${idQualifier}_${normalizedDirection.name}"
                     val bogeyId = if (seenIds.add(baseId)) baseId else "${baseId}_s${idx + 1}".also { seenIds.add(it) }
+                    val isLaserQuietRide = slotAlert.band == RadarBand.LASER && slotMeta.hardwareMuteCode == 6
+                    val normalizedMuted = if (isLaserQuietRide) false else slotAlert.isMuted
+                    val normalizedHardwareMuteCode = if (isLaserQuietRide) null else slotMeta.hardwareMuteCode
+                    val normalizedHardwareMuteReason = if (isLaserQuietRide) null else slotAlert.hardwareMuteReason
                     val normalizedBogey = Bogey(
                         id = bogeyId,
                         band = slotAlert.band,
@@ -737,9 +751,9 @@ class UnidenAdapter(
                         signalStrength = normalizedStrength,
                         direction = normalizedDirection,
                         isPriority = false,
-                        isMuted = slotAlert.isMuted,
+                        isMuted = normalizedMuted,
                         isJunked = false,
-                        hardwareMuteCode = slotMeta.hardwareMuteCode,
+                        hardwareMuteCode = normalizedHardwareMuteCode,
                         laserJammerConnected = slotMeta.laserJammerConnected,
                         laserJammerState = slotMeta.laserJammerState,
                         laserGunIdCode = slotMeta.laserGunIdCode,
@@ -753,7 +767,9 @@ class UnidenAdapter(
                             signalBars = normalizedStrength,
                             maxBars = 8,
                             direction = normalizedDirection,
-                            frequencyMhz = normalizedFreqMhz
+                            isMuted = normalizedMuted,
+                            frequencyMhz = normalizedFreqMhz,
+                            hardwareMuteReason = normalizedHardwareMuteReason
                         )
                     )
                 }

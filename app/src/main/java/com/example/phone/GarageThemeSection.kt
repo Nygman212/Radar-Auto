@@ -9,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -1279,6 +1280,25 @@ private fun CustomThemeParkedTestAudioRow(
 }
 
 /**
+ * Formats the collapsed Garage theme bar's import button label cleanly across screen widths:
+ * compact cover screens (< 400 dp) use a concise slot fraction (`10/10`) beside the upload icon
+ * so the active `Theme: <Name>` picker never collapses to `"Theme: ..."`, while wider screens
+ * display the full `"Import (10/10)"` label.
+ */
+internal fun formatGarageThemeImportButtonLabel(
+    slotCount: Int,
+    slotLimit: Int,
+    isImporting: Boolean,
+    isCompactWidth: Boolean,
+    importingLabel: String = "Importing…"
+): String = when {
+    isImporting && isCompactWidth -> "…"
+    isImporting -> importingLabel
+    isCompactWidth -> "$slotCount/$slotLimit"
+    else -> "Import ($slotCount/$slotLimit)"
+}
+
+/**
  * Slim, single-row bar rendered at the top of Garage when the effective active theme is `Default`
  * (or while Bandit override is active) so saved Garage vehicles remain front and center, while
  * keeping `Theme: Default ▾` and `Import (X/10)` always accessible in both Standard and Enthusiast modes.
@@ -1299,6 +1319,8 @@ private fun GarageCollapsedDefaultThemeBar(
     val colors = RadarTheme.colors
     val headerTitle = stringResource(R.string.theme_header_format, activeTheme.name)
     val dropdownCd = stringResource(R.string.theme_dropdown_cd)
+    val importingLabel = stringResource(R.string.theme_importing_label)
+    val importZipCd = stringResource(R.string.theme_import_zip_cd)
 
     Surface(
         color = colors.card.copy(alpha = 0.88f),
@@ -1308,101 +1330,114 @@ private fun GarageCollapsedDefaultThemeBar(
             .fillMaxWidth()
             .testTag("garage_collapsed_default_theme_bar")
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            // LazyColumn applies 16.dp horizontal padding on each side (32.dp total), so a < 400 dp
+            // cover screen or narrow master pane yields maxWidth < 368.dp.
+            val isCompactContainer = isCompactSlabCoverWidth(maxWidth.value.toInt() + 32)
+            val importButtonCd = if (isImporting) {
+                importingLabel
+            } else {
+                "$importZipCd (${themeState.customSlotCount}/${themeState.customSlotLimit})"
+            }
+            val importLabel = formatGarageThemeImportButtonLabel(
+                slotCount = themeState.customSlotCount,
+                slotLimit = themeState.customSlotLimit,
+                isImporting = isImporting,
+                isCompactWidth = isCompactContainer,
+                importingLabel = importingLabel
+            )
+
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .widthIn(min = 140.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = if (isCompactContainer) 8.dp else 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactContainer) 6.dp else 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.DropdownList, onClick = onExpandDropdown)
-                        .semantics { contentDescription = dropdownCd }
-                        .testTag("appearance_theme_dropdown_trigger")
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Box(
+                    modifier = Modifier.weight(1f)
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.DropdownList, onClick = onExpandDropdown)
+                            .semantics { contentDescription = dropdownCd }
+                            .testTag("appearance_theme_dropdown_trigger")
+                            .padding(horizontal = if (isCompactContainer) 6.dp else 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompactContainer) 6.dp else 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Palette,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = headerTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("appearance_active_theme_header")
+                            )
+                        }
                         Icon(
-                            imageVector = Icons.Default.Palette,
-                            contentDescription = null,
+                            imageVector = Icons.Default.ArrowDropDown,
+                            contentDescription = dropdownCd,
                             tint = colors.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = headerTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("appearance_active_theme_header")
+                            modifier = Modifier
+                                .size(22.dp)
+                                .testTag("appearance_theme_dropdown_chevron")
                         )
                     }
-                    Icon(
-                        imageVector = Icons.Default.ArrowDropDown,
-                        contentDescription = dropdownCd,
-                        tint = colors.accent,
-                        modifier = Modifier
-                            .size(22.dp)
-                            .testTag("appearance_theme_dropdown_chevron")
+
+                    GarageThemeCatalogDropdownMenu(
+                        expanded = dropdownExpanded,
+                        themeState = themeState,
+                        driverMode = driverMode,
+                        activeTheme = activeTheme,
+                        banditModeEnabled = banditModeEnabled,
+                        onDismissRequest = onDismissDropdown,
+                        onSelectTheme = onSelectTheme
                     )
                 }
 
-                GarageThemeCatalogDropdownMenu(
-                    expanded = dropdownExpanded,
-                    themeState = themeState,
-                    driverMode = driverMode,
-                    activeTheme = activeTheme,
-                    banditModeEnabled = banditModeEnabled,
-                    onDismissRequest = onDismissDropdown,
-                    onSelectTheme = onSelectTheme
-                )
-            }
-
-            OutlinedButton(
-                onClick = onImportZip,
-                enabled = !isImporting,
-                border = BorderStroke(1.dp, colors.outline),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("import_theme_zip_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.FileUpload,
-                    contentDescription = stringResource(R.string.theme_import_zip_cd),
-                    tint = colors.accent,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = if (isImporting) {
-                        stringResource(R.string.theme_importing_label)
-                    } else {
-                        "Import (${themeState.customSlotCount}/${themeState.customSlotLimit})"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = MonoFontFamily,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.testTag("custom_themes_counter")
-                )
+                OutlinedButton(
+                    onClick = onImportZip,
+                    enabled = !isImporting,
+                    border = BorderStroke(1.dp, colors.outline),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .semantics { contentDescription = importButtonCd }
+                        .testTag("import_theme_zip_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FileUpload,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = importLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = MonoFontFamily,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.testTag("custom_themes_counter")
+                    )
+                }
             }
         }
     }

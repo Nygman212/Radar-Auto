@@ -196,11 +196,13 @@ class V1Gen2Adapter(
         private const val ALERT_DATA_START_RETRY_INTERVAL_MS: Long = 1_500L
         private const val ALERT_DATA_START_MAX_RETRY_ATTEMPTS: Int = 8
         private const val LIVE_DISPLAY_BAR_RECENCY_MS: Long = 2_000L
+        internal const val MUTE_TX_SETTLE_WINDOW_MS: Long = 750L
     }
 
     private data class QueuedEspTx(
         val frame: ByteArray,
-        val label: String
+        val label: String,
+        val retryCount: Int = 0
     )
 
     override val adapterType: AdapterType = AdapterType.V1_GEN2
@@ -242,6 +244,9 @@ class V1Gen2Adapter(
 
     @Volatile
     private var txInFlight: Boolean = false
+    private var txSequenceId: Long = 0L
+    private var activeTxSequenceId: Long = 0L
+    private var activeTxCharUuid: UUID? = null
 
     private var cccdWriteInFlight: Boolean = false
     private var cccdSequenceId: Long = 0L
@@ -295,6 +300,8 @@ class V1Gen2Adapter(
 
     private var activeLaserBogey: Bogey? = null
     private var activeRadarRows: List<V1AlertRow> = emptyList()
+    private var pendingMuteTarget: Boolean? = null
+    private var pendingMuteSettleUntilMs: Long = 0L
 
     private val _commandHistory = CopyOnWriteArrayList<DetectorCommand>()
     val commandHistory: List<DetectorCommand> get() = _commandHistory
@@ -310,6 +317,47 @@ class V1Gen2Adapter(
     internal fun isReconnectScheduledForTest(): Boolean = reconnectJob?.isActive == true
     internal fun hasReceivedFirstAlertDataForTest(): Boolean = receivedFirstAlertDataFrame
     internal fun isAlertDataStartRetryActiveForTest(): Boolean = alertDataStartRetryJob?.isActive == true
+
+    internal fun completeInFlightTxIfMatching(expectedSeq: Long): Boolean {
+        return synchronized(txLock) {
+            if (txInFlight && expectedSeq > 0L && activeTxSequenceId == expectedSeq) {
+                txInFlight = false
+                activeTxSequenceId = 0L
+                activeTxCharUuid = null
+                txSequenceId++
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    internal fun simulateStartInFlightTxForTest(): Long {
+        return synchronized(txLock) {
+            txSequenceId++
+            val seq = txSequenceId
+            txInFlight = true
+            activeTxSequenceId = seq
+            activeTxCharUuid = CLIENT_TO_V1_SHORT_WRITE_UUID
+            seq
+        }
+    }
+
+    internal fun isTxInFlightForTest(): Boolean = synchronized(txLock) { txInFlight }
+
+    private fun completeInFlightTxForCharacteristic(charUuid: UUID): Boolean {
+        return synchronized(txLock) {
+            if (txInFlight && activeTxSequenceId > 0L && activeTxCharUuid == charUuid) {
+                txInFlight = false
+                activeTxSequenceId = 0L
+                activeTxCharUuid = null
+                txSequenceId++
+                true
+            } else {
+                false
+            }
+        }
+    }
 
     internal fun shouldTriggerUnexpectedDisconnectReconnect(
         currentState: DetectorAdapterState = state,
@@ -398,6 +446,18 @@ class V1Gen2Adapter(
             return false
         }
 
+        val resolvedName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: capabilities.modelName
+        if (UnidenR8BleManager.isLikelyUnidenName(resolvedName)) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_UNIDEN_NAME_REJECTED",
+                detail = "Rejected Uniden peripheral $resolvedName (${device.address}) in V1Gen2Adapter",
+                characteristicLabel = "V1GATT",
+                flushImmediately = true
+            )
+            return false
+        }
+
         manualDisconnect = false
         reconnectJob?.cancel()
         reconnectJob = null
@@ -407,8 +467,6 @@ class V1Gen2Adapter(
             firmwareVersion = null
         }
         activeDeviceAddress = device.address
-        val resolvedName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: capabilities.modelName
         activeDeviceName = resolvedName
         transitionToState(DetectorAdapterState.RECONNECTING)
         onConnectionStateChanged(UnidenConnectionState.Connecting(resolvedName))
@@ -486,6 +544,10 @@ class V1Gen2Adapter(
                 if (!capabilities.supportsRemoteMute) return false
                 _commandHistory.add(cmd)
                 isMuted = true
+                synchronized(bogeyMergeLock) {
+                    pendingMuteTarget = true
+                    pendingMuteSettleUntilMs = currentClockMs() + MUTE_TX_SETTLE_WINDOW_MS
+                }
                 onMuteStateUpdated(true)
                 enqueueEspTx(V1EspPacketCodec.encodeReqMuteOn(), "REQ_MUTE_ON")
             }
@@ -493,6 +555,10 @@ class V1Gen2Adapter(
                 if (!capabilities.supportsRemoteMute) return false
                 _commandHistory.add(cmd)
                 isMuted = false
+                synchronized(bogeyMergeLock) {
+                    pendingMuteTarget = false
+                    pendingMuteSettleUntilMs = currentClockMs() + MUTE_TX_SETTLE_WINDOW_MS
+                }
                 onMuteStateUpdated(false)
                 enqueueEspTx(V1EspPacketCodec.encodeReqMuteOff(), "REQ_MUTE_OFF")
             }
@@ -523,6 +589,14 @@ class V1Gen2Adapter(
      * [setHandshakeReadyForTest].
      */
     fun enqueueEspTx(frame: ByteArray, label: String): Boolean {
+        if (RadarAppState.isSimulationLoopActive.value) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_TX_SIM_FIREWALL_SUPPRESSED",
+                detail = "Suppressed outbound V1 ESP frame ($label) while simulation loop is active",
+                characteristicLabel = "V1TX"
+            )
+            return false
+        }
         if (!V1EspPacketCodec.validateChecksummedFrame(frame)) {
             BlePacketLogger.logDiagnosticEvent(
                 eventType = "V1_TX_INVALID_FRAME",
@@ -565,6 +639,9 @@ class V1Gen2Adapter(
         synchronized(txLock) {
             handshakeComplete = ready
             txInFlight = false
+            activeTxSequenceId = 0L
+            activeTxCharUuid = null
+            txSequenceId++
         }
         if (ready) {
             drainTxQueue()
@@ -594,32 +671,36 @@ class V1Gen2Adapter(
         nowMs: Long = currentClockMs()
     ): Int {
         currentPacketNowMs = nowMs
-        if (bytes.isEmpty()) {
-            ingestRawPacket(bytes = bytes, characteristicUuid = characteristicUuid, nowMs = nowMs)
-            return 0
-        }
+        return try {
+            if (bytes.isEmpty()) {
+                ingestRawPacket(bytes = bytes, characteristicUuid = characteristicUuid, nowMs = nowMs)
+                0
+            } else {
+                val reassembled = streamReassembler.feed(bytes)
+                for (malformed in reassembled.droppedMalformedBytes) {
+                    ingestRawPacket(
+                        bytes = malformed,
+                        characteristicUuid = characteristicUuid,
+                        nowMs = nowMs
+                    )
+                }
 
-        val reassembled = streamReassembler.feed(bytes)
-        for (malformed in reassembled.droppedMalformedBytes) {
-            ingestRawPacket(
-                bytes = malformed,
-                characteristicUuid = characteristicUuid,
-                nowMs = nowMs
-            )
-        }
-
-        var processedCount = 0
-        for (frame in reassembled.frames) {
-            if (ingestRawPacket(
-                    bytes = frame.rawBytes,
-                    characteristicUuid = characteristicUuid,
-                    nowMs = nowMs
-                )
-            ) {
-                processedCount++
+                var processedCount = 0
+                for (frame in reassembled.frames) {
+                    if (ingestRawPacket(
+                            bytes = frame.rawBytes,
+                            characteristicUuid = characteristicUuid,
+                            nowMs = nowMs
+                        )
+                    ) {
+                        processedCount++
+                    }
+                }
+                processedCount
             }
+        } finally {
+            currentPacketNowMs = 0L
         }
-        return processedCount
     }
 
     override fun validateFrameChecksum(bytes: ByteArray): Boolean {
@@ -692,10 +773,29 @@ class V1Gen2Adapter(
 
         lastDisplayData = display
         lastDisplayDataAtMs = nowMs
+        val effectiveMuted: Boolean = synchronized(bogeyMergeLock) {
+            val target = pendingMuteTarget
+            val settleUntil = pendingMuteSettleUntilMs
+            if (target != null && nowMs < settleUntil) {
+                if (display.isMuted == target) {
+                    pendingMuteTarget = null
+                    pendingMuteSettleUntilMs = 0L
+                    display.isMuted
+                } else {
+                    target
+                }
+            } else {
+                if (target != null) {
+                    pendingMuteTarget = null
+                    pendingMuteSettleUntilMs = 0L
+                }
+                display.isMuted
+            }
+        }
         val prevMuted = isMuted
-        if (display.isMuted != prevMuted) {
-            isMuted = display.isMuted
-            onMuteStateUpdated(display.isMuted)
+        if (effectiveMuted != prevMuted) {
+            isMuted = effectiveMuted
+            onMuteStateUpdated(effectiveMuted)
         }
         display.analyzerMode?.let { mode ->
             val modeChanged = mode != activeAnalyzerMode
@@ -705,7 +805,7 @@ class V1Gen2Adapter(
             }
         }
 
-        val laserBogey = display.toLaserBogey(isMutedOverride = display.isMuted)
+        val laserBogey = display.toLaserBogey(isMutedOverride = effectiveMuted)
         val mergedBogeys: List<Bogey>?
         synchronized(bogeyMergeLock) {
             val laserChanged = activeLaserBogey != laserBogey
@@ -716,9 +816,9 @@ class V1Gen2Adapter(
             mergedBogeys = if (
                 laserChanged ||
                 ledBarsChangedWithAlerts ||
-                (display.isMuted != prevMuted && (laserBogey != null || activeRadarRows.isNotEmpty()))
+                (effectiveMuted != prevMuted && (laserBogey != null || activeRadarRows.isNotEmpty()))
             ) {
-                buildMergedBogeysLocked(muted = display.isMuted, nowMs = nowMs)
+                buildMergedBogeysLocked(muted = effectiveMuted, nowMs = nowMs)
             } else {
                 null
             }
@@ -731,7 +831,7 @@ class V1Gen2Adapter(
             direction = BlePacketDirection.RX_NOTIFY,
             characteristicUuid = characteristicUuid,
             bytes = frame.rawBytes,
-            parseSummary = "V1 infDisplayData: muted=${display.isMuted} mode=$modeLabel$ledNote$laserNote",
+            parseSummary = "V1 infDisplayData: muted=$effectiveMuted mode=$modeLabel$ledNote$laserNote",
             isParserMatch = true
         )
         RadarAppState.recordTelemetryPacket(isAlert = display.isLaserActive)
@@ -889,21 +989,43 @@ class V1Gen2Adapter(
         nowMs: Long = effectiveNowMs()
     ): List<Bogey> {
         val baseRadarBogeys = activeRadarRows.map { it.toBogey(isMuted = muted) }
+        val display = lastDisplayData
         val liveLedBars = if (activeLaserBogey == null) {
             resolveLiveDisplayLedBars(nowMs)
         } else {
             null
         }
         val priorityNonLaserIdx = if (liveLedBars != null) {
-            baseRadarBogeys.indexOfFirst { it.isPriority && it.band != com.example.state.RadarBand.LASER }
-                .takeIf { it >= 0 }
-                ?: baseRadarBogeys.indexOfFirst { it.band != com.example.state.RadarBand.LASER }
+            baseRadarBogeys.indexOfFirst {
+                !it.isJunked && it.isPriority && it.band != com.example.state.RadarBand.LASER
+            }.takeIf { it >= 0 }
+                ?: baseRadarBogeys.indexOfFirst {
+                    !it.isJunked && it.band != com.example.state.RadarBand.LASER
+                }
         } else {
             -1
         }
+        val displayBandMask = display?.let { (it.bandArrowImage1 or it.bandArrowImage2) and 0x1F } ?: 0
         val radarBogeys = if (liveLedBars != null && priorityNonLaserIdx >= 0) {
             baseRadarBogeys.mapIndexed { idx, bogey ->
-                if (idx == priorityNonLaserIdx && bogey.band != com.example.state.RadarBand.LASER) {
+                val bandMatchesDisplay = if (displayBandMask == 0) {
+                    true
+                } else if ((displayBandMask and V1EspPacketCodec.BIT_BAND_LASER) != 0) {
+                    false
+                } else {
+                    val expectedBandBit = when (bogey.band) {
+                        com.example.state.RadarBand.KA -> V1EspPacketCodec.BIT_BAND_KA
+                        com.example.state.RadarBand.K -> V1EspPacketCodec.BIT_BAND_K
+                        com.example.state.RadarBand.X -> V1EspPacketCodec.BIT_BAND_X
+                        else -> 0
+                    }
+                    expectedBandBit != 0 && (displayBandMask and expectedBandBit) != 0
+                }
+                if (idx == priorityNonLaserIdx &&
+                    !bogey.isJunked &&
+                    bogey.band != com.example.state.RadarBand.LASER &&
+                    bandMatchesDisplay
+                ) {
                     bogey.copy(signalStrength = liveLedBars)
                 } else {
                     bogey
@@ -926,9 +1048,12 @@ class V1Gen2Adapter(
         synchronized(bogeyMergeLock) {
             activeLaserBogey = null
             activeRadarRows = emptyList()
+            pendingMuteTarget = null
+            pendingMuteSettleUntilMs = 0L
         }
         lastDisplayData = null
         lastDisplayDataAtMs = 0L
+        currentPacketNowMs = 0L
         alertTableAssembler.reset()
         streamReassembler.reset()
     }
@@ -975,6 +1100,9 @@ class V1Gen2Adapter(
             newlyCompleted = !handshakeComplete
             handshakeComplete = true
             txInFlight = false
+            activeTxSequenceId = 0L
+            activeTxCharUuid = null
+            txSequenceId++
         }
         cccdSafetyJob?.cancel()
         cccdSafetyJob = null
@@ -1041,15 +1169,27 @@ class V1Gen2Adapter(
     @SuppressLint("MissingPermission")
     private fun drainTxQueue() {
         while (true) {
+            var mySeq = 0L
             val next: QueuedEspTx
             val gatt: BluetoothGatt?
+            val writeChar: BluetoothGattCharacteristic?
             synchronized(txLock) {
                 if (!handshakeComplete) return
                 if (txInFlight) return
+                if (RadarAppState.isSimulationLoopActive.value) return
                 next = txQueue.removeFirstOrNull() ?: return
                 gatt = bluetoothGatt
                 if (gatt != null) {
-                    txInFlight = true
+                    writeChar = selectWriteCharacteristic(next.frame.size)
+                    if (writeChar != null) {
+                        txInFlight = true
+                        txSequenceId++
+                        mySeq = txSequenceId
+                        activeTxSequenceId = mySeq
+                        activeTxCharUuid = writeChar.uuid
+                    }
+                } else {
+                    writeChar = null
                 }
             }
 
@@ -1073,9 +1213,7 @@ class V1Gen2Adapter(
                 continue
             }
 
-            val writeChar = selectWriteCharacteristic(next.frame.size)
             if (writeChar == null) {
-                synchronized(txLock) { txInFlight = false }
                 BlePacketLogger.logDiagnosticEvent(
                     eventType = "V1_TX_NO_WRITE_CHAR",
                     detail = "No V1 Client-to-V1 write characteristic available for ${next.label}",
@@ -1084,34 +1222,64 @@ class V1Gen2Adapter(
                 return
             }
 
-            _transmittedFramesHistory.add(next.frame)
             val initiated = writeCharacteristicCompat(gatt, writeChar, next.frame)
+            if (initiated) {
+                _transmittedFramesHistory.add(next.frame)
+            }
             BlePacketLogger.logPacket(
                 direction = BlePacketDirection.TX_WRITE,
                 characteristicUuid = writeChar.uuid,
                 bytes = next.frame,
-                parseSummary = "V1 TX ${next.label} (queued=${pendingTxQueueSize}, initiated=$initiated)",
+                parseSummary = "V1 TX ${next.label} (queued=${pendingTxQueueSize}, initiated=$initiated, retry=${next.retryCount})",
                 isParserMatch = initiated
             )
 
             if (!initiated) {
-                synchronized(txLock) { txInFlight = false }
-                continue
+                val stillOpen = bluetoothGatt === gatt && !manualDisconnect
+                val requeued = synchronized(txLock) {
+                    if (activeTxSequenceId == mySeq) {
+                        txInFlight = false
+                        activeTxSequenceId = 0L
+                        activeTxCharUuid = null
+                        txSequenceId++
+                    }
+                    if (stillOpen && next.retryCount < 1) {
+                        txQueue.addFirst(next.copy(retryCount = next.retryCount + 1))
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (stillOpen) {
+                    BlePacketLogger.logDiagnosticEvent(
+                        eventType = if (requeued) "V1_TX_BUSY_RETRY" else "V1_TX_BUSY_DROPPED",
+                        detail = if (requeued) {
+                            "GATT busy for ${next.label} — re-queued at head (retry 1/1), backing off ${TX_WRITE_SAFETY_TIMEOUT_MS}ms"
+                        } else {
+                            "GATT busy for ${next.label} after retry — dropping frame and resuming queue after ${TX_WRITE_SAFETY_TIMEOUT_MS}ms"
+                        },
+                        characteristicLabel = "V1TX"
+                    )
+                    txSafetyJob?.cancel()
+                    txSafetyJob = scope?.launch {
+                        delay(TX_WRITE_SAFETY_TIMEOUT_MS)
+                        if (bluetoothGatt === gatt && !manualDisconnect) {
+                            drainTxQueue()
+                        }
+                    }
+                }
+                return
             }
 
             // Arm safety timeout so a dropped onCharacteristicWrite callback cannot stall the queue.
+            val expectedSeq = mySeq
             txSafetyJob?.cancel()
             txSafetyJob = scope?.launch {
                 delay(TX_WRITE_SAFETY_TIMEOUT_MS)
-                val recovered: Boolean
-                synchronized(txLock) {
-                    recovered = txInFlight
-                    txInFlight = false
-                }
-                if (recovered) {
+                if (completeInFlightTxIfMatching(expectedSeq)) {
                     BlePacketLogger.logDiagnosticEvent(
                         eventType = "V1_TX_TIMEOUT_RECOVERY",
-                        detail = "Write callback timed out after ${TX_WRITE_SAFETY_TIMEOUT_MS}ms for ${next.label} — advancing FIFO queue",
+                        detail = "Write callback timed out after ${TX_WRITE_SAFETY_TIMEOUT_MS}ms for ${next.label} (seq=$expectedSeq) — advancing FIFO queue",
                         characteristicLabel = "V1TX"
                     )
                     drainTxQueue()
@@ -1283,6 +1451,9 @@ class V1Gen2Adapter(
         synchronized(txLock) {
             handshakeComplete = false
             txInFlight = false
+            activeTxSequenceId = 0L
+            activeTxCharUuid = null
+            txSequenceId++
             cccdWriteInFlight = false
             activeCccdCharUuid = null
             cccdSequenceId++
@@ -1323,17 +1494,38 @@ class V1Gen2Adapter(
                         return
                     }
                     if (status != BluetoothGatt.GATT_SUCCESS) {
+                        val shouldReconnect = shouldTriggerUnexpectedDisconnectReconnect(
+                            currentState = state,
+                            isManualDisconnect = manualDisconnect
+                        )
                         BlePacketLogger.logDiagnosticEvent(
                             eventType = "V1_GATT_CONNECT_BAD_STATUS",
-                            detail = "Connected callback returned status=$status — closing GATT",
+                            detail = "Connected callback returned status=$status (state=$state, shouldReconnect=$shouldReconnect) — closing GATT",
                             characteristicLabel = "V1GATT",
                             flushImmediately = true
                         )
                         closeGattInternal(resetBuffers = false)
-                        if (!manualDisconnect) {
+                        val targetAddr = activeDeviceAddress
+                        if (shouldReconnect && !manualDisconnect && !targetAddr.isNullOrBlank() && context != null) {
+                            val targetName = activeDeviceName ?: capabilities.modelName
                             transitionToState(DetectorAdapterState.RECONNECTING)
+                            onConnectionStateChanged(UnidenConnectionState.Connecting(targetName))
+                            reconnectJob?.cancel()
+                            reconnectJob = scope?.launch {
+                                delay(reconnectBackoffMs)
+                                if (!manualDisconnect &&
+                                    bluetoothGatt == null &&
+                                    activeDeviceAddress.equals(targetAddr, ignoreCase = true)
+                                ) {
+                                    connectByAddress(targetAddr)
+                                }
+                            }
                         } else {
+                            reconnectJob?.cancel()
+                            reconnectJob = null
+                            cancelWatchdogJobs()
                             transitionToState(DetectorAdapterState.DISCONNECTED)
+                            onConnectionStateChanged(UnidenConnectionState.Disconnected)
                         }
                         return
                     }
@@ -1555,11 +1747,16 @@ class V1Gen2Adapter(
             status: Int
         ) {
             if (manualDisconnect || bluetoothGatt !== gatt) return
+            if (!completeInFlightTxForCharacteristic(characteristic.uuid)) {
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_TX_STALE_CALLBACK",
+                    detail = "Ignored late/unexpected onCharacteristicWrite for ${BlePacketLogger.shortUuid(characteristic.uuid)} (status=$status)",
+                    characteristicLabel = "V1TX"
+                )
+                return
+            }
             txSafetyJob?.cancel()
             txSafetyJob = null
-            synchronized(txLock) {
-                txInFlight = false
-            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 BlePacketLogger.logDiagnosticEvent(
                     eventType = "V1_TX_WRITE_STATUS_ERR",

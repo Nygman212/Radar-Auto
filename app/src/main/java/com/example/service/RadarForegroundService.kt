@@ -632,7 +632,9 @@ class RadarForegroundService : Service() {
             val lat: Double,
             val lng: Double,
             val odometerMeters: Double,
-            val recordedAtMs: Long
+            val recordedAtMs: Long,
+            val band: RadarBand = RadarBand.UNKNOWN,
+            val frequencyMhz: Int? = null
         )
 
         internal fun autoLockoutMovementSignatureKey(
@@ -646,8 +648,94 @@ class RadarForegroundService : Service() {
         }
 
         /**
+         * Pure-JVM lookup matching a prior auto-lockout movement anchor by exact [band] and
+         * `+-freqToleranceMhz` (default `+-5 MHz`) via [com.example.uniden.RadarSignalIntelligence.frequenciesMatchMhz],
+         * avoiding fixed integer-bucket boundary splits (e.g. `24,144` vs. `24,145 MHz`).
+         */
+        internal fun findMatchingAutoLockoutMovementRecord(
+            records: Map<String, AutoLockoutPassMovementRecord>,
+            band: RadarBand,
+            frequencyMhz: Int?,
+            frequencyGhz: Double?,
+            freqToleranceMhz: Int = LockoutEngine.DEFAULT_FREQ_TOLERANCE_MHZ
+        ): Pair<String, AutoLockoutPassMovementRecord>? {
+            val effectiveMhz = frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(frequencyGhz)
+            val bandPrefix = "${band.name}:"
+            var bestKey: String? = null
+            var bestRecord: AutoLockoutPassMovementRecord? = null
+            var bestFreqDelta = Int.MAX_VALUE
+            var bestRecordedAtMs = Long.MIN_VALUE
+            for ((key, record) in records) {
+                val recordBandMatches = when {
+                    record.band != RadarBand.UNKNOWN -> record.band == band
+                    else -> key.startsWith(bandPrefix)
+                }
+                if (!recordBandMatches) continue
+                val prevFreqMhz = record.frequencyMhz
+                    ?: key.removePrefix(bandPrefix).toIntOrNull()?.takeIf { it > 0 }
+                val freqMatches = when {
+                    prevFreqMhz != null && effectiveMhz != null ->
+                        com.example.uniden.RadarSignalIntelligence.frequenciesMatchMhz(
+                            prevFreqMhz,
+                            effectiveMhz,
+                            freqToleranceMhz
+                        )
+                    prevFreqMhz == null && effectiveMhz == null -> true
+                    else -> false
+                }
+                if (!freqMatches) continue
+                val delta = if (prevFreqMhz != null && effectiveMhz != null) {
+                    abs(prevFreqMhz - effectiveMhz)
+                } else {
+                    0
+                }
+                if (bestRecord == null ||
+                    delta < bestFreqDelta ||
+                    (delta == bestFreqDelta && record.recordedAtMs > bestRecordedAtMs)
+                ) {
+                    bestKey = key
+                    bestRecord = record
+                    bestFreqDelta = delta
+                    bestRecordedAtMs = record.recordedAtMs
+                }
+            }
+            return if (bestKey != null && bestRecord != null) bestKey to bestRecord else null
+        }
+
+        /**
+         * Pure-JVM guard ensuring repeated mid-pass ticks within [minPassGapMs] (`120,000 ms`)
+         * cannot overwrite the stored movement anchor unless a rule was just learned or no prior
+         * anchor exists yet.
+         */
+        internal fun shouldUpdateAutoLockoutMovementAnchor(
+            previousPass: AutoLockoutPassMovementRecord?,
+            learnedRulePresent: Boolean,
+            nowPassMs: Long,
+            minPassGapMs: Long = 120_000L
+        ): Boolean {
+            if (previousPass == null) return true
+            if (learnedRulePresent) return true
+            return (nowPassMs - previousPass.recordedAtMs) >= minPassGapMs
+        }
+
+        /**
+         * Pure-JVM odometer step guard unconditionally requiring `speedMph >= 5.0 mph` (`&&`,
+         * never `||`) so stationary/sub-5 mph GPS wander can never accumulate odometer travel.
+         */
+        internal fun shouldAccumulateAutoLockoutOdometerStep(
+            speedMph: Double,
+            stepMeters: Double
+        ): Boolean {
+            return speedMph.isFinite() &&
+                speedMph >= AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH &&
+                stepMeters.isFinite() &&
+                stepMeters >= AUTO_LOCKOUT_ODOMETER_MIN_STEP_METERS &&
+                stepMeters <= AUTO_LOCKOUT_ODOMETER_MAX_STEP_METERS
+        }
+
+        /**
          * Requires genuine vehicle movement before recording an auto-lockout candidate pass:
-         * - Stationary bursts (`< 5 mph` and `< 50 m` encounter travel) are rejected so bench tests
+         * - Unconditionally requires `>= 5 mph` (`&&`, never `||`) so stationary/sub-5 mph alerts
          *   never seed pass 1 or accumulate to 3 passes and trigger `BTreqMMEM`.
          * - Subsequent passes on the same signature also require `>= 50 m` of vehicle displacement
          *   or odometer travel since the previous candidate pass on that signature.
@@ -665,11 +753,10 @@ class RadarForegroundService : Service() {
                 encounterSpeedMph.takeIf { it.isFinite() } ?: 0.0,
                 currentSpeedMph.takeIf { it.isFinite() } ?: 0.0
             )
+            if (peakSpeedMph < AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH) return false
+
             val safeEncounterTravel = encounterTravelDistanceMeters
                 .takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-            val isMoving = peakSpeedMph >= AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH ||
-                safeEncounterTravel >= AUTO_LOCKOUT_MIN_DISPLACEMENT_METERS
-            if (!isMoving) return false
 
             if (previousPass == null) return true
 
@@ -693,7 +780,8 @@ class RadarForegroundService : Service() {
                 directDisplacementMeters,
                 safeEncounterTravel
             )
-            return movementSinceLastPassMeters >= AUTO_LOCKOUT_MIN_DISPLACEMENT_METERS
+            return peakSpeedMph >= AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH &&
+                movementSinceLastPassMeters >= AUTO_LOCKOUT_MIN_DISPLACEMENT_METERS
         }
 
         internal fun shouldForwardUrbanGnssToNavigator(location: Location): Boolean {
@@ -2012,7 +2100,6 @@ class RadarForegroundService : Service() {
             nowMs = nowMs
         )
         syncCoordinatorMuteReasonLatch(nowMs)
-        syncCoordinatorMuteReasonLatch(nowMs)
         val hwSpeedMph = sample.speedMph
         if (inColdStartPinMode && hwSpeedMph > TunnelDeadReckoningEngine.HOME_BACKED_IN_MIN_CAR_SPEED_MPH) {
             if (deadReckoningEngine.isHomeBackedInColdStartDrActive()) {
@@ -2028,7 +2115,8 @@ class RadarForegroundService : Service() {
             val clearedLossState = gpsSignalLossMonitor.clearFalseGarageIfMoving(
                 liveGnssSpeedMph = resolveLiveGnssLockSpeedMph(nowMs),
                 carHardwareSpeedMph = hwSpeedMph,
-                inExplicitTunnel = isInExplicitSavedTunnel(nowMs)
+                inExplicitTunnel = isInExplicitSavedTunnel(nowMs),
+                nowMs = nowMs
             )
             if (clearedLossState != RadarAppState.gpsLossMuteState.value) {
                 handleGpsLossStateTransition(clearedLossState, null, nowMs)
@@ -2348,8 +2436,8 @@ class RadarForegroundService : Service() {
         }
         val stepMeters = AheadFilter.haversineMeters(prev, pt)
         if (stepMeters < AUTO_LOCKOUT_ODOMETER_MIN_STEP_METERS) return
-        if (speedMph >= AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH || stepMeters >= 25.0) {
-            if (stepMeters <= AUTO_LOCKOUT_ODOMETER_MAX_STEP_METERS) {
+        if (speedMph.isFinite() && speedMph >= AUTO_LOCKOUT_MIN_MOVEMENT_SPEED_MPH) {
+            if (shouldAccumulateAutoLockoutOdometerStep(speedMph, stepMeters)) {
                 autoLockoutOdometerMeters += stepMeters
             }
             lastAutoLockoutOdometerPoint = pt
@@ -2615,12 +2703,11 @@ class RadarForegroundService : Service() {
             RadarCommand.StopVoiceRecognition -> voiceCoordinator.stopListening()
             is RadarCommand.ProcessVoiceTranscript -> voiceCoordinator.handleTranscript(command.transcript)
             is RadarCommand.ConfirmSaveGpsLossZone -> {
+                val nowMs = System.currentTimeMillis()
                 val (nextState, savedZone) = gpsSignalLossMonitor.confirmMuteAndBuildZone(command.customLabel)
                 RadarAppState.updateGpsLossMuteState(nextState)
                 if (savedZone != null) {
                     lastGpsLossMuteAnnouncedZoneId = savedZone.id
-                    adapterCoordinator.sendMuteCommand()
-                    RadarAppState.updateActiveRadarAlert(null)
                     if (!RadarAppState.isSimulationLoopActive.value &&
                         !SelfModeDriveReplayEngine.isSyntheticReplayActive()
                     ) {
@@ -2630,6 +2717,33 @@ class RadarForegroundService : Service() {
                             }
                         }
                     }
+                    val activeBand = RadarAppState.activeRadarAlert.value?.band
+                    val policyState = if (nextState.matchedZoneId.isNullOrBlank()) {
+                        nextState.copy(matchedZoneId = savedZone.id)
+                    } else {
+                        nextState
+                    }
+                    val shouldMuteActiveAlert = activeBand == null ||
+                        GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                            state = policyState,
+                            band = activeBand,
+                            settings = RadarAppState.settings.value
+                        )
+                    if (shouldMuteActiveAlert) {
+                        if (shouldEmitGarageMuteBleTx(
+                                lastTxMs = lastGarageMuteBleTxAtMs,
+                                lastZoneId = lastGarageMuteBleTxZoneId,
+                                nextZoneId = savedZone.id,
+                                nowMs = nowMs
+                            )
+                        ) {
+                            adapterCoordinator.sendMuteCommand()
+                            lastGarageMuteBleTxAtMs = nowMs
+                            lastGarageMuteBleTxZoneId = savedZone.id
+                        }
+                        RadarAppState.updateActiveRadarAlert(null)
+                    }
+                    syncCoordinatorMuteReasonLatch(nowMs)
                     RadarAppState.appendLog(
                         "GPS-LOSS MUTE",
                         "Saved dead zone '${savedZone.label}' — radar muted until GPS lock returns"
@@ -3930,20 +4044,23 @@ class RadarForegroundService : Service() {
                 val entryLng = currentLoss.entryLng
                 val hasValidCoords = entryLat != null && entryLng != null &&
                     entryLat.isFinite() && entryLng.isFinite()
-                val retain = GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
+                val advanced = GpsSignalLossMonitor.advanceGeofenceGarageMuteStateForSpeed(
                     state = currentLoss,
                     lat = entryLat,
                     lng = entryLng,
                     speedMph = effectiveSpeedMph,
-                    savedZones = cachedGpsLossZones
+                    savedZones = cachedGpsLossZones,
+                    nowMs = nowMs
                 )
-                if (!retain &&
+                if (!advanced.isMutedForGpsLoss &&
                     hasValidCoords &&
                     effectiveSpeedMph != null &&
                     effectiveSpeedMph > GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_SPEED_MPH
                 ) {
                     gpsSignalLossMonitor.reset()
                     handleGpsLossStateTransition(com.example.state.GpsLossMuteState(), null, nowMs)
+                } else if (advanced != currentLoss) {
+                    RadarAppState.updateGpsLossMuteState(advanced)
                 }
             }
         }
@@ -3969,7 +4086,8 @@ class RadarForegroundService : Service() {
             lat = currentLoc?.latitude ?: nextState.entryLat,
             lng = currentLoc?.longitude ?: nextState.entryLng,
             speedMph = effectiveSpeedMph,
-            savedZones = cachedGpsLossZones
+            savedZones = cachedGpsLossZones,
+            nowMs = nowMs
         )
         val movingFalseGarageGuarded = !isInExplicitSavedTunnel(nowMs) &&
             GpsSignalLossMonitor.isMovingFalseGarageGuarded(
@@ -3989,11 +4107,19 @@ class RadarForegroundService : Service() {
 
         if (effectiveState.isMutedForGpsLoss && !prevState.isMutedForGpsLoss) {
             val activeBand = RadarAppState.activeRadarAlert.value?.band
-            val isPriorityLiveThreat = activeBand == RadarBand.KA ||
-                activeBand == RadarBand.LASER ||
-                activeBand == RadarBand.POP
             val nextZoneId = matchedZone?.id ?: effectiveState.matchedZoneId
-            if (!isPriorityLiveThreat) {
+            val policyState = if (effectiveState.matchedZoneId.isNullOrBlank() && !nextZoneId.isNullOrBlank()) {
+                effectiveState.copy(matchedZoneId = nextZoneId)
+            } else {
+                effectiveState
+            }
+            val shouldMuteActiveAlert = activeBand == null ||
+                GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                    state = policyState,
+                    band = activeBand,
+                    settings = RadarAppState.settings.value
+                )
+            if (shouldMuteActiveAlert) {
                 if (shouldEmitGarageMuteBleTx(
                         lastTxMs = lastGarageMuteBleTxAtMs,
                         lastZoneId = lastGarageMuteBleTxZoneId,
@@ -6179,11 +6305,9 @@ class RadarForegroundService : Service() {
             if (currentSettings.autoLockoutsEnabled &&
                 LockoutEngine.isEligibleForAutoLockout(effectiveEncounter.band)
             ) {
-                val movementSignature = autoLockoutMovementSignatureKey(
-                    band = effectiveEncounter.band,
-                    frequencyMhz = effectiveEncounter.frequencyMhz,
-                    frequencyGhz = effectiveEncounter.frequencyGhz
-                )
+                val effectiveFreqMhz = effectiveEncounter.frequencyMhz
+                    ?: com.example.state.Bogey.normalizeGhzToMhz(effectiveEncounter.frequencyGhz)
+                val anchorStorageKey = "${effectiveEncounter.band.name}:${effectiveFreqMhz ?: "any"}"
                 val nowPassMs = effectiveEncounter.endedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
                 val currentOdoMeters = autoLockoutOdometerMeters
                 val currentSpeedNowMph = RadarAppState.currentSpeedMph.value
@@ -6194,7 +6318,13 @@ class RadarForegroundService : Service() {
                     .effectiveDefaultLockoutHeadingConeDeg(activeMode, currentSettings)
                     .toDouble()
                 val learnedRule = synchronized(lockoutCandidates) {
-                    val previousPass = autoLockoutPassMovementBySignature[movementSignature]
+                    val matchedMovementEntry = findMatchingAutoLockoutMovementRecord(
+                        records = autoLockoutPassMovementBySignature,
+                        band = effectiveEncounter.band,
+                        frequencyMhz = effectiveFreqMhz,
+                        frequencyGhz = effectiveEncounter.frequencyGhz
+                    )
+                    val previousPass = matchedMovementEntry?.second
                     val hasMoved = hasGenuineVehicleMovementForAutoLockout(
                         encounterLat = effectiveEncounter.lat,
                         encounterLng = effectiveEncounter.lng,
@@ -6211,19 +6341,13 @@ class RadarForegroundService : Service() {
                         )
                         null
                     } else {
-                        autoLockoutPassMovementBySignature[movementSignature] = AutoLockoutPassMovementRecord(
-                            lat = effectiveEncounter.lat,
-                            lng = effectiveEncounter.lng,
-                            odometerMeters = currentOdoMeters,
-                            recordedAtMs = nowPassMs
-                        )
-                        LockoutEngine.recordCandidatePass(
+                        val learned = LockoutEngine.recordCandidatePass(
                             candidates = lockoutCandidates,
                             lat = effectiveEncounter.lat,
                             lng = effectiveEncounter.lng,
                             band = effectiveEncounter.band,
                             frequencyGhz = effectiveEncounter.frequencyGhz,
-                            frequencyMhz = effectiveEncounter.frequencyMhz,
+                            frequencyMhz = effectiveFreqMhz,
                             isJunked = effectiveEncounter.isJunked,
                             bearingDeg = effectiveEncounter.bearingDeg,
                             capabilities = RadarAppState.activeDetectorCapabilities.value,
@@ -6235,6 +6359,27 @@ class RadarForegroundService : Service() {
                             defaultRadiusMeters = effectiveRadiusMeters,
                             headingToleranceDeg = effectiveHeadingConeDeg
                         )
+                        if (shouldUpdateAutoLockoutMovementAnchor(
+                                previousPass = previousPass,
+                                learnedRulePresent = learned != null,
+                                nowPassMs = nowPassMs
+                            )
+                        ) {
+                            matchedMovementEntry?.first?.let { oldKey ->
+                                if (oldKey != anchorStorageKey) {
+                                    autoLockoutPassMovementBySignature.remove(oldKey)
+                                }
+                            }
+                            autoLockoutPassMovementBySignature[anchorStorageKey] = AutoLockoutPassMovementRecord(
+                                lat = effectiveEncounter.lat,
+                                lng = effectiveEncounter.lng,
+                                odometerMeters = currentOdoMeters,
+                                recordedAtMs = nowPassMs,
+                                band = effectiveEncounter.band,
+                                frequencyMhz = effectiveFreqMhz
+                            )
+                        }
+                        learned
                     }
                 }
                 if (learnedRule != null) {
@@ -6329,7 +6474,8 @@ class RadarForegroundService : Service() {
             alert = alert,
             location = loc,
             lockouts = cachedLockoutRules,
-            capabilities = capabilities
+            capabilities = capabilities,
+            speedMph = RadarAppState.currentSpeedMph.value
         ) != null
         if (alreadyLocked) {
             adapterCoordinator.dispatchHardwareMuteMemoryIfEligible(
@@ -6420,7 +6566,8 @@ class RadarForegroundService : Service() {
             settings = settings,
             isBleDetectorConnected = hasPairedOrActiveBleDetector,
             autoMuteZones = cachedAutoMuteZones,
-            lockoutRules = cachedLockoutRules
+            lockoutRules = cachedLockoutRules,
+            speedMph = RadarAppState.currentSpeedMph.value
         )
         val previousCue = RadarAppState.activeStandaloneLockoutCue.value
         if (cue != null && previousCue?.zoneId != cue.zoneId) {

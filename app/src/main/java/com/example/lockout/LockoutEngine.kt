@@ -47,8 +47,12 @@ object LockoutEngine {
     const val TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS: Double = 75.0
     const val CAMERA_DIRECTION_TOLERANCE_DEG: Double = 55.0
     const val CANDIDATE_RADIUS_METERS: Double = 120.0
+    private const val MPS_TO_MPH: Double = 2.23693629
     private const val PASSED_CENTER_DEADZONE_METERS = 35.0
     private const val PASSED_BEARING_CUTOFF_DEG = 110.0
+
+    @Volatile
+    private var lastMovingValidHeadingDeg: Double? = null
 
     enum class CameraHeadingMatchMode {
         DIRECTIONAL,
@@ -104,6 +108,47 @@ object LockoutEngine {
         } else {
             cleanCurrent ?: cleanLastValid
         }
+    }
+
+    /**
+     * Resets the cached moving GNSS heading fallback for deterministic JVM unit tests.
+     */
+    fun resetLastMovingValidHeadingForTest() {
+        lastMovingValidHeadingDeg = null
+    }
+
+    /**
+     * Resolves the vehicle's effective heading from a [Location] using the `< 5 mph` red-light
+     * heading guard, updating [lastMovingValidHeadingDeg] whenever a finite GNSS bearing is
+     * observed at or above [LOW_SPEED_HEADING_GUARD_MPH].
+     */
+    fun resolveHeadingFromLocation(
+        location: Location,
+        speedMph: Double? = null,
+        lastValidHeadingDeg: Double? = null
+    ): Double? {
+        val resolvedSpeedMph = speedMph?.takeIf { it.isFinite() }
+            ?: if (location.hasSpeed() && location.speed.isFinite()) {
+                location.speed.toDouble() * MPS_TO_MPH
+            } else {
+                null
+            }
+        val rawBearing = if (location.hasBearing() && location.bearing.isFinite()) {
+            location.bearing.toDouble()
+        } else {
+            null
+        }
+        if (rawBearing != null &&
+            resolvedSpeedMph != null &&
+            resolvedSpeedMph >= LOW_SPEED_HEADING_GUARD_MPH
+        ) {
+            lastMovingValidHeadingDeg = rawBearing
+        }
+        return resolveEffectiveHeadingDeg(
+            speedMph = resolvedSpeedMph,
+            currentHeadingDeg = rawBearing,
+            lastValidHeadingDeg = lastValidHeadingDeg ?: lastMovingValidHeadingDeg
+        )
     }
 
     /**
@@ -174,7 +219,7 @@ object LockoutEngine {
             ) {
                 return false
             }
-            val ruleBearing = rule.bearingDeg?.takeIf { it.isFinite() }
+            val ruleBearing = if (rule.matchHeading) rule.bearingDeg?.takeIf { it.isFinite() } else null
             if (ruleBearing != null) {
                 val rawTol = rule.headingToleranceDeg
                 val ruleTol = (if (rawTol.isFinite()) rawTol else AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG)
@@ -239,18 +284,21 @@ object LockoutEngine {
         lastValidHeadingDeg: Double? = null,
         headingMode: CameraHeadingMatchMode = CameraHeadingMatchMode.DIRECTIONAL
     ): GeoLockoutRule? {
-        val heading = if (location.hasBearing() && location.bearing.isFinite()) location.bearing.toDouble() else null
+        val rawBearing = if (location.hasBearing() && location.bearing.isFinite()) location.bearing.toDouble() else null
         val speedMph = if (location.hasSpeed() && location.speed.isFinite()) {
-            location.speed.toDouble() * 2.23693629
+            location.speed.toDouble() * MPS_TO_MPH
         } else {
             null
+        }
+        if (rawBearing != null && speedMph != null && speedMph >= LOW_SPEED_HEADING_GUARD_MPH) {
+            lastMovingValidHeadingDeg = rawBearing
         }
         return findMatchingCameraLockout(
             camera = camera,
             lockouts = lockouts,
-            vehicleHeadingDeg = heading,
+            vehicleHeadingDeg = rawBearing,
             speedMph = speedMph,
-            lastValidHeadingDeg = lastValidHeadingDeg,
+            lastValidHeadingDeg = lastValidHeadingDeg ?: lastMovingValidHeadingDeg,
             headingMode = headingMode
         )
     }
@@ -293,7 +341,7 @@ object LockoutEngine {
             ) {
                 return false
             }
-            val ruleBearing = rule.bearingDeg?.takeIf { it.isFinite() }
+            val ruleBearing = if (rule.matchHeading) rule.bearingDeg?.takeIf { it.isFinite() } else null
             if (ruleBearing != null) {
                 if (!isHeadingAlignedForCameraLockout(
                         vehicleHeadingDeg = effectiveHeading,
@@ -620,7 +668,9 @@ object LockoutEngine {
         settings: RadarHudSettings,
         isBleDetectorConnected: Boolean,
         autoMuteZones: List<AutoMuteZoneEntity>,
-        lockoutRules: List<GeoLockoutRule>
+        lockoutRules: List<GeoLockoutRule>,
+        lastValidHeadingDeg: Double? = null,
+        speedMph: Double? = null
     ): StandaloneLockoutCue? {
         if (isBleDetectorConnected || !settings.autoLockoutsEnabled || location == null) {
             return null
@@ -629,8 +679,29 @@ object LockoutEngine {
         val carLng = location.longitude
         if (!carLat.isFinite() || !carLng.isFinite()) return null
 
-        val effectiveHeading = vehicleHeadingDeg?.takeIf { it.isFinite() }
-            ?: location.takeIf { it.hasBearing() }?.bearing?.toDouble()?.takeIf { it.isFinite() }
+        val resolvedSpeedMph = speedMph?.takeIf { it.isFinite() }
+            ?: if (location.hasSpeed() && location.speed.isFinite()) {
+                location.speed.toDouble() * MPS_TO_MPH
+            } else {
+                null
+            }
+        val locationBearing = if (location.hasBearing() && location.bearing.isFinite()) {
+            location.bearing.toDouble()
+        } else {
+            null
+        }
+        if (locationBearing != null &&
+            resolvedSpeedMph != null &&
+            resolvedSpeedMph >= LOW_SPEED_HEADING_GUARD_MPH
+        ) {
+            lastMovingValidHeadingDeg = locationBearing
+        }
+        val rawBearing = vehicleHeadingDeg?.takeIf { it.isFinite() } ?: locationBearing
+        val effectiveHeading = resolveEffectiveHeadingDeg(
+            speedMph = resolvedSpeedMph,
+            currentHeadingDeg = rawBearing,
+            lastValidHeadingDeg = lastValidHeadingDeg ?: lastMovingValidHeadingDeg
+        )
         val carPt = LatLngPoint(carLat, carLng)
 
         var bestCue: StandaloneLockoutCue? = null
@@ -650,7 +721,7 @@ object LockoutEngine {
                 zoneLat = zone.lat,
                 zoneLng = zone.lng,
                 radiusMeters = zone.radiusMeters,
-                zoneBearingDeg = zone.bearingDeg,
+                zoneBearingDeg = if (zone.matchHeading) zone.bearingDeg else null,
                 headingToleranceDeg = zone.headingToleranceDeg
             )
             if (!active) continue
@@ -680,7 +751,7 @@ object LockoutEngine {
                 zoneLat = rule.lat,
                 zoneLng = rule.lng,
                 radiusMeters = rule.radiusMeters,
-                zoneBearingDeg = rule.bearingDeg,
+                zoneBearingDeg = if (rule.matchHeading) rule.bearingDeg else null,
                 headingToleranceDeg = rule.headingToleranceDeg
             )
             if (!active) continue
@@ -710,7 +781,8 @@ object LockoutEngine {
         speedLimitMph: Int?,
         settings: RadarHudSettings,
         lockouts: List<GeoLockoutRule>,
-        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        lastValidHeadingDeg: Double? = null
     ): AudioSuppressionDecision {
         if (bogey.isJunked) {
             return AudioSuppressionDecision(shouldMuteAudio = false)
@@ -722,7 +794,8 @@ object LockoutEngine {
             speedLimitMph = speedLimitMph,
             settings = settings,
             lockouts = lockouts,
-            capabilities = capabilities
+            capabilities = capabilities,
+            lastValidHeadingDeg = lastValidHeadingDeg
         )
     }
 
@@ -733,7 +806,8 @@ object LockoutEngine {
         speedLimitMph: Int?,
         settings: RadarHudSettings,
         lockouts: List<GeoLockoutRule>,
-        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        lastValidHeadingDeg: Double? = null
     ): AudioSuppressionDecision {
         // Junked bogeys and Ka/Laser/POP alerts are never suppressed by lockouts or low-speed quiet ride
         if (alert.isJunked || !isEligibleForGeofenceMute(alert.band)) {
@@ -741,7 +815,14 @@ object LockoutEngine {
         }
 
         val matched = if (settings.autoLockoutsEnabled && location != null) {
-            findMatchingLockout(alert, location, lockouts, capabilities)
+            findMatchingLockout(
+                alert = alert,
+                location = location,
+                lockouts = lockouts,
+                capabilities = capabilities,
+                lastValidHeadingDeg = lastValidHeadingDeg,
+                speedMph = speedMph
+            )
         } else {
             null
         }
@@ -749,7 +830,7 @@ object LockoutEngine {
             val omniFallback = !capabilities.supportsArrows || alert.direction == RadarDirection.UNKNOWN
             val dirSuffix = when {
                 omniFallback -> " • 360° Omni"
-                matched.bearingDeg != null -> " • Directional"
+                matched.matchHeading && matched.bearingDeg != null -> " • Directional"
                 else -> ""
             }
             return AudioSuppressionDecision(
@@ -795,11 +876,17 @@ object LockoutEngine {
         bogey: Bogey,
         location: Location,
         lockouts: List<GeoLockoutRule>,
-        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        lastValidHeadingDeg: Double? = null,
+        speedMph: Double? = null
     ): GeoLockoutRule? {
         if (bogey.isJunked || !isEligibleForGeofenceMute(bogey.band)) return null
         if (!location.latitude.isFinite() || !location.longitude.isFinite()) return null
-        val bearing = if (location.hasBearing() && location.bearing.isFinite()) location.bearing.toDouble() else null
+        val bearing = resolveHeadingFromLocation(
+            location = location,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
         val omniFallback = !capabilities.supportsArrows || bogey.direction == RadarDirection.UNKNOWN
 
         return lockouts.firstOrNull { rule ->
@@ -811,7 +898,7 @@ object LockoutEngine {
                     zoneLat = rule.lat,
                     zoneLng = rule.lng,
                     radiusMeters = rule.radiusMeters,
-                    zoneBearingDeg = rule.bearingDeg,
+                    zoneBearingDeg = if (rule.matchHeading) rule.bearingDeg else null,
                     headingToleranceDeg = rule.headingToleranceDeg,
                     omnidirectionalFallback = omniFallback
                 )
@@ -835,11 +922,17 @@ object LockoutEngine {
         alert: UnidenAlert,
         location: Location,
         lockouts: List<GeoLockoutRule>,
-        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        lastValidHeadingDeg: Double? = null,
+        speedMph: Double? = null
     ): GeoLockoutRule? {
         if (alert.isJunked || !isEligibleForGeofenceMute(alert.band)) return null
         if (!location.latitude.isFinite() || !location.longitude.isFinite()) return null
-        val bearing = if (location.hasBearing() && location.bearing.isFinite()) location.bearing.toDouble() else null
+        val bearing = resolveHeadingFromLocation(
+            location = location,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
         val omniFallback = !capabilities.supportsArrows || alert.direction == RadarDirection.UNKNOWN
         val alertFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
 
@@ -852,7 +945,7 @@ object LockoutEngine {
                     zoneLat = rule.lat,
                     zoneLng = rule.lng,
                     radiusMeters = rule.radiusMeters,
-                    zoneBearingDeg = rule.bearingDeg,
+                    zoneBearingDeg = if (rule.matchHeading) rule.bearingDeg else null,
                     headingToleranceDeg = rule.headingToleranceDeg,
                     omnidirectionalFallback = omniFallback
                 )
@@ -956,7 +1049,7 @@ object LockoutEngine {
                 AheadFilter.haversineMeters(pt, LatLngPoint(r.lat, r.lng)) <= r.radiusMeters &&
                 (rFreqMhz == null || effectiveFreqMhz == null ||
                     RadarSignalIntelligence.frequenciesMatchMhz(rFreqMhz, effectiveFreqMhz, rTolMhz)) &&
-                (omniFallback || r.bearingDeg == null || bearingDeg == null ||
+                (omniFallback || !r.matchHeading || r.bearingDeg == null || bearingDeg == null ||
                     AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(r.bearingDeg, bearingDeg) <= r.headingToleranceDeg.coerceIn(15.0, 90.0))
         }
         if (alreadyExists) return null

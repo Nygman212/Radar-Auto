@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -89,6 +90,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -97,8 +99,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -122,6 +129,7 @@ import com.example.phone.NavigateScreen
 import com.example.phone.PerformanceScreen
 import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
+import com.example.phone.isCompactSlabCoverWidth
 import com.example.service.NavigatorHolder
 import com.example.state.DriverModeSilo
 import com.example.state.RadarAppState
@@ -391,6 +399,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
             }
     ) {
         val isExpanded = maxWidth >= 600.dp
+        val isCompactCover = isCompactSlabCoverWidth(maxWidth.value.toInt())
 
         LaunchedEffect(isExpanded) {
             if (isExpanded && showMoreSheet) {
@@ -426,32 +435,108 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                             .testTag("compact_bottom_navigation_bar")
                     ) {
                         HorizontalDivider(thickness = 1.dp, color = colors.divider)
-                        NavigationBar(
-                            containerColor = colors.chromeSurface,
-                            tonalElevation = 0.dp
-                        ) {
-                            compactPrimaryTabs.forEach { tab ->
-                                val selected = currentRoute == tab.route && !showMoreSheet
-                                val compactLabelRes = if (tab == HudTab.NAVIGATE) {
-                                    R.string.nav_map
-                                } else {
-                                    tab.labelRes
+                        if (isCompactCover) {
+                            Surface(
+                                color = colors.chromeSurface,
+                                tonalElevation = 0.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .navigationBarsPadding()
+                                        .heightIn(min = 64.dp)
+                                        .padding(horizontal = 2.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    compactPrimaryTabs.forEach { tab ->
+                                        val selected = currentRoute == tab.route && !showMoreSheet
+                                        val compactLabelRes = if (tab == HudTab.NAVIGATE) {
+                                            R.string.nav_map
+                                        } else {
+                                            tab.labelRes
+                                        }
+                                        CompactCoverNavBarItem(
+                                            label = stringResource(compactLabelRes),
+                                            icon = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            isSelected = selected,
+                                            onClick = {
+                                                showMoreSheet = false
+                                                navigateToTab(navController, tab.route)
+                                            },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag(tab.testTag)
+                                        )
+                                    }
+                                    val moreSelected = showMoreSheet || isMoreDestinationActive
+                                    CompactCoverNavBarItem(
+                                        label = stringResource(R.string.nav_more),
+                                        icon = if (moreSelected) Icons.Filled.MoreHoriz else Icons.Outlined.MoreHoriz,
+                                        isSelected = moreSelected,
+                                        onClick = { showMoreSheet = true },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("tab_more")
+                                    )
                                 }
+                            }
+                        } else {
+                            NavigationBar(
+                                containerColor = colors.chromeSurface,
+                                tonalElevation = 0.dp
+                            ) {
+                                compactPrimaryTabs.forEach { tab ->
+                                    val selected = currentRoute == tab.route && !showMoreSheet
+                                    val compactLabelRes = if (tab == HudTab.NAVIGATE) {
+                                        R.string.nav_map
+                                    } else {
+                                        tab.labelRes
+                                    }
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = {
+                                            showMoreSheet = false
+                                            navigateToTab(navController, tab.route)
+                                        },
+                                        icon = {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = stringResource(compactLabelRes)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = stringResource(compactLabelRes),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = colors.onAccentContainer,
+                                            selectedTextColor = colors.onAccentContainer,
+                                            indicatorColor = colors.accentContainer,
+                                            unselectedIconColor = colors.textSecondary,
+                                            unselectedTextColor = colors.textSecondary
+                                        ),
+                                        modifier = Modifier.testTag(tab.testTag)
+                                    )
+                                }
+                                val moreSelected = showMoreSheet || isMoreDestinationActive
                                 NavigationBarItem(
-                                    selected = selected,
-                                    onClick = {
-                                        showMoreSheet = false
-                                        navigateToTab(navController, tab.route)
-                                    },
+                                    selected = moreSelected,
+                                    onClick = { showMoreSheet = true },
                                     icon = {
                                         Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = stringResource(compactLabelRes)
+                                            imageVector = if (moreSelected) Icons.Filled.MoreHoriz else Icons.Outlined.MoreHoriz,
+                                            contentDescription = stringResource(R.string.nav_more)
                                         )
                                     },
                                     label = {
                                         Text(
-                                            text = stringResource(compactLabelRes),
+                                            text = stringResource(R.string.nav_more),
                                             maxLines = 1,
                                             softWrap = false,
                                             style = MaterialTheme.typography.labelSmall
@@ -464,36 +549,9 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                         unselectedIconColor = colors.textSecondary,
                                         unselectedTextColor = colors.textSecondary
                                     ),
-                                    modifier = Modifier.testTag(tab.testTag)
+                                    modifier = Modifier.testTag("tab_more")
                                 )
                             }
-                            val moreSelected = showMoreSheet || isMoreDestinationActive
-                            NavigationBarItem(
-                                selected = moreSelected,
-                                onClick = { showMoreSheet = true },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (moreSelected) Icons.Filled.MoreHoriz else Icons.Outlined.MoreHoriz,
-                                        contentDescription = stringResource(R.string.nav_more)
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = stringResource(R.string.nav_more),
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = colors.onAccentContainer,
-                                    selectedTextColor = colors.onAccentContainer,
-                                    indicatorColor = colors.accentContainer,
-                                    unselectedIconColor = colors.textSecondary,
-                                    unselectedTextColor = colors.textSecondary
-                                ),
-                                modifier = Modifier.testTag("tab_more")
-                            )
                         }
                     }
                 }
@@ -1002,6 +1060,58 @@ private fun CompactMoreMenuRow(
                 modifier = Modifier.size(20.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun CompactCoverNavBarItem(
+    label: String,
+    icon: ImageVector,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val contentTint = if (isSelected) colors.onAccentContainer else colors.textSecondary
+
+    Column(
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .semantics { selected = isSelected }
+            .clickable(role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 1.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .width(48.dp)
+                .height(28.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (isSelected) colors.accentContainer else Color.Transparent)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentTint,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Text(
+            text = label,
+            color = contentTint,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                letterSpacing = (-0.2).sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+            ),
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Visible
+        )
     }
 }
 

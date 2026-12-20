@@ -100,6 +100,10 @@ import com.example.state.TelemetryRenderDataHub
 import com.example.state.UpcomingRoadControl
 import com.example.state.VehicleAvatarModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
 import com.example.ui.theme.ElectricCyan
@@ -137,14 +141,15 @@ internal fun shouldPausePhoneMap(
 
 /**
  * Unified active gate for phone OSMDroid MapViews (Navigate & Heatmap).
- * Returns true ONLY when the phone lifecycle is at least RESUMED, the map canvas/tab is active,
- * AND Android Auto is NOT actively projecting (`!RadarAppState.carSessionActive`).
+ * Gates strictly on phone foreground lifecycle (`isLifecycleResumed`) and active Map tab
+ * (`isMapTabActive`) so the Phone Map stays live during Android Auto drives.
+ * [carSessionActive] is retained with a default value for source compatibility across callers.
  */
 internal fun shouldKeepPhoneMapActive(
     isLifecycleResumed: Boolean,
     isMapTabActive: Boolean,
-    carSessionActive: Boolean
-): Boolean = isLifecycleResumed && isMapTabActive && !carSessionActive
+    @Suppress("UNUSED_PARAMETER") carSessionActive: Boolean = false
+): Boolean = isLifecycleResumed && isMapTabActive
 
 /**
  * View-local phone NavigateMapCanvas filter that keeps the idle/arrived map clean and strips
@@ -247,6 +252,67 @@ internal const val PHONE_DARK_HALO_ARGB = 0xCC0F172A.toInt()
 internal const val PARKED_PIN_FOCUS_MIN_ZOOM = 17.5
 internal const val HOME_PARKED_PIN_UI_SUPPRESS_RADIUS_METERS: Double = 36.6
 internal const val PHONE_BREADCRUMB_PRIMARY_COLOR_ARGB: Int = 0xD122D3EE.toInt()
+internal const val PHONE_OVERVIEW_CAR_ZOOM_THRESHOLD: Double = 13.0
+internal const val PHONE_OVERVIEW_CAR_SCALE_FACTOR: Float = 0.75f
+internal const val PHONE_FIT_ROUTE_TOP_FRACTION: Double = 0.28
+internal const val PHONE_FIT_ROUTE_BOTTOM_FRACTION: Double = 0.30
+internal const val PHONE_FIT_ROUTE_LEFT_FRACTION: Double = 0.16
+internal const val PHONE_FIT_ROUTE_RIGHT_FRACTION: Double = 0.26
+internal const val PHONE_FIT_ROUTE_PADDING_DP: Float = 36f
+internal const val PHONE_TELEMETRY_G_QUANTIZATION_STEP: Float = 0.05f
+
+/**
+ * Pure-JVM helper scaling the phone car avatar down (`0.75x`) at overview zoom levels
+ * below `13.0` so multi-mile route overviews remain clean and uncluttered, while preserving
+ * `1.0x` at street zoom `>= 13.0`.
+ */
+internal fun resolvePhoneCarOverviewScale(zoomLevel: Double): Float {
+    if (!zoomLevel.isFinite()) return 1.0f
+    return if (zoomLevel < PHONE_OVERVIEW_CAR_ZOOM_THRESHOLD) {
+        PHONE_OVERVIEW_CAR_SCALE_FACTOR
+    } else {
+        1.0f
+    }
+}
+
+/**
+ * Pure-JVM helper computing asymmetric Fit Route bounding-box padding with expanded right
+ * and bottom clearance so alternative route delta pills clear floating Fit Route / Recenter
+ * buttons and the right screen edge.
+ */
+internal fun resolvePhoneFitRouteBounds(
+    bounds: OverviewGeoBounds,
+    topFraction: Double = PHONE_FIT_ROUTE_TOP_FRACTION,
+    bottomFraction: Double = PHONE_FIT_ROUTE_BOTTOM_FRACTION,
+    leftFraction: Double = PHONE_FIT_ROUTE_LEFT_FRACTION,
+    rightFraction: Double = PHONE_FIT_ROUTE_RIGHT_FRACTION
+): OverviewGeoBounds {
+    val latSpan = (bounds.north - bounds.south).coerceAtLeast(OverviewGeoBounds.MIN_SPAN_DEG)
+    val lngSpan = (bounds.east - bounds.west).coerceAtLeast(OverviewGeoBounds.MIN_SPAN_DEG)
+    val padNorth = latSpan * topFraction.coerceAtLeast(0.0)
+    val padSouth = latSpan * bottomFraction.coerceAtLeast(0.0)
+    val padWest = lngSpan * leftFraction.coerceAtLeast(0.0)
+    val padEast = lngSpan * rightFraction.coerceAtLeast(0.0)
+    return OverviewGeoBounds(
+        north = (bounds.north + padNorth).coerceAtMost(85.0),
+        south = (bounds.south - padSouth).coerceAtLeast(-85.0),
+        east = (bounds.east + padEast).coerceAtMost(180.0),
+        west = (bounds.west - padWest).coerceAtLeast(-180.0)
+    )
+}
+
+/**
+ * Pure-JVM quantizer for longitudinal-G telemetry used by the Phone Map avatar brake-light
+ * reaction, preventing sub-step micro-jitter from triggering redundant recompositions.
+ */
+internal fun quantizePhoneLongitudinalG(
+    rawG: Float,
+    stepG: Float = PHONE_TELEMETRY_G_QUANTIZATION_STEP
+): Float {
+    if (!rawG.isFinite()) return 0f
+    val safeStep = if (stepG.isFinite() && stepG > 0f) stepG else PHONE_TELEMETRY_G_QUANTIZATION_STEP
+    return (rawG / safeStep).roundToInt() * safeStep
+}
 
 /**
  * Pure-JVM helper for Phone Map UI-only Home pin suppression.
@@ -389,6 +455,15 @@ internal class PooledRoadControlLayerState {
         return true
     }
 
+    fun areAllActiveWithinRange(overlays: List<Overlay>, minFloor: Int, maxCeiling: Int): Boolean {
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) return false
+            val idx = overlays.indexOf(pool[i])
+            if (idx < minFloor || idx >= maxCeiling) return false
+        }
+        return true
+    }
+
     fun dispose(mapView: MapView) {
         val overlays = mapView.overlays
         for (i in 0 until pool.size) {
@@ -465,6 +540,15 @@ internal class PooledSabreLayerState {
         return true
     }
 
+    fun areAllActiveWithinRange(overlays: List<Overlay>, minFloor: Int, maxCeiling: Int): Boolean {
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) return false
+            val idx = overlays.indexOf(pool[i])
+            if (idx < minFloor || idx >= maxCeiling) return false
+        }
+        return true
+    }
+
     fun dispose(mapView: MapView) {
         val overlays = mapView.overlays
         for (i in 0 until pool.size) {
@@ -484,6 +568,27 @@ internal class PooledSabreLayerState {
     }
 }
 
+private fun isRouteCalloutPill(overlay: Overlay): Boolean =
+    overlay is Marker && !overlay.title.isNullOrBlank()
+
+private fun findAfterRoutePolylinesFloor(
+    overlays: List<Overlay>,
+    routeOverlays: List<Overlay>,
+    baseFloor: Int
+): Int {
+    var floor = baseFloor
+    for (i in 0 until routeOverlays.size) {
+        val ov = routeOverlays[i]
+        if (ov is Polyline) {
+            val idx = overlays.indexOf(ov)
+            if (idx >= 0 && idx + 1 > floor) {
+                floor = idx + 1
+            }
+        }
+    }
+    return floor
+}
+
 private fun findRoadControlInsertCeiling(
     overlays: List<Overlay>,
     sabreLayerState: PooledSabreLayerState,
@@ -494,8 +599,11 @@ private fun findRoadControlInsertCeiling(
     val sabreIdx = sabreLayerState.firstAttachedIndex(overlays)
     if (sabreIdx in 0 until ceiling) ceiling = sabreIdx
     for (i in 0 until routeOverlays.size) {
-        val idx = overlays.indexOf(routeOverlays[i])
-        if (idx in 0 until ceiling) ceiling = idx
+        val ov = routeOverlays[i]
+        if (isRouteCalloutPill(ov)) {
+            val idx = overlays.indexOf(ov)
+            if (idx in 0 until ceiling) ceiling = idx
+        }
     }
     if (carMarker != null) {
         val carIdx = overlays.indexOf(carMarker)
@@ -511,8 +619,11 @@ private fun findSabreInsertCeiling(
 ): Int {
     var ceiling = overlays.size
     for (i in 0 until routeOverlays.size) {
-        val idx = overlays.indexOf(routeOverlays[i])
-        if (idx in 0 until ceiling) ceiling = idx
+        val ov = routeOverlays[i]
+        if (isRouteCalloutPill(ov)) {
+            val idx = overlays.indexOf(ov)
+            if (idx in 0 until ceiling) ceiling = idx
+        }
     }
     if (carMarker != null) {
         val carIdx = overlays.indexOf(carMarker)
@@ -642,6 +753,9 @@ internal fun RouteOverviewMapCanvas(
     var initialIdleCentered by remember { mutableStateOf(false) }
     var isUserPanned by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
+    var phoneCarOverviewScale by remember {
+        mutableStateOf(resolvePhoneCarOverviewScale(mapView.zoomLevelDouble))
+    }
     val latestOnUserPannedChanged by rememberUpdatedState(onUserPannedChanged)
     val isProgrammaticCameraMove = remember { AtomicBoolean(false) }
     var lastAppliedTileTheme by remember { mutableStateOf<Pair<Boolean, MapViewTheme>?>(null) }
@@ -660,7 +774,7 @@ internal fun RouteOverviewMapCanvas(
     val hasActiveRoute = routeAlternatives.isNotEmpty() || routePoints.size >= 2 || activeDestination != null
     val isRouteInProgress = hasActiveRoute && !tripCompleted
 
-    val routeSetSignature = remember(activeDestination?.placeId, routeAlternatives, routePoints.size) {
+    val routeSetSignature = remember(activeDestination?.placeId, routeAlternatives, routePoints) {
         buildString {
             append(activeDestination?.placeId.orEmpty())
             append('|')
@@ -672,10 +786,34 @@ internal fun RouteOverviewMapCanvas(
                 append(plan.totalDurationSeconds)
                 append('_')
                 append(plan.points.size)
+                plan.points.firstOrNull()?.let { pt ->
+                    append('_').append((pt.lat * 10_000.0).roundToInt())
+                        .append(',').append((pt.lng * 10_000.0).roundToInt())
+                }
+                plan.points.getOrNull(plan.points.size / 2)?.let { pt ->
+                    append('_').append((pt.lat * 10_000.0).roundToInt())
+                        .append(',').append((pt.lng * 10_000.0).roundToInt())
+                }
+                plan.points.lastOrNull()?.let { pt ->
+                    append('_').append((pt.lat * 10_000.0).roundToInt())
+                        .append(',').append((pt.lng * 10_000.0).roundToInt())
+                }
             }
             if (routeAlternatives.isEmpty()) {
                 append("|pts=")
                 append(routePoints.size)
+                routePoints.firstOrNull()?.let { pt ->
+                    append('_').append((pt.lat * 10_000.0).roundToInt())
+                        .append(',').append((pt.lng * 10_000.0).roundToInt())
+                }
+                routePoints.getOrNull(routePoints.size / 2)?.let { pt ->
+                    append('_').append((pt.lat * 10_000.0).roundToInt())
+                        .append(',').append((pt.lng * 10_000.0).roundToInt())
+                }
+                routePoints.lastOrNull()?.let { pt ->
+                    append('_').append((pt.lat * 10_000.0).roundToInt())
+                        .append(',').append((pt.lng * 10_000.0).roundToInt())
+                }
             }
         }
     }
@@ -691,6 +829,11 @@ internal fun RouteOverviewMapCanvas(
             }
 
             override fun onZoom(event: ZoomEvent?): Boolean {
+                val zoomLevel = event?.zoomLevel ?: mapView.zoomLevelDouble
+                val nextScale = resolvePhoneCarOverviewScale(zoomLevel)
+                if (phoneCarOverviewScale != nextScale) {
+                    phoneCarOverviewScale = nextScale
+                }
                 if (!isProgrammaticCameraMove.get()) {
                     isUserPanned = true
                 }
@@ -752,6 +895,9 @@ internal fun RouteOverviewMapCanvas(
         if (!shouldKeepMapActive) {
             headingSession.reset()
             previousLocation = null
+            lastBreadcrumbSignature = null
+            roadControlPoolState.lastSignature = null
+            sabrePoolState.lastSignature = null
             runCatching {
                 mapView.setUseDataConnection(false)
                 mapView.onPause()
@@ -772,6 +918,7 @@ internal fun RouteOverviewMapCanvas(
                     mapView.post { isProgrammaticCameraMove.set(false) }
                 }
             }
+            phoneCarOverviewScale = resolvePhoneCarOverviewScale(mapView.zoomLevelDouble)
             runCatching {
                 mapView.setUseDataConnection(true)
                 mapView.onResume()
@@ -908,12 +1055,23 @@ internal fun RouteOverviewMapCanvas(
             )
         }
     }
-    val telemetryGaugeState by RadarAppState.telemetryGaugeState.collectAsStateWithLifecycle()
-    val liveLongitudinalG = remember(telemetryGaugeState.currentLongitudinalG, currentLocation?.time) {
+    val quantizedTelemetryLongGFlow = remember {
+        RadarAppState.telemetryGaugeState
+            .map { state ->
+                quantizePhoneLongitudinalG(
+                    TelemetryRenderDataHub.sanitizeAxisG(state.currentLongitudinalG.toFloat())
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val quantizedTelemetryLongG by quantizedTelemetryLongGFlow.collectAsStateWithLifecycle(initialValue = 0f)
+    val liveLongitudinalG = remember(quantizedTelemetryLongG, liveCarTickSec) {
         if (TelemetryRenderDataHub.lastGUpdateMs > 0L) {
-            TelemetryRenderDataHub.sanitizeAxisG(TelemetryRenderDataHub.liveLongG)
+            quantizePhoneLongitudinalG(
+                TelemetryRenderDataHub.sanitizeAxisG(TelemetryRenderDataHub.liveLongG)
+            )
         } else {
-            TelemetryRenderDataHub.sanitizeAxisG(telemetryGaugeState.currentLongitudinalG.toFloat())
+            quantizedTelemetryLongG
         }
     }
     val hasLiveReactiveAlert = remember(
@@ -1137,7 +1295,7 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
-    // Foreground-only 1 Hz ticker for compact live car marker updates (pauses cleanly when backgrounded or AA projects)
+    // Foreground-only 1 Hz ticker for compact live car marker updates (stays active during Android Auto drives)
     LaunchedEffect(shouldKeepMapActive) {
         if (!shouldKeepMapActive) return@LaunchedEffect
         liveCarTickSec++
@@ -1155,6 +1313,7 @@ internal fun RouteOverviewMapCanvas(
         hasCurrentLocationFix,
         avatarAppearance,
         activeMapIconScale,
+        phoneCarOverviewScale,
         convertibleTopDown,
         vehicleHeadlightsOn,
         deadReckoningState.isActive,
@@ -1170,12 +1329,13 @@ internal fun RouteOverviewMapCanvas(
             location = avatarPoint,
             radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
         )
-        // Compact ~0.65x (24-28 dp) live car icon so it never obscures the route corridor or nearby markers
+        // Compact ~0.65x (24-28 dp) live car icon, scaled down to 0.75x at overview zoom < 13.0
         val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val normalizedCarScale = activeMapIconScale.coerceIn(0.8f, 1.3f)
         val compactCarDp = (26f * (0.85f + 0.15f * normalizedCarScale))
             .coerceIn(PHONE_COMPACT_CAR_MIN_DP, PHONE_COMPACT_CAR_MAX_DP)
-        val scaledPhoneAvatarPx = (compactCarDp * phoneDensity).roundToInt().coerceAtLeast(24)
+        val overviewScaledCarDp = compactCarDp * phoneCarOverviewScale
+        val scaledPhoneAvatarPx = (overviewScaledCarDp * phoneDensity).roundToInt().coerceAtLeast(18)
         val customThemeDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
             context = context,
             runtimeTheme = runtimeTheme,
@@ -1259,6 +1419,7 @@ internal fun RouteOverviewMapCanvas(
             isProgrammaticCameraMove.set(true)
             mapView.controller.setZoom(14.2)
             mapView.controller.setCenter(geo)
+            phoneCarOverviewScale = resolvePhoneCarOverviewScale(14.2)
             mapView.post { isProgrammaticCameraMove.set(false) }
         }
         mapView.invalidate()
@@ -1416,7 +1577,6 @@ internal fun RouteOverviewMapCanvas(
                 existing.setInfoWindow(null)
                 existing.relatedObject = null
                 mapView.overlays.remove(existing)
-                runCatching { existing.onDetach(mapView) }
                 parkedPinMarker = null
                 mapView.invalidate()
             }
@@ -1488,6 +1648,7 @@ internal fun RouteOverviewMapCanvas(
             targetZoom,
             420L
         )
+        phoneCarOverviewScale = resolvePhoneCarOverviewScale(targetZoom)
         mapView.postDelayed({ isProgrammaticCameraMove.set(false) }, 500L)
     }
 
@@ -1569,9 +1730,30 @@ internal fun RouteOverviewMapCanvas(
         }
 
         val overlays = mapView.overlays
+        val afterBreadcrumbsFloor = breadcrumbOverlays.lastOrNull()
+            ?.let { overlays.indexOf(it) + 1 }
+            ?.coerceAtLeast(0)
+            ?: 0
+        val baseFloor = maxOf(
+            labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+            afterBreadcrumbsFloor
+        )
+        var minFloor = findAfterRoutePolylinesFloor(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            baseFloor = baseFloor
+        )
+        var insertCeiling = findRoadControlInsertCeiling(
+            overlays = overlays,
+            sabreLayerState = sabrePoolState,
+            routeOverlays = routeOverlays,
+            carMarker = carMarker
+        ).coerceAtLeast(minFloor)
+
         if (roadControlPoolState.lastSignature == nextSig &&
             roadControlPoolState.activeCount == visibleControls.size &&
-            roadControlPoolState.areAllActiveAttached(overlays)
+            roadControlPoolState.areAllActiveAttached(overlays) &&
+            roadControlPoolState.areAllActiveWithinRange(overlays, minFloor, insertCeiling)
         ) {
             return@LaunchedEffect
         }
@@ -1586,16 +1768,15 @@ internal fun RouteOverviewMapCanvas(
                 overlaysMutated = true
             }
         }
-
-        val afterBreadcrumbsFloor = breadcrumbOverlays.lastOrNull()
-            ?.let { overlays.indexOf(it) + 1 }
-            ?.coerceAtLeast(0)
-            ?: 0
-        var minFloor = maxOf(
-            labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
-            afterBreadcrumbsFloor
+        minFloor = findAfterRoutePolylinesFloor(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            baseFloor = maxOf(
+                labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+                breadcrumbOverlays.lastOrNull()?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+            )
         )
-        var insertCeiling = findRoadControlInsertCeiling(
+        insertCeiling = findRoadControlInsertCeiling(
             overlays = overlays,
             sabreLayerState = sabrePoolState,
             routeOverlays = routeOverlays,
@@ -1739,9 +1920,31 @@ internal fun RouteOverviewMapCanvas(
         }
 
         val overlays = mapView.overlays
+        val afterBreadcrumbsFloor = breadcrumbOverlays.lastOrNull()
+            ?.let { overlays.indexOf(it) + 1 }
+            ?.coerceAtLeast(0)
+            ?: 0
+        val afterLabelsFloor = maxOf(
+            labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+            afterBreadcrumbsFloor
+        )
+        val afterRoutePolylinesFloor = findAfterRoutePolylinesFloor(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            baseFloor = afterLabelsFloor
+        )
+        var afterRoadControlsFloor = (roadControlPoolState.lastAttachedIndex(overlays) + 1)
+            .coerceAtLeast(afterRoutePolylinesFloor)
+        var insertCeiling = findSabreInsertCeiling(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            carMarker = carMarker
+        ).coerceAtLeast(afterRoadControlsFloor)
+
         if (sabrePoolState.lastSignature == nextSig &&
             sabrePoolState.activeCount == visibleAlerts.size &&
-            sabrePoolState.areAllActiveAttached(overlays)
+            sabrePoolState.areAllActiveAttached(overlays) &&
+            sabrePoolState.areAllActiveWithinRange(overlays, afterRoadControlsFloor, insertCeiling)
         ) {
             return@LaunchedEffect
         }
@@ -1756,18 +1959,17 @@ internal fun RouteOverviewMapCanvas(
                 overlaysMutated = true
             }
         }
-
-        val afterBreadcrumbsFloor = breadcrumbOverlays.lastOrNull()
-            ?.let { overlays.indexOf(it) + 1 }
-            ?.coerceAtLeast(0)
-            ?: 0
-        val afterLabelsFloor = maxOf(
-            labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
-            afterBreadcrumbsFloor
+        val refreshedRouteFloor = findAfterRoutePolylinesFloor(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            baseFloor = maxOf(
+                labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+                breadcrumbOverlays.lastOrNull()?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+            )
         )
-        var afterRoadControlsFloor = (roadControlPoolState.lastAttachedIndex(overlays) + 1)
-            .coerceAtLeast(afterLabelsFloor)
-        var insertCeiling = findSabreInsertCeiling(
+        afterRoadControlsFloor = (roadControlPoolState.lastAttachedIndex(overlays) + 1)
+            .coerceAtLeast(refreshedRouteFloor)
+        insertCeiling = findSabreInsertCeiling(
             overlays = overlays,
             routeOverlays = routeOverlays,
             carMarker = carMarker
@@ -2054,33 +2256,39 @@ internal fun RouteOverviewMapCanvas(
 
         routeOverlays.forEach { mapView.overlays.add(it) }
 
-        // Keep parked pin & live vehicle arrow above route lines (beneath callout pills)
-        val firstPillIdx = routeOverlays.indexOfFirst { it is Marker && !it.title.isNullOrBlank() }
-        val pillTargetOverlayIndex = if (firstPillIdx >= 0) {
-            mapView.overlays.indexOf(routeOverlays[firstPillIdx])
-        } else {
-            -1
+        // Enforce strict Z-order above route polylines and beneath callout pills:
+        // routePolylines < roadControls < sabreAlerts < parkedPin < carMarker < calloutPills
+        val firstPillOverlay = routeOverlays.firstOrNull { isRouteCalloutPill(it) }
+        fun insertAboveRouteBelowPills(marker: Marker) {
+            mapView.overlays.remove(marker)
+            val pillIdx = firstPillOverlay?.let { mapView.overlays.indexOf(it) } ?: -1
+            if (pillIdx in 0..mapView.overlays.size) {
+                mapView.overlays.add(pillIdx, marker)
+            } else {
+                mapView.overlays.add(marker)
+            }
+        }
+        for (i in 0 until roadControlPoolState.activeCount) {
+            if (i >= roadControlPoolState.pool.size) break
+            val rcMarker = roadControlPoolState.pool[i]
+            if (mapView.overlays.contains(rcMarker)) {
+                rcMarker.isFlat = false
+                rcMarker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                insertAboveRouteBelowPills(rcMarker)
+            }
+        }
+        for (i in 0 until sabrePoolState.activeCount) {
+            if (i >= sabrePoolState.pool.size) break
+            val sabreMarker = sabrePoolState.pool[i]
+            if (mapView.overlays.contains(sabreMarker)) {
+                insertAboveRouteBelowPills(sabreMarker)
+            }
         }
         parkedPinMarker?.let { marker ->
-            mapView.overlays.remove(marker)
-            if (pillTargetOverlayIndex in 0..mapView.overlays.size) {
-                mapView.overlays.add(pillTargetOverlayIndex, marker)
-            } else {
-                mapView.overlays.add(marker)
-            }
+            insertAboveRouteBelowPills(marker)
         }
         carMarker?.let { marker ->
-            mapView.overlays.remove(marker)
-            val refreshedPillIdx = if (firstPillIdx >= 0) {
-                mapView.overlays.indexOf(routeOverlays[firstPillIdx])
-            } else {
-                -1
-            }
-            if (refreshedPillIdx >= 0) {
-                mapView.overlays.add(refreshedPillIdx, marker)
-            } else {
-                mapView.overlays.add(marker)
-            }
+            insertAboveRouteBelowPills(marker)
         }
 
         mapView.invalidate()
@@ -2099,44 +2307,60 @@ internal fun RouteOverviewMapCanvas(
 
         if (combinedBounds != null && hasActiveRoute) {
             isUserPanned = false
-            val padded = combinedBounds.paddedForOverview(
-                topFraction = 0.28,
-                bottomFraction = 0.16,
-                horizontalFraction = 0.16
-            )
+            val padded = resolvePhoneFitRouteBounds(combinedBounds)
             val bbox = BoundingBox(padded.north, padded.east, padded.south, padded.west)
-            val padPx = (28f * context.resources.displayMetrics.density).roundToInt()
+            val padPx = (PHONE_FIT_ROUTE_PADDING_DP * context.resources.displayMetrics.density).roundToInt()
 
             fun performZoom() {
                 isProgrammaticCameraMove.set(true)
                 runCatching {
                     mapView.zoomToBoundingBox(bbox, true, padPx)
                 }
-                mapView.postDelayed({ isProgrammaticCameraMove.set(false) }, 450L)
+                mapView.post {
+                    phoneCarOverviewScale = resolvePhoneCarOverviewScale(mapView.zoomLevelDouble)
+                }
+                mapView.postDelayed({
+                    isProgrammaticCameraMove.set(false)
+                    phoneCarOverviewScale = resolvePhoneCarOverviewScale(mapView.zoomLevelDouble)
+                }, 450L)
             }
 
             if (mapView.width > 0 && mapView.height > 0) {
                 performZoom()
             } else {
-                val layoutListener = object : View.OnLayoutChangeListener {
-                    override fun onLayoutChange(
-                        v: View?,
-                        left: Int,
-                        top: Int,
-                        right: Int,
-                        bottom: Int,
-                        oldLeft: Int,
-                        oldTop: Int,
-                        oldRight: Int,
-                        oldBottom: Int
-                    ) {
-                        if (mapView.width > 0 && mapView.height > 0) {
-                            mapView.removeOnLayoutChangeListener(this)
-                            performZoom()
+                suspendCancellableCoroutine<Unit> { cont ->
+                    val layoutListener = object : View.OnLayoutChangeListener {
+                        override fun onLayoutChange(
+                            v: View?,
+                            left: Int,
+                            top: Int,
+                            right: Int,
+                            bottom: Int,
+                            oldLeft: Int,
+                            oldTop: Int,
+                            oldRight: Int,
+                            oldBottom: Int
+                        ) {
+                            if (mapView.width > 0 && mapView.height > 0) {
+                                mapView.removeOnLayoutChangeListener(this)
+                                if (cont.isActive) {
+                                    cont.resume(Unit)
+                                }
+                            }
+                        }
+                    }
+                    cont.invokeOnCancellation {
+                        mapView.removeOnLayoutChangeListener(layoutListener)
+                    }
+                    mapView.addOnLayoutChangeListener(layoutListener)
+                    if (mapView.width > 0 && mapView.height > 0) {
+                        mapView.removeOnLayoutChangeListener(layoutListener)
+                        if (cont.isActive) {
+                            cont.resume(Unit)
                         }
                     }
                 }
-                mapView.addOnLayoutChangeListener(layoutListener)
+                performZoom()
             }
         } else if (recenterTrigger > 0 && currentLocation != null) {
             isUserPanned = false
@@ -2146,6 +2370,7 @@ internal fun RouteOverviewMapCanvas(
                 14.5,
                 380L
             )
+            phoneCarOverviewScale = resolvePhoneCarOverviewScale(14.5)
             mapView.postDelayed({ isProgrammaticCameraMove.set(false) }, 450L)
         }
     }
