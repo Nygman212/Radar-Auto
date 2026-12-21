@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 104.11.20.3 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 105.11.20.4 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---
@@ -334,7 +334,7 @@ The **Cockpit** is your real-time phone dashboard and monitoring hub:
 The **Map** tab delivers full interactive phone navigation with the exact same routing, map themes, and overlay engine as Android Auto:
 - **Search Sheet (`NavigateSearchSheet`):** Search addresses, businesses, or POIs; filter by quick categories; access **Recents** and **Favorites**; or start hands-free **Voice Search**.
 - **Favorite Entrance Pins:** When saving or editing a Favorite (such as a large shopping center, office park, or home driveway), you can fine-tune the exact **entrance pin** on the map so routing ends at the actual driveway rather than the building centroid.
-- **Interactive Route Overview:** Compare multiple routes side-by-side before tapping **Go**.
+- **Interactive Route Overview:** Compare multiple routes side-by-side before tapping **Go**. On initial route plans longer than **5 miles**, **Enthusiast Driver's Route** (twisty routing) evaluates scenic/twisty alternatives within bounded detour caps and highlights them with updated badges and route pills.
 - **Live Map Overlays:** Renders your customized top-down Garage vehicle avatar (with dynamic headlights, brake lights, reactive halo, and weather-actuated convertible/sunroof), 7-day `#22D3EE` breadcrumbs (with turn-aware capture, continuous active-session retention, and per-segment gap/jump splitting across both Android Auto and Phone maps to eliminate diagonal chords), speed/red-light cameras, WzSabre alert pins, RainViewer precipitation radar, Orbis traffic flow, ADS-B aircraft orbits, and RF/SABRE heatmaps.
 - **Map Controls & Reliability:** Improved marker/label reuse, automatic pan recentering (**20 s** moving / **150 s** stationary), parked-pin cleanup when expired guest profiles are pruned, and improved audio cue, plugin IPC, and tunnel dead-reckoning stability. Android Auto vehicle identification is preserved alongside unwhitelisted Bluetooth accessories.
 - **Parked-Pin & Compact Layout Polish:** Automatically suppresses the parked-pin UI within `120 ft` (`36.6 m`) of Home, keeps a zero-overlap bottom control row, and adapts cleanly to `< 400 dp` slab screens.
@@ -351,6 +351,7 @@ The **Heatmap** tab visualizes every historical radar hit and crowd-sourced spee
   - Promote a recurring false K/X cluster directly into a permanent **GPS Lockout**.
   - Review, edit, or delete existing manual and auto-learned lockouts.
   - Inspect **Auto-Mute Intelligence** suggestions (clusters that have triggered repeatedly at identical coordinates and frequencies).
+- **Share Intel Mode (0.25° × 0.25° Grid Packs):** Export and import regional intel packs with automatic privacy scrubbing, pre-apply export/import previews, and per-`packId` removal. Shared packs never lock out or suppress **Ka**, **Laser**, or **POP** alerts.
 - **Backup & Restore:** Export your entire Heatmap and Lockout database to a portable `.json` file, or import a backup when switching phones.
 
 ### 4.6 Performance Screen (Enthusiast Mode)
@@ -430,7 +431,7 @@ When you provide an optional **Gemini API Key** in Settings, `More → Co-Pilot`
 
 ### 4.10 Settings Deep Dive
 
-Settings are organized into seven clear sections:
+Settings are organized into a streamlined **10-accordion / sub-accordion** layout with **motion-lock safety** gating complex edits above 5 mph:
 
 1. **Driver Mode & Units:**
    - Switch between **Standard** and **Enthusiast** modes (non-destructive profile silos).
@@ -443,7 +444,8 @@ Settings are organized into seven clear sections:
 3. **Navigation, Cameras & Road Controls (3-Accordion Split — balanced 4/4 unfolded layout with Standard/Enthusiast parity):**
    - **Navigation & Map:** **Map Theme** (`Auto`, `Night`, `Day`, `Satellite`, or `Satellite Hybrid` — *Satellite requires TomTom key*), **Map Orientation** (`Heading-Up` / `North-Up`), **Speed Auto-Zoom**, **Route Avoidances** (Tolls, Highways, Ferries), **Orbis Live Traffic**, **RainViewer Precipitation Radar**, **7-Day `#22D3EE` Breadcrumbs**, **RF / SABRE Heatmaps**, **Enforcement Risk Score**, **ADS-B Aerial Patrol**, and **Offline Map Tile Cache** (`SettingsMapTileCacheCard`).
    - **Cameras & WzSabre:** Speed Camera and Red-Light Camera alerts (RLC/MRCD sync retained), plus a collapsed **Waze Filters** sub-dropdown for toggling the 7 Waze alert categories individually (`Police`, `Speed Trap`, `Crash`, `Hazard`, `Roadwork`, `Weather`, `Traffic Jam`) and dismissed pin retention.
-   - **Road Controls:** OpenStreetMap/Overpass-backed Stop Signs & Traffic Signals with a pluggable source provider, dedicated `10 / 15 / 25 mi` refresh radius, and 7-day Wi-Fi refresh (passive GPS learning retired).
+   - **Offline Map Tile Cache (`SettingsMapTileCacheCard`):** Manage cached tiles with selectable **250–750 MB** size limits.
+   - **Road Controls:** OpenStreetMap/Overpass-backed Stop Signs & Traffic Signals with a pluggable source provider, dedicated `10 / 15 / 25 mi` refresh radius, **directional stop-sign auto-ignore**, and 7-day Wi-Fi refresh (passive GPS learning retired).
 4. **Audio & Voice (`SettingsAudioVoiceSection`):**
    - **Spoken TTS Announcements:** Master toggle, audio focus/ducking behavior, speech rate, and voice selection.
    - **Alert Tones:** Synthesized audio tone frequencies, volume/ducking, and Instant-On (IO) Ka priority chime.

@@ -8,8 +8,13 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Current Release: Build 104 (`104.11.20.3`)
+## Current Release: Build 105 (`105.11.20.4`)
 
+- **105.11.20.4 Release (Phase 11.20.4 — Phase 11 Complete):**
+  - **Share Intel Mode:** Regional `0.25° × 0.25°` grid-based community intel packs with automatic privacy scrubbing, export/import preview before applying, per-`packId` removal, and strict `Ka` / `Laser` / `POP` protection (never locked out or suppressed).
+  - **Enthusiast Driver's Route (Twisty Routing):** Automatically evaluates scenic/twisty routing options on initial route plans longer than `5 mi` with bounded detour caps and live badge/pill updates across route overviews.
+  - **Directional Stop-Sign Auto-Ignore & Settings Organization:** Directional stop-sign auto-ignore reduces non-relevant cross-street pins, **Settings** is streamlined into a 10-accordion / sub-accordion hierarchy with motion-lock safety gating, and offline map tile cache controls support selectable `250–750 MB` limits.
+  - **Routing, BLE & EV Stability:** Arrival and corridor-filtering polish, screen-off BLE scan recovery, and EV efficiency / EMA / baseline stability improvements.
 - **104.11.20.3 Release (Phase 11.20.3):**
   - **Routing & Maneuver Accuracy:** Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain, split-junction maneuver progression checks turn alignment, entrance-pin origin snapping respects a 12 mph ceiling, reroutes preserve traversed route tails cleanly, and active-route traffic light icons cluster at ~50 m (stop signs at ~22 m) for display clarity.
   - **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate only when indoor GPS signal is degraded or lost (keeping indoor 15/17 mph exit thresholds and 2.5 s spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release after consecutive crisp outdoor fixes.

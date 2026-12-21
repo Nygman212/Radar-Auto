@@ -2,7 +2,12 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 104 (`104.11.20.3`)
+## Current Baseline: Build 105 (`105.11.20.4` — Phase 11 Complete)
+* **Build 105 (`105.11.20.4` — Phase 11.20.4):**
+  * **Share Intel Mode:** Regional `0.25° × 0.25°` grid intel packs with privacy scrubbing, export/import preview before merge, `packId` removal, and non-negotiable `Ka` / `Laser` / `POP` protection.
+  * **Enthusiast Driver's Route (Twisty Routing):** Evaluates twisty/scenic route candidates on initial plans `> 5 mi` with bounded detour caps and updated route badges/pills.
+  * **Directional Stop-Sign Auto-Ignore & Settings Cleanup:** Directional stop-sign auto-ignore, 10-accordion / sub-accordion **Settings** organization with motion-lock safety, and `250–750 MB` offline map tile cache controls.
+  * **Routing, BLE & EV Stability:** Routing arrival/corridor polish, screen-off BLE scan recovery, and EV efficiency / EMA / baseline stability.
 * **Build 104 (`104.11.20.3` — Phase 11.20.3):**
   * **Routing & Maneuver Accuracy:** Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain, split-junction maneuver progression checks turn alignment, entrance-pin origin snapping respects a 12 mph ceiling, reroutes preserve traversed route tails cleanly, and active-route traffic light icons cluster at ~50 m (stop signs at ~22 m) for display clarity.
   * **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate only when indoor GPS signal is degraded or lost (keeping indoor 15/17 mph exit thresholds and 2.5 s spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release after consecutive crisp outdoor fixes.
@@ -30,8 +35,8 @@ This document outlines the current baseline, upcoming release phases, future fea
 
 ---
 
-## Phase 11.20B: Share Intel Mode (Upcoming)
-* **Share Intel Mode:** Queued next after Phase 11.20.3 (`104.11.20.3`), introducing community-oriented intel sharing workflows ahead of Phase 12 (OBD-II & Vehicle Telemetry) and Phase 13 (Google Play Store Release).
+## Phase 11.20B: Share Intel Mode (Complete — Build 105 / `105.11.20.4`)
+* **Phase 11 Complete:** Shipped **Share Intel Mode** (`0.25° × 0.25°` grid, privacy scrubbing, pack export/import preview, `packId` removal, and `Ka`/`Laser`/`POP` protection), Enthusiast Driver's Route (`> 5 mi` twisty routing with detour caps and badge/pill updates), directional stop-sign auto-ignore, 10-accordion **Settings** organization with motion-lock safety and `250–750 MB` map tile cache controls, and routing/BLE/EV stability polish. Queued next: **Phase 12 (OBD-II & Vehicle Telemetry)** and **Phase 13 (Google Play Store Release)**.
 
 ---
 
@@ -56,7 +61,7 @@ This document outlines the current baseline, upcoming release phases, future fea
 
 * **OBDb Data Licensing & Attribution (CC BY-SA 4.0 — Apply When Phase 13 Starts):** Keep all bundled OBDb JSON signalsets isolated under `app/src/main/assets/obdb/` with `ATTRIBUTION.md` so RadarHUD's GPL-3.0 code remains cleanly separated. Display the required CC BY-SA 4.0 credit (`Vehicle signal definitions from the OBDb (https://github.com/OBDb), by OBDb contributors, licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)`) inside `AboutScreen.kt` (`Mapping & Alert Credits` accordion), `README.md`, and `app/src/main/assets/obdb/ATTRIBUTION.md`. If any OBDb JSON definitions are modified, switch the notice to `adapted from the OBDb`, log the changes in `ATTRIBUTION.md`, and share adapted JSON files under CC BY-SA 4.0. Send Clutch Engineering's pre-launch notice to `support@clutch.engineering` before shipping OBDb data.
 
-## Final Phase: Official Google Play Store Release
+## Phase 13: Official Google Play Store Release (Queued)
 Once the feature roadmap above is complete and road-tested, the final milestone is publishing a dedicated Google Play Store release alongside the open-source GitHub track:
 * **Dual-Track Build Architecture:** Maintain the full-featured open-source build on GitHub/AI Studio while gating Play Store builds behind `BuildConfig.IS_PLAY_STORE` with a unique Play Store `applicationId` and dedicated release keystore.
 * **Android Auto Compliance:** Lock Play Store builds to compliant native `NavigationTemplate` layouts, disable in-motion screen flashing, keep performance gauges phone-only, and enforce `CarUxRestrictions` while moving.
