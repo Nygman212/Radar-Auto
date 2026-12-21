@@ -2,7 +2,9 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 105 (`105.11.20.4` — Phase 11 Complete)
+## Current Baseline: Build 107 (`107.0.0` — Phase 11 Complete)
+* **Build 107 (`107.0.0` — Tag `v107.0.0`):**
+  * **Release Baseline:** Confirmed `versionCode = 107` / `versionName = "107.0.0"` baseline consolidating Phase 11 capabilities (Share Intel Mode, Enthusiast Driver's Route, directional stop-sign auto-ignore, streamlined 10-accordion Settings, `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability).
 * **Build 105 (`105.11.20.4` — Phase 11.20.4):**
   * **Share Intel Mode:** Regional `0.25° × 0.25°` grid intel packs with privacy scrubbing, export/import preview before merge, `packId` removal, and non-negotiable `Ka` / `Laser` / `POP` protection.
   * **Enthusiast Driver's Route (Twisty Routing):** Evaluates twisty/scenic route candidates on initial plans `> 5 mi` with bounded detour caps and updated route badges/pills.

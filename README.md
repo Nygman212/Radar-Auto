@@ -8,8 +8,10 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Current Release: Build 105 (`105.11.20.4`)
+## Current Release: Build 107 (`107.0.0`)
 
+- **107.0.0 Release (Tag `v107.0.0`):**
+  - **Build 107 Release Baseline:** Confirmed `versionCode = 107` / `versionName = "107.0.0"` release consolidating Phase 11 features—Share Intel Mode (`0.25° × 0.25°` privacy-scrubbed regional packs), Enthusiast Driver's Route (twisty routing on initial routes `> 5 mi`), directional stop-sign auto-ignore, streamlined 10-accordion Settings with motion-lock safety and `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability improvements.
 - **105.11.20.4 Release (Phase 11.20.4 — Phase 11 Complete):**
   - **Share Intel Mode:** Regional `0.25° × 0.25°` grid-based community intel packs with automatic privacy scrubbing, export/import preview before applying, per-`packId` removal, and strict `Ka` / `Laser` / `POP` protection (never locked out or suppressed).
   - **Enthusiast Driver's Route (Twisty Routing):** Automatically evaluates scenic/twisty routing options on initial route plans longer than `5 mi` with bounded detour caps and live badge/pill updates across route overviews.
