@@ -590,7 +590,7 @@ RadarHUD enforces strict bounded FIFO (First-In, First-Out) storage limits so lo
 | Data Store | Retention / Size Cap | Format & Export Location |
 | :--- | :--- | :--- |
 | **Downsampled Telemetry Log** | **25 MB** FIFO cap | Exportable via **Settings → System Health** or **Diagnostics** |
-| **Offline Map Tile Cache** | **21-day** rolling TTL | Manage/clear in **Settings → Navigation & Overlays → Tile Cache** |
+| **Offline Map Tile Cache** | **21-day** rolling TTL (**250–750 MB** limit) | Manage/clear in **Settings → Navigation & Map → Offline Map Tile Cache** |
 | **Session Geospatial Exports** | **20 MB** FIFO cap | **GPX 1.1** & **GeoJSON** via **Diagnostics** |
 | **BLE Diagnostic Ring Buffer** | **5 MB** FIFO cap | Shareable text/hex log via **Diagnostics → BLE Console** |
 | **Saved Trips History** | **30 trips** FIFO (up to **5 pinned**) | View/pin/delete on **Cockpit** |
