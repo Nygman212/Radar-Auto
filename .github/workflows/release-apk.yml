@@ -34,8 +34,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon \
-            -Pksp.useKSP2=false \
+          ./gradlew :app:assembleRelease --stacktrace \
             -Pksp.incremental=false \
             -Pandroid.injected.signing.store.file="$PWD/app/release.jks" \
             -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
