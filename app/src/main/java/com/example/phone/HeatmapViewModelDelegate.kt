@@ -14,6 +14,16 @@ import com.example.heatmap.HeatmapBackupCodec
 import com.example.heatmap.HeatmapClusterEngine
 import com.example.heatmap.HeatmapClusterSignature
 import com.example.heatmap.HeatmapSpatialCluster
+import com.example.heatmap.ImportedIntelPackRecord
+import com.example.heatmap.ImportedIntelSuggestionRecord
+import com.example.heatmap.IntelPackCodec
+import com.example.heatmap.IntelPackDocument
+import com.example.heatmap.IntelPackExportOptions
+import com.example.heatmap.IntelPackImportOptions
+import com.example.heatmap.IntelPackImportResult
+import com.example.heatmap.IntelPackPreviewSummary
+import com.example.heatmap.IntelSharePrefs
+import com.example.heatmap.IntelTileCountSummary
 import com.example.heatmap.MergeBackupPlan
 import com.example.heatmap.RadarFrequencyChartEngine
 import com.example.heatmap.RadarFrequencySeries
@@ -22,6 +32,7 @@ import com.example.sabre.AheadFilter
 import com.example.service.RoadControlLearningEngine
 import com.example.service.TrafficCameraRepository
 import com.example.state.AlertEncounter
+import com.example.state.Bogey
 import com.example.state.CachedOsmRoadControl
 import com.example.state.GeoLockoutRule
 import com.example.state.HeatMapCluster
@@ -41,6 +52,8 @@ import com.example.state.RoadControlType
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
 import com.example.state.TrafficCamera
+import com.example.uniden.RadarSignalIntelligence
+import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +72,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private data class DelegateHeatmapFilterConfig(
     val bandFilter: HeatmapBandQuickFilter,
@@ -493,7 +507,48 @@ internal class HeatmapViewModelDelegate(
             .flowOn(Dispatchers.Default)
             .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
-    val autoMuteSuggestions: StateFlow<List<AutoMuteSuggestion>> =
+    private val _intelSharePrefs = MutableStateFlow(
+        IntelSharePrefs(
+            contributorHandle = IntelPackCodec.ANONYMOUS_CONTRIBUTOR_HANDLE,
+            exportAnonymously = false
+        )
+    )
+    val intelSharePrefs: StateFlow<IntelSharePrefs> = _intelSharePrefs.asStateFlow()
+
+    private val _selectedIntelExportTileIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedIntelExportTileIds: StateFlow<Set<String>> = _selectedIntelExportTileIds.asStateFlow()
+
+    private val _importedIntelPacks = MutableStateFlow<List<ImportedIntelPackRecord>>(emptyList())
+    val importedIntelPacks: StateFlow<List<ImportedIntelPackRecord>> = _importedIntelPacks.asStateFlow()
+
+    private val _importedIntelSuggestions = MutableStateFlow<List<ImportedIntelSuggestionRecord>>(emptyList())
+    val importedIntelSuggestions: StateFlow<List<ImportedIntelSuggestionRecord>> = _importedIntelSuggestions.asStateFlow()
+
+    val exportableIntelTileSummaries: StateFlow<List<IntelTileCountSummary>> =
+        combine(
+            alertDbRepository.allAlertsFlow,
+            autoMuteZones,
+            alertDbRepository.observeLearnedRoadControls(),
+            alertDbRepository.observeTrafficCameras(),
+            alertDbRepository.observeImportedCameras()
+        ) { alerts, zones, roadControls, trafficCameras, importedCameras ->
+            AlertDatabaseRepository.computeIntelTileCountSummaries(
+                alertHistory = alerts,
+                autoMuteZones = zones,
+                roadControls = roadControls,
+                trafficCameras = trafficCameras,
+                importedCameras = importedCameras
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    init {
+        refreshIntelShareState()
+    }
+
+    private val localAutoMuteSuggestions: StateFlow<List<AutoMuteSuggestion>> =
         combine(
             alertEncounters,
             autoMuteZones,
@@ -507,6 +562,24 @@ internal class HeatmapViewModelDelegate(
                 rejectedSuggestions = rejected,
                 weakSignalThresholdTen = weakThreshold,
                 cachedCameras = cameras
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val autoMuteSuggestions: StateFlow<List<AutoMuteSuggestion>> =
+        combine(
+            localAutoMuteSuggestions,
+            _importedIntelSuggestions,
+            autoMuteZones,
+            rejectedSuggestions
+        ) { local, imported, zones, rejected ->
+            mergeImportedIntelSuggestions(
+                localSuggestions = local,
+                importedRecords = imported,
+                activeZones = zones,
+                rejectedSuggestions = rejected
             )
         }
             .distinctUntilChanged()
@@ -958,6 +1031,11 @@ internal class HeatmapViewModelDelegate(
         RadarAppState.removePendingMrcdCameraSuggestion(suggestion.fingerprintKey)
         scope.launch {
             alertDbRepository.saveAutoMuteZone(zone)
+            val remaining = withContext(Dispatchers.IO) {
+                alertDbRepository.dismissImportedIntelSuggestion(suggestion.id)
+                alertDbRepository.dismissImportedIntelSuggestion(suggestion.fingerprintKey)
+            }
+            _importedIntelSuggestions.value = remaining
             RadarAppState.appendLog(
                 "AUTO-MUTE",
                 "Accepted auto-mute suggestion for ${suggestion.band.displayName} at ${suggestion.roadName}"
@@ -972,6 +1050,11 @@ internal class HeatmapViewModelDelegate(
         RadarAppState.removePendingMrcdCameraSuggestion(suggestion.fingerprintKey)
         scope.launch {
             alertDbRepository.rejectSuggestion(rejected)
+            val remaining = withContext(Dispatchers.IO) {
+                alertDbRepository.dismissImportedIntelSuggestion(suggestion.id)
+                alertDbRepository.dismissImportedIntelSuggestion(suggestion.fingerprintKey)
+            }
+            _importedIntelSuggestions.value = remaining
             RadarAppState.appendLog("AUTO-MUTE", "Rejected auto-mute suggestion at ${suggestion.roadName}")
         }
     }
@@ -1161,6 +1244,196 @@ internal class HeatmapViewModelDelegate(
             RadarAppState.updateLearnedRoadControls(refreshedControls)
         }
         if (plan.trafficCamerasAdded > 0) {
+            val baseCameras = alertDbRepository.getAllTrafficCamerasSnapshot()
+                .map { it.toModel() }
+            val importedCameras = alertDbRepository.getImportedCameras()
+                .map { it.toTrafficCamera() }
+            val nonSabreBase = baseCameras.filterNot { it.source.equals("SABRE", ignoreCase = true) }
+            val sabreAndImported = baseCameras.filter { it.source.equals("SABRE", ignoreCase = true) } +
+                importedCameras
+            val mergedCameras = TrafficCameraRepository.deduplicateCameras(
+                overpassCameras = nonSabreBase,
+                sabreCameras = sabreAndImported
+            )
+            RadarAppState.updateTrafficCameras(mergedCameras)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Share Intel Mode (Tile Selection, Prefs, Export, Preview, Import, Remove)
+    // -------------------------------------------------------------------------
+
+    fun refreshIntelShareState(filesDir: File? = null) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                _intelSharePrefs.value = alertDbRepository.loadIntelSharePrefs(filesDir)
+                _importedIntelPacks.value = alertDbRepository.loadImportedIntelPacks(filesDir)
+                _importedIntelSuggestions.value = alertDbRepository.loadImportedIntelSuggestions(filesDir)
+            }
+        }
+    }
+
+    fun toggleIntelExportTile(tileId: String): Boolean {
+        val normalized = IntelPackCodec.parseTileId(tileId)?.tileId ?: return false
+        val current = _selectedIntelExportTileIds.value
+        val updated = toggleIntelExportTileInSet(current, normalized, IntelPackCodec.MAX_SELECTED_TILES)
+        if (updated == current) return false
+        _selectedIntelExportTileIds.value = updated
+        return true
+    }
+
+    fun setSelectedIntelExportTiles(tileIds: Collection<String>) {
+        _selectedIntelExportTileIds.value = IntelPackCodec.normalizeSelectedTileIds(tileIds).toSet()
+    }
+
+    fun clearSelectedIntelExportTiles() {
+        _selectedIntelExportTileIds.value = emptySet()
+    }
+
+    fun updateIntelContributorHandle(rawHandle: String, filesDir: File? = null): IntelSharePrefs {
+        val current = _intelSharePrefs.value
+        val updated = current.copy(
+            contributorHandle = IntelPackCodec.sanitizeContributorHandle(
+                raw = rawHandle,
+                fallback = current.contributorHandle.ifBlank { IntelPackCodec.generateScoutHandle() }
+            )
+        )
+        _intelSharePrefs.value = updated
+        scope.launch(Dispatchers.IO) {
+            alertDbRepository.saveIntelSharePrefs(updated, filesDir)
+        }
+        return updated
+    }
+
+    fun regenerateIntelScoutHandle(filesDir: File? = null): IntelSharePrefs {
+        val updated = _intelSharePrefs.value.copy(
+            contributorHandle = IntelPackCodec.generateScoutHandle()
+        )
+        _intelSharePrefs.value = updated
+        scope.launch(Dispatchers.IO) {
+            alertDbRepository.saveIntelSharePrefs(updated, filesDir)
+        }
+        return updated
+    }
+
+    fun setIntelExportAnonymously(anonymous: Boolean, filesDir: File? = null): IntelSharePrefs {
+        val updated = _intelSharePrefs.value.copy(exportAnonymously = anonymous)
+        _intelSharePrefs.value = updated
+        scope.launch(Dispatchers.IO) {
+            alertDbRepository.saveIntelSharePrefs(updated, filesDir)
+        }
+        return updated
+    }
+
+    suspend fun exportIntelPackJson(
+        options: IntelPackExportOptions
+    ): Result<Pair<IntelPackDocument, String>> {
+        return try {
+            val resolvedTileIds = if (options.selectedTileIds.isEmpty()) {
+                _selectedIntelExportTileIds.value
+            } else {
+                options.selectedTileIds
+            }
+            val effectiveOptions = options.copy(
+                selectedTileIds = IntelPackCodec.normalizeSelectedTileIds(resolvedTileIds).toSet()
+            )
+            val result = alertDbRepository.exportIntelPackJson(effectiveOptions)
+            val summary = IntelPackCodec.summarizePack(result.first)
+            RadarAppState.appendLog(
+                "INTEL PACK",
+                "Exported ${summary.totalItemCount} item(s) across ${summary.tileCount} tile(s) as ${summary.contributorHandle}"
+            )
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+    }
+
+    fun previewIntelPackJson(
+        rawJson: String
+    ): Result<Pair<IntelPackDocument, IntelPackPreviewSummary>> {
+        return IntelPackCodec.decodePackJson(rawJson).map { doc ->
+            doc to IntelPackCodec.summarizePack(doc)
+        }
+    }
+
+    suspend fun importIntelPackJson(
+        rawJson: String,
+        options: IntelPackImportOptions = IntelPackImportOptions(),
+        filesDir: File? = null
+    ): Result<IntelPackImportResult> {
+        val doc = IntelPackCodec.decodePackJson(rawJson).getOrElse {
+            return Result.failure(it)
+        }
+        return try {
+            val result = alertDbRepository.importIntelPack(
+                document = doc,
+                options = options,
+                filesDir = filesDir
+            )
+            withContext(Dispatchers.IO) {
+                _importedIntelPacks.value = alertDbRepository.loadImportedIntelPacks(filesDir)
+                _importedIntelSuggestions.value = alertDbRepository.loadImportedIntelSuggestions(filesDir)
+            }
+            refreshInMemoryStateAfterIntelChange(
+                refreshRoadControls = result.roadControlsImported > 0 || result.overwrittenCount > 0,
+                refreshCameras = result.camerasImported > 0 || result.overwrittenCount > 0
+            )
+            RadarAppState.appendLog("INTEL PACK", result.summaryMessage())
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+    }
+
+    suspend fun removeImportedIntelPack(
+        packId: String,
+        filesDir: File? = null
+    ): Result<ImportedIntelPackRecord?> {
+        return try {
+            val removed = alertDbRepository.removeImportedIntelPack(
+                packId = packId,
+                filesDir = filesDir
+            )
+            withContext(Dispatchers.IO) {
+                _importedIntelPacks.value = alertDbRepository.loadImportedIntelPacks(filesDir)
+                _importedIntelSuggestions.value = alertDbRepository.loadImportedIntelSuggestions(filesDir)
+            }
+            if (removed != null) {
+                refreshInMemoryStateAfterIntelChange(
+                    refreshRoadControls = removed.importedRoadControlIds.isNotEmpty(),
+                    refreshCameras = removed.importedCameraIds.isNotEmpty()
+                )
+                RadarAppState.appendLog(
+                    "INTEL PACK",
+                    "Removed imported Intel Pack from ${removed.contributorHandle} (${removed.tileIds.size} tile(s))"
+                )
+            }
+            Result.success(removed)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+    }
+
+    private suspend fun refreshInMemoryStateAfterIntelChange(
+        refreshRoadControls: Boolean,
+        refreshCameras: Boolean
+    ) {
+        if (refreshRoadControls) {
+            val partition = RoadControlLearningEngine.partitionManualRoadControlOverrides(
+                alertDbRepository.getLearnedRoadControlsSnapshot()
+            )
+            val refreshedControls = (partition.activeOverrides + partition.tombstones)
+                .map { RoadControlLearningEngine.toDomainModel(it) }
+            RadarAppState.updateLearnedRoadControls(refreshedControls)
+        }
+        if (refreshCameras) {
             val baseCameras = alertDbRepository.getAllTrafficCamerasSnapshot()
                 .map { it.toModel() }
             val importedCameras = alertDbRepository.getImportedCameras()
@@ -1527,6 +1800,85 @@ internal class HeatmapViewModelDelegate(
                 }
             }
             return targets
+        }
+
+        /**
+         * Pure-JVM helper toggling [tileId] inside [current] while strictly enforcing
+         * [maxTiles] (`IntelPackCodec.MAX_SELECTED_TILES = 20`).
+         */
+        fun toggleIntelExportTileInSet(
+            current: Set<String>,
+            tileId: String,
+            maxTiles: Int = IntelPackCodec.MAX_SELECTED_TILES
+        ): Set<String> {
+            val normalized = IntelPackCodec.parseTileId(tileId)?.tileId ?: return current
+            if (normalized in current) {
+                return current - normalized
+            }
+            val safeCap = maxTiles.coerceAtLeast(1)
+            if (current.size >= safeCap) {
+                return current
+            }
+            return current + normalized
+        }
+
+        /**
+         * Pure-JVM merger combining local history-derived [localSuggestions] with persisted
+         * Share Intel Mode `SEND_TO_SUGGESTIONS` [importedRecords], strictly enforcing:
+         * - Hard Ka / Laser / POP lockout protection via [LockoutEngine.isIntelPackLockoutBandAllowed].
+         * - Filtering out rejected fingerprints and already-active overlapping zones.
+         * - Deduplicating by `id` / `fingerprintKey`.
+         */
+        fun mergeImportedIntelSuggestions(
+            localSuggestions: List<AutoMuteSuggestion>,
+            importedRecords: List<ImportedIntelSuggestionRecord>,
+            activeZones: List<AutoMuteZoneEntity>,
+            rejectedSuggestions: List<RejectedSuggestionEntity>
+        ): List<AutoMuteSuggestion> {
+            if (importedRecords.isEmpty()) return localSuggestions
+            val rejectedKeys = rejectedSuggestions.mapTo(HashSet(rejectedSuggestions.size)) { it.fingerprintKey }
+            val existingIds = localSuggestions.mapTo(HashSet(localSuggestions.size)) { it.id }
+            val existingFingerprints = localSuggestions.mapTo(HashSet(localSuggestions.size)) { it.fingerprintKey }
+            val enabledRadarZones = activeZones.filter { zone ->
+                zone.enabled && zone.alertSource() == com.example.db.AlertSource.RADAR &&
+                    zone.lat.isFinite() && zone.lng.isFinite()
+            }
+
+            val merged = ArrayList<AutoMuteSuggestion>(localSuggestions.size + importedRecords.size)
+            merged.addAll(localSuggestions)
+
+            for (i in importedRecords.indices) {
+                val rec = importedRecords[i]
+                if (rec.band == RadarBand.UNKNOWN || !LockoutEngine.isIntelPackLockoutBandAllowed(rec.band)) {
+                    continue
+                }
+                val suggestion = rec.toAutoMuteSuggestion() ?: continue
+                if (suggestion.fingerprintKey in rejectedKeys) continue
+                if (suggestion.id in existingIds || suggestion.fingerprintKey in existingFingerprints) continue
+
+                val sugPt = LatLngPoint(suggestion.centerLat, suggestion.centerLng)
+                val alreadyActive = enabledRadarZones.any { zone ->
+                    if (zone.resolvedRadarBand() != suggestion.band) return@any false
+                    val maxDist = maxOf(
+                        if (zone.radiusMeters.isFinite()) zone.radiusMeters else 120.0,
+                        AlertDatabaseRepository.INTEL_LOCKOUT_COLLISION_RADIUS_METERS
+                    )
+                    val dist = AheadFilter.haversineMeters(sugPt, LatLngPoint(zone.lat, zone.lng))
+                    if (!dist.isFinite() || dist > maxDist) return@any false
+                    val zoneFreqMhz = Bogey.normalizeGhzToMhz(zone.frequencyGhz)
+                    val sugFreqMhz = rec.frequencyMhz ?: Bogey.normalizeGhzToMhz(suggestion.frequencyGhz)
+                    val tolMhz = (zone.frequencyToleranceGhz.takeIf { it.isFinite() } ?: 0.010)
+                        .let { (it * 1_000.0).roundToInt().coerceAtLeast(5) }
+                    zoneFreqMhz == null || sugFreqMhz == null ||
+                        RadarSignalIntelligence.frequenciesMatchMhz(zoneFreqMhz, sugFreqMhz, tolMhz)
+                }
+                if (alreadyActive) continue
+
+                existingIds.add(suggestion.id)
+                existingFingerprints.add(suggestion.fingerprintKey)
+                merged.add(suggestion)
+            }
+            return merged
         }
     }
 }

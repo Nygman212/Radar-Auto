@@ -212,6 +212,13 @@ class SettingsStore(private val context: Context) {
         val GARAGE_MUTE_ALLOW_LASER = booleanPreferencesKey("garage_mute_allow_laser")
         val GARAGE_MUTE_ALLOW_POP = booleanPreferencesKey("garage_mute_allow_pop")
         val GARAGE_PRIORITY_EXEMPT_ZONE_IDS = stringSetPreferencesKey("garage_priority_exempt_zone_ids")
+        val TWISTY_ROUTE_ENABLED = booleanPreferencesKey("twisty_route_enabled")
+        val TWISTY_WINDINGNESS = stringPreferencesKey("twisty_windingness")
+        val TWISTY_HILLINESS = stringPreferencesKey("twisty_hilliness")
+        val TWISTY_MAX_DETOUR_CAP = stringPreferencesKey("twisty_max_detour_cap")
+        val MAP_TILE_CACHE_MAX_MB = intPreferencesKey("map_tile_cache_max_mb")
+        val UNIFIED_SETTINGS_MIGRATED_V105 =
+            booleanPreferencesKey(UNIFIED_SETTINGS_MIGRATED_V105_KEY_NAME)
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -445,38 +452,22 @@ class SettingsStore(private val context: Context) {
                     RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT,
                     RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT
                 ),
-            highwayPreGateLookaheadMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
-                DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
-            } else {
-                RadarHudSettings.snapHighwayPreGateLookaheadMiles(
-                    prefs[Keys.ENTHUSIAST_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES]
-                        ?: RadarHudSettings.DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
-                )
-            },
-            cityPreGateLookaheadMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
-                DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES
-            } else {
-                RadarHudSettings.snapCityPreGateLookaheadMiles(
-                    prefs[Keys.ENTHUSIAST_CITY_PRE_GATE_LOOKAHEAD_MILES]
-                        ?: RadarHudSettings.DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES
-                )
-            },
-            highwayCompoundTurnGapMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
-                DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES
-            } else {
-                RadarHudSettings.snapHighwayCompoundTurnGapMiles(
-                    prefs[Keys.ENTHUSIAST_HIGHWAY_COMPOUND_TURN_GAP_MILES]
-                        ?: RadarHudSettings.DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES
-                )
-            },
-            cityCompoundTurnGapMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
-                DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
-            } else {
-                RadarHudSettings.snapCityCompoundTurnGapMiles(
-                    prefs[Keys.ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES]
-                        ?: RadarHudSettings.DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
-                )
-            },
+            highwayPreGateLookaheadMiles = RadarHudSettings.snapHighwayPreGateLookaheadMiles(
+                prefs[Keys.ENTHUSIAST_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES]
+                    ?: RadarHudSettings.DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+            ),
+            cityPreGateLookaheadMiles = RadarHudSettings.snapCityPreGateLookaheadMiles(
+                prefs[Keys.ENTHUSIAST_CITY_PRE_GATE_LOOKAHEAD_MILES]
+                    ?: RadarHudSettings.DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES
+            ),
+            highwayCompoundTurnGapMiles = RadarHudSettings.snapHighwayCompoundTurnGapMiles(
+                prefs[Keys.ENTHUSIAST_HIGHWAY_COMPOUND_TURN_GAP_MILES]
+                    ?: RadarHudSettings.DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES
+            ),
+            cityCompoundTurnGapMiles = RadarHudSettings.snapCityCompoundTurnGapMiles(
+                prefs[Keys.ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES]
+                    ?: RadarHudSettings.DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
+            ),
             adapterType = AdapterType.fromStorageName(prefs[Keys.ADAPTER_TYPE]),
             lastPairedBleUuid = prefs[Keys.LAST_PAIRED_BLE_UUID] ?: "",
             unidenDetectorModel = UnidenDetectorModel.fromStorageName(prefs[Keys.UNIDEN_DETECTOR_MODEL]),
@@ -515,7 +506,14 @@ class SettingsStore(private val context: Context) {
             garagePriorityExemptZoneIds = (prefs[Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS] ?: emptySet())
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
-                .toSet()
+                .toSet(),
+            twistyRouteEnabled = prefs[Keys.TWISTY_ROUTE_ENABLED] ?: false,
+            twistyWindingness = TwistyLevel.fromStorageName(prefs[Keys.TWISTY_WINDINGNESS]),
+            twistyHilliness = TwistyLevel.fromStorageName(prefs[Keys.TWISTY_HILLINESS]),
+            twistyMaxDetourCap = TwistyDetourCap.fromStorageName(prefs[Keys.TWISTY_MAX_DETOUR_CAP]),
+            mapTileCacheMaxMb = sanitizeMapTileCacheMaxMb(
+                prefs[Keys.MAP_TILE_CACHE_MAX_MB] ?: DEFAULT_MAP_TILE_CACHE_MAX_MB
+            )
         ).also {
             val persistedLastSync = (prefs[Keys.ROAD_CONTROL_LAST_SYNC_MS] ?: 0L).coerceAtLeast(0L)
             if (persistedLastSync > 0L && _roadControlCacheSyncState.value.lastSyncEpochMs == 0L) {
@@ -560,6 +558,14 @@ class SettingsStore(private val context: Context) {
     ): DriverModeProfilesState {
         // Default existing installs upgrading from v34 (where ACTIVE_DRIVER_MODE is unset) to ENTHUSIAST
         val activeMode = DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE])
+        if (prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true) {
+            return DriverModeProfilesState(
+                activeMode = activeMode,
+                enthusiastProfile = liveSettings,
+                standardProfile = liveSettings
+            )
+        }
+
         val isHighwayZoomMigrated = prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] == true
         val rawEnthusiastJson = if (isHighwayZoomMigrated) {
             prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON]
@@ -572,58 +578,34 @@ class SettingsStore(private val context: Context) {
             rewriteProfileSnapshotHighwayZoomToTight(prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON])
         }
 
-        val enthusiastFallback = if (activeMode == DriverMode.ENTHUSIAST) {
-            liveSettings
-        } else {
+        val enthusiastLegacy = rawEnthusiastJson?.let { raw ->
             readIsolatedEnthusiastTurnTolerances(
                 prefs = prefs,
-                base = DriverModeSilo.mergeProfileOntoGlobalState(RadarHudSettings(), liveSettings)
+                base = DriverModeSilo.mergeProfileOntoGlobalState(
+                    profileSnapshot = DriverModeSilo.decodeProfileSnapshot(raw, liveSettings),
+                    currentGlobal = liveSettings
+                )
             )
         }
-        val standardFallback = if (activeMode == DriverMode.STANDARD && rawStandardJson != null) {
-            liveSettings
-        } else {
-            DriverModeSilo.createDefaultStandardProfile(base = liveSettings)
-        }
-
-        val enthusiastDecoded = readIsolatedEnthusiastTurnTolerances(
-            prefs = prefs,
-            base = DriverModeSilo.mergeProfileOntoGlobalState(
-                profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawEnthusiastJson, enthusiastFallback),
+        val standardLegacy = rawStandardJson?.let { raw ->
+            DriverModeSilo.mergeProfileOntoGlobalState(
+                profileSnapshot = DriverModeSilo.decodeProfileSnapshot(raw, liveSettings),
                 currentGlobal = liveSettings
             )
-        ).copy(
-            garageMuteAllowKa = liveSettings.garageMuteAllowKa,
-            garageMuteAllowLaser = liveSettings.garageMuteAllowLaser,
-            garageMuteAllowPop = liveSettings.garageMuteAllowPop,
-            garagePriorityExemptZoneIds = liveSettings.garagePriorityExemptZoneIds
-        )
-        val standardDecoded = DriverModeSilo.mergeProfileOntoGlobalState(
-            profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawStandardJson, standardFallback),
-            currentGlobal = liveSettings
-        ).copy(
-            highwayPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
-            cityPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
-            highwayCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-            cityCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES,
-            garageMuteAllowKa = liveSettings.garageMuteAllowKa,
-            garageMuteAllowLaser = liveSettings.garageMuteAllowLaser,
-            garageMuteAllowPop = liveSettings.garageMuteAllowPop,
-            garagePriorityExemptZoneIds = liveSettings.garagePriorityExemptZoneIds
+        }
+
+        val unifiedSettings = DriverModeSilo.migrateToUnifiedSettings(
+            activeMode = activeMode,
+            liveSettings = liveSettings,
+            enthusiastProfile = enthusiastLegacy,
+            standardProfile = standardLegacy
         )
 
-        return when (activeMode) {
-            DriverMode.ENTHUSIAST -> DriverModeProfilesState(
-                activeMode = DriverMode.ENTHUSIAST,
-                enthusiastProfile = liveSettings,
-                standardProfile = standardDecoded
-            )
-            DriverMode.STANDARD -> DriverModeProfilesState(
-                activeMode = DriverMode.STANDARD,
-                enthusiastProfile = enthusiastDecoded,
-                standardProfile = liveSettings
-            )
-        }
+        return DriverModeProfilesState(
+            activeMode = activeMode,
+            enthusiastProfile = unifiedSettings,
+            standardProfile = unifiedSettings
+        )
     }
 
     private fun parseAiModelOverridesFromPreferences(prefs: Preferences): AiModelOverrides {
@@ -768,7 +750,10 @@ class SettingsStore(private val context: Context) {
         }
 
     private fun hasOnlyMigrationKeys(prefs: Preferences): Boolean =
-        prefs.asMap().keys.all { it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 }
+        prefs.asMap().keys.all {
+            it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 ||
+                it == Keys.UNIFIED_SETTINGS_MIGRATED_V105
+        }
 
     /**
      * One-time v98 migration that moves existing installs from the legacy `WIDE` default to
@@ -810,6 +795,56 @@ class SettingsStore(private val context: Context) {
                 prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] = decision.markMigratedFlag
             }
             result = decision
+        }
+        return result
+    }
+
+    /**
+     * One-time v105 Option A migration folding legacy siloed `enthusiastProfile` / `standardProfile`
+     * snapshots into one unified shared settings state without wiping user customizations, then
+     * setting `unified_settings_migrated_v105 = true`.
+     */
+    suspend fun ensureUnifiedSettingsMigratedOnce(): UnifiedSettingsMigrationResult {
+        val current = context.radarSettingsDataStore.data.first()
+        if (current[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true) {
+            val live = parseSettingsFromPreferences(current)
+            return UnifiedSettingsMigrationResult(
+                didMigrate = false,
+                migratedSettings = live,
+                markMigratedFlag = true
+            )
+        }
+        var result = UnifiedSettingsMigrationResult(
+            didMigrate = false,
+            migratedSettings = RadarHudSettings(),
+            markMigratedFlag = true
+        )
+        context.radarSettingsDataStore.edit { prefs ->
+            val alreadyMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
+            val live = parseSettingsFromPreferences(prefs)
+            if (alreadyMigrated) {
+                result = UnifiedSettingsMigrationResult(
+                    didMigrate = false,
+                    migratedSettings = live,
+                    markMigratedFlag = true
+                )
+            } else {
+                val modeState = parseDriverModeProfilesFromPreferences(prefs, live)
+                val unified = modeState.unifiedSettings
+                if (!hasOnlyMigrationKeys(prefs)) {
+                    writeSettingsToPreferences(prefs, unified)
+                    writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                    val encodedUnified = DriverModeSilo.encodeProfileSnapshot(unified)
+                    prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encodedUnified
+                    prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encodedUnified
+                }
+                prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+                result = UnifiedSettingsMigrationResult(
+                    didMigrate = true,
+                    migratedSettings = unified,
+                    markMigratedFlag = true
+                )
+            }
         }
         return result
     }
@@ -907,9 +942,111 @@ class SettingsStore(private val context: Context) {
         return updatedExemptIds
     }
 
+    suspend fun setTwistyRouteEnabled(enabled: Boolean): Boolean {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.TWISTY_ROUTE_ENABLED] = enabled
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val unified = currentModeState.unifiedSettings.copy(twistyRouteEnabled = enabled)
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            updatedSettings = unified
+            updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return enabled
+    }
+
+    suspend fun setTwistyWindingness(level: TwistyLevel): TwistyLevel {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.TWISTY_WINDINGNESS] = level.name
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val unified = currentModeState.unifiedSettings.copy(twistyWindingness = level)
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            updatedSettings = unified
+            updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return level
+    }
+
+    suspend fun setTwistyHilliness(level: TwistyLevel): TwistyLevel {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.TWISTY_HILLINESS] = level.name
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val unified = currentModeState.unifiedSettings.copy(twistyHilliness = level)
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            updatedSettings = unified
+            updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return level
+    }
+
+    suspend fun setTwistyMaxDetourCap(cap: TwistyDetourCap): TwistyDetourCap {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.TWISTY_MAX_DETOUR_CAP] = cap.name
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val unified = currentModeState.unifiedSettings.copy(twistyMaxDetourCap = cap)
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            updatedSettings = unified
+            updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return cap
+    }
+
+    suspend fun setMapTileCacheMaxMb(mb: Int): Int {
+        val sanitized = sanitizeMapTileCacheMaxMb(mb)
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.MAP_TILE_CACHE_MAX_MB] = sanitized
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val unified = currentModeState.unifiedSettings.copy(mapTileCacheMaxMb = sanitized)
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            updatedSettings = unified
+            updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        return sanitized
+    }
+
     val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data
         .onStart {
             runCatching { ensureHighwayZoomDefaultTightMigratedOnce() }
+            runCatching { ensureUnifiedSettingsMigratedOnce() }
         }
         .map { prefs ->
             val liveSettings = parseSettingsFromPreferences(prefs)
@@ -921,6 +1058,7 @@ class SettingsStore(private val context: Context) {
     val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data
         .onStart {
             runCatching { ensureHighwayZoomDefaultTightMigratedOnce() }
+            runCatching { ensureUnifiedSettingsMigratedOnce() }
         }
         .map { prefs ->
             val liveSettings = parseSettingsFromPreferences(prefs)
@@ -951,7 +1089,7 @@ class SettingsStore(private val context: Context) {
                 ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
             )
         }
-        liveSettings
+        modeState.unifiedSettings
     }
 
     private fun writeSettingsToPreferences(
@@ -1144,6 +1282,11 @@ class SettingsStore(private val context: Context) {
         } else {
             prefs[Keys.GARAGE_PRIORITY_EXEMPT_ZONE_IDS] = cleanedExemptZoneIds
         }
+        prefs[Keys.TWISTY_ROUTE_ENABLED] = settings.twistyRouteEnabled
+        prefs[Keys.TWISTY_WINDINGNESS] = settings.twistyWindingness.name
+        prefs[Keys.TWISTY_HILLINESS] = settings.twistyHilliness.name
+        prefs[Keys.TWISTY_MAX_DETOUR_CAP] = settings.twistyMaxDetourCap.name
+        prefs[Keys.MAP_TILE_CACHE_MAX_MB] = settings.clampedMapTileCacheMaxMb
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -1161,7 +1304,7 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun saveSettings(settings: RadarHudSettings) {
-        var normalizedSettings = settings.copy(
+        val normalizedSettings = settings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = settings.vehicleAvatarModel,
                 stripe = settings.vehicleStripeStyle
@@ -1175,33 +1318,26 @@ class SettingsStore(private val context: Context) {
             roadControlDownloadRadiusMi = settings.clampedRoadControlDownloadRadiusMi,
             defaultLockoutRadiusMeters = settings.defaultLockoutRadiusMeters.coerceIn(100, 300),
             defaultLockoutHeadingConeDeg = settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60),
-            ioKaGhostTailDurationSec = settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
+            ioKaGhostTailDurationSec = settings.ioKaGhostTailDurationSec.coerceIn(0, 10),
+            mapTileCacheMaxMb = settings.clampedMapTileCacheMaxMb
         )
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val activeMode = currentModeState.activeMode
-            if (activeMode == DriverMode.STANDARD) {
-                normalizedSettings = normalizedSettings.copy(
-                    highwayPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
-                    cityPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
-                    highwayCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-                    cityCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
-                )
-            }
             writeSettingsToPreferences(prefs, normalizedSettings)
             prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] = true
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
             prefs[Keys.ACTIVE_DRIVER_MODE] = activeMode.name
             val nextModeState = DriverModeSilo.recordSettingsEdit(
                 currentState = currentModeState,
                 updatedSettings = normalizedSettings
             )
             writeEnthusiastTurnTolerancesToPreferences(prefs, nextModeState.enthusiastProfile)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] =
-                DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] =
-                DriverModeSilo.encodeProfileSnapshot(nextModeState.standardProfile)
+            val encodedUnified = DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encodedUnified
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encodedUnified
             updatedModeState = nextModeState
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
@@ -1213,9 +1349,9 @@ class SettingsStore(private val context: Context) {
     }
 
     /**
-     * Atomically switches between [DriverMode.ENTHUSIAST] and [DriverMode.STANDARD],
-     * snapshotting the outgoing mode's settings and restoring the incoming mode's profile
-     * without wiping hidden Enthusiast settings.
+     * Atomically switches UI complexity level between [DriverMode.ENTHUSIAST] and
+     * [DriverMode.STANDARD] under Option A unified shared settings, keeping all active
+     * Enthusiast customizations intact in the single shared state.
      */
     suspend fun switchDriverMode(targetMode: DriverMode): RadarHudSettings {
         var appliedSettings = RadarAppState.settings.value
@@ -1223,9 +1359,10 @@ class SettingsStore(private val context: Context) {
         context.radarSettingsDataStore.edit { prefs ->
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val activeUnified = currentModeState.unifiedSettings
             val (nextModeState, targetSettings) = DriverModeSilo.applyModeSwitch(
                 currentState = currentModeState,
-                currentLiveSettings = currentLive,
+                currentLiveSettings = activeUnified,
                 targetMode = targetMode
             )
             val normalizedTarget = targetSettings.copy(
@@ -1233,20 +1370,24 @@ class SettingsStore(private val context: Context) {
                     model = targetSettings.vehicleAvatarModel,
                     stripe = targetSettings.vehicleStripeStyle
                 ),
-                garageMuteAllowKa = currentLive.garageMuteAllowKa,
-                garageMuteAllowLaser = currentLive.garageMuteAllowLaser,
-                garageMuteAllowPop = currentLive.garageMuteAllowPop,
-                garagePriorityExemptZoneIds = currentLive.garagePriorityExemptZoneIds
+                garageMuteAllowKa = activeUnified.garageMuteAllowKa,
+                garageMuteAllowLaser = activeUnified.garageMuteAllowLaser,
+                garageMuteAllowPop = activeUnified.garageMuteAllowPop,
+                garagePriorityExemptZoneIds = activeUnified.garagePriorityExemptZoneIds,
+                mapTileCacheMaxMb = targetSettings.clampedMapTileCacheMaxMb
             )
             writeSettingsToPreferences(prefs, normalizedTarget)
-            writeEnthusiastTurnTolerancesToPreferences(prefs, nextModeState.enthusiastProfile)
+            writeEnthusiastTurnTolerancesToPreferences(prefs, normalizedTarget)
             prefs[Keys.ACTIVE_DRIVER_MODE] = targetMode.name
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] =
-                DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] =
-                DriverModeSilo.encodeProfileSnapshot(nextModeState.standardProfile)
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            val encodedUnified = DriverModeSilo.encodeProfileSnapshot(normalizedTarget)
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encodedUnified
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encodedUnified
             appliedSettings = normalizedTarget
-            appliedModeState = nextModeState
+            appliedModeState = nextModeState.copy(
+                enthusiastProfile = normalizedTarget,
+                standardProfile = normalizedTarget
+            )
         }
         RadarAppState.updateDriverModeState(appliedModeState)
         RadarAppState.updateSettings(appliedSettings)
@@ -2583,7 +2724,8 @@ class SettingsStore(private val context: Context) {
         val priorKeys = prefs.asMap().keys.filterNot {
             it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP ||
                 it == Keys.GARAGE_INITIALIZED ||
-                it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98
+                it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 ||
+                it == Keys.UNIFIED_SETTINGS_MIGRATED_V105
         }
         return priorKeys.isNotEmpty()
     }
@@ -2680,10 +2822,18 @@ class SettingsStore(private val context: Context) {
         val migratedStandardProfileJson: String? = null
     )
 
+    data class UnifiedSettingsMigrationResult(
+        val didMigrate: Boolean,
+        val migratedSettings: RadarHudSettings,
+        val markMigratedFlag: Boolean
+    )
+
     companion object {
         const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
         const val HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98_KEY_NAME: String =
             "highway_zoom_default_tight_migrated_v98"
+        const val UNIFIED_SETTINGS_MIGRATED_V105_KEY_NAME: String =
+            "unified_settings_migrated_v105"
         private const val EMPTY_SET_SENTINEL = "__NONE__"
         private val HIGHWAY_ZOOM_JSON_FIELD_REGEX = Regex(
             """"highwayFollowZoomMode"\s*:\s*"[^"]*""""

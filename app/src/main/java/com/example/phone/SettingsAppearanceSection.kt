@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Route
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -29,6 +30,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -46,6 +53,7 @@ import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.TopHudFontScale
 import com.example.ui.theme.RadarTheme
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -545,11 +553,33 @@ internal fun SettingsGeneralAndSetupContent(
     }
 }
 
+internal fun formatMicroTripFilterSubSummary(
+    minTripDistanceMiles: Float,
+    minTripDurationMinutes: Int,
+    useMetricUnits: Boolean
+): String {
+    val clampedDistMiles = ((minTripDistanceMiles * 20f).roundToInt() / 20f).coerceIn(
+        RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
+        RadarHudSettings.MAX_TRIP_DISTANCE_MILES
+    )
+    val clampedDurMin = minTripDurationMinutes.coerceIn(
+        RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
+        RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+    )
+    val distText = if (useMetricUnits) {
+        String.format(Locale.US, "<= %.2f km", clampedDistMiles * 1.609344)
+    } else {
+        String.format(Locale.US, "<= %.2f mi", clampedDistMiles)
+    }
+    val durText = if (clampedDurMin <= 0) "0 min" else "< $clampedDurMin min"
+    return "Skip $distText or $durText"
+}
+
 /**
- * Accordion 6 (**Trips & Storage**) content:
- * - 21-Day Map Tile Cache card
+ * Accordion 10 (**Trips & Storage**) content:
+ * - 21-Day Map Tile Cache card (with 250–750 MB cap slider)
  * - 7-Day Breadcrumbs toggle + Clear Trail action
- * - Micro-Trip filter thresholds (Enthusiast)
+ * - Micro-Trip filter thresholds inside collapsed sub-accordion (Enthusiast)
  * - North-Up Arrival Debrief duration (Enthusiast)
  */
 @Composable
@@ -557,10 +587,31 @@ internal fun SettingsTripsAndStorageContent(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
+    isMotionLocked: Boolean = false,
+    onRequirePassengerConfirm: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
     val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
+    var microTripExpanded by rememberSaveable { mutableStateOf(false) }
+    var lockedSliderBounceKey by remember { mutableIntStateOf(0) }
+
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+
+    fun guardPassengerSliderEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            lockedSliderBounceKey++
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -570,7 +621,10 @@ internal fun SettingsTripsAndStorageContent(
     ) {
         SettingsMapTileCacheCard(
             viewModel = viewModel,
-            embeddedInAccordion = true
+            embeddedInAccordion = true,
+            mapTileCacheMaxMb = settings.mapTileCacheMaxMb,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
         )
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
@@ -580,12 +634,16 @@ internal fun SettingsTripsAndStorageContent(
             title = stringResource(R.string.breadcrumbs_7day_title),
             subtitle = "${stringResource(R.string.breadcrumbs_7day_subtitle)} ($breadcrumbSegmentCount segments)",
             checked = settings.showBreadcrumbs7Day,
-            onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setShowBreadcrumbs7Day(enabled) }
+            },
             testTag = "settings_toggle_breadcrumbs_7day"
         )
 
         OutlinedButton(
-            onClick = { viewModel.clearBreadcrumbs7Day() },
+            onClick = {
+                guardPassengerEdit { viewModel.clearBreadcrumbs7Day() }
+            },
             border = BorderStroke(1.dp, colors.outline),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier
@@ -604,31 +662,49 @@ internal fun SettingsTripsAndStorageContent(
         }
 
         if (uiPolicy.showMicroTripSlidersAndSimulators) {
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-            SettingsMicroTripFilterContent(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy
-            )
+            SettingsSubAccordionCard(
+                title = "Micro-Trip Auto-Save Filter",
+                subtitle = formatMicroTripFilterSubSummary(
+                    minTripDistanceMiles = settings.minTripDistanceMiles,
+                    minTripDurationMinutes = settings.minTripDurationMinutes,
+                    useMetricUnits = settings.useMetricUnits
+                ),
+                icon = Icons.Default.Tune,
+                expanded = microTripExpanded,
+                onToggleExpanded = { microTripExpanded = !microTripExpanded },
+                testTag = "settings_sub_accordion_micro_trip_filter"
+            ) {
+                SettingsMicroTripFilterContent(
+                    viewModel = viewModel,
+                    settings = settings,
+                    uiPolicy = uiPolicy,
+                    isMotionLocked = isMotionLocked,
+                    onRequirePassengerConfirm = onRequirePassengerConfirm
+                )
+            }
         }
 
         if (uiPolicy.showGranularNavigationSliders) {
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
-            SliderSettingRow(
-                title = stringResource(R.string.arrival_debrief_duration_title),
-                value = settings.arrivalDebriefDurationSec.coerceIn(0, 60).toFloat(),
-                valueRange = 0f..60f,
-                steps = 11,
-                valueFormatter = { raw ->
-                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
-                    if (snapped == 0) "Off" else "${snapped}s"
-                },
-                onValueCommitted = { raw ->
-                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
-                    viewModel.saveSettings(settings.copy(arrivalDebriefDurationSec = snapped))
-                },
-                testTag = "slider_arrival_debrief_duration"
-            )
+            key(lockedSliderBounceKey) {
+                SliderSettingRow(
+                    title = stringResource(R.string.arrival_debrief_duration_title),
+                    value = settings.arrivalDebriefDurationSec.coerceIn(0, 60).toFloat(),
+                    valueRange = 0f..60f,
+                    steps = 11,
+                    valueFormatter = { raw ->
+                        val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                        if (snapped == 0) "Off" else "${snapped}s"
+                    },
+                    onValueCommitted = { raw ->
+                        guardPassengerSliderEdit {
+                            val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                            viewModel.saveSettings(settings.copy(arrivalDebriefDurationSec = snapped))
+                        }
+                    },
+                    testTag = "slider_arrival_debrief_duration"
+                )
+            }
             Text(
                 text = stringResource(R.string.arrival_debrief_duration_caption),
                 style = MaterialTheme.typography.bodySmall,

@@ -93,6 +93,55 @@ object LockoutEngine {
     }
 
     /**
+     * Hard safety guard for imported Share Intel Mode lockouts:
+     * returns `true` only when [band] is not protected (`KA`, `LASER`, `POP` strictly return `false`).
+     * Imported Intel Packs MUST NEVER create active or suggested lockouts for Ka, Laser, or POP.
+     */
+    fun isIntelPackLockoutBandAllowed(band: RadarBand): Boolean {
+        return !AutoMuteIntelligenceEngine.isRadarBandProtected(band)
+    }
+
+    /**
+     * Sanitizes a collection of radar bands from an imported Intel Pack lockout layer.
+     * Drops any protected band (`KA`, `LASER`, `POP`) and returns `Pair(allowedCount, blockedCount)`.
+     */
+    fun sanitizeImportedIntelLockoutBands(bands: Collection<RadarBand>): Pair<Int, Int> {
+        var allowed = 0
+        var blocked = 0
+        for (band in bands) {
+            if (isIntelPackLockoutBandAllowed(band)) {
+                allowed++
+            } else {
+                blocked++
+            }
+        }
+        return allowed to blocked
+    }
+
+    /**
+     * Filters imported Intel Pack lockout entries through the Ka / Laser / POP hard block,
+     * returning `Pair(allowedEntries, blockedCount)` so repository import and preview UI can
+     * surface blocked protected entries cleanly.
+     */
+    fun <T> filterAllowedIntelPackLockouts(
+        entries: List<T>,
+        bandSelector: (T) -> RadarBand
+    ): Pair<List<T>, Int> {
+        if (entries.isEmpty()) return emptyList<T>() to 0
+        val allowed = ArrayList<T>(entries.size)
+        var blocked = 0
+        for (i in entries.indices) {
+            val entry = entries[i]
+            if (isIntelPackLockoutBandAllowed(bandSelector(entry))) {
+                allowed.add(entry)
+            } else {
+                blocked++
+            }
+        }
+        return allowed to blocked
+    }
+
+    /**
      * Applies the `< 5 mph` last-valid-heading guard so GPS bearing drift while stopped or creeping
      * through an intersection does not corrupt directional camera/lockout heading checks.
      */

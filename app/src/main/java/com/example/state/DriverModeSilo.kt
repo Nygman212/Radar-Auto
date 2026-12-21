@@ -43,19 +43,45 @@ enum class DriverMode(
 }
 
 /**
- * Immutable snapshot container holding the active [DriverMode] alongside independent
- * [enthusiastProfile] and [standardProfile] settings snapshots.
+ * Immutable snapshot container holding the active [DriverMode] UI complexity level alongside
+ * the unified shared [RadarHudSettings] state (mirrored into [enthusiastProfile] and
+ * [standardProfile] for source compatibility with pre-Option-A callers).
  */
 data class DriverModeProfilesState(
     val activeMode: DriverMode = DriverMode.DEFAULT_UPGRADE_MODE,
     val enthusiastProfile: RadarHudSettings = RadarHudSettings(),
     val standardProfile: RadarHudSettings = DriverModeSilo.createDefaultStandardProfile()
 ) {
+    val unifiedSettings: RadarHudSettings
+        get() = profileFor(activeMode)
+
     fun profileFor(mode: DriverMode): RadarHudSettings = when (mode) {
         DriverMode.ENTHUSIAST -> enthusiastProfile
         DriverMode.STANDARD -> standardProfile
     }
 }
+
+/**
+ * Tri-state visual & behavioral status for combined Standard-mode master toggles under
+ * Option A unified shared settings:
+ * - [OFF]: Feature group is disabled (any saved custom Enthusiast values are retained for restore).
+ * - [ON]: Feature group is active using Standard preset defaults.
+ * - [CUSTOM]: Feature group is active with custom Enthusiast tuning (muted/amber indicator in Standard UI).
+ */
+enum class StandardMasterToggleState {
+    OFF,
+    ON,
+    CUSTOM
+}
+
+/**
+ * Result of a non-destructive Standard master toggle tap (`Custom -> OFF -> restores Custom`).
+ */
+data class StandardMasterToggleCycleResult<T>(
+    val nextState: StandardMasterToggleState,
+    val nextValue: T,
+    val retainedCustomValue: T?
+)
 
 /**
  * Effective corridor and polling parameters resolved for the active [DriverMode] and
@@ -213,122 +239,82 @@ object DriverModeSilo {
         uiPolicyFor(mode).showPerformanceTab
 
     /**
-     * Returns the effective City maximum speed trigger (mph) for [mode]:
-     * - [DriverMode.STANDARD]: locked to `38 mph` (`<= 38 mph` falls back to City parameters).
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityMaxMph] (`15..50 mph`).
+     * Returns the effective City maximum speed trigger (mph) from the unified shared settings
+     * (`15..50 mph`) regardless of UI complexity [mode] under Option A unified settings.
      */
     fun effectiveCityMaxMph(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Int = when (mode) {
-        DriverMode.STANDARD -> STANDARD_LOCKED_CITY_MAX_MPH
-        DriverMode.ENTHUSIAST -> settings.cityMaxMph.coerceIn(15, 50)
-    }
+    ): Int = settings.cityMaxMph.coerceIn(15, 50)
 
     /**
-     * Returns the effective Highway minimum speed trigger (mph) for [mode]:
-     * - [DriverMode.STANDARD]: locked to `55 mph` (`>= 55 mph` sustained `3s` engages Highway parameters).
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayMinMph] (`cityMax + 10 .. 80 mph`).
+     * Returns the effective Highway minimum speed trigger (mph) from the unified shared settings
+     * (`cityMax + 10 .. 80 mph`) regardless of UI complexity [mode] under Option A unified settings.
      */
     fun effectiveHighwayMinMph(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Int = when (mode) {
-        DriverMode.STANDARD -> STANDARD_LOCKED_HIGHWAY_MIN_MPH
-        DriverMode.ENTHUSIAST -> {
-            val cityMax = effectiveCityMaxMph(DriverMode.ENTHUSIAST, settings)
-            settings.highwayMinMph.coerceIn(cityMax + 10, 80)
-        }
+    ): Int {
+        val cityMax = effectiveCityMaxMph(mode, settings)
+        return settings.highwayMinMph.coerceIn(cityMax + 10, 80)
     }
 
     /**
-     * Resolves the effective corridor & SABRE polling parameters for [mode] and [environmentMode]
-     * without overwriting `enthusiastProfile` custom sliders in DataStore.
+     * Resolves the effective corridor & SABRE polling parameters from the unified shared settings
+     * without wiping or overriding Enthusiast customizations when viewing [DriverMode.STANDARD] UI.
      */
     fun resolveEffectiveCorridorParameters(
         mode: DriverMode,
         settings: RadarHudSettings,
         environmentMode: DrivingEnvironmentMode
     ): EffectiveCorridorParameters {
-        return when (mode) {
-            DriverMode.STANDARD -> when (environmentMode) {
-                DrivingEnvironmentMode.HIGHWAY -> EffectiveCorridorParameters(
-                    lookaheadMiles = STANDARD_HIGHWAY_LOOKAHEAD_MILES,
-                    alertThresholdMiles = STANDARD_HIGHWAY_ALERT_THRESHOLD_MILES,
-                    corridorWidthMeters = STANDARD_HIGHWAY_CORRIDOR_WIDTH_METERS,
-                    sabrePollingIntervalSec = STANDARD_HIGHWAY_SABRE_POLL_SEC
-                )
-                DrivingEnvironmentMode.CITY -> EffectiveCorridorParameters(
-                    lookaheadMiles = STANDARD_CITY_LOOKAHEAD_MILES,
-                    alertThresholdMiles = STANDARD_CITY_ALERT_THRESHOLD_MILES,
-                    corridorWidthMeters = STANDARD_CITY_CORRIDOR_WIDTH_METERS,
-                    sabrePollingIntervalSec = STANDARD_CITY_SABRE_POLL_SEC
-                )
-            }
-            DriverMode.ENTHUSIAST -> EffectiveCorridorParameters(
-                lookaheadMiles = settings.lookaheadMiles.toDouble(),
-                alertThresholdMiles = settings.alertThresholdMiles.toDouble(),
-                corridorWidthMeters = settings.corridorWidthMeters.toDouble(),
-                sabrePollingIntervalSec = settings.sabrePollingIntervalSec
-            )
-        }
+        return EffectiveCorridorParameters(
+            lookaheadMiles = settings.lookaheadMiles.toDouble(),
+            alertThresholdMiles = settings.alertThresholdMiles.toDouble(),
+            corridorWidthMeters = settings.corridorWidthMeters.toDouble(),
+            sabrePollingIntervalSec = settings.sabrePollingIntervalSec
+        )
     }
 
     /**
-     * Returns the effective Highway Turn Pre-Gate Lookahead distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayPreGateLookaheadMiles] (`1.5..5.0 mi`, step `0.5 mi`, or `Always`).
+     * Returns the effective Highway Turn Pre-Gate Lookahead distance (miles) from the unified
+     * shared settings regardless of UI complexity [mode].
      */
     fun effectiveHighwayPreGateLookaheadMiles(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Float = when (mode) {
-        DriverMode.STANDARD -> STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
-        DriverMode.ENTHUSIAST -> settings.clampedHighwayPreGateLookaheadMiles
-    }
+    ): Float = settings.clampedHighwayPreGateLookaheadMiles
 
     /**
-     * Returns the effective City Turn Pre-Gate Lookahead distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityPreGateLookaheadMiles] (`0.2..1.5 mi`, step `0.1 mi`, or `Always`).
+     * Returns the effective City Turn Pre-Gate Lookahead distance (miles) from the unified
+     * shared settings regardless of UI complexity [mode].
      */
     fun effectiveCityPreGateLookaheadMiles(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Float = when (mode) {
-        DriverMode.STANDARD -> STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES
-        DriverMode.ENTHUSIAST -> settings.clampedCityPreGateLookaheadMiles
-    }
+    ): Float = settings.clampedCityPreGateLookaheadMiles
 
     /**
-     * Returns the effective Highway Compound Turn Gap (`THEN`) distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayCompoundTurnGapMiles] (`0.2..1.5 mi`, step `0.1 mi`, or `Always`).
+     * Returns the effective Highway Compound Turn Gap (`THEN`) distance (miles) from the unified
+     * shared settings regardless of UI complexity [mode].
      */
     fun effectiveHighwayCompoundTurnGapMiles(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Float = when (mode) {
-        DriverMode.STANDARD -> STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES
-        DriverMode.ENTHUSIAST -> settings.clampedHighwayCompoundTurnGapMiles
-    }
+    ): Float = settings.clampedHighwayCompoundTurnGapMiles
 
     /**
-     * Returns the effective City Compound Turn Gap (`THEN`) distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityCompoundTurnGapMiles] (`0.05..0.50 mi`, step `0.05 mi`, or `Always`).
+     * Returns the effective City Compound Turn Gap (`THEN`) distance (miles) from the unified
+     * shared settings regardless of UI complexity [mode].
      */
     fun effectiveCityCompoundTurnGapMiles(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Float = when (mode) {
-        DriverMode.STANDARD -> STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
-        DriverMode.ENTHUSIAST -> settings.clampedCityCompoundTurnGapMiles
-    }
+    ): Float = settings.clampedCityCompoundTurnGapMiles
 
     /**
-     * Resolves all four turn preview and compound turn gap (`THEN`) tolerances for [mode]
-     * without mutating stored `enthusiastProfile` preferences.
+     * Resolves all four turn preview and compound turn gap (`THEN`) tolerances from the unified
+     * shared settings regardless of UI complexity [mode].
      */
     fun resolveEffectiveTurnPreviewTolerances(
         mode: DriverMode,
@@ -341,46 +327,31 @@ object DriverModeSilo {
     )
 
     /**
-     * Returns the effective default GPS lockout radius (meters) for [mode] without mutating
-     * stored `enthusiastProfile` preferences:
-     * - [DriverMode.STANDARD]: runtime default `150 m`.
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.defaultLockoutRadiusMeters] clamped to `100..300 m`.
+     * Returns the effective default GPS lockout radius (meters) from the unified shared settings
+     * (`100..300 m`) regardless of UI complexity [mode].
      */
     fun effectiveDefaultLockoutRadiusMeters(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Int = when (mode) {
-        DriverMode.STANDARD -> STANDARD_DEFAULT_LOCKOUT_RADIUS_METERS
-        DriverMode.ENTHUSIAST -> settings.defaultLockoutRadiusMeters.coerceIn(100, 300)
-    }
+    ): Int = settings.defaultLockoutRadiusMeters.coerceIn(100, 300)
 
     /**
-     * Returns the effective default GPS lockout heading cone (degrees) for [mode] without mutating
-     * stored `enthusiastProfile` preferences:
-     * - [DriverMode.STANDARD]: runtime default `45°`.
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.defaultLockoutHeadingConeDeg] clamped to `20..60°`.
+     * Returns the effective default GPS lockout heading cone (degrees) from the unified shared
+     * settings (`20..60°`) regardless of UI complexity [mode].
      */
     fun effectiveDefaultLockoutHeadingConeDeg(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Int = when (mode) {
-        DriverMode.STANDARD -> STANDARD_DEFAULT_LOCKOUT_HEADING_CONE_DEG
-        DriverMode.ENTHUSIAST -> settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60)
-    }
+    ): Int = settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60)
 
     /**
-     * Returns the effective Instant-On Ka ghost tail duration (seconds) for [mode] without mutating
-     * stored `enthusiastProfile` preferences:
-     * - [DriverMode.STANDARD]: runtime default `6 s`.
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.ioKaGhostTailDurationSec] clamped to `0..10 s`.
+     * Returns the effective Instant-On Ka ghost tail duration (seconds) from the unified shared
+     * settings (`0..10 s`) regardless of UI complexity [mode].
      */
     fun effectiveIoKaGhostTailDurationSec(
         mode: DriverMode,
         settings: RadarHudSettings
-    ): Int = when (mode) {
-        DriverMode.STANDARD -> STANDARD_IO_KA_GHOST_TAIL_DURATION_SEC
-        DriverMode.ENTHUSIAST -> settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
-    }
+    ): Int = settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
 
     /**
      * Formats the calm, muted-contrast `STANDALONE_GPS` lockout HUD pill text for [mode].
@@ -635,84 +606,374 @@ object DriverModeSilo {
             garageMuteAllowKa = currentGlobal.garageMuteAllowKa,
             garageMuteAllowLaser = currentGlobal.garageMuteAllowLaser,
             garageMuteAllowPop = currentGlobal.garageMuteAllowPop,
-            garagePriorityExemptZoneIds = currentGlobal.garagePriorityExemptZoneIds
+            garagePriorityExemptZoneIds = currentGlobal.garagePriorityExemptZoneIds,
+            twistyRouteEnabled = currentGlobal.twistyRouteEnabled,
+            twistyWindingness = currentGlobal.twistyWindingness,
+            twistyHilliness = currentGlobal.twistyHilliness,
+            twistyMaxDetourCap = currentGlobal.twistyMaxDetourCap,
+            mapTileCacheMaxMb = currentGlobal.clampedMapTileCacheMaxMb
         )
     }
 
     /**
-     * Applies a non-destructive mode switch between [DriverMode.ENTHUSIAST] and [DriverMode.STANDARD].
+     * Resolves the tri-state Standard master toggle indicator (`OFF`, `ON`, or `CUSTOM`) from
+     * explicit activity and preset-match flags.
+     */
+    fun resolveStandardMasterToggleState(
+        isActive: Boolean,
+        matchesStandardPreset: Boolean
+    ): StandardMasterToggleState = when {
+        !isActive -> StandardMasterToggleState.OFF
+        matchesStandardPreset -> StandardMasterToggleState.ON
+        else -> StandardMasterToggleState.CUSTOM
+    }
+
+    /**
+     * Pure-JVM tri-state resolver comparing [currentValue] against [offValue] and
+     * [standardDefaultValue] so combined Standard master toggles display `ON`, `OFF`, or
+     * muted/amber `CUSTOM`.
+     */
+    fun <T> resolveStandardMasterToggleState(
+        currentValue: T,
+        offValue: T,
+        standardDefaultValue: T,
+        isActive: (T) -> Boolean = { it != offValue }
+    ): StandardMasterToggleState = when {
+        !isActive(currentValue) -> StandardMasterToggleState.OFF
+        currentValue == standardDefaultValue -> StandardMasterToggleState.ON
+        else -> StandardMasterToggleState.CUSTOM
+    }
+
+    /**
+     * Pure-JVM non-destructive Standard master toggle cycle helper:
+     * - `CUSTOM (Active)` -> `OFF` (retains [currentValue] in `retainedCustomValue`)
+     * - `ON (Standard)` -> `OFF` (preserves any existing [retainedCustomValue])
+     * - `OFF` -> restores active [retainedCustomValue] as `CUSTOM` (or `ON` if it matches
+     *   [standardDefaultValue]), or activates [standardDefaultValue] as `ON` when none is saved.
+     */
+    fun <T> cycleStandardMasterToggle(
+        currentValue: T,
+        offValue: T,
+        standardDefaultValue: T,
+        retainedCustomValue: T? = null,
+        isActive: (T) -> Boolean = { it != offValue }
+    ): StandardMasterToggleCycleResult<T> {
+        val currentState = resolveStandardMasterToggleState(
+            currentValue = currentValue,
+            offValue = offValue,
+            standardDefaultValue = standardDefaultValue,
+            isActive = isActive
+        )
+        return when (currentState) {
+            StandardMasterToggleState.CUSTOM -> StandardMasterToggleCycleResult(
+                nextState = StandardMasterToggleState.OFF,
+                nextValue = offValue,
+                retainedCustomValue = currentValue
+            )
+            StandardMasterToggleState.ON -> StandardMasterToggleCycleResult(
+                nextState = StandardMasterToggleState.OFF,
+                nextValue = offValue,
+                retainedCustomValue = retainedCustomValue
+            )
+            StandardMasterToggleState.OFF -> {
+                val restored = retainedCustomValue?.takeIf { isActive(it) }
+                if (restored != null) {
+                    val restoredState = resolveStandardMasterToggleState(
+                        currentValue = restored,
+                        offValue = offValue,
+                        standardDefaultValue = standardDefaultValue,
+                        isActive = isActive
+                    )
+                    StandardMasterToggleCycleResult(
+                        nextState = restoredState,
+                        nextValue = restored,
+                        retainedCustomValue = if (restoredState == StandardMasterToggleState.CUSTOM) {
+                            restored
+                        } else {
+                            null
+                        }
+                    )
+                } else {
+                    StandardMasterToggleCycleResult(
+                        nextState = StandardMasterToggleState.ON,
+                        nextValue = standardDefaultValue,
+                        retainedCustomValue = null
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * One-time Option A unified settings migration folding legacy `enthusiastProfile` and
+     * `standardProfile` snapshots into one active shared [RadarHudSettings] state.
      *
-     * 1. Snapshots [currentLiveSettings] into the outgoing mode's profile slot.
-     * 2. Loads the target mode's stored profile snapshot and merges global device/vehicle state.
-     * 3. Returns the updated [DriverModeProfilesState] and the new live [RadarHudSettings].
+     * Priority: active mode's current settings ([liveSettings]) take primary precedence; when
+     * migrating from [DriverMode.STANDARD], any customized Enthusiast-only or previously locked
+     * settings from [enthusiastProfile] are preserved non-destructively wherever [liveSettings]
+     * still holds Standard locked/default values.
+     */
+    fun migrateToUnifiedSettings(
+        activeMode: DriverMode,
+        liveSettings: RadarHudSettings,
+        enthusiastProfile: RadarHudSettings?,
+        standardProfile: RadarHudSettings? = null
+    ): RadarHudSettings {
+        val defaults = RadarHudSettings()
+        val sanitizedLive = liveSettings.copy(
+            mapTileCacheMaxMb = liveSettings.clampedMapTileCacheMaxMb
+        )
+        if (activeMode == DriverMode.ENTHUSIAST || enthusiastProfile == null) {
+            return sanitizedLive
+        }
+        val enth = enthusiastProfile
+        val migratedCityMax = if (
+            (sanitizedLive.cityMaxMph == STANDARD_LOCKED_CITY_MAX_MPH || sanitizedLive.cityMaxMph == defaults.cityMaxMph) &&
+            enth.cityMaxMph != defaults.cityMaxMph
+        ) {
+            enth.cityMaxMph.coerceIn(15, 50)
+        } else {
+            sanitizedLive.cityMaxMph.coerceIn(15, 50)
+        }
+        val migratedHighwayMin = if (
+            (sanitizedLive.highwayMinMph == STANDARD_LOCKED_HIGHWAY_MIN_MPH || sanitizedLive.highwayMinMph == defaults.highwayMinMph) &&
+            enth.highwayMinMph != defaults.highwayMinMph
+        ) {
+            enth.highwayMinMph.coerceIn(migratedCityMax + 10, 80)
+        } else {
+            sanitizedLive.highwayMinMph.coerceIn(migratedCityMax + 10, 80)
+        }
+
+        fun <T> preserveEnthusiastIfLiveAtDefault(
+            liveVal: T,
+            enthVal: T,
+            defaultVal: T
+        ): T = if (liveVal == defaultVal && enthVal != defaultVal) enthVal else liveVal
+
+        return sanitizedLive.copy(
+            alertThresholdMiles = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.alertThresholdMiles,
+                enth.alertThresholdMiles,
+                defaults.alertThresholdMiles
+            ),
+            corridorWidthMeters = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.corridorWidthMeters,
+                enth.corridorWidthMeters,
+                defaults.corridorWidthMeters
+            ),
+            lookaheadMiles = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.lookaheadMiles,
+                enth.lookaheadMiles,
+                defaults.lookaheadMiles
+            ),
+            sabrePollingIntervalSec = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.sabrePollingIntervalSec,
+                enth.sabrePollingIntervalSec,
+                defaults.sabrePollingIntervalSec
+            ),
+            autoLockoutPassCount = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.autoLockoutPassCount,
+                enth.autoLockoutPassCount,
+                defaults.autoLockoutPassCount
+            ).coerceIn(2, 8),
+            defaultLockoutRadiusMeters = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.defaultLockoutRadiusMeters,
+                enth.defaultLockoutRadiusMeters,
+                defaults.defaultLockoutRadiusMeters
+            ).coerceIn(100, 300),
+            defaultLockoutHeadingConeDeg = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.defaultLockoutHeadingConeDeg,
+                enth.defaultLockoutHeadingConeDeg,
+                defaults.defaultLockoutHeadingConeDeg
+            ).coerceIn(20, 60),
+            ioKaGhostTailDurationSec = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.ioKaGhostTailDurationSec,
+                enth.ioKaGhostTailDurationSec,
+                defaults.ioKaGhostTailDurationSec
+            ).coerceIn(0, 10),
+            xBandMinAlertBars = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.clampedXBandMinAlertBars,
+                enth.clampedXBandMinAlertBars,
+                defaults.clampedXBandMinAlertBars
+            ),
+            bsmSuppressionThreshold = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.bsmSuppressionThreshold,
+                enth.bsmSuppressionThreshold,
+                defaults.bsmSuppressionThreshold
+            ).coerceIn(1, 8),
+            enabledBsmManufacturers = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.enabledBsmManufacturers,
+                enth.enabledBsmManufacturers,
+                defaults.enabledBsmManufacturers
+            ),
+            cityMaxMph = migratedCityMax,
+            highwayMinMph = migratedHighwayMin,
+            speedThresholdMarginPercent = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.speedThresholdMarginPercent,
+                enth.speedThresholdMarginPercent,
+                defaults.speedThresholdMarginPercent
+            ).coerceIn(-15, 25),
+            xKAutoMuteDelaySec = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.xKAutoMuteDelaySec,
+                enth.xKAutoMuteDelaySec,
+                defaults.xKAutoMuteDelaySec
+            ).coerceIn(0, 20),
+            kaMrcdOtherAutoMuteDelaySec = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.kaMrcdOtherAutoMuteDelaySec,
+                enth.kaMrcdOtherAutoMuteDelaySec,
+                defaults.kaMrcdOtherAutoMuteDelaySec
+            ).coerceIn(0, 20),
+            heatmapWeakSignalThresholdTen = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.heatmapWeakSignalThresholdTen,
+                enth.heatmapWeakSignalThresholdTen,
+                defaults.heatmapWeakSignalThresholdTen
+            ).coerceIn(1, 4),
+            arrivalDebriefDurationSec = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.arrivalDebriefDurationSec,
+                enth.arrivalDebriefDurationSec,
+                defaults.arrivalDebriefDurationSec
+            ).coerceIn(0, 60),
+            tbtHighwayAdvanceMiles = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.tbtHighwayAdvanceMiles,
+                enth.tbtHighwayAdvanceMiles,
+                defaults.tbtHighwayAdvanceMiles
+            ).coerceIn(0.5f, 3.0f),
+            tbtSurfaceAdvanceFeet = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.tbtSurfaceAdvanceFeet,
+                enth.tbtSurfaceAdvanceFeet,
+                defaults.tbtSurfaceAdvanceFeet
+            ).coerceIn(300, 1500),
+            gForceCometTailSeconds = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.gForceCometTailSeconds,
+                enth.gForceCometTailSeconds,
+                defaults.gForceCometTailSeconds
+            ),
+            gForceCalibrationLatOffset = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.gForceCalibrationLatOffset,
+                enth.gForceCalibrationLatOffset,
+                defaults.gForceCalibrationLatOffset
+            ),
+            gForceCalibrationLongOffset = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.gForceCalibrationLongOffset,
+                enth.gForceCalibrationLongOffset,
+                defaults.gForceCalibrationLongOffset
+            ),
+            minTripDistanceMiles = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.minTripDistanceMiles,
+                enth.minTripDistanceMiles,
+                defaults.minTripDistanceMiles
+            ),
+            minTripDurationMinutes = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.minTripDurationMinutes,
+                enth.minTripDurationMinutes,
+                defaults.minTripDurationMinutes
+            ),
+            cockpitUpcomingStepsCount = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.clampedCockpitUpcomingStepsCount,
+                enth.clampedCockpitUpcomingStepsCount,
+                defaults.clampedCockpitUpcomingStepsCount
+            ),
+            highwayPreGateLookaheadMiles = if (
+                sanitizedLive.clampedHighwayPreGateLookaheadMiles == STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES &&
+                enth.clampedHighwayPreGateLookaheadMiles != defaults.clampedHighwayPreGateLookaheadMiles
+            ) {
+                enth.clampedHighwayPreGateLookaheadMiles
+            } else {
+                sanitizedLive.clampedHighwayPreGateLookaheadMiles
+            },
+            cityPreGateLookaheadMiles = if (
+                sanitizedLive.clampedCityPreGateLookaheadMiles == STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES &&
+                enth.clampedCityPreGateLookaheadMiles != defaults.clampedCityPreGateLookaheadMiles
+            ) {
+                enth.clampedCityPreGateLookaheadMiles
+            } else {
+                sanitizedLive.clampedCityPreGateLookaheadMiles
+            },
+            highwayCompoundTurnGapMiles = if (
+                sanitizedLive.clampedHighwayCompoundTurnGapMiles == STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES &&
+                enth.clampedHighwayCompoundTurnGapMiles != defaults.clampedHighwayCompoundTurnGapMiles
+            ) {
+                enth.clampedHighwayCompoundTurnGapMiles
+            } else {
+                sanitizedLive.clampedHighwayCompoundTurnGapMiles
+            },
+            cityCompoundTurnGapMiles = if (
+                sanitizedLive.clampedCityCompoundTurnGapMiles == STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES &&
+                enth.clampedCityCompoundTurnGapMiles != defaults.clampedCityCompoundTurnGapMiles
+            ) {
+                enth.clampedCityCompoundTurnGapMiles
+            } else {
+                sanitizedLive.clampedCityCompoundTurnGapMiles
+            },
+            twistyRouteEnabled = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.twistyRouteEnabled,
+                enth.twistyRouteEnabled,
+                defaults.twistyRouteEnabled
+            ),
+            twistyWindingness = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.twistyWindingness,
+                enth.twistyWindingness,
+                defaults.twistyWindingness
+            ),
+            twistyHilliness = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.twistyHilliness,
+                enth.twistyHilliness,
+                defaults.twistyHilliness
+            ),
+            twistyMaxDetourCap = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.twistyMaxDetourCap,
+                enth.twistyMaxDetourCap,
+                defaults.twistyMaxDetourCap
+            ),
+            mapTileCacheMaxMb = sanitizeMapTileCacheMaxMb(
+                preserveEnthusiastIfLiveAtDefault(
+                    sanitizedLive.clampedMapTileCacheMaxMb,
+                    enth.clampedMapTileCacheMaxMb,
+                    defaults.clampedMapTileCacheMaxMb
+                )
+            )
+        )
+    }
+
+    /**
+     * Applies a non-destructive UI complexity mode switch between [DriverMode.ENTHUSIAST] and
+     * [DriverMode.STANDARD] under Option A unified shared settings.
+     *
+     * All active settings in [currentLiveSettings] stay intact in the single shared state
+     * (never wiping or resetting Enthusiast customizations), while [DriverModeUiPolicy] controls
+     * which UI panels and granular sliders are shown.
      */
     fun applyModeSwitch(
         currentState: DriverModeProfilesState,
         currentLiveSettings: RadarHudSettings,
         targetMode: DriverMode
     ): Pair<DriverModeProfilesState, RadarHudSettings> {
-        val stateWithCurrentSaved = recordSettingsEdit(
-            currentState = currentState,
-            updatedSettings = currentLiveSettings
+        val unified = currentLiveSettings.copy(
+            mapTileCacheMaxMb = currentLiveSettings.clampedMapTileCacheMaxMb
         )
-        val rawTargetProfile = stateWithCurrentSaved.profileFor(targetMode)
-        val mergedTargetSettings = mergeProfileOntoGlobalState(
-            profileSnapshot = rawTargetProfile,
-            currentGlobal = currentLiveSettings
-        ).let { merged ->
-            if (targetMode == DriverMode.STANDARD) {
-                merged.copy(
-                    highwayPreGateLookaheadMiles = STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
-                    cityPreGateLookaheadMiles = STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
-                    highwayCompoundTurnGapMiles = STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-                    cityCompoundTurnGapMiles = STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
-                )
-            } else {
-                merged
-            }
-        }
-        val updatedState = when (targetMode) {
-            DriverMode.ENTHUSIAST -> stateWithCurrentSaved.copy(
-                activeMode = DriverMode.ENTHUSIAST,
-                enthusiastProfile = mergedTargetSettings
-            )
-            DriverMode.STANDARD -> stateWithCurrentSaved.copy(
-                activeMode = DriverMode.STANDARD,
-                standardProfile = mergedTargetSettings
-            )
-        }
-        return updatedState to mergedTargetSettings
+        val updatedState = currentState.copy(
+            activeMode = targetMode,
+            enthusiastProfile = unified,
+            standardProfile = unified
+        )
+        return updatedState to unified
     }
 
     /**
-     * Records a live settings edit into the currently active mode's profile snapshot while
-     * keeping the inactive mode's snapshot untouched in the background.
+     * Records a live settings edit into the unified shared settings state so both UI complexity
+     * levels observe the exact same active configuration without wiping hidden Enthusiast fields.
      */
     fun recordSettingsEdit(
         currentState: DriverModeProfilesState,
         updatedSettings: RadarHudSettings
     ): DriverModeProfilesState {
-        return when (currentState.activeMode) {
-            DriverMode.ENTHUSIAST -> currentState.copy(
-                enthusiastProfile = updatedSettings,
-                standardProfile = mergeProfileOntoGlobalState(
-                    profileSnapshot = currentState.standardProfile,
-                    currentGlobal = updatedSettings
-                )
-            )
-            DriverMode.STANDARD -> currentState.copy(
-                standardProfile = updatedSettings.copy(
-                    highwayPreGateLookaheadMiles = STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
-                    cityPreGateLookaheadMiles = STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
-                    highwayCompoundTurnGapMiles = STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-                    cityCompoundTurnGapMiles = STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
-                ),
-                enthusiastProfile = mergeProfileOntoGlobalState(
-                    profileSnapshot = currentState.enthusiastProfile,
-                    currentGlobal = updatedSettings
-                )
-            )
-        }
+        val unified = updatedSettings.copy(
+            mapTileCacheMaxMb = updatedSettings.clampedMapTileCacheMaxMb
+        )
+        return currentState.copy(
+            enthusiastProfile = unified,
+            standardProfile = unified
+        )
     }
 
     /**
@@ -823,6 +1084,11 @@ object DriverModeSilo {
             "garagePriorityExemptZoneIds",
             JSONArray(settings.garagePriorityExemptZoneIds.filter { it.isNotBlank() }.sorted())
         )
+        json.put("twistyRouteEnabled", settings.twistyRouteEnabled)
+        json.put("twistyWindingness", settings.twistyWindingness.name)
+        json.put("twistyHilliness", settings.twistyHilliness.name)
+        json.put("twistyMaxDetourCap", settings.twistyMaxDetourCap.name)
+        json.put("mapTileCacheMaxMb", settings.clampedMapTileCacheMaxMb)
         return json.toString()
     }
 
@@ -1093,7 +1359,23 @@ object DriverModeSilo {
                 garageMuteAllowKa = json.optBoolean("garageMuteAllowKa", fallback.garageMuteAllowKa),
                 garageMuteAllowLaser = json.optBoolean("garageMuteAllowLaser", fallback.garageMuteAllowLaser),
                 garageMuteAllowPop = json.optBoolean("garageMuteAllowPop", fallback.garageMuteAllowPop),
-                garagePriorityExemptZoneIds = garageExemptZoneIds
+                garagePriorityExemptZoneIds = garageExemptZoneIds,
+                twistyRouteEnabled = json.optBoolean("twistyRouteEnabled", fallback.twistyRouteEnabled),
+                twistyWindingness = json.optString("twistyWindingness", fallback.twistyWindingness.name).let { name ->
+                    TwistyLevel.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+                        ?: fallback.twistyWindingness
+                },
+                twistyHilliness = json.optString("twistyHilliness", fallback.twistyHilliness.name).let { name ->
+                    TwistyLevel.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+                        ?: fallback.twistyHilliness
+                },
+                twistyMaxDetourCap = json.optString("twistyMaxDetourCap", fallback.twistyMaxDetourCap.name).let { name ->
+                    TwistyDetourCap.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+                        ?: fallback.twistyMaxDetourCap
+                },
+                mapTileCacheMaxMb = sanitizeMapTileCacheMaxMb(
+                    json.optInt("mapTileCacheMaxMb", fallback.clampedMapTileCacheMaxMb)
+                )
             )
         } catch (_: Exception) {
             fallback

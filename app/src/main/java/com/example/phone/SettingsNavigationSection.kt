@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.ReportProblem
+import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Traffic
@@ -74,6 +76,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -100,6 +103,8 @@ import com.example.state.RoadControlCacheSyncState
 import com.example.state.SabreStatus
 import com.example.state.TelemetrySlotMode
 import com.example.state.TelemetryTripMode
+import com.example.state.TwistyDetourCap
+import com.example.state.TwistyLevel
 import com.example.state.WazeAlertFilterConfig
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
@@ -223,13 +228,138 @@ internal fun formatRoadControlsAccordionSummary(
 }
 
 /**
- * Full content for Accordion 4 (**Navigation & Map**):
- * - Map View, Style & Overlays (Both modes)
- * - Speed Auto-Zoom + Highway Follow Zoom (`WIDE`/`TIGHT`) & Route Avoidances (Both modes)
- * - Headlight Mode & Sunrise/Sunset offset (offset slider Enthusiast-only)
- * - Top HUD Text Size & Cockpit Upcoming Steps (`3 | 4`) (Both modes)
- * - Corridor Filters & Turn Preview Timing (Enthusiast-only)
- * - Speedometer Telemetry Slot & G-Force controls (Enthusiast-only)
+ * Pure-JVM 1-line summary formatter for the HUD, Gauges & Timing top-level accordion header.
+ */
+internal fun formatHudGaugesTimingAccordionSummary(
+    topHudFontLabel: String,
+    upcomingStepsCount: Int,
+    showAltitudeInStatusPill: Boolean,
+    isStandardMode: Boolean,
+    telemetrySlotLabel: String
+): String {
+    val altPart = if (showAltitudeInStatusPill) "Alt On" else "Alt Off"
+    return if (isStandardMode) {
+        "$topHudFontLabel HUD • $upcomingStepsCount Steps • $altPart"
+    } else {
+        "$topHudFontLabel HUD • $upcomingStepsCount Steps • $telemetrySlotLabel"
+    }
+}
+
+/**
+ * Reusable collapsed-by-default nested sub-accordion styled identically to Waze Filters.
+ * Read-only expand/collapse toggles remain responsive at any speed regardless of motion lock.
+ */
+@Composable
+internal fun SettingsSubAccordionCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    testTag: String,
+    badgeText: String? = null,
+    badgeTestTag: String? = null,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val colors = RadarTheme.colors
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "settingsSubAccordionChevron_$testTag"
+    )
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (expanded) colors.accent.copy(alpha = 0.55f) else colors.outline
+        ),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .testTag(testTag)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .clickable(
+                        role = Role.Button,
+                        onClick = onToggleExpanded
+                    )
+                    .testTag("${testTag}_header")
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!badgeText.isNullOrBlank()) {
+                    SolidStatusBadge(
+                        text = badgeText,
+                        containerColor = colors.accentContainer,
+                        contentColor = colors.onAccentContainer,
+                        modifier = if (badgeTestTag != null) Modifier.testTag(badgeTestTag) else Modifier
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = if (expanded) colors.accent else colors.textSecondary,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .rotate(chevronRotation)
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = content
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Full content for Accordion 5 (**Navigation & Map** — Map + Routing only):
+ * - Map Base Layer, Theme & Lighting Schedule (Both modes)
+ * - TomTom Traffic, Speed Auto-Zoom + Highway Follow-Zoom (`WIDE`/`TIGHT`), Route Avoidances (Both modes)
+ * - Enthusiast-only Driver's Route (`> 5 mi`) master toggle + Windingness / Hilliness / Max Detour Cap
+ * - Collapsed-by-default **Map Overlays & Headlights** sub-accordion (SABRE Heatmap, NEXRAD Weather,
+ *   Enthusiast-only Overhead Aircraft, and Headlight Mode + Sunrise/Sunset Offset)
  */
 @Composable
 internal fun SettingsNavigationAndMapContent(
@@ -580,137 +710,361 @@ internal fun SettingsNavigationAndMapContent(
             },
             testTag = "settings_toggle_avoid_highways"
         )
-        ToggleSettingRow(
-            icon = Icons.Default.Layers,
-            title = "SABRE Trap Heatmap Overlay",
-            subtitle = "Highlight recurring speed trap zones on map",
-            checked = settings.showSabreHeatmapLayer,
-            onCheckedChange = { enabled ->
-                guardPassengerEdit { viewModel.saveSettings(settings.copy(showSabreHeatmapLayer = enabled)) }
+        // Enthusiast-only Driver's Route (> 5 mi) controls
+        if (uiPolicy.isEnthusiastMode) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_twisty_route_section"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ToggleSettingRow(
+                    icon = Icons.Default.Route,
+                    title = "Driver's Route (> 5 mi)",
+                    subtitle = "Prefer winding scenic backroads on initial TomTom route plans",
+                    checked = settings.twistyRouteEnabled,
+                    onCheckedChange = { enabled ->
+                        guardPassengerEdit { viewModel.setTwistyRouteEnabled(enabled) }
+                    },
+                    testTag = "settings_toggle_twisty_route"
+                )
+                AnimatedVisibility(
+                    visible = settings.twistyRouteEnabled,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 28.dp, top = 2.dp, bottom = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Windingness",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accent
+                        )
+                        FlowWrapRow(
+                            horizontalSpacing = 8.dp,
+                            verticalSpacing = 6.dp
+                        ) {
+                            TwistyLevel.entries.forEach { level ->
+                                FilterChip(
+                                    selected = settings.twistyWindingness == level,
+                                    onClick = {
+                                        guardPassengerEdit { viewModel.setTwistyWindingness(level) }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = level.label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = settingsThemeFilterChipColors(),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_twisty_windingness_${level.name.lowercase()}")
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Hilliness",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accent
+                        )
+                        FlowWrapRow(
+                            horizontalSpacing = 8.dp,
+                            verticalSpacing = 6.dp
+                        ) {
+                            TwistyLevel.entries.forEach { level ->
+                                FilterChip(
+                                    selected = settings.twistyHilliness == level,
+                                    onClick = {
+                                        guardPassengerEdit { viewModel.setTwistyHilliness(level) }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = level.label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = settingsThemeFilterChipColors(),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_twisty_hilliness_${level.name.lowercase()}")
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Max Detour Cap",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accent
+                        )
+                        FlowWrapRow(
+                            horizontalSpacing = 8.dp,
+                            verticalSpacing = 6.dp
+                        ) {
+                            TwistyDetourCap.entries.forEach { cap ->
+                                FilterChip(
+                                    selected = settings.twistyMaxDetourCap == cap,
+                                    onClick = {
+                                        guardPassengerEdit { viewModel.setTwistyMaxDetourCap(cap) }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = cap.label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = settingsThemeFilterChipColors(),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_twisty_detour_cap_${cap.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = "Applies to initial TomTom route plans (5–500 mi); omitted on zero-key OSRM fallback.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.testTag("settings_twisty_route_note")
+                )
             }
-        )
-        ToggleSettingRow(
+        }
+
+        // Collapsed-by-default Map Overlays & Headlights sub-accordion
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        var overlaysHeadlightsExpanded by rememberSaveable { mutableStateOf(false) }
+        SettingsSubAccordionCard(
+            title = "Map Overlays & Headlights",
+            subtitle = "Heatmap, NEXRAD, aircraft & headlight automation",
             icon = Icons.Default.Layers,
-            title = "NEXRAD Weather Radar Layer",
-            subtitle = "Overlay live precipitation tiles",
-            checked = settings.showWeatherRadarLayer,
-            onCheckedChange = { enabled ->
-                guardPassengerEdit { viewModel.saveSettings(settings.copy(showWeatherRadarLayer = enabled)) }
-            }
-        )
-        if (uiPolicy.showGranularNavigationSliders) {
+            badgeText = if (headlightsNowOn) "Lights ON" else "DRL",
+            expanded = overlaysHeadlightsExpanded,
+            onToggleExpanded = { overlaysHeadlightsExpanded = !overlaysHeadlightsExpanded },
+            testTag = "settings_sub_accordion_map_overlays_headlights"
+        ) {
             ToggleSettingRow(
                 icon = Icons.Default.Layers,
-                title = "Overhead Aircraft Layer",
-                subtitle = "Show nearby ADS-B enforcement aircraft",
-                checked = settings.showAircraftLayer,
+                title = "SABRE Trap Heatmap Overlay",
+                subtitle = "Highlight recurring speed trap zones on map",
+                checked = settings.showSabreHeatmapLayer,
                 onCheckedChange = { enabled ->
-                    guardPassengerEdit { viewModel.saveSettings(settings.copy(showAircraftLayer = enabled)) }
-                },
-                testTag = "settings_toggle_aircraft_layer"
+                    guardPassengerEdit { viewModel.saveSettings(settings.copy(showSabreHeatmapLayer = enabled)) }
+                }
             )
-        }
-        ToggleSettingRow(
-            icon = Icons.Default.Landscape,
-            title = stringResource(R.string.altitude_pill_title),
-            subtitle = stringResource(R.string.altitude_pill_subtitle),
-            checked = settings.showAltitudeInStatusPill,
-            onCheckedChange = { enabled ->
-                guardPassengerEdit { viewModel.setShowAltitudeInStatusPill(enabled) }
-            },
-            testTag = "settings_toggle_altitude_pill"
-        )
+            ToggleSettingRow(
+                icon = Icons.Default.Layers,
+                title = "NEXRAD Weather Radar Layer",
+                subtitle = "Overlay live precipitation tiles",
+                checked = settings.showWeatherRadarLayer,
+                onCheckedChange = { enabled ->
+                    guardPassengerEdit { viewModel.saveSettings(settings.copy(showWeatherRadarLayer = enabled)) }
+                }
+            )
+            if (uiPolicy.showGranularNavigationSliders) {
+                ToggleSettingRow(
+                    icon = Icons.Default.Layers,
+                    title = "Overhead Aircraft Layer",
+                    subtitle = "Show nearby ADS-B enforcement aircraft",
+                    checked = settings.showAircraftLayer,
+                    onCheckedChange = { enabled ->
+                        guardPassengerEdit { viewModel.saveSettings(settings.copy(showAircraftLayer = enabled)) }
+                    },
+                    testTag = "settings_toggle_aircraft_layer"
+                )
+            }
 
-        // 2. Headlight Mode & Sunrise/Sunset Solar Offset
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+            // Headlight Mode & Sunrise/Sunset Solar Offset (single offset control)
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Default.DirectionsCar,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = stringResource(R.string.mache_headlight_section_title),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.accent
-                )
-            }
-            SolidStatusBadge(
-                text = if (headlightsNowOn) "Headlights ON" else "Daytime DRL",
-                containerColor = colors.accentContainer,
-                contentColor = colors.onAccentContainer
-            )
-        }
-        FlowWrapRow(
-            horizontalSpacing = 8.dp,
-            verticalSpacing = 6.dp
-        ) {
-            MachEHeadlightMode.entries.forEach { mode ->
-                FilterChip(
-                    selected = settings.machEHeadlightMode == mode,
-                    onClick = {
-                        guardPassengerEdit {
-                            viewModel.saveSettings(settings.copy(machEHeadlightMode = mode))
-                        }
-                    },
-                    label = {
-                        Text(
-                            text = mode.shortLabel,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    colors = settingsThemeFilterChipColors(),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("mache_headlight_mode_${mode.name.lowercase()}")
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DirectionsCar,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.mache_headlight_section_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.accent
+                    )
+                }
+                SolidStatusBadge(
+                    text = if (headlightsNowOn) "Headlights ON" else "Daytime DRL",
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer
                 )
             }
-        }
-        Text(
-            text = stringResource(R.string.mache_headlight_auto_dark_note),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary
-        )
-        if (uiPolicy.showGranularNavigationSliders && settings.machEHeadlightMode == MachEHeadlightMode.SUNRISE_SUNSET) {
-            key(lockedSliderBounceKey) {
-                SliderSettingRow(
-                    title = stringResource(R.string.mache_headlight_offset_title),
-                    value = settings.headlightSolarOffsetMinutes.toFloat(),
-                    valueRange = 0f..100f,
-                    valueFormatter = { "${it.roundToInt()} min" },
-                    onValueCommitted = { offset ->
-                        guardPassengerSliderEdit {
-                            viewModel.saveSettings(
-                                settings.copy(headlightSolarOffsetMinutes = offset.roundToInt().coerceIn(0, 100))
+            FlowWrapRow(
+                horizontalSpacing = 8.dp,
+                verticalSpacing = 6.dp
+            ) {
+                MachEHeadlightMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = settings.machEHeadlightMode == mode,
+                        onClick = {
+                            guardPassengerEdit {
+                                viewModel.saveSettings(settings.copy(machEHeadlightMode = mode))
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = mode.shortLabel,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                    },
-                    testTag = "mache_headlight_offset_slider"
-                )
+                        },
+                        colors = settingsThemeFilterChipColors(),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("mache_headlight_mode_${mode.name.lowercase()}")
+                    )
+                }
             }
             Text(
-                text = "$daytimeWindowSummary • Auto-refreshes every 2 min",
+                text = stringResource(R.string.mache_headlight_auto_dark_note),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary
             )
+            if (uiPolicy.showGranularNavigationSliders && settings.machEHeadlightMode == MachEHeadlightMode.SUNRISE_SUNSET) {
+                key(lockedSliderBounceKey) {
+                    SliderSettingRow(
+                        title = stringResource(R.string.mache_headlight_offset_title),
+                        value = settings.headlightSolarOffsetMinutes.toFloat(),
+                        valueRange = 0f..100f,
+                        valueFormatter = { "${it.roundToInt()} min" },
+                        onValueCommitted = { offset ->
+                            guardPassengerSliderEdit {
+                                viewModel.saveSettings(
+                                    settings.copy(headlightSolarOffsetMinutes = offset.roundToInt().coerceIn(0, 100))
+                                )
+                            }
+                        },
+                        testTag = "mache_headlight_offset_slider"
+                    )
+                }
+                Text(
+                    text = "$daytimeWindowSummary • Auto-refreshes every 2 min",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Full content for Accordion 6 (**HUD, Gauges & Timing**):
+ * - Top visible in BOTH modes (guarantees non-empty `STANDARD` drawer):
+ *   - Top HUD Text Size (`Standard / Large / XL`)
+ *   - Cockpit Upcoming Steps (`3 | 4`)
+ *   - Altitude in Top-Right Status Pill
+ * - Enthusiast-only collapsed-by-default `rememberSaveable` sub-accordions:
+ *   - **Speedometer Telemetry & G-Force** (Slot selector, AA toggle, L/1/2, Comet Tail, Zero/Calibrate)
+ *   - **Driving & Corridor Filters**
+ *   - **Turn Preview Timing (Highway & City)**
+ */
+@Composable
+internal fun SettingsHudGaugesTimingContent(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    var telemetryExpanded by rememberSaveable { mutableStateOf(false) }
+    var corridorFiltersExpanded by rememberSaveable { mutableStateOf(false) }
+    var turnPreviewExpanded by rememberSaveable { mutableStateOf(false) }
+
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+
+    val isHighwayPreset = abs(settings.corridorWidthMeters - 45f) < 3f &&
+        abs(settings.lookaheadMiles - 6.0f) < 0.3f &&
+        abs(settings.alertThresholdMiles - 1.5f) < 0.2f
+    val isCityPreset = abs(settings.corridorWidthMeters - 30f) < 3f &&
+        abs(settings.lookaheadMiles - 2.5f) < 0.3f &&
+        abs(settings.alertThresholdMiles - 0.8f) < 0.2f
+    val corridorPresetBadge = when {
+        isHighwayPreset -> "Highway"
+        isCityPreset -> "City"
+        else -> "Custom"
+    }
+    val turnPreviewBadge = if (RadarHudSettings.isTurnPreviewAlways(settings.clampedHighwayPreGateLookaheadMiles)) {
+        "Always"
+    } else {
+        String.format(Locale.US, "%.1f mi", settings.clampedHighwayPreGateLookaheadMiles)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_hud_gauges_timing"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (isMotionLocked) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_hud_gauges_timing_motion_lock_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Motion locked",
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Locked above 5 mph — tap any control to confirm passenger access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
         }
 
-        // 5. Top HUD Text Scale
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        // 1. Top HUD Text Scale (Both modes)
         Box(modifier = Modifier.fillMaxWidth()) {
             SettingsTopHudFontScaleSection(viewModel = viewModel)
             if (isMotionLocked) {
@@ -726,7 +1080,7 @@ internal fun SettingsNavigationAndMapContent(
             }
         }
 
-        // 6. Cockpit Upcoming Steps (3 | 4)
+        // 2. Cockpit Upcoming Steps (3 | 4) (Both modes)
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         val selectedUpcomingSteps = settings.clampedCockpitUpcomingStepsCount
         Column(
@@ -823,27 +1177,93 @@ internal fun SettingsNavigationAndMapContent(
             }
         }
 
-        // 7. Corridor Filters & Turn Preview Timing (Enthusiast-only)
-        if (uiPolicy.showCorridorFiltersCard) {
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-            SettingsCorridorFiltersContent(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy,
-                isMotionLocked = isMotionLocked,
-                onRequirePassengerConfirm = onRequirePassengerConfirm
-            )
-        }
+        // 3. Altitude in Top-Right Status Pill (Both modes)
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.Landscape,
+            title = stringResource(R.string.altitude_pill_title),
+            subtitle = stringResource(R.string.altitude_pill_subtitle),
+            checked = settings.showAltitudeInStatusPill,
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setShowAltitudeInStatusPill(enabled) }
+            },
+            testTag = "settings_toggle_altitude_pill"
+        )
 
-        // 8. Speedometer Telemetry Slot & G-Force Controls (Enthusiast-only so user is never stranded if set to None)
+        // 4. Enthusiast-only Speedometer Telemetry & G-Force sub-accordion
         if (uiPolicy.showAdvancedTelemetryControls) {
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
-            SettingsTelemetrySlotEnthusiastContent(
-                viewModel = viewModel,
-                settings = settings,
-                isMotionLocked = isMotionLocked,
-                onRequirePassengerConfirm = onRequirePassengerConfirm
-            )
+            SettingsSubAccordionCard(
+                title = "Speedometer Telemetry & G-Force",
+                subtitle = "Slot selector, AA toggle, L/1/2, comet tail & zero calibration",
+                icon = Icons.Default.Speed,
+                badgeText = settings.telemetrySlotMode.shortLabel,
+                expanded = telemetryExpanded,
+                onToggleExpanded = { telemetryExpanded = !telemetryExpanded },
+                testTag = "settings_sub_accordion_telemetry_gforce"
+            ) {
+                SettingsTelemetrySlotEnthusiastContent(
+                    viewModel = viewModel,
+                    settings = settings,
+                    isMotionLocked = isMotionLocked,
+                    onRequirePassengerConfirm = onRequirePassengerConfirm
+                )
+            }
+        }
+
+        // 5. Enthusiast-only Driving & Corridor Filters sub-accordion
+        if (uiPolicy.showCorridorFiltersCard) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SettingsSubAccordionCard(
+                title = "Driving & Corridor Filters",
+                subtitle = String.format(
+                    Locale.US,
+                    "Alert %.1f mi • Lookahead %.1f mi • Poll %ds",
+                    settings.alertThresholdMiles,
+                    settings.lookaheadMiles,
+                    settings.sabrePollingIntervalSec
+                ),
+                icon = Icons.Default.Tune,
+                badgeText = corridorPresetBadge,
+                expanded = corridorFiltersExpanded,
+                onToggleExpanded = { corridorFiltersExpanded = !corridorFiltersExpanded },
+                testTag = "settings_sub_accordion_corridor_filters"
+            ) {
+                SettingsCorridorFiltersContent(
+                    viewModel = viewModel,
+                    settings = settings,
+                    uiPolicy = uiPolicy,
+                    isMotionLocked = isMotionLocked,
+                    onRequirePassengerConfirm = onRequirePassengerConfirm,
+                    includeTurnPreviewTiming = false
+                )
+            }
+        }
+
+        // 6. Enthusiast-only Turn Preview Timing (Highway & City) sub-accordion
+        if (uiPolicy.showCorridorFiltersCard &&
+            uiPolicy.showGranularCorridorSliders &&
+            uiPolicy.showTurnPreviewTimingCards &&
+            !uiPolicy.isStandardMode
+        ) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SettingsSubAccordionCard(
+                title = "Turn Preview Timing (Highway & City)",
+                subtitle = "Early NEXT preview distance & back-to-back THEN stacking",
+                icon = Icons.Default.Navigation,
+                badgeText = turnPreviewBadge,
+                expanded = turnPreviewExpanded,
+                onToggleExpanded = { turnPreviewExpanded = !turnPreviewExpanded },
+                testTag = "settings_sub_accordion_turn_preview_timing"
+            ) {
+                SettingsTurnPreviewTimingContent(
+                    viewModel = viewModel,
+                    settings = settings,
+                    uiPolicy = uiPolicy,
+                    isMotionLocked = isMotionLocked,
+                    onRequirePassengerConfirm = onRequirePassengerConfirm
+                )
+            }
         }
     }
 }
@@ -1241,14 +1661,11 @@ internal fun SettingsCorridorFiltersContent(
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
     isMotionLocked: Boolean = false,
-    onRequirePassengerConfirm: () -> Unit = {}
+    onRequirePassengerConfirm: () -> Unit = {},
+    includeTurnPreviewTiming: Boolean = true
 ) {
     if (!uiPolicy.showCorridorFiltersCard) return
     val colors = RadarTheme.colors
-    val playCompliantAaLayoutEnabled by viewModel.playCompliantAaLayoutEnabled.collectAsStateWithLifecycle()
-    val isNativeAaLayout = playCompliantAaLayoutEnabled ||
-        settings.playCompliantAaLayoutEnabled ||
-        BuildConfig.IS_PLAY_STORE
     var lockedSliderBounceKey by remember { mutableIntStateOf(0) }
     fun guardPassengerEdit(action: () -> Unit) {
         if (isMotionLocked) {
@@ -1410,22 +1827,64 @@ internal fun SettingsCorridorFiltersContent(
                 )
             }
 
-            if (uiPolicy.showTurnPreviewTimingCards && !uiPolicy.isStandardMode) {
-                // Card 1: Highway Turn Preview Timing (Enthusiast Mode Only)
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
-                    border = BorderStroke(1.dp, colors.outline),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("corridor_highway_turn_tolerances_group")
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+            if (includeTurnPreviewTiming && uiPolicy.showTurnPreviewTimingCards && !uiPolicy.isStandardMode) {
+                SettingsTurnPreviewTimingContent(
+                    viewModel = viewModel,
+                    settings = settings,
+                    uiPolicy = uiPolicy,
+                    isMotionLocked = isMotionLocked,
+                    onRequirePassengerConfirm = onRequirePassengerConfirm
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SettingsTurnPreviewTimingContent(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
+    isMotionLocked: Boolean = false,
+    onRequirePassengerConfirm: () -> Unit = {}
+) {
+    if (!uiPolicy.showTurnPreviewTimingCards || uiPolicy.isStandardMode) return
+    val colors = RadarTheme.colors
+    val playCompliantAaLayoutEnabled by viewModel.playCompliantAaLayoutEnabled.collectAsStateWithLifecycle()
+    val isNativeAaLayout = playCompliantAaLayoutEnabled ||
+        settings.playCompliantAaLayoutEnabled ||
+        BuildConfig.IS_PLAY_STORE
+    var lockedSliderBounceKey by remember { mutableIntStateOf(0) }
+    fun guardPassengerSliderEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            lockedSliderBounceKey++
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_turn_preview_timing"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Card 1: Highway Turn Preview Timing (Enthusiast Mode Only)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+            border = BorderStroke(1.dp, colors.outline),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("corridor_highway_turn_tolerances_group")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1624,21 +2083,19 @@ internal fun SettingsCorridorFiltersContent(
                     }
                 }
 
-                Text(
-                    text = if (isNativeAaLayout) {
-                        "Native Android Auto layout is active: \"THEN\" sliders are collapsed because Native AA displays a single \"NEXT\" strip."
-                    } else {
-                        "Note: \"THEN\" stacking applies to the Custom Android Auto HUD. Native Android Auto supports only a single \"NEXT\" strip."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textMuted,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp)
-                        .testTag("corridor_turn_preview_native_aa_note")
-                )
-            }
-        }
+        Text(
+            text = if (isNativeAaLayout) {
+                "Native Android Auto layout is active: \"THEN\" sliders are collapsed because Native AA displays a single \"NEXT\" strip."
+            } else {
+                "Note: \"THEN\" stacking applies to the Custom Android Auto HUD. Native Android Auto supports only a single \"NEXT\" strip."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textMuted,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp)
+                .testTag("corridor_turn_preview_native_aa_note")
+        )
     }
 }
 
@@ -2989,5 +3446,12 @@ internal fun SettingsRoadControlsContent(
                 }
             }
         }
+
+        Text(
+            text = "Reset also clears Directional Stop-Sign Auto-Ignores.",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary,
+            modifier = Modifier.testTag("road_controls_reset_auto_ignores_note")
+        )
     }
 }

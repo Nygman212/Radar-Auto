@@ -474,6 +474,138 @@ object RadarAppState {
     private val _carWasConnectedInSession = MutableStateFlow(false)
     val carWasConnectedInSession: StateFlow<Boolean> = _carWasConnectedInSession.asStateFlow()
 
+    const val PASSENGER_MOTION_LOCK_SPEED_MPH: Double = 5.0
+    const val PASSENGER_MOTION_LOCK_MAX_GPS_ACCURACY_METERS: Float = 35f
+    const val PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS: Int = 2
+    const val PASSENGER_MOTION_LOCK_STALE_SPEED_MS: Long = 5_000L
+
+    private val passengerMotionLockMonitor = Any()
+    private var passengerMotionConsecutiveAboveTicks: Int = 0
+    private var passengerMotionLastValidSpeedMph: Double = 0.0
+    private var passengerMotionLastValidAccuracyMeters: Float? = null
+    private var passengerMotionLastIsCarHardwareSpeed: Boolean = false
+    private var passengerMotionLastValidSpeedMs: Long = 0L
+
+    private val _isPassengerMotionLocked = MutableStateFlow(false)
+    val isPassengerMotionLocked: StateFlow<Boolean> = _isPassengerMotionLocked.asStateFlow()
+
+    /**
+     * Pure-JVM projection-only passenger motion lock evaluator:
+     * - Strictly unlocked (`false`) whenever Android Auto projection is inactive
+     *   (`carSessionActive == false`), keeping phone-only/basement/stationary sessions unlocked.
+     * - Requires `>= 2` consecutive valid ticks strictly `> 5.0 mph` backed by either car hardware
+     *   wheel speed (`isCarHardwareSpeed == true`) or crisp GNSS (`accuracyMeters <= 35f`).
+     * - Unlocks immediately on any valid speed `<= 5.0 mph` or after `5_000L` ms stale-speed decay.
+     */
+    fun evaluateProjectionMotionLock(
+        carSessionActive: Boolean,
+        speedMph: Double,
+        accuracyMeters: Float?,
+        isCarHardwareSpeed: Boolean,
+        consecutiveAboveTicks: Int,
+        lastValidSpeedMs: Long,
+        nowMs: Long
+    ): Boolean {
+        if (!carSessionActive) return false
+        if (lastValidSpeedMs <= 0L || nowMs < lastValidSpeedMs) return false
+        if ((nowMs - lastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS) return false
+        if (!speedMph.isFinite() || speedMph <= PASSENGER_MOTION_LOCK_SPEED_MPH) return false
+        val hasValidAccuracy = isCarHardwareSpeed || (
+            accuracyMeters != null &&
+                accuracyMeters.isFinite() &&
+                accuracyMeters > 0f &&
+                accuracyMeters <= PASSENGER_MOTION_LOCK_MAX_GPS_ACCURACY_METERS
+            )
+        if (!hasValidAccuracy) return false
+        return consecutiveAboveTicks >= PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS
+    }
+
+    fun updatePassengerMotionSpeedSample(
+        speedMph: Double,
+        accuracyMeters: Float?,
+        isCarHardwareSpeed: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        return synchronized(passengerMotionLockMonitor) {
+            if (!_carSessionActive.value) {
+                passengerMotionConsecutiveAboveTicks = 0
+                _isPassengerMotionLocked.value = false
+                return@synchronized false
+            }
+            val validSource = isCarHardwareSpeed || (
+                accuracyMeters != null &&
+                    accuracyMeters.isFinite() &&
+                    accuracyMeters > 0f &&
+                    accuracyMeters <= PASSENGER_MOTION_LOCK_MAX_GPS_ACCURACY_METERS
+                )
+            val validSpeed = speedMph.isFinite() && speedMph >= 0.0
+            if (validSource && validSpeed) {
+                if (passengerMotionLastValidSpeedMs > 0L &&
+                    (nowMs - passengerMotionLastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS
+                ) {
+                    passengerMotionConsecutiveAboveTicks = 0
+                }
+                passengerMotionLastValidSpeedMph = speedMph
+                passengerMotionLastValidAccuracyMeters = accuracyMeters
+                passengerMotionLastIsCarHardwareSpeed = isCarHardwareSpeed
+                passengerMotionLastValidSpeedMs = nowMs
+                if (speedMph > PASSENGER_MOTION_LOCK_SPEED_MPH) {
+                    passengerMotionConsecutiveAboveTicks = (passengerMotionConsecutiveAboveTicks + 1)
+                        .coerceAtMost(PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS)
+                } else {
+                    passengerMotionConsecutiveAboveTicks = 0
+                }
+            }
+            val locked = evaluateProjectionMotionLock(
+                carSessionActive = _carSessionActive.value,
+                speedMph = passengerMotionLastValidSpeedMph,
+                accuracyMeters = passengerMotionLastValidAccuracyMeters,
+                isCarHardwareSpeed = passengerMotionLastIsCarHardwareSpeed,
+                consecutiveAboveTicks = passengerMotionConsecutiveAboveTicks,
+                lastValidSpeedMs = passengerMotionLastValidSpeedMs,
+                nowMs = nowMs
+            )
+            if (!locked &&
+                passengerMotionLastValidSpeedMs > 0L &&
+                (nowMs - passengerMotionLastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS
+            ) {
+                passengerMotionConsecutiveAboveTicks = 0
+            }
+            _isPassengerMotionLocked.value = locked
+            locked
+        }
+    }
+
+    fun evaluatePassengerMotionLockStaleness(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return synchronized(passengerMotionLockMonitor) {
+            val locked = evaluateProjectionMotionLock(
+                carSessionActive = _carSessionActive.value,
+                speedMph = passengerMotionLastValidSpeedMph,
+                accuracyMeters = passengerMotionLastValidAccuracyMeters,
+                isCarHardwareSpeed = passengerMotionLastIsCarHardwareSpeed,
+                consecutiveAboveTicks = passengerMotionConsecutiveAboveTicks,
+                lastValidSpeedMs = passengerMotionLastValidSpeedMs,
+                nowMs = nowMs
+            )
+            if (!locked) {
+                passengerMotionConsecutiveAboveTicks = 0
+            }
+            _isPassengerMotionLocked.value = locked
+            locked
+        }
+    }
+
+    private fun resetPassengerMotionLockState() {
+        synchronized(passengerMotionLockMonitor) {
+            passengerMotionConsecutiveAboveTicks = 0
+            passengerMotionLastValidSpeedMph = 0.0
+            passengerMotionLastValidAccuracyMeters = null
+            passengerMotionLastIsCarHardwareSpeed = false
+            passengerMotionLastValidSpeedMs = 0L
+            _isPassengerMotionLocked.value = false
+        }
+    }
+
     private val _tripCompleted = MutableStateFlow(false)
     val tripCompleted: StateFlow<Boolean> = _tripCompleted.asStateFlow()
 
@@ -665,12 +797,16 @@ object RadarAppState {
     private var rawCarEnergyUpdatedAtMs: Long = 0L
     private var evTripStartBatteryPercent: Float? = null
     private var evTripStartDistanceMiles: Double = 0.0
+    private var evSessionAccumulatedMiles: Double = 0.0
+    private var evLastObservedTripMiles: Double = 0.0
     private var evLastBatteryPercent: Float? = null
     private var evLastTripStartedAtMs: Long = 0L
     private var evSmoothedArrivalPercent: Double? = null
     private var evSmoothedRecentWindowMiPerKwh: Double? = null
     private var pendingCompletedTripEvBatteryUsedPercent: Int? = null
     private var evRecentEfficiencySamples: List<EvRangeEstimator.EvEfficiencySample> = emptyList()
+    private var evRecentEfficiencySamplesVersion: Long = 0L
+    private var evLastEvaluatedRecentSamplesVersion: Long = -1L
     private val evCachedLastKnownSocByProfileId = LinkedHashMap<String, Float>()
     private val evCachedLastKnownSocUpdatedAtByProfileId = LinkedHashMap<String, Long>()
     private val evCachedRollingMiPerPctByProfileId = LinkedHashMap<String, Double>()
@@ -1489,6 +1625,87 @@ object RadarAppState {
         }
     }
 
+    /**
+     * Pure monotonic EV session distance helper that carries accumulated miles forward whenever
+     * `_activeTrip.distanceMiles` resets to a smaller value mid-drive (e.g., route cancel/restart).
+     */
+    fun advanceEvSessionMiles(
+        accumulatedMiles: Double,
+        lastObservedTripMiles: Double,
+        currentTripMiles: Double
+    ): Pair<Double, Double> {
+        val cleanAccum = accumulatedMiles.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+        val cleanLast = lastObservedTripMiles.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+        val cleanCurrent = currentTripMiles.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: cleanLast
+        return if (cleanCurrent >= cleanLast) {
+            (cleanAccum + (cleanCurrent - cleanLast)) to cleanCurrent
+        } else {
+            (cleanAccum + cleanCurrent) to cleanCurrent
+        }
+    }
+
+    /**
+     * Pure policy helper determining whether an active EV driving session baseline should be
+     * preserved across mid-drive Free Drive <-> Active Nav transitions and route restarts.
+     */
+    fun shouldPreserveEvBaselineAcrossRouteTransition(
+        hasActiveTripBaseline: Boolean,
+        sessionDrivenMiles: Double,
+        activeBatteryPercent: Float?
+    ): Boolean =
+        hasActiveTripBaseline &&
+            activeBatteryPercent != null &&
+            activeBatteryPercent.isFinite() &&
+            sessionDrivenMiles.isFinite() &&
+            sessionDrivenMiles > 0.0
+
+    private fun appendEvEfficiencySampleLocked(
+        sessionDistanceMiles: Double,
+        batteryPercent: Float?,
+        timestampMs: Long,
+        rangeRemainingMeters: Float?
+    ) {
+        val updated = EvRangeEstimator.appendEfficiencySample(
+            samples = evRecentEfficiencySamples,
+            tripDistanceMiles = sessionDistanceMiles,
+            batteryPercent = batteryPercent,
+            timestampMs = timestampMs,
+            rangeRemainingMeters = rangeRemainingMeters
+        )
+        if (updated !== evRecentEfficiencySamples) {
+            evRecentEfficiencySamples = updated
+            evRecentEfficiencySamplesVersion += 1L
+        }
+    }
+
+    private fun preserveOrResetEvBaselineForRouteTransition(reanchorIfNotPreserved: Boolean) {
+        synchronized(evTelemetryLock) {
+            val sessionDrivenMiles = if (evTripStartBatteryPercent != null) {
+                (evSessionAccumulatedMiles - evTripStartDistanceMiles).coerceAtLeast(0.0)
+            } else {
+                0.0
+            }
+            if (shouldPreserveEvBaselineAcrossRouteTransition(
+                    hasActiveTripBaseline = evTripStartBatteryPercent != null,
+                    sessionDrivenMiles = sessionDrivenMiles,
+                    activeBatteryPercent = rawCarBatteryPercent
+                )
+            ) {
+                if (evTripStartBatteryPercent == null && rawCarBatteryPercent != null) {
+                    evTripStartBatteryPercent = rawCarBatteryPercent
+                }
+                evLastObservedTripMiles = _activeTrip.value.distanceMiles.coerceAtLeast(0.0)
+                evSmoothedArrivalPercent = null
+                recomputeEvTelemetryLocked()
+            } else {
+                resetEvTripBaseline(
+                    clearEnergyReadings = false,
+                    reanchorFromCurrentBattery = reanchorIfNotPreserved
+                )
+            }
+        }
+    }
+
     fun updateCarHardwareEnergyLevel(
         batteryPercent: Float?,
         rangeRemainingMeters: Float?,
@@ -1511,25 +1728,35 @@ object RadarAppState {
 
                 val trip = _activeTrip.value
                 val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
-                val tripRestarted = tripMiles < evTripStartDistanceMiles ||
-                    (trip.startedAtMs > 0L && evLastTripStartedAtMs > 0L && trip.startedAtMs != evLastTripStartedAtMs)
+                val (nextAccumMiles, nextObservedTripMiles) = advanceEvSessionMiles(
+                    accumulatedMiles = evSessionAccumulatedMiles,
+                    lastObservedTripMiles = evLastObservedTripMiles,
+                    currentTripMiles = tripMiles
+                )
+                evSessionAccumulatedMiles = nextAccumMiles
+                evLastObservedTripMiles = nextObservedTripMiles
+
                 val stepRisePct = evLastBatteryPercent?.let { cleanBatt - it } ?: 0f
                 val totalRisePct = evTripStartBatteryPercent?.let { cleanBatt - it } ?: 0f
                 val chargingResetDetected = stepRisePct >= EvRangeEstimator.CHARGING_RESET_RISE_PCT ||
                     totalRisePct >= EvRangeEstimator.CHARGING_RESET_RISE_PCT
 
-                if (evTripStartBatteryPercent == null || tripRestarted || chargingResetDetected) {
+                if (chargingResetDetected) {
                     evTripStartBatteryPercent = cleanBatt
-                    evTripStartDistanceMiles = tripMiles
-                    if (chargingResetDetected || tripRestarted) {
-                        evSmoothedArrivalPercent = null
-                        evSmoothedRecentWindowMiPerKwh = null
-                        evRecentEfficiencySamples = emptyList()
-                    }
+                    evSessionAccumulatedMiles = 0.0
+                    evTripStartDistanceMiles = 0.0
+                    evLastObservedTripMiles = tripMiles
+                    evSmoothedArrivalPercent = null
+                    evSmoothedRecentWindowMiPerKwh = null
+                    evRecentEfficiencySamples = emptyList()
+                    evRecentEfficiencySamplesVersion = 0L
+                    evLastEvaluatedRecentSamplesVersion = -1L
+                } else if (evTripStartBatteryPercent == null) {
+                    evTripStartBatteryPercent = cleanBatt
+                    evTripStartDistanceMiles = evSessionAccumulatedMiles
                 }
-                evRecentEfficiencySamples = EvRangeEstimator.appendEfficiencySample(
-                    samples = evRecentEfficiencySamples,
-                    tripDistanceMiles = tripMiles,
+                appendEvEfficiencySampleLocked(
+                    sessionDistanceMiles = evSessionAccumulatedMiles,
                     batteryPercent = cleanBatt,
                     timestampMs = updatedAtMs,
                     rangeRemainingMeters = cleanRangeMeters
@@ -1556,16 +1783,21 @@ object RadarAppState {
             }
             evSmoothedArrivalPercent = null
             evSmoothedRecentWindowMiPerKwh = null
+            evSessionAccumulatedMiles = 0.0
+            evLastObservedTripMiles = 0.0
+            evRecentEfficiencySamples = emptyList()
+            evRecentEfficiencySamplesVersion = 0L
+            evLastEvaluatedRecentSamplesVersion = -1L
             if (!clearEnergyReadings && reanchorFromCurrentBattery && rawCarBatteryPercent != null) {
                 val trip = _activeTrip.value
                 val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
                 evTripStartBatteryPercent = rawCarBatteryPercent
-                evTripStartDistanceMiles = tripMiles
+                evTripStartDistanceMiles = 0.0
+                evLastObservedTripMiles = tripMiles
                 evLastBatteryPercent = rawCarBatteryPercent
                 evLastTripStartedAtMs = trip.startedAtMs
-                evRecentEfficiencySamples = EvRangeEstimator.appendEfficiencySample(
-                    samples = emptyList(),
-                    tripDistanceMiles = tripMiles,
+                appendEvEfficiencySampleLocked(
+                    sessionDistanceMiles = 0.0,
                     batteryPercent = rawCarBatteryPercent,
                     timestampMs = rawCarEnergyUpdatedAtMs,
                     rangeRemainingMeters = rawCarRangeRemainingMeters
@@ -1575,7 +1807,6 @@ object RadarAppState {
                 evTripStartDistanceMiles = 0.0
                 evLastBatteryPercent = null
                 evLastTripStartedAtMs = 0L
-                evRecentEfficiencySamples = emptyList()
             }
             recomputeEvTelemetryLocked()
         }
@@ -1840,9 +2071,8 @@ object RadarAppState {
         if (remainingRouteMiles == null) {
             evSmoothedArrivalPercent = null
         }
-        val tripMiles = _activeTrip.value.distanceMiles.coerceAtLeast(0.0)
         val drivenSinceBaselineMiles = if (evTripStartBatteryPercent != null) {
-            (tripMiles - evTripStartDistanceMiles).coerceAtLeast(0.0)
+            (evSessionAccumulatedMiles - evTripStartDistanceMiles).coerceAtLeast(0.0)
         } else {
             0.0
         }
@@ -1850,6 +2080,9 @@ object RadarAppState {
         val timestampMs = overrideUpdatedAtMs
             ?: rawCarEnergyUpdatedAtMs.takeIf { it > 0L }
             ?: prevState.updatedAtMs
+        val advanceRecentWindowEma =
+            evRecentEfficiencySamplesVersion != evLastEvaluatedRecentSamplesVersion ||
+                evSmoothedRecentWindowMiPerKwh == null
         val computed = EvRangeEstimator.computeWithSmoothing(
             batteryPercent = rawCarBatteryPercent,
             rangeRemainingMeters = rawCarRangeRemainingMeters,
@@ -1870,8 +2103,10 @@ object RadarAppState {
             persistedRollingMilesPerPercent = resolvedCachedRollingMiPerPctLocked(profile),
             persistedLastKnownBatteryPercent = resolvedCachedSocLocked(profile),
             recentEfficiencySamples = evRecentEfficiencySamples,
-            previousRecentWindowMiPerKwh = evSmoothedRecentWindowMiPerKwh
+            previousRecentWindowMiPerKwh = evSmoothedRecentWindowMiPerKwh,
+            advanceRecentWindowEma = advanceRecentWindowEma
         )
+        evLastEvaluatedRecentSamplesVersion = evRecentEfficiencySamplesVersion
         evSmoothedArrivalPercent = computed.smoothedArrivalPercent
         evSmoothedRecentWindowMiPerKwh = computed.state.recentWindowMiPerKwh
         if (_evTelemetryState.value != computed.state) {
@@ -1893,8 +2128,16 @@ object RadarAppState {
             val profileChanged = _activeVehicleProfile.value.id != normalized.id
             _activeVehicleProfile.value = normalized
             if (profileChanged) {
+                evTripStartBatteryPercent = null
+                evTripStartDistanceMiles = 0.0
+                evSessionAccumulatedMiles = 0.0
+                evLastObservedTripMiles = 0.0
+                evLastBatteryPercent = null
+                evSmoothedArrivalPercent = null
                 evRecentEfficiencySamples = emptyList()
                 evSmoothedRecentWindowMiPerKwh = null
+                evRecentEfficiencySamplesVersion = 0L
+                evLastEvaluatedRecentSamplesVersion = -1L
             }
             recordProfileEvCachesLocked(listOf(normalized))
             recomputeEvTelemetryLocked()
@@ -3395,6 +3638,26 @@ object RadarAppState {
                     location.accuracy > 0f &&
                     location.accuracy <= com.example.service.GpsSignalLossMonitor.RECOVERY_ACCURACY_METERS))
         val freshWheelMph = freshCarHardwareSpeedMph(nowMs)
+        val rawFixAccuracyMeters: Float? = if (!isDeadReckoning && location.hasAccuracy()) {
+            location.accuracy
+        } else {
+            null
+        }
+        when {
+            freshWheelMph != null -> updatePassengerMotionSpeedSample(
+                speedMph = freshWheelMph,
+                accuracyMeters = null,
+                isCarHardwareSpeed = true,
+                nowMs = nowMs
+            )
+            location.hasSpeed() -> updatePassengerMotionSpeedSample(
+                speedMph = resolvedSpeedMph,
+                accuracyMeters = rawFixAccuracyMeters,
+                isCarHardwareSpeed = false,
+                nowMs = nowMs
+            )
+            else -> evaluatePassengerMotionLockStaleness(nowMs)
+        }
         val geofenceSpeedMph = listOfNotNull(
             freshWheelMph?.takeIf { it.isFinite() },
             resolvedSpeedMph.takeIf { it.isFinite() }
@@ -3907,6 +4170,16 @@ object RadarAppState {
         _carHardwareSpeedSample.value = clean?.let {
             CarHardwareSpeedSample(speedMps = it, updatedAtMs = updatedAtMs)
         }
+        if (clean != null) {
+            updatePassengerMotionSpeedSample(
+                speedMph = clean * 2.23693629,
+                accuracyMeters = null,
+                isCarHardwareSpeed = true,
+                nowMs = updatedAtMs
+            )
+        } else {
+            evaluatePassengerMotionLockStaleness(updatedAtMs)
+        }
     }
 
     fun updateCarHardwareLocation(
@@ -4300,45 +4573,29 @@ object RadarAppState {
         _activeTrip.value = trip
         synchronized(evTelemetryLock) {
             val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
-            val startedChanged = trip.startedAtMs > 0L &&
-                evLastTripStartedAtMs > 0L &&
-                trip.startedAtMs != evLastTripStartedAtMs
-            if (startedChanged || tripMiles < evTripStartDistanceMiles) {
+            val (nextAccumMiles, nextObservedTripMiles) = advanceEvSessionMiles(
+                accumulatedMiles = evSessionAccumulatedMiles,
+                lastObservedTripMiles = evLastObservedTripMiles,
+                currentTripMiles = tripMiles
+            )
+            evSessionAccumulatedMiles = nextAccumMiles
+            evLastObservedTripMiles = nextObservedTripMiles
+
+            if (evTripStartBatteryPercent == null && rawCarBatteryPercent != null && trip.isActive) {
                 evTripStartBatteryPercent = rawCarBatteryPercent
-                evTripStartDistanceMiles = tripMiles
+                evTripStartDistanceMiles = evSessionAccumulatedMiles
                 evLastBatteryPercent = rawCarBatteryPercent
-                evLastTripStartedAtMs = trip.startedAtMs
-                evSmoothedArrivalPercent = null
-                evSmoothedRecentWindowMiPerKwh = null
-                evRecentEfficiencySamples = if (rawCarBatteryPercent != null) {
-                    EvRangeEstimator.appendEfficiencySample(
-                        samples = emptyList(),
-                        tripDistanceMiles = tripMiles,
+                if (evRecentEfficiencySamples.isEmpty()) {
+                    appendEvEfficiencySampleLocked(
+                        sessionDistanceMiles = evSessionAccumulatedMiles,
                         batteryPercent = rawCarBatteryPercent,
                         timestampMs = rawCarEnergyUpdatedAtMs,
                         rangeRemainingMeters = rawCarRangeRemainingMeters
                     )
-                } else {
-                    emptyList()
                 }
-            } else {
-                if (evTripStartBatteryPercent == null && rawCarBatteryPercent != null && trip.isActive) {
-                    evTripStartBatteryPercent = rawCarBatteryPercent
-                    evTripStartDistanceMiles = tripMiles
-                    evLastBatteryPercent = rawCarBatteryPercent
-                    if (evRecentEfficiencySamples.isEmpty()) {
-                        evRecentEfficiencySamples = EvRangeEstimator.appendEfficiencySample(
-                            samples = emptyList(),
-                            tripDistanceMiles = tripMiles,
-                            batteryPercent = rawCarBatteryPercent,
-                            timestampMs = rawCarEnergyUpdatedAtMs,
-                            rangeRemainingMeters = rawCarRangeRemainingMeters
-                        )
-                    }
-                }
-                if (evLastTripStartedAtMs == 0L && trip.startedAtMs > 0L) {
-                    evLastTripStartedAtMs = trip.startedAtMs
-                }
+            }
+            if (trip.startedAtMs > 0L) {
+                evLastTripStartedAtMs = trip.startedAtMs
             }
             recomputeEvTelemetryLocked()
         }
@@ -4498,7 +4755,7 @@ object RadarAppState {
                 startedAtMs = System.currentTimeMillis(),
                 destinationName = destination.name
             )
-            resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = true)
+            preserveOrResetEvBaselineForRouteTransition(reanchorIfNotPreserved = true)
         }
         updateFasterRouteOffer(null)
         clearRoutingFallbackNotice()
@@ -4564,7 +4821,7 @@ object RadarAppState {
         _shouldExitApp.value = false
         setClusterHandedOffToExternalNav(false)
         _activeDestination.value = destination
-        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = true)
+        preserveOrResetEvBaselineForRouteTransition(reanchorIfNotPreserved = true)
         notifyTelemetryTripResumed()
         dispatch(RadarCommand.SaveSelectedDestination(destination))
         dispatch(RadarCommand.NavigateToDestination(destination))
@@ -4596,7 +4853,7 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
-        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
+        preserveOrResetEvBaselineForRouteTransition(reanchorIfNotPreserved = false)
         clearDismissedSabreTracking()
         dispatch(RadarCommand.StopGuidance)
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
@@ -4626,7 +4883,12 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
-        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
+        val willMarkTripCompleted = markTripEnded && hadRoute
+        if (!willMarkTripCompleted) {
+            preserveOrResetEvBaselineForRouteTransition(reanchorIfNotPreserved = false)
+        } else if (_tripCompleted.value) {
+            resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
+        }
         clearDismissedSabreTracking()
         _performanceSummary.update { perf ->
             if (perf.tripBests.isNotEmpty() && !perf.isHoldingLastTrip) {
@@ -4646,12 +4908,14 @@ object RadarAppState {
         _carWasConnectedInSession.value = true
         _shouldExitApp.value = false
         _userStoppedService.value = false
+        resetPassengerMotionLockState()
         notifyTelemetryTripResumed()
     }
 
     fun onCarDisconnected() {
         val wasActive = _carSessionActive.value
         _carSessionActive.value = false
+        resetPassengerMotionLockState()
         if (wasActive) {
             notifyTelemetryTripEnded(TelemetryTripEndReason.ANDROID_AUTO_DISCONNECT)
         }
@@ -4837,6 +5101,7 @@ object RadarAppState {
     fun resetSessionLifecycleForTest() {
         _carSessionActive.value = false
         _carWasConnectedInSession.value = false
+        resetPassengerMotionLockState()
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         _completedTripSummary.value = null
@@ -4946,11 +5211,15 @@ object RadarAppState {
             rawCarEnergyUpdatedAtMs = 0L
             evTripStartBatteryPercent = null
             evTripStartDistanceMiles = 0.0
+            evSessionAccumulatedMiles = 0.0
+            evLastObservedTripMiles = 0.0
             evLastBatteryPercent = null
             evLastTripStartedAtMs = 0L
             evSmoothedArrivalPercent = null
             evSmoothedRecentWindowMiPerKwh = null
             evRecentEfficiencySamples = emptyList()
+            evRecentEfficiencySamplesVersion = 0L
+            evLastEvaluatedRecentSamplesVersion = -1L
             evCachedLastKnownSocByProfileId.clear()
             evCachedLastKnownSocUpdatedAtByProfileId.clear()
             evCachedRollingMiPerPctByProfileId.clear()

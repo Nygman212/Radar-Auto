@@ -343,12 +343,15 @@ class Step11191HotfixTest {
         assertTrue(lastStep.state.elapsedMs <= TunnelDeadReckoningEngine.HOME_BACKED_IN_MAX_DURATION_MS)
         assertEquals(211.0, lastStep.bearingDeg, 1.0)
 
-        // Solid-Lock Anti-Ping-Pong Exit Gate rejects noisy fixes until 3 accurate agreeing fixes pass.
+        // Solid-Lock Anti-Ping-Pong Exit Gate rejects noisy fixes until 3 accurate agreeing fixes pass
+        // (tested inside the <= 60 m / <= 8 mph garage zone so unconditional departure release does not short-circuit).
+        engine.onCarHardwareSpeed(0.0, nowMs = t0 + 35_500L)
+        engine.enterColdStartParkedPinPure(homePin, HomeGarageParkingOrientation.NOSE_IN_FORWARD, t0 + 35_500L)
         val noisy = engine.evaluateColdStartSolidLockPure(
-            lat = 42.3302,
-            lng = -83.0468,
+            lat = 42.3315,
+            lng = -83.0457,
             accuracyMeters = 45f,
-            speedMps = 6.0,
+            speedMps = 2.0,
             bearingDeg = 211.0,
             nowMs = t0 + 36_000L
         )
@@ -357,19 +360,19 @@ class Step11191HotfixTest {
         assertFalse(noisy.solidLockPassed)
 
         val fix1 = engine.evaluateColdStartSolidLockPure(
-            lat = 42.3300, lng = -83.0470, accuracyMeters = 8f, speedMps = 6.0, bearingDeg = 211.0, nowMs = t0 + 37_000L
+            lat = 42.33152, lng = -83.04572, accuracyMeters = 8f, speedMps = 2.0, bearingDeg = 211.0, nowMs = t0 + 37_000L
         )
         assertTrue(fix1.suppressedFix)
         assertFalse(fix1.solidLockPassed)
 
         val fix2 = engine.evaluateColdStartSolidLockPure(
-            lat = 42.32995, lng = -83.04704, accuracyMeters = 8f, speedMps = 6.0, bearingDeg = 212.0, nowMs = t0 + 38_000L
+            lat = 42.33154, lng = -83.04574, accuracyMeters = 8f, speedMps = 2.0, bearingDeg = 212.0, nowMs = t0 + 38_000L
         )
         assertTrue(fix2.suppressedFix)
         assertFalse(fix2.solidLockPassed)
 
         val fix3 = engine.evaluateColdStartSolidLockPure(
-            lat = 42.32990, lng = -83.04708, accuracyMeters = 8f, speedMps = 6.0, bearingDeg = 210.0, nowMs = t0 + 39_000L
+            lat = 42.33156, lng = -83.04576, accuracyMeters = 8f, speedMps = 2.0, bearingDeg = 210.0, nowMs = t0 + 39_000L
         )
         assertFalse(fix3.suppressedFix)
         assertFalse(fix3.isColdStartActive)

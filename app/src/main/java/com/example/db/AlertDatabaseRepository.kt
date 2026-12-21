@@ -5,6 +5,19 @@ import androidx.room.withTransaction
 import com.example.heatmap.AlertEncounterStore
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.HeatmapBackupCodec
+import com.example.heatmap.ImportedIntelPackRecord
+import com.example.heatmap.ImportedIntelSuggestionRecord
+import com.example.heatmap.IntelConflictRule
+import com.example.heatmap.IntelImportMode
+import com.example.heatmap.IntelLockoutTrust
+import com.example.heatmap.IntelPackCodec
+import com.example.heatmap.IntelPackDocument
+import com.example.heatmap.IntelPackExportOptions
+import com.example.heatmap.IntelPackImportOptions
+import com.example.heatmap.IntelPackImportResult
+import com.example.heatmap.IntelSharePrefs
+import com.example.heatmap.IntelTileCountSummary
+import com.example.heatmap.IntelTileKey
 import com.example.heatmap.MergeBackupPlan
 import com.example.heatmap.SabreAlertHistoryStore
 import com.example.lockout.LockoutEngine
@@ -22,7 +35,9 @@ import com.example.state.RoadAlert
 import com.example.state.RoadControlType
 import com.example.state.SabreHistoricalAlert
 import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraType
 import com.example.state.sanitizeFrequencyMhzForBand
+import com.example.uniden.RadarSignalIntelligence
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -32,8 +47,12 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Outcome category for a 25 m manual road-control placement / override request.
@@ -70,6 +89,54 @@ data class RoomBackupSnapshot(
 )
 
 /**
+ * Pure-JVM deterministic execution plan for importing a Share Intel Mode pack into local
+ * Room v7 tables and the `filesDir` sidecar suggestion/manifest files.
+ */
+data class IntelPackImportPlan(
+    val packId: String,
+    val contributorHandle: String,
+    val createdMonth: String,
+    val regionTags: List<String>,
+    val tileIds: List<String>,
+    val importMode: IntelImportMode,
+    val lockoutTrust: IntelLockoutTrust,
+    val conflictRule: IntelConflictRule,
+    val alertsToUpsert: List<AlertHistoryEntity> = emptyList(),
+    val zonesToUpsert: List<AutoMuteZoneEntity> = emptyList(),
+    val suggestionsToPersist: List<ImportedIntelSuggestionRecord> = emptyList(),
+    val roadControlsToUpsert: List<LearnedRoadControlEntity> = emptyList(),
+    val importedCamerasToUpsert: List<ImportedTrafficCameraEntity> = emptyList(),
+    val alertIdsToDelete: List<String> = emptyList(),
+    val zoneIdsToDelete: List<String> = emptyList(),
+    val roadControlIdsToDelete: List<String> = emptyList(),
+    val importedCameraIdsToDelete: List<String> = emptyList(),
+    val overwriteSuggestionTileIds: Set<String> = emptySet(),
+    val skippedConflicts: Int = 0,
+    val overwrittenCount: Int = 0,
+    val blockedProtectedLockouts: Int = 0,
+    val manifestRecord: ImportedIntelPackRecord
+) {
+    fun toImportResult(): IntelPackImportResult = IntelPackImportResult(
+        packId = packId,
+        contributorHandle = contributorHandle,
+        createdMonth = createdMonth,
+        tileIds = tileIds,
+        importMode = importMode,
+        lockoutTrust = lockoutTrust,
+        conflictRule = conflictRule,
+        hotspotsImported = alertsToUpsert.size,
+        lockoutsActivated = zonesToUpsert.size,
+        lockoutsSuggested = suggestionsToPersist.size,
+        roadControlsImported = roadControlsToUpsert.size,
+        camerasImported = importedCamerasToUpsert.size,
+        skippedConflicts = skippedConflicts,
+        overwrittenCount = overwrittenCount,
+        blockedProtectedLockouts = blockedProtectedLockouts,
+        manifestRecord = manifestRecord
+    )
+}
+
+/**
  * Offline-first SQLite (Room) repository for RadarHUD's persistent alert history
  * (Uniden R8 + SABRE), permanent remembered Geofenced Auto-Mute Zones, rejected suggestions,
  * GPS-loss mute zones, learned road controls, and persisted traffic cameras.
@@ -99,6 +166,9 @@ class AlertDatabaseRepository(
         const val RETENTION_DAYS: Long = 30L
         val RETENTION_MS: Long = TimeUnit.DAYS.toMillis(RETENTION_DAYS)
         const val TOMBSTONE_RESURRECT_RADIUS_METERS: Double = 8.0
+        const val INTEL_HOTSPOT_COLLISION_RADIUS_METERS: Double = 100.0
+        const val INTEL_LOCKOUT_COLLISION_RADIUS_METERS: Double = 120.0
+        const val INTEL_CAMERA_COLLISION_RADIUS_METERS: Double = 50.0
         private const val PRUNE_THROTTLE_MS = 60L * 60L * 1_000L
         private const val MIGRATION_PREFS = "radarhud_room_migration"
         private const val KEY_LEGACY_MIGRATED_V1 = "legacy_datastore_migrated_v1"
@@ -116,6 +186,569 @@ class AlertDatabaseRepository(
         }
 
         fun cutoffFor(nowMs: Long): Long = (nowMs - RETENTION_MS).coerceAtLeast(0L)
+
+        /**
+         * Pure-JVM per-tile ground-truth count aggregator aligned 1:1 with
+         * [IntelPackCodec.buildPackDocument] eligibility rules:
+         * - Verified radar hotspots (grouped per quantized spot/band/freq/month)
+         * - Enabled non-protected radar lockouts (Ka/Laser/POP hard-excluded)
+         * - Manually locked road controls (`userLocked && !userDeleted && status != DISMISSED`)
+         * - `mrcdConfirmed == true` validated cameras only
+         */
+        fun computeIntelTileCountSummaries(
+            alertHistory: List<AlertHistoryEntity>,
+            autoMuteZones: List<AutoMuteZoneEntity>,
+            roadControls: List<LearnedRoadControlEntity>,
+            trafficCameras: List<TrafficCameraEntity>,
+            importedCameras: List<ImportedTrafficCameraEntity> = emptyList(),
+            extraMrcdConfirmedCameraIds: Set<String> = emptySet()
+        ): List<IntelTileCountSummary> {
+            val hotspotBucketsByTile = HashMap<String, HashSet<String>>()
+            val lockoutCountByTile = HashMap<String, Int>()
+            val roadControlCountByTile = HashMap<String, Int>()
+            val cameraCountByTile = HashMap<String, Int>()
+            val seenTiles = LinkedHashSet<String>()
+
+            for (i in alertHistory.indices) {
+                val entity = alertHistory[i]
+                if (!IntelPackCodec.isEligibleHotspotForExport(entity)) continue
+                val tileId = IntelPackCodec.tileKeyFor(entity.lat, entity.lng).tileId
+                seenTiles.add(tileId)
+                val bandName = entity.radarBand?.trim()?.uppercase(Locale.US).orEmpty()
+                val freqMhz = Bogey.normalizeGhzToMhz(entity.frequencyGhz)
+                val ts = entity.occurredAtMs.takeIf { it > 0L }
+                    ?: entity.endedAtMs.takeIf { it > 0L }
+                    ?: entity.startedAtMs
+                val month = IntelPackCodec.coarsenTimestampToYearMonth(ts)
+                val latBucket = (entity.lat * 10_000.0).roundToLong()
+                val lonBucket = (entity.lng * 10_000.0).roundToLong()
+                val bucketKey = "$bandName:${freqMhz ?: "any"}:$latBucket:$lonBucket:$month"
+                hotspotBucketsByTile.getOrPut(tileId) { HashSet() }.add(bucketKey)
+            }
+
+            for (i in autoMuteZones.indices) {
+                val zone = autoMuteZones[i]
+                if (!IntelPackCodec.isEligibleLockoutForExport(zone)) continue
+                val tileId = IntelPackCodec.tileKeyFor(zone.lat, zone.lng).tileId
+                seenTiles.add(tileId)
+                lockoutCountByTile[tileId] = (lockoutCountByTile[tileId] ?: 0) + 1
+            }
+
+            for (i in roadControls.indices) {
+                val ctrl = roadControls[i]
+                if (!IntelPackCodec.isEligibleRoadControlForExport(ctrl)) continue
+                val tileId = IntelPackCodec.tileKeyFor(ctrl.latitude, ctrl.longitude).tileId
+                seenTiles.add(tileId)
+                roadControlCountByTile[tileId] = (roadControlCountByTile[tileId] ?: 0) + 1
+            }
+
+            val confirmedIds = LinkedHashSet<String>()
+            confirmedIds.addAll(IntelPackCodec.extractMrcdConfirmedCameraIds(alertHistory, autoMuteZones))
+            for (id in extraMrcdConfirmedCameraIds) {
+                val clean = id.trim()
+                if (clean.isNotEmpty()) confirmedIds.add(clean)
+            }
+            if (confirmedIds.isNotEmpty()) {
+                val countedCamIds = HashSet<String>()
+                for (i in trafficCameras.indices) {
+                    val cam = trafficCameras[i]
+                    val camId = cam.id.trim()
+                    if (camId !in confirmedIds || !countedCamIds.add(camId)) continue
+                    if (!isValidCoordinate(cam.lat, cam.lng)) continue
+                    val tileId = IntelPackCodec.tileKeyFor(cam.lat, cam.lng).tileId
+                    seenTiles.add(tileId)
+                    cameraCountByTile[tileId] = (cameraCountByTile[tileId] ?: 0) + 1
+                }
+                for (i in importedCameras.indices) {
+                    val cam = importedCameras[i]
+                    val camId = cam.id.trim()
+                    if (camId !in confirmedIds || !countedCamIds.add(camId)) continue
+                    if (!isValidCoordinate(cam.latitude, cam.longitude)) continue
+                    val tileId = IntelPackCodec.tileKeyFor(cam.latitude, cam.longitude).tileId
+                    seenTiles.add(tileId)
+                    cameraCountByTile[tileId] = (cameraCountByTile[tileId] ?: 0) + 1
+                }
+            }
+
+            val summaries = ArrayList<IntelTileCountSummary>(seenTiles.size)
+            for (tileId in seenTiles) {
+                val key = IntelPackCodec.parseTileId(tileId) ?: continue
+                val summary = IntelTileCountSummary(
+                    tileId = key.tileId,
+                    bounds = IntelPackCodec.tileBounds(key),
+                    hotspotCount = hotspotBucketsByTile[tileId]?.size ?: 0,
+                    lockoutCount = lockoutCountByTile[tileId] ?: 0,
+                    roadControlCount = roadControlCountByTile[tileId] ?: 0,
+                    cameraCount = cameraCountByTile[tileId] ?: 0
+                )
+                if (summary.totalCount > 0) {
+                    summaries.add(summary)
+                }
+            }
+            return summaries.sortedWith(
+                compareByDescending<IntelTileCountSummary> { it.totalCount }
+                    .thenBy { it.tileId }
+            )
+        }
+
+        /**
+         * Pure-JVM deterministic planner for Share Intel Mode pack imports.
+         * Supports [IntelImportMode.MERGE] vs [IntelImportMode.OVERWRITE_TILES],
+         * [IntelLockoutTrust.SEND_TO_SUGGESTIONS] vs [IntelLockoutTrust.ADD_AS_ACTIVE], and
+         * [IntelConflictRule.KEEP_MINE] vs [IntelConflictRule.PREFER_IMPORTED], while
+         * hard-blocking any `Ka`, `Laser`, or `POP` lockouts across both trust modes.
+         */
+        fun planIntelPackImport(
+            document: IntelPackDocument,
+            options: IntelPackImportOptions = IntelPackImportOptions(),
+            existingAlerts: List<AlertHistoryEntity> = emptyList(),
+            existingZones: List<AutoMuteZoneEntity> = emptyList(),
+            existingRoadControls: List<LearnedRoadControlEntity> = emptyList(),
+            existingImportedCameras: List<ImportedTrafficCameraEntity> = emptyList(),
+            existingTrafficCameras: List<TrafficCameraEntity> = emptyList(),
+            nowMs: Long = System.currentTimeMillis()
+        ): IntelPackImportPlan {
+            val selectedFilter = options.selectedTileIds
+                ?.mapNotNull { IntelPackCodec.parseTileId(it)?.tileId }
+                ?.toSet()
+
+            val targetTiles = document.tiles.entries
+                .mapNotNull { (tileId, payload) ->
+                    val parsed = IntelPackCodec.parseTileId(tileId) ?: return@mapNotNull null
+                    if (selectedFilter != null && parsed.tileId !in selectedFilter) {
+                        return@mapNotNull null
+                    }
+                    parsed to payload
+                }
+                .sortedBy { it.first }
+
+            val targetTileIds = targetTiles.map { it.first.tileId }
+            val targetTileSet = targetTileIds.toSet()
+
+            val alertIdsToDelete = LinkedHashSet<String>()
+            val zoneIdsToDelete = LinkedHashSet<String>()
+            val roadControlIdsToDelete = LinkedHashSet<String>()
+            val importedCameraIdsToDelete = LinkedHashSet<String>()
+            var overwrittenCount = 0
+            var skippedConflicts = 0
+            var blockedProtectedLockouts = document.strippedProtectedLockoutCount.coerceAtLeast(0)
+
+            val baselineAlerts = ArrayList<AlertHistoryEntity>(existingAlerts.size)
+            for (alert in existingAlerts) {
+                val inTargetTile = options.importMode == IntelImportMode.OVERWRITE_TILES &&
+                    options.includeHotspots &&
+                    alert.alertSource() == AlertSource.RADAR &&
+                    isValidCoordinate(alert.lat, alert.lng) &&
+                    IntelPackCodec.tileKeyFor(alert.lat, alert.lng).tileId in targetTileSet
+                if (inTargetTile) {
+                    if (alertIdsToDelete.add(alert.id)) overwrittenCount++
+                } else {
+                    baselineAlerts.add(alert)
+                }
+            }
+
+            val baselineZones = ArrayList<AutoMuteZoneEntity>(existingZones.size)
+            for (zone in existingZones) {
+                val band = zone.resolvedRadarBand()
+                val inTargetTile = options.importMode == IntelImportMode.OVERWRITE_TILES &&
+                    options.includeLockouts &&
+                    options.lockoutTrust == IntelLockoutTrust.ADD_AS_ACTIVE &&
+                    zone.alertSource() == AlertSource.RADAR &&
+                    band != null &&
+                    LockoutEngine.isIntelPackLockoutBandAllowed(band) &&
+                    isValidCoordinate(zone.lat, zone.lng) &&
+                    IntelPackCodec.tileKeyFor(zone.lat, zone.lng).tileId in targetTileSet
+                if (inTargetTile) {
+                    if (zoneIdsToDelete.add(zone.id)) overwrittenCount++
+                } else {
+                    baselineZones.add(zone)
+                }
+            }
+
+            val baselineRoadControls = ArrayList<LearnedRoadControlEntity>(existingRoadControls.size)
+            for (ctrl in existingRoadControls) {
+                val inTargetTile = options.importMode == IntelImportMode.OVERWRITE_TILES &&
+                    options.includeRoadControls &&
+                    RoadControlLearningEngine.isActiveLocalOverride(ctrl) &&
+                    isValidCoordinate(ctrl.latitude, ctrl.longitude) &&
+                    IntelPackCodec.tileKeyFor(ctrl.latitude, ctrl.longitude).tileId in targetTileSet
+                if (inTargetTile) {
+                    if (roadControlIdsToDelete.add(ctrl.id)) overwrittenCount++
+                } else {
+                    baselineRoadControls.add(ctrl)
+                }
+            }
+
+            val baselineImportedCameras = ArrayList<ImportedTrafficCameraEntity>(existingImportedCameras.size)
+            for (cam in existingImportedCameras) {
+                val inTargetTile = options.importMode == IntelImportMode.OVERWRITE_TILES &&
+                    options.includeCameras &&
+                    isValidCoordinate(cam.latitude, cam.longitude) &&
+                    IntelPackCodec.tileKeyFor(cam.latitude, cam.longitude).tileId in targetTileSet
+                if (inTargetTile) {
+                    if (importedCameraIdsToDelete.add(cam.id)) overwrittenCount++
+                } else {
+                    baselineImportedCameras.add(cam)
+                }
+            }
+
+            val overwriteSuggestionTiles = if (
+                options.importMode == IntelImportMode.OVERWRITE_TILES &&
+                options.includeLockouts &&
+                options.lockoutTrust == IntelLockoutTrust.SEND_TO_SUGGESTIONS
+            ) {
+                targetTileSet
+            } else {
+                emptySet()
+            }
+
+            val packSlug = sanitizePackIdSlug(document.packId)
+            val cleanHandle = IntelPackCodec.sanitizeContributorHandle(
+                document.contributorHandle,
+                IntelPackCodec.ANONYMOUS_CONTRIBUTOR_HANDLE
+            )
+            val alertsToUpsert = ArrayList<AlertHistoryEntity>()
+            val zonesToUpsert = ArrayList<AutoMuteZoneEntity>()
+            val suggestionsToPersist = ArrayList<ImportedIntelSuggestionRecord>()
+            val roadControlsToUpsert = ArrayList<LearnedRoadControlEntity>()
+            val importedCamerasToUpsert = ArrayList<ImportedTrafficCameraEntity>()
+
+            var hotspotSeq = 0
+            var lockoutSeq = 0
+            var suggestionSeq = 0
+            var roadControlSeq = 0
+            var cameraSeq = 0
+
+            for ((_, payload) in targetTiles) {
+                // 1. Radar Hotspots
+                if (options.includeHotspots) {
+                    for (dto in payload.hotspots) {
+                        if (dto.band == RadarBand.UNKNOWN || !isValidCoordinate(dto.lat, dto.lon)) continue
+                        val dtoPt = LatLngPoint(dto.lat, dto.lon)
+                        val collidingIdx = baselineAlerts.indexOfFirst { existing ->
+                            if (existing.alertSource() != AlertSource.RADAR) return@indexOfFirst false
+                            val exBand = existing.radarBand?.let { b ->
+                                RadarBand.entries.firstOrNull { it.name.equals(b, ignoreCase = true) }
+                            }
+                            if (exBand != dto.band) return@indexOfFirst false
+                            if (!isValidCoordinate(existing.lat, existing.lng)) return@indexOfFirst false
+                            val dist = AheadFilter.haversineMeters(dtoPt, LatLngPoint(existing.lat, existing.lng))
+                            if (!dist.isFinite() || dist > INTEL_HOTSPOT_COLLISION_RADIUS_METERS) {
+                                return@indexOfFirst false
+                            }
+                            val exFreqMhz = Bogey.normalizeGhzToMhz(existing.frequencyGhz)
+                            exFreqMhz == null || dto.frequencyMhz == null ||
+                                RadarSignalIntelligence.frequenciesMatchMhz(
+                                    exFreqMhz,
+                                    dto.frequencyMhz,
+                                    LockoutEngine.DEFAULT_FREQ_TOLERANCE_MHZ
+                                )
+                        }
+                        if (collidingIdx >= 0) {
+                            if (options.conflictRule == IntelConflictRule.KEEP_MINE) {
+                                skippedConflicts++
+                                continue
+                            } else {
+                                val removed = baselineAlerts.removeAt(collidingIdx)
+                                if (alertIdsToDelete.add(removed.id)) overwrittenCount++
+                            }
+                        }
+                        val ts = IntelPackCodec.yearMonthToEpochMs(dto.month).takeIf { it > 0L } ?: nowMs
+                        val entity = AlertHistoryEntity(
+                            id = "intel_hs_${packSlug}_${++hotspotSeq}",
+                            source = AlertSource.RADAR.name,
+                            lat = dto.lat,
+                            lng = dto.lon,
+                            roadName = "Shared Intel • $cleanHandle",
+                            occurredAtMs = ts,
+                            startedAtMs = ts,
+                            endedAtMs = ts,
+                            radarBand = dto.band.name,
+                            frequencyGhz = Bogey.mhzToGhz(dto.frequencyMhz),
+                            initialBars = 4,
+                            peakBars = 4,
+                            maxBars = 8,
+                            peakStrengthTen = 5,
+                            excludedWeakSignal = false,
+                            isBsmFlagged = false,
+                            tripSessionId = "intel:${document.packId}",
+                            telemetryTickCount = dto.hitCount.coerceAtLeast(1),
+                            tagsCsv = "INTEL_PACK",
+                            mrcdConfirmed = dto.mrcdConfirmed
+                        )
+                        alertsToUpsert.add(entity)
+                        baselineAlerts.add(entity)
+                    }
+                }
+
+                // 2. Auto-Mute Lockouts (strict Ka / Laser / POP hard block across ALL trust modes)
+                if (options.includeLockouts) {
+                    val (allowedLockouts, blockedCount) = LockoutEngine.filterAllowedIntelPackLockouts(
+                        payload.lockouts
+                    ) { it.band }
+                    blockedProtectedLockouts += blockedCount
+
+                    for (dto in allowedLockouts) {
+                        if (dto.band == RadarBand.UNKNOWN || !isValidCoordinate(dto.lat, dto.lon)) continue
+                        if (!LockoutEngine.isIntelPackLockoutBandAllowed(dto.band)) {
+                            blockedProtectedLockouts++
+                            continue
+                        }
+                        val dtoPt = LatLngPoint(dto.lat, dto.lon)
+                        val isMrcdOrGatso = LockoutEngine.isMrcdOrGatsoBand(dto.band)
+                        val freqTolGhz = if (isMrcdOrGatso) {
+                            AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ
+                        } else {
+                            0.010
+                        }
+                        val freqTolMhz = (freqTolGhz * 1_000.0).roundToInt().coerceAtLeast(5)
+
+                        val collidingZoneIdx = baselineZones.indexOfFirst { existing ->
+                            if (!existing.enabled || existing.alertSource() != AlertSource.RADAR) {
+                                return@indexOfFirst false
+                            }
+                            if (existing.resolvedRadarBand() != dto.band) return@indexOfFirst false
+                            if (!isValidCoordinate(existing.lat, existing.lng)) return@indexOfFirst false
+                            val dist = AheadFilter.haversineMeters(dtoPt, LatLngPoint(existing.lat, existing.lng))
+                            if (!dist.isFinite() || dist > INTEL_LOCKOUT_COLLISION_RADIUS_METERS) {
+                                return@indexOfFirst false
+                            }
+                            val exFreqMhz = Bogey.normalizeGhzToMhz(existing.frequencyGhz)
+                            val freqMatch = exFreqMhz == null || dto.frequencyMhz == null ||
+                                RadarSignalIntelligence.frequenciesMatchMhz(exFreqMhz, dto.frequencyMhz, freqTolMhz)
+                            if (!freqMatch) return@indexOfFirst false
+
+                            val exHeading = if (existing.matchHeading) existing.bearingDeg?.takeIf { it.isFinite() } else null
+                            val dtoHeading = if (dto.matchHeading) dto.bearingDeg?.takeIf { it.isFinite() } else null
+                            if (exHeading != null && dtoHeading != null) {
+                                AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(exHeading, dtoHeading) <=
+                                    AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+                            } else {
+                                true
+                            }
+                        }
+
+                        if (options.lockoutTrust == IntelLockoutTrust.SEND_TO_SUGGESTIONS) {
+                            if (collidingZoneIdx >= 0 && options.conflictRule == IntelConflictRule.KEEP_MINE) {
+                                skippedConflicts++
+                                continue
+                            }
+                            val cleanBearing = dto.bearingDeg?.takeIf { it.isFinite() }
+                            val suggestion = ImportedIntelSuggestionRecord(
+                                suggestionId = "intel_sug_${packSlug}_${++suggestionSeq}",
+                                packId = document.packId,
+                                contributorHandle = cleanHandle,
+                                band = dto.band,
+                                frequencyMhz = dto.frequencyMhz,
+                                lat = dto.lat,
+                                lon = dto.lon,
+                                radiusMeters = dto.radiusMeters.takeIf { it.isFinite() && it > 0.0 }
+                                    ?.coerceIn(40.0, 600.0) ?: 180.0,
+                                bearingDeg = cleanBearing,
+                                matchHeading = dto.matchHeading && cleanBearing != null,
+                                roadName = dto.roadName,
+                                month = IntelPackCodec.sanitizeYearMonth(dto.month, fallbackEpochMs = nowMs),
+                                importedAtMs = nowMs
+                            )
+                            suggestionsToPersist.add(suggestion)
+                        } else {
+                            if (collidingZoneIdx >= 0) {
+                                if (options.conflictRule == IntelConflictRule.KEEP_MINE) {
+                                    skippedConflicts++
+                                    continue
+                                } else {
+                                    val removed = baselineZones.removeAt(collidingZoneIdx)
+                                    if (zoneIdsToDelete.add(removed.id)) overwrittenCount++
+                                }
+                            }
+                            val cleanBearing = dto.bearingDeg?.takeIf { it.isFinite() }
+                            val ts = IntelPackCodec.yearMonthToEpochMs(dto.month).takeIf { it > 0L } ?: nowMs
+                            val zone = AutoMuteZoneEntity(
+                                id = "intel_zone_${packSlug}_${++lockoutSeq}",
+                                source = AlertSource.RADAR.name,
+                                lat = dto.lat,
+                                lng = dto.lon,
+                                radiusMeters = dto.radiusMeters.takeIf { it.isFinite() && it > 0.0 }
+                                    ?.coerceIn(40.0, 600.0) ?: 180.0,
+                                radarBand = dto.band.name,
+                                frequencyGhz = Bogey.mhzToGhz(dto.frequencyMhz),
+                                frequencyToleranceGhz = freqTolGhz,
+                                bearingDeg = cleanBearing,
+                                headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+                                matchHeading = dto.matchHeading && cleanBearing != null,
+                                roadName = dto.roadName.ifBlank { "Shared ${dto.band.displayName} Lockout" },
+                                origin = AutoMuteOrigin.MANUAL_HEATMAP.name,
+                                hitCount = 1,
+                                enabled = true,
+                                createdAtMs = ts,
+                                suppressCameraCallout = false
+                            )
+                            zonesToUpsert.add(zone)
+                            baselineZones.add(zone)
+                        }
+                    }
+                }
+
+                // 3. Manual Road-Control Overrides
+                if (options.includeRoadControls) {
+                    val matchRadius = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+                    for (dto in payload.roadControls) {
+                        if (!isValidCoordinate(dto.lat, dto.lon)) continue
+                        val dtoPt = LatLngPoint(dto.lat, dto.lon)
+                        val collidingIdx = baselineRoadControls.indexOfFirst { existing ->
+                            if (!RoadControlLearningEngine.isActiveLocalOverride(existing) &&
+                                !RoadControlLearningEngine.isTombstoneEntity(existing)
+                            ) {
+                                return@indexOfFirst false
+                            }
+                            if (!isValidCoordinate(existing.latitude, existing.longitude)) {
+                                return@indexOfFirst false
+                            }
+                            val dist = AheadFilter.haversineMeters(
+                                dtoPt,
+                                LatLngPoint(existing.latitude, existing.longitude)
+                            )
+                            dist.isFinite() && dist <= matchRadius
+                        }
+                        if (collidingIdx >= 0) {
+                            if (options.conflictRule == IntelConflictRule.KEEP_MINE) {
+                                skippedConflicts++
+                                continue
+                            } else {
+                                val removed = baselineRoadControls.removeAt(collidingIdx)
+                                if (roadControlIdsToDelete.add(removed.id)) overwrittenCount++
+                            }
+                        }
+                        val ts = IntelPackCodec.yearMonthToEpochMs(dto.month).takeIf { it > 0L } ?: nowMs
+                        val entity = LearnedRoadControlEntity(
+                            id = "intel_rc_${packSlug}_${++roadControlSeq}",
+                            controlType = dto.controlType.name,
+                            latitude = dto.lat,
+                            longitude = dto.lon,
+                            roadName = dto.roadName.trim().takeIf { it.isNotEmpty() },
+                            stopCount = 0,
+                            passThroughCount = 0,
+                            avgStopDurationMs = 0L,
+                            distinctTripIdsCsv = "intel_pack",
+                            status = LearnedRoadControlEntity.STATUS_CONFIRMED,
+                            createdAtMs = ts,
+                            lastSeenAtMs = ts,
+                            userLocked = true,
+                            userDeleted = false
+                        )
+                        roadControlsToUpsert.add(entity)
+                        baselineRoadControls.add(entity)
+                    }
+                }
+
+                // 4. Validated Traffic Cameras
+                if (options.includeCameras) {
+                    for (dto in payload.cameras) {
+                        if (!isValidCoordinate(dto.lat, dto.lon)) continue
+                        val dtoPt = LatLngPoint(dto.lat, dto.lon)
+                        val collidingImportedIdx = baselineImportedCameras.indexOfFirst { existing ->
+                            if (!isValidCoordinate(existing.latitude, existing.longitude)) {
+                                return@indexOfFirst false
+                            }
+                            val exType = existing.toTrafficCamera().type
+                            if (exType != dto.cameraType) return@indexOfFirst false
+                            val dist = AheadFilter.haversineMeters(
+                                dtoPt,
+                                LatLngPoint(existing.latitude, existing.longitude)
+                            )
+                            dist.isFinite() && dist <= INTEL_CAMERA_COLLISION_RADIUS_METERS
+                        }
+                        val collidingCached = existingTrafficCameras.any { existing ->
+                            if (!isValidCoordinate(existing.lat, existing.lng)) return@any false
+                            val exType = existing.toModel().type
+                            if (exType != dto.cameraType) return@any false
+                            val dist = AheadFilter.haversineMeters(dtoPt, LatLngPoint(existing.lat, existing.lng))
+                            dist.isFinite() && dist <= INTEL_CAMERA_COLLISION_RADIUS_METERS
+                        }
+                        if (collidingImportedIdx >= 0 || collidingCached) {
+                            if (options.conflictRule == IntelConflictRule.KEEP_MINE) {
+                                skippedConflicts++
+                                continue
+                            } else if (collidingImportedIdx >= 0) {
+                                val removed = baselineImportedCameras.removeAt(collidingImportedIdx)
+                                if (importedCameraIdsToDelete.add(removed.id)) overwrittenCount++
+                            }
+                        }
+                        val camTypeToken = when (dto.cameraType) {
+                            TrafficCameraType.SPEED_CAMERA -> ImportedTrafficCameraEntity.TYPE_SPEED
+                            TrafficCameraType.RED_LIGHT_CAMERA -> ImportedTrafficCameraEntity.TYPE_RED_LIGHT
+                            TrafficCameraType.COMBINED -> ImportedTrafficCameraEntity.TYPE_COMBINED
+                        }
+                        val entity = ImportedTrafficCameraEntity(
+                            id = "intel_cam_${packSlug}_${++cameraSeq}",
+                            cameraType = camTypeToken,
+                            latitude = dto.lat,
+                            longitude = dto.lon,
+                            roadName = dto.roadName.trim().takeIf { it.isNotEmpty() },
+                            sourceLabel = "Intel • $cleanHandle",
+                            importedAtMs = nowMs
+                        )
+                        importedCamerasToUpsert.add(entity)
+                        baselineImportedCameras.add(entity)
+                    }
+                }
+            }
+
+            val manifestRecord = ImportedIntelPackRecord(
+                packId = document.packId,
+                contributorHandle = cleanHandle,
+                createdMonth = IntelPackCodec.sanitizeYearMonth(document.createdMonth, fallbackEpochMs = nowMs),
+                regionTags = document.regionTags,
+                importedAtMs = nowMs,
+                tileIds = targetTileIds,
+                importMode = options.importMode,
+                lockoutTrust = options.lockoutTrust,
+                conflictRule = options.conflictRule,
+                importedHotspotIds = alertsToUpsert.map { it.id },
+                importedLockoutIds = zonesToUpsert.map { it.id },
+                importedSuggestedLockoutIds = suggestionsToPersist.map { it.suggestionId },
+                importedRoadControlIds = roadControlsToUpsert.map { it.id },
+                importedCameraIds = importedCamerasToUpsert.map { it.id },
+                blockedProtectedLockoutCount = blockedProtectedLockouts
+            )
+
+            return IntelPackImportPlan(
+                packId = document.packId,
+                contributorHandle = cleanHandle,
+                createdMonth = manifestRecord.createdMonth,
+                regionTags = document.regionTags,
+                tileIds = targetTileIds,
+                importMode = options.importMode,
+                lockoutTrust = options.lockoutTrust,
+                conflictRule = options.conflictRule,
+                alertsToUpsert = alertsToUpsert,
+                zonesToUpsert = zonesToUpsert,
+                suggestionsToPersist = suggestionsToPersist,
+                roadControlsToUpsert = roadControlsToUpsert,
+                importedCamerasToUpsert = importedCamerasToUpsert,
+                alertIdsToDelete = alertIdsToDelete.toList(),
+                zoneIdsToDelete = zoneIdsToDelete.toList(),
+                roadControlIdsToDelete = roadControlIdsToDelete.toList(),
+                importedCameraIdsToDelete = importedCameraIdsToDelete.toList(),
+                overwriteSuggestionTileIds = overwriteSuggestionTiles,
+                skippedConflicts = skippedConflicts,
+                overwrittenCount = overwrittenCount,
+                blockedProtectedLockouts = blockedProtectedLockouts,
+                manifestRecord = manifestRecord
+            )
+        }
+
+        private fun sanitizePackIdSlug(packId: String): String {
+            val cleaned = buildString(16) {
+                for (ch in packId.trim()) {
+                    if (ch.isLetterOrDigit()) {
+                        append(ch.lowercaseChar())
+                        if (length >= 12) break
+                    }
+                }
+            }
+            return cleaned.ifEmpty { "pack" }
+        }
 
         internal fun isValidCoordinate(lat: Double, lng: Double): Boolean {
             return lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0
@@ -851,6 +1484,9 @@ class AlertDatabaseRepository(
         }
     }
 
+    fun observeTrafficCameras(): Flow<List<TrafficCameraEntity>> =
+        trafficCameraDao.observeAllCameras().distinctUntilChanged()
+
     suspend fun getAllTrafficCamerasSnapshot(): List<TrafficCameraEntity> {
         return withContext(Dispatchers.IO) {
             trafficCameraDao.getAllCameras()
@@ -1295,6 +1931,253 @@ class AlertDatabaseRepository(
     suspend fun clearImportedCameras() {
         withContext(Dispatchers.IO) {
             importedTrafficCameraDao.deleteAll()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Share Intel Mode (Tile Summaries, Export, Import, 1-Tap Remove, Sidecars)
+    // -------------------------------------------------------------------------
+
+    fun resolveIntelFilesDir(overrideFilesDir: File? = null): File? =
+        overrideFilesDir ?: appContext?.filesDir
+
+    fun loadIntelSharePrefs(filesDir: File? = null): IntelSharePrefs {
+        val dir = resolveIntelFilesDir(filesDir)
+            ?: return IntelSharePrefs(
+                contributorHandle = IntelPackCodec.generateScoutHandle(),
+                exportAnonymously = false
+            )
+        return IntelPackCodec.loadIntelSharePrefs(IntelPackCodec.intelSharePrefsFile(dir))
+    }
+
+    fun saveIntelSharePrefs(prefs: IntelSharePrefs, filesDir: File? = null): Boolean {
+        val dir = resolveIntelFilesDir(filesDir) ?: return false
+        return IntelPackCodec.saveIntelSharePrefs(IntelPackCodec.intelSharePrefsFile(dir), prefs)
+    }
+
+    fun loadImportedIntelPacks(filesDir: File? = null): List<ImportedIntelPackRecord> {
+        val dir = resolveIntelFilesDir(filesDir) ?: return emptyList()
+        return IntelPackCodec.loadImportedPackManifest(IntelPackCodec.importedPacksFile(dir))
+    }
+
+    fun loadImportedIntelSuggestions(filesDir: File? = null): List<ImportedIntelSuggestionRecord> {
+        val dir = resolveIntelFilesDir(filesDir) ?: return emptyList()
+        return IntelPackCodec.loadImportedIntelSuggestions(IntelPackCodec.importedSuggestionsFile(dir))
+    }
+
+    fun dismissImportedIntelSuggestion(
+        suggestionIdOrFingerprint: String,
+        filesDir: File? = null
+    ): List<ImportedIntelSuggestionRecord> {
+        val dir = resolveIntelFilesDir(filesDir) ?: return emptyList()
+        return IntelPackCodec.removeImportedIntelSuggestionById(
+            file = IntelPackCodec.importedSuggestionsFile(dir),
+            suggestionIdOrFingerprint = suggestionIdOrFingerprint
+        )
+    }
+
+    suspend fun computeExportableIntelTileSummaries(): List<IntelTileCountSummary> {
+        return withContext(Dispatchers.IO) {
+            val alerts = alertDao.getAllAlerts()
+            val zones = zoneDao.getAllZones().also { cachedAutoMuteZones = it }
+            val roadControls = learnedRoadControlDao.getCuratedControls()
+            val trafficCameras = trafficCameraDao.getAllCameras()
+            val importedCameras = importedTrafficCameraDao.getAll()
+            computeIntelTileCountSummaries(
+                alertHistory = alerts,
+                autoMuteZones = zones,
+                roadControls = roadControls,
+                trafficCameras = trafficCameras,
+                importedCameras = importedCameras
+            )
+        }
+    }
+
+    suspend fun exportIntelPackJson(
+        options: IntelPackExportOptions
+    ): Pair<IntelPackDocument, String> {
+        return withContext(Dispatchers.IO) {
+            val alerts = if (options.includeHotspots || options.includeCameras) {
+                alertDao.getAllAlerts()
+            } else {
+                emptyList()
+            }
+            val zones = if (options.includeLockouts || options.includeCameras) {
+                zoneDao.getAllZones().also { cachedAutoMuteZones = it }
+            } else {
+                emptyList()
+            }
+            val roadControls = if (options.includeRoadControls) {
+                learnedRoadControlDao.getCuratedControls()
+            } else {
+                emptyList()
+            }
+            val trafficCameras = if (options.includeCameras) {
+                trafficCameraDao.getAllCameras()
+            } else {
+                emptyList()
+            }
+            val importedCameras = if (options.includeCameras) {
+                importedTrafficCameraDao.getAll()
+            } else {
+                emptyList()
+            }
+            val document = IntelPackCodec.buildPackDocument(
+                options = options,
+                alertHistory = alerts,
+                autoMuteZones = zones,
+                roadControls = roadControls,
+                trafficCameras = trafficCameras,
+                importedCameras = importedCameras
+            )
+            val json = IntelPackCodec.encodePackJson(document)
+            document to json
+        }
+    }
+
+    suspend fun importIntelPack(
+        document: IntelPackDocument,
+        options: IntelPackImportOptions = IntelPackImportOptions(),
+        filesDir: File? = null
+    ): IntelPackImportResult {
+        return withContext(Dispatchers.IO) {
+            val existingAlerts = alertDao.getAllAlerts()
+            val existingZones = zoneDao.getAllZones()
+            val existingRoadControls = learnedRoadControlDao.getAll()
+            val existingImportedCameras = importedTrafficCameraDao.getAll()
+            val existingTrafficCameras = trafficCameraDao.getAllCameras()
+
+            val plan = planIntelPackImport(
+                document = document,
+                options = options,
+                existingAlerts = existingAlerts,
+                existingZones = existingZones,
+                existingRoadControls = existingRoadControls,
+                existingImportedCameras = existingImportedCameras,
+                existingTrafficCameras = existingTrafficCameras,
+                nowMs = clock()
+            )
+
+            database.withTransaction {
+                if (plan.alertIdsToDelete.isNotEmpty()) {
+                    plan.alertIdsToDelete.chunked(500).forEach { chunk ->
+                        alertDao.deleteAlertsByIds(chunk)
+                    }
+                }
+                for (zoneId in plan.zoneIdsToDelete) {
+                    zoneDao.deleteZone(zoneId)
+                }
+                for (rcId in plan.roadControlIdsToDelete) {
+                    learnedRoadControlDao.deleteById(rcId)
+                }
+                if (plan.importedCameraIdsToDelete.isNotEmpty()) {
+                    val deleteSet = plan.importedCameraIdsToDelete.toSet()
+                    val surviving = importedTrafficCameraDao.getAll()
+                        .filterNot { it.id in deleteSet }
+                    importedTrafficCameraDao.replaceAll(surviving)
+                }
+
+                if (plan.alertsToUpsert.isNotEmpty()) {
+                    plan.alertsToUpsert.chunked(500).forEach { chunk ->
+                        alertDao.upsertAlerts(chunk)
+                    }
+                }
+                if (plan.zonesToUpsert.isNotEmpty()) {
+                    val safeZones = plan.zonesToUpsert.filter { zone ->
+                        val band = zone.resolvedRadarBand()
+                        band != null && LockoutEngine.isIntelPackLockoutBandAllowed(band)
+                    }
+                    safeZones.chunked(500).forEach { chunk ->
+                        zoneDao.upsertZones(chunk)
+                    }
+                }
+                if (plan.roadControlsToUpsert.isNotEmpty()) {
+                    plan.roadControlsToUpsert.chunked(500).forEach { chunk ->
+                        learnedRoadControlDao.upsertAll(chunk)
+                    }
+                }
+                if (plan.importedCamerasToUpsert.isNotEmpty()) {
+                    importedTrafficCameraDao.upsertAll(plan.importedCamerasToUpsert)
+                }
+            }
+
+            if (plan.zonesToUpsert.isNotEmpty() || plan.zoneIdsToDelete.isNotEmpty()) {
+                cachedAutoMuteZones = zoneDao.getAllZones()
+            }
+
+            val resolvedDir = resolveIntelFilesDir(filesDir)
+            if (resolvedDir != null) {
+                val suggestionsFile = IntelPackCodec.importedSuggestionsFile(resolvedDir)
+                if (plan.suggestionsToPersist.isNotEmpty() || plan.overwriteSuggestionTileIds.isNotEmpty()) {
+                    IntelPackCodec.upsertImportedIntelSuggestions(
+                        file = suggestionsFile,
+                        newRecords = plan.suggestionsToPersist,
+                        replacePackId = plan.packId,
+                        overwriteTileIds = plan.overwriteSuggestionTileIds
+                    )
+                } else {
+                    IntelPackCodec.removeImportedIntelSuggestionsByPack(
+                        file = suggestionsFile,
+                        packId = plan.packId
+                    )
+                }
+                IntelPackCodec.upsertImportedPackRecord(
+                    file = IntelPackCodec.importedPacksFile(resolvedDir),
+                    record = plan.manifestRecord
+                )
+            }
+
+            plan.toImportResult()
+        }
+    }
+
+    /**
+     * 1-tap **Remove Imported Pack**: deletes only the entities tracked in
+     * `imported_intel_packs.json` for [packId] across Room v7 tables and the sidecar
+     * suggestion queue, leaving all personal local records intact.
+     */
+    suspend fun removeImportedIntelPack(
+        packId: String,
+        filesDir: File? = null
+    ): ImportedIntelPackRecord? {
+        val cleanPackId = packId.trim()
+        if (cleanPackId.isEmpty()) return null
+        val resolvedDir = resolveIntelFilesDir(filesDir) ?: return null
+        return withContext(Dispatchers.IO) {
+            val manifestFile = IntelPackCodec.importedPacksFile(resolvedDir)
+            val record = IntelPackCodec.loadImportedPackManifest(manifestFile)
+                .firstOrNull { it.packId == cleanPackId }
+                ?: return@withContext null
+
+            database.withTransaction {
+                if (record.importedHotspotIds.isNotEmpty()) {
+                    record.importedHotspotIds.chunked(500).forEach { chunk ->
+                        alertDao.deleteAlertsByIds(chunk)
+                    }
+                }
+                for (zoneId in record.importedLockoutIds) {
+                    zoneDao.deleteZone(zoneId)
+                }
+                for (rcId in record.importedRoadControlIds) {
+                    learnedRoadControlDao.deleteById(rcId)
+                }
+                if (record.importedCameraIds.isNotEmpty()) {
+                    val camIdSet = record.importedCameraIds.toSet()
+                    val remaining = importedTrafficCameraDao.getAll()
+                        .filterNot { it.id in camIdSet }
+                    importedTrafficCameraDao.replaceAll(remaining)
+                }
+            }
+
+            if (record.importedLockoutIds.isNotEmpty()) {
+                cachedAutoMuteZones = zoneDao.getAllZones()
+            }
+
+            IntelPackCodec.removeImportedIntelSuggestionsByPack(
+                file = IntelPackCodec.importedSuggestionsFile(resolvedDir),
+                packId = cleanPackId
+            )
+            IntelPackCodec.removeImportedPackRecord(manifestFile, cleanPackId).first
         }
     }
 }

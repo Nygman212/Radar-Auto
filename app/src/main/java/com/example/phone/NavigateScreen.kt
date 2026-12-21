@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -64,6 +65,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -972,7 +977,10 @@ private fun PhoneRouteAlternativesStrip(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(horizontal = 2.dp)
         ) {
-            itemsIndexed(routes, key = { idx, plan -> "${idx}_${plan.totalDistanceMeters}_${plan.totalDurationSeconds}" }) { idx, plan ->
+            itemsIndexed(
+                routes,
+                key = { idx, plan -> "${idx}_${plan.totalDistanceMeters}_${plan.totalDurationSeconds}_${plan.isDriversRoute}" }
+            ) { idx, plan ->
                 PhoneRouteOptionCard(
                     plan = plan,
                     index = idx,
@@ -988,6 +996,91 @@ private fun PhoneRouteAlternativesStrip(
                     )
                 )
             }
+        }
+    }
+}
+
+internal const val PHONE_DRIVERS_ROUTE_BADGE_LABEL: String = "Driver's Route"
+
+@Composable
+private fun SteeringWheelBadgeIcon(
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(13.dp)) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val strokeW = (size.minDimension * 0.14f).coerceAtLeast(1.5f)
+        val rimRadius = (size.minDimension / 2f) - (strokeW / 2f)
+        val hubRadius = rimRadius * 0.25f
+
+        drawCircle(
+            color = tint,
+            radius = rimRadius,
+            center = center,
+            style = Stroke(width = strokeW)
+        )
+        drawCircle(
+            color = tint,
+            radius = hubRadius,
+            center = center
+        )
+        val spokeStroke = (strokeW * 0.92f).coerceAtLeast(1.3f)
+        // Left spoke (9 o'clock, slightly angled)
+        drawLine(
+            color = tint,
+            start = Offset(center.x - hubRadius * 0.7f, center.y),
+            end = Offset(center.x - rimRadius * 0.92f, center.y - rimRadius * 0.12f),
+            strokeWidth = spokeStroke,
+            cap = StrokeCap.Round
+        )
+        // Right spoke (3 o'clock, slightly angled)
+        drawLine(
+            color = tint,
+            start = Offset(center.x + hubRadius * 0.7f, center.y),
+            end = Offset(center.x + rimRadius * 0.92f, center.y - rimRadius * 0.12f),
+            strokeWidth = spokeStroke,
+            cap = StrokeCap.Round
+        )
+        // Bottom spoke (6 o'clock)
+        drawLine(
+            color = tint,
+            start = Offset(center.x, center.y + hubRadius * 0.7f),
+            end = Offset(center.x, center.y + rimRadius * 0.92f),
+            strokeWidth = spokeStroke,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun PhoneDriversRouteBadge(
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val tint = tc.accent
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = tint.copy(alpha = 0.15f),
+        border = BorderStroke(width = 1.dp, color = tint.copy(alpha = 0.58f)),
+        modifier = modifier.semantics(mergeDescendants = true) {
+            contentDescription = PHONE_DRIVERS_ROUTE_BADGE_LABEL
+        }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        ) {
+            SteeringWheelBadgeIcon(tint = tint)
+            Text(
+                text = PHONE_DRIVERS_ROUTE_BADGE_LABEL,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = tint,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -1072,11 +1165,23 @@ private fun PhoneRouteOptionCard(
                     }
                 }
             }
-            if (evArrival != null) {
-                PhoneRouteEvArrivalChip(
-                    model = evArrival,
-                    modifier = Modifier.testTag("phone_route_option_ev_badge_$index")
-                )
+            if (plan.isDriversRoute || evArrival != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (plan.isDriversRoute) {
+                        PhoneDriversRouteBadge(
+                            modifier = Modifier.testTag("phone_route_option_drivers_badge_$index")
+                        )
+                    }
+                    if (evArrival != null) {
+                        PhoneRouteEvArrivalChip(
+                            model = evArrival,
+                            modifier = Modifier.testTag("phone_route_option_ev_badge_$index")
+                        )
+                    }
+                }
             }
             Text(
                 text = viaText,

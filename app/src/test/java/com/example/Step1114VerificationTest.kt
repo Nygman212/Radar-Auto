@@ -546,15 +546,15 @@ class Step1114VerificationTest {
             ioKaGhostTailDurationSec = 20 // clamps to 10
         )
         assertEquals(
-            DriverModeSilo.STANDARD_DEFAULT_LOCKOUT_RADIUS_METERS,
+            300,
             DriverModeSilo.effectiveDefaultLockoutRadiusMeters(DriverMode.STANDARD, customEnthusiast)
         )
         assertEquals(
-            DriverModeSilo.STANDARD_DEFAULT_LOCKOUT_HEADING_CONE_DEG,
+            20,
             DriverModeSilo.effectiveDefaultLockoutHeadingConeDeg(DriverMode.STANDARD, customEnthusiast)
         )
         assertEquals(
-            DriverModeSilo.STANDARD_IO_KA_GHOST_TAIL_DURATION_SEC,
+            10,
             DriverModeSilo.effectiveIoKaGhostTailDurationSec(DriverMode.STANDARD, customEnthusiast)
         )
 

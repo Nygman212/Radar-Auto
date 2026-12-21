@@ -81,9 +81,11 @@ import com.example.sabre.AheadFilter
 import com.example.service.MapsConfig
 import com.example.service.RouteBreadcrumbRepository
 import com.example.service.TomTomRoadSnapper
+import com.example.service.TrafficCameraRepository
 import com.example.service.WzSabreBannerManager
 import java.util.WeakHashMap
 import com.example.state.DeadReckoningState
+import com.example.state.DetectorGpsPoi
 import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
 import com.example.state.MysteryAnimationFrame
@@ -99,6 +101,8 @@ import com.example.state.RoadControlType
 import com.example.state.RouteDestination
 import com.example.state.SabreAlertType
 import com.example.state.TelemetryRenderDataHub
+import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraType
 import com.example.state.UpcomingRoadControl
 import com.example.state.VehicleAvatarModel
 import kotlinx.coroutines.delay
@@ -240,6 +244,63 @@ internal object PhoneNavigateMapAlertFilter {
             true
         }
     }
+}
+
+/**
+ * Pure-JVM Phone Map parity helper (Phase 11.20.4f-2):
+ * Resolves the active visible [TrafficCameraType.RED_LIGHT_CAMERA] / [TrafficCameraType.COMBINED]
+ * cameras on the Phone Map (merging cached OSM/DB cameras, live filtered WzSabre camera alerts,
+ * and active detector GPS camera POIs, then culling already-passed cameras) when
+ * [redLightCamEnabled] is `true`. Returns `emptyList()` when [redLightCamEnabled] is `false`.
+ */
+internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
+    trafficCameras: List<TrafficCamera>,
+    detectorGpsPois: List<DetectorGpsPoi> = emptyList(),
+    filteredSabreAlerts: List<RoadAlert> = emptyList(),
+    redLightCamEnabled: Boolean,
+    carPoint: LatLngPoint? = null,
+    carHeadingDeg: Double? = null,
+    routePoints: List<LatLngPoint> = emptyList()
+): List<TrafficCamera> {
+    if (!redLightCamEnabled) return emptyList()
+    if (trafficCameras.isEmpty() && detectorGpsPois.isEmpty() && filteredSabreAlerts.isEmpty()) {
+        return emptyList()
+    }
+    val merged = TrafficCameraRepository.mergedCachedAndLiveCameras(
+        cachedCameras = trafficCameras,
+        liveSabreAlerts = filteredSabreAlerts,
+        detectorGpsPois = detectorGpsPois
+    )
+    if (merged.isEmpty()) return emptyList()
+    val activeRlc = ArrayList<TrafficCamera>(merged.size)
+    for (i in 0 until merged.size) {
+        val cam = merged[i]
+        if (cam.type != TrafficCameraType.RED_LIGHT_CAMERA &&
+            cam.type != TrafficCameraType.COMBINED
+        ) {
+            continue
+        }
+        if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                eventLat = cam.lat,
+                eventLng = cam.lng,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints
+            )
+        ) {
+            continue
+        }
+        val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+            eventLat = cam.lat,
+            eventLng = cam.lng,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg,
+            routePoints = routePoints
+        )
+        if (fadeAlpha <= 0.01f) continue
+        activeRlc.add(cam)
+    }
+    return activeRlc
 }
 
 internal const val MAX_ROAD_CONTROL_MARKER_POOL_SIZE = 32
@@ -678,6 +739,8 @@ internal fun RouteOverviewMapCanvas(
     val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
     val dismissedSabreAlertIds by RadarAppState.dismissedSabreAlertIds.collectAsStateWithLifecycle()
     val upcomingRoadControls by RadarAppState.upcomingRoadControls.collectAsStateWithLifecycle()
+    val trafficCameras by RadarAppState.trafficCameras.collectAsStateWithLifecycle()
+    val detectorGpsPois by RadarAppState.detectorGpsPois.collectAsStateWithLifecycle()
     val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val activeHazardIconScale = remember(activeVehicleProfile) {
         activeVehicleProfile.effectiveHazardIconScale()
@@ -1033,6 +1096,30 @@ internal fun RouteOverviewMapCanvas(
             routePoints = routePoints,
             nowEpochMs = alertClockEpochMs
         )
+    }
+    val activePhoneRlcCameras = remember(
+        isRouteInProgress,
+        settings.redLightCameraAlertsEnabled,
+        trafficCameras,
+        detectorGpsPois,
+        filteredPhoneMapAlerts,
+        currentCarPoint,
+        currentCarHeadingDeg,
+        routePoints
+    ) {
+        if (!isRouteInProgress) {
+            emptyList()
+        } else {
+            resolvePhoneActiveRlcCamerasForRoadControlFilter(
+                trafficCameras = trafficCameras,
+                detectorGpsPois = detectorGpsPois,
+                filteredSabreAlerts = filteredPhoneMapAlerts,
+                redLightCamEnabled = settings.redLightCameraAlertsEnabled,
+                carPoint = currentCarPoint,
+                carHeadingDeg = currentCarHeadingDeg,
+                routePoints = routePoints
+            )
+        }
     }
 
     val avatarAppearance = remember(settings) { settings.toVehicleAvatarAppearance() }
@@ -1677,11 +1764,15 @@ internal fun RouteOverviewMapCanvas(
 
     // Render opt-in 0.5-mile upcoming traffic light & stop sign pins ONLY while a route is actively in progress
     // using a bounded reusable Marker pool (<= 32) and keyed Drawable cache (~28 dp with #CC0F172A dark halo).
+    // Co-located Traffic Light icons within 50 m of an active rendered RLC/COMBINED camera are suppressed
+    // when settings.redLightCameraAlertsEnabled is ON (matching Android Auto parity).
     LaunchedEffect(
         mapView,
         isRouteInProgress,
         settings.showRoadControlsEnabled,
+        settings.redLightCameraAlertsEnabled,
         upcomingRoadControls,
+        activePhoneRlcCameras,
         activeHazardIconScale,
         useDarkMap,
         currentLocation?.latitude,
@@ -1705,9 +1796,15 @@ internal fun RouteOverviewMapCanvas(
             val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
             val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
                 ?: headingSession.currentHeadingDeg?.toDouble()
-            val limit = minOf(upcomingRoadControls.size, MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
+            val rlcFilteredControls = CarMapOverlayRenderer.filterRoadControlsSuppressedByRenderedRlc(
+                controls = upcomingRoadControls,
+                renderedCameras = activePhoneRlcCameras,
+                redLightCamEnabled = settings.redLightCameraAlertsEnabled,
+                radiusMeters = CarMapOverlayRenderer.RLC_TRAFFIC_LIGHT_REPLACEMENT_RADIUS_METERS
+            )
+            val limit = minOf(rlcFilteredControls.size, MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
             for (i in 0 until limit) {
-                val rc = upcomingRoadControls[i]
+                val rc = rlcFilteredControls[i]
                 if (PhoneNavigateMapAlertFilter.isUnderCar(rc.latitude, rc.longitude, carPoint)) {
                     continue
                 }
@@ -1737,6 +1834,7 @@ internal fun RouteOverviewMapCanvas(
         }
 
         var nextSig = if (isRouteInProgress && settings.showRoadControlsEnabled) 1 else 0
+        nextSig = 31 * nextSig + if (settings.redLightCameraAlertsEnabled) 1 else 0
         nextSig = 31 * nextSig + if (useDarkMap) 1 else 0
         nextSig = 31 * nextSig + densityBucket
         nextSig = 31 * nextSig + sizePx

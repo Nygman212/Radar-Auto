@@ -9,6 +9,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.RadarHudApplication
 import com.example.ai.DriveThreatBrief
 import com.example.audio.AlertAudioManager
 import com.example.db.AlertDatabaseRepository
@@ -20,6 +21,15 @@ import com.example.heatmap.ChartTimeWindow
 import com.example.heatmap.HeatmapAlertGroup
 import com.example.heatmap.HeatmapClusterSignature
 import com.example.heatmap.HeatmapSpatialCluster
+import com.example.heatmap.ImportedIntelPackRecord
+import com.example.heatmap.IntelPackCodec
+import com.example.heatmap.IntelPackDocument
+import com.example.heatmap.IntelPackExportOptions
+import com.example.heatmap.IntelPackImportOptions
+import com.example.heatmap.IntelPackImportResult
+import com.example.heatmap.IntelPackPreviewSummary
+import com.example.heatmap.IntelSharePrefs
+import com.example.heatmap.IntelTileCountSummary
 import com.example.heatmap.MergeBackupPlan
 import com.example.heatmap.RadarFrequencySeries
 import com.example.overlays.MapOverlaysRepository
@@ -72,13 +82,17 @@ import com.example.auto.CarHardwareSnoopLogger
 import com.example.uniden.BlePacketLogger
 import com.example.uniden.UnidenR8BleManager
 import com.example.service.ExternalRoadControlNode
+import com.example.service.MapTileCacheManager
 import com.example.service.OverpassRoadControlProvider
 import com.example.service.RoadControlFetchRequest
 import com.example.service.RoadControlLearningEngine
 import com.example.service.TrafficCameraRepository
 import com.example.service.sanitizeRoadControlRadiusMi
 import com.example.state.RoadControlType
+import com.example.state.TwistyDetourCap
+import com.example.state.TwistyLevel
 import com.example.state.buildRoadControlSyncStateFromResult
+import com.example.state.sanitizeMapTileCacheMaxMb
 import com.example.voice.VoiceCommandCoordinator
 import com.example.voice.VoiceListeningState
 import java.io.File
@@ -90,11 +104,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
+
+data class ShareIntelUiState(
+    val isShareIntelMode: Boolean = false,
+    val selectedTileIds: Set<String> = emptySet(),
+    val tileCounts: Map<String, IntelTileCountSummary> = emptyMap(),
+    val prefs: IntelSharePrefs = IntelSharePrefs(
+        contributorHandle = IntelPackCodec.ANONYMOUS_CONTRIBUTOR_HANDLE,
+        exportAnonymously = false
+    ),
+    val importedPacks: List<ImportedIntelPackRecord> = emptyList()
+)
 
 data class PermissionStatusSnapshot(
     val fineLocationGranted: Boolean,
@@ -174,9 +201,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     @Volatile
     private var standaloneRoadControlSyncJob: Job? = null
 
+    @Volatile
+    private var mapTileCacheTrimJob: Job? = null
+
     private fun roadControlDiskCacheFile(): File = File(
         getApplication<Application>().filesDir,
         RoadControlLearningEngine.OSM_ROAD_CONTROLS_CACHE_FILENAME
+    )
+
+    private fun ignoredStopSignsFile(): File = File(
+        getApplication<Application>().filesDir,
+        RoadControlLearningEngine.IGNORED_STOP_SIGNS_FILENAME
     )
 
     val serviceRunning = RadarAppState.serviceRunning
@@ -266,6 +301,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val activeTrip = RadarAppState.activeTrip
     val carSessionActive = RadarAppState.carSessionActive
     val carWasConnectedInSession = RadarAppState.carWasConnectedInSession
+    val isPassengerMotionLocked: StateFlow<Boolean> = RadarAppState.isPassengerMotionLocked
     val tripCompleted = RadarAppState.tripCompleted
 
     val tripHistory: StateFlow<List<TripSummary>> = tripSummaryStore.tripHistoryFlow
@@ -458,6 +494,32 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val chartTimeWindow: StateFlow<ChartTimeWindow> get() = heatmapDelegate.chartTimeWindow
     val radarFrequencySeries: StateFlow<RadarFrequencySeries> get() = heatmapDelegate.radarFrequencySeries
     val lockoutRules: StateFlow<List<GeoLockoutRule>> get() = heatmapDelegate.lockoutRules
+
+    private val _isShareIntelMode = MutableStateFlow(false)
+    val intelSharePrefs: StateFlow<IntelSharePrefs> get() = heatmapDelegate.intelSharePrefs
+    val selectedIntelExportTileIds: StateFlow<Set<String>> get() = heatmapDelegate.selectedIntelExportTileIds
+    val importedIntelPacks: StateFlow<List<ImportedIntelPackRecord>> get() = heatmapDelegate.importedIntelPacks
+    val exportableIntelTileSummaries: StateFlow<List<IntelTileCountSummary>>
+        get() = heatmapDelegate.exportableIntelTileSummaries
+    val shareIntelUiState: StateFlow<ShareIntelUiState> =
+        combine(
+            _isShareIntelMode,
+            heatmapDelegate.selectedIntelExportTileIds,
+            heatmapDelegate.exportableIntelTileSummaries,
+            heatmapDelegate.intelSharePrefs,
+            heatmapDelegate.importedIntelPacks
+        ) { inMode, selectedIds, summaries, prefs, packs ->
+            ShareIntelUiState(
+                isShareIntelMode = inMode,
+                selectedTileIds = selectedIds,
+                tileCounts = summaries.associateBy { it.tileId },
+                prefs = prefs,
+                importedPacks = packs
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), ShareIntelUiState())
 
     // Delegated Navigation & Search StateFlows
     val recentDestinations: StateFlow<List<RouteDestination>> get() = navSearchDelegate.recentDestinations
@@ -961,9 +1023,41 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun clearIgnoredStopSigns(): Boolean {
+        if (isPassengerMotionLocked.value) return false
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cleared = RoadControlLearningEngine.clearIgnoredStopSigns(ignoredStopSignsFile())
+                if (cleared) {
+                    RadarAppState.appendLog(
+                        "ROAD_CONTROL",
+                        "Cleared auto-ignored stop signs (confirmed and pending passes) while parked"
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal file cleanup failure; state remains consistent.
+            }
+        }
+        return true
+    }
+
     fun clearLearnedRoadControls() {
+        val clearIgnoredWhenParked = !isPassengerMotionLocked.value
         if (serviceRunning.value) {
             RadarAppState.requestClearLearnedRoadControls()
+            if (clearIgnoredWhenParked) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    try {
+                        RoadControlLearningEngine.clearIgnoredStopSigns(ignoredStopSignsFile())
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Non-fatal file cleanup failure; state remains consistent.
+                    }
+                }
+            }
         } else {
             RadarAppState.updateUpcomingRoadControls(emptyList())
             viewModelScope.launch(Dispatchers.IO) {
@@ -978,6 +1072,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                         remainingOsmTrafficLights = remainingOsmLights,
                         mergedCameras = mergedCameras
                     )
+                    if (clearIgnoredWhenParked) {
+                        RoadControlLearningEngine.clearIgnoredStopSigns(ignoredStopSignsFile())
+                    }
                     if (removedCount > 0) {
                         RadarAppState.appendLog(
                             "LOCKOUT",
@@ -3206,6 +3303,65 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+
+    // Share Intel Mode pass-throughs
+    fun enterShareIntelMode() {
+        heatmapDelegate.refreshIntelShareState()
+        _isShareIntelMode.value = true
+    }
+
+    fun exitShareIntelMode(clearSelection: Boolean = true) {
+        _isShareIntelMode.value = false
+        if (clearSelection) {
+            heatmapDelegate.clearSelectedIntelExportTiles()
+        }
+    }
+
+    fun refreshIntelShareState() = heatmapDelegate.refreshIntelShareState()
+    fun toggleIntelExportTile(tileId: String): Boolean = heatmapDelegate.toggleIntelExportTile(tileId)
+    fun setSelectedIntelExportTiles(tileIds: Collection<String>) =
+        heatmapDelegate.setSelectedIntelExportTiles(tileIds)
+    fun clearSelectedIntelExportTiles() = heatmapDelegate.clearSelectedIntelExportTiles()
+    fun updateIntelContributorHandle(rawHandle: String): IntelSharePrefs =
+        heatmapDelegate.updateIntelContributorHandle(rawHandle)
+    fun regenerateIntelScoutHandle(): IntelSharePrefs =
+        heatmapDelegate.regenerateIntelScoutHandle()
+    fun setIntelExportAnonymously(anonymous: Boolean): IntelSharePrefs =
+        heatmapDelegate.setIntelExportAnonymously(anonymous)
+
+    suspend fun exportIntelPackJson(
+        options: IntelPackExportOptions
+    ): Result<Pair<IntelPackDocument, String>> =
+        heatmapDelegate.exportIntelPackJson(options)
+
+    fun previewIntelPackJson(
+        rawJson: String
+    ): Result<Pair<IntelPackDocument, IntelPackPreviewSummary>> =
+        heatmapDelegate.previewIntelPackJson(rawJson)
+
+    suspend fun importIntelPackJson(
+        rawJson: String,
+        options: IntelPackImportOptions = IntelPackImportOptions()
+    ): Result<IntelPackImportResult> =
+        heatmapDelegate.importIntelPackJson(rawJson = rawJson, options = options).onSuccess { result ->
+            if (result.camerasImported > 0) {
+                runCatching {
+                    val status = RadarAppState.trafficCameraDbStatus.value
+                    settingsStore.saveTrafficCameraDbMetadata(
+                        speedCameraCount = status.speedCameraCount,
+                        redLightCameraCount = status.redLightCameraCount,
+                        combinedCameraCount = status.combinedCameraCount,
+                        totalCameraCount = status.totalCameraCount,
+                        lastUpdatedMs = System.currentTimeMillis(),
+                        lastMirrorLabel = status.lastMirrorLabel
+                    )
+                }
+            }
+        }
+
+    suspend fun removeImportedIntelPack(packId: String): Result<ImportedIntelPackRecord?> =
+        heatmapDelegate.removeImportedIntelPack(packId = packId)
+
     fun pruneExpired30DayHistory() = heatmapDelegate.pruneExpired30DayHistory()
     fun clearAllAlertHistory() = heatmapDelegate.clearAllAlertHistory()
     fun toggleLockoutRule(ruleId: String) = heatmapDelegate.toggleAutoMuteZone(ruleId)
@@ -3367,14 +3523,100 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     val mapTileCacheStats: StateFlow<com.example.service.MapTileCacheStats>
-        get() = com.example.service.MapTileCacheManager.stats
+        get() = MapTileCacheManager.stats
 
     fun refreshMapTileCacheStats() {
-        com.example.service.MapTileCacheManager.refreshStatsAsync(getApplication())
+        MapTileCacheManager.refreshStatsAsync(getApplication())
     }
 
     fun clearMapTileCache() {
-        com.example.service.MapTileCacheManager.clearCacheAsync(getApplication())
+        MapTileCacheManager.clearCacheAsync(getApplication())
+    }
+
+    fun setMapTileCacheMaxMb(mb: Int) {
+        val cap = sanitizeMapTileCacheMaxMb(mb)
+        val current = settings.value
+        if (current.mapTileCacheMaxMb != cap) {
+            RadarAppState.updateSettings(current.copy(mapTileCacheMaxMb = cap))
+        }
+        RadarHudApplication.mirrorMapTileCacheLimitMb(getApplication(), cap)
+        MapTileCacheManager.applyCacheLimitMb(cap)
+        mapTileCacheTrimJob?.cancel()
+        mapTileCacheTrimJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setMapTileCacheMaxMb(cap)
+                MapTileCacheManager.trimCacheToLimitOnIo(cap)
+                MapTileCacheManager.refreshStatsAsync(getApplication())
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal map tile cache limit persistence/trim error; stats remain consistent.
+            }
+        }
+    }
+
+    fun setTwistyRouteEnabled(enabled: Boolean) {
+        val current = settings.value
+        if (current.twistyRouteEnabled != enabled) {
+            RadarAppState.updateSettings(current.copy(twistyRouteEnabled = enabled))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setTwistyRouteEnabled(enabled)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference persistence failure; state remains consistent.
+            }
+        }
+    }
+
+    fun setTwistyWindingness(level: TwistyLevel) {
+        val current = settings.value
+        if (current.twistyWindingness != level) {
+            RadarAppState.updateSettings(current.copy(twistyWindingness = level))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setTwistyWindingness(level)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference persistence failure; state remains consistent.
+            }
+        }
+    }
+
+    fun setTwistyHilliness(level: TwistyLevel) {
+        val current = settings.value
+        if (current.twistyHilliness != level) {
+            RadarAppState.updateSettings(current.copy(twistyHilliness = level))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setTwistyHilliness(level)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference persistence failure; state remains consistent.
+            }
+        }
+    }
+
+    fun setTwistyMaxDetourCap(cap: TwistyDetourCap) {
+        val current = settings.value
+        if (current.twistyMaxDetourCap != cap) {
+            RadarAppState.updateSettings(current.copy(twistyMaxDetourCap = cap))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setTwistyMaxDetourCap(cap)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference persistence failure; state remains consistent.
+            }
+        }
     }
 
     fun setShowBreadcrumbs7Day(enabled: Boolean) {

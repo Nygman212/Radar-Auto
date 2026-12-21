@@ -1,9 +1,13 @@
 package com.example.auto
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
@@ -60,6 +64,14 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(999f).toFloat()
     }
+    private val driversRouteChipBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(999f).toFloat()
+    }
+    private val driversRouteChipIcon = SteeringWheelIconDrawable(
+        sizePx = dp(13.5f),
+        tintColor = Color.rgb(56, 189, 248)
+    )
     private val cancelBg = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(14f).toFloat()
@@ -72,6 +84,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
     private val destinationTitleView: TextView
     private val primaryEtaRow: LinearLayout
     private val primaryEtaDistanceView: TextView
+    private val driversRouteChipView: TextView
     private val evUsageChipView: TextView
     private val summarySubtitleView: TextView
     private val routeChipsScrollView: HorizontalScrollView
@@ -81,6 +94,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
 
     private val routeChipViews = mutableListOf<Pair<Int, TextView>>()
     private var lastIsNight: Boolean = true
+    private var lastUseMetricUnits: Boolean = false
     private var isCompactLowDpiMode: Boolean = false
     private var lastSelectedIndex: Int = 0
     private var lastSelectedDurationMinutes: Int? = null
@@ -88,6 +102,8 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
     private var lastAlternatives: List<OpenRoutePlan> = emptyList()
     private var lastEvAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
     private var lastHasEvChip: Boolean = false
+    private var lastIsSelectedDriversRoute: Boolean = false
+    private var lastDriversRouteChipIndices: List<Int> = emptyList()
     private val etaRowFitPaint = Paint()
 
     val goButtonText: String get() = goButtonView.text.toString()
@@ -97,6 +113,10 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
     val evChipText: String get() = evUsageChipView.text.toString()
     val evChipVisibility: Int get() = evUsageChipView.visibility
     val evChipAlertTier: EvRangeAlertTier get() = lastEvAlertTier
+    val driversRouteChipText: String get() = driversRouteChipView.text.toString()
+    val driversRouteChipVisibility: Int get() = driversRouteChipView.visibility
+    val isSelectedRouteDriversRoute: Boolean get() = lastIsSelectedDriversRoute
+    val driversRouteChipIndices: List<Int> get() = lastDriversRouteChipIndices
     val subtitleText: String
         get() {
             val primary = primaryEtaDistanceView.text.toString().trim()
@@ -142,7 +162,10 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
                 val mode = MeasureSpec.getMode(widthMeasureSpec)
-                if (mode != MeasureSpec.UNSPECIFIED && availW > 0 && evUsageChipView.visibility == View.VISIBLE) {
+                if (mode != MeasureSpec.UNSPECIFIED &&
+                    availW > 0 &&
+                    (evUsageChipView.visibility == View.VISIBLE || driversRouteChipView.visibility == View.VISIBLE)
+                ) {
                     fitPrimaryEtaAndEvChip(availW)
                 }
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec)
@@ -173,6 +196,28 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             )
         }
 
+        driversRouteChipView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, EV_CHIP_TEXT_SIZE_SP)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = null
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            compoundDrawablePadding = dp(5f)
+            setCompoundDrawablesRelative(driversRouteChipIcon, null, null, null)
+            background = driversRouteChipBg
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8f)
+            }
+        }
+
         evUsageChipView = TextView(context).apply {
             text = ""
             setTextSize(TypedValue.COMPLEX_UNIT_SP, EV_CHIP_TEXT_SIZE_SP)
@@ -195,6 +240,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         }
 
         primaryEtaRow.addView(primaryEtaDistanceView)
+        primaryEtaRow.addView(driversRouteChipView)
         primaryEtaRow.addView(evUsageChipView)
 
         summarySubtitleView = TextView(context).apply {
@@ -306,7 +352,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         if (isCompactLowDpiMode == enabled) return
         isCompactLowDpiMode = enabled
         applyDensityTypographyAndPadding()
-        lastSnapshot?.let { rebuildRouteChips(it, lastAlternatives, lastIsNight) }
+        lastSnapshot?.let { rebuildRouteChips(it, lastAlternatives, lastIsNight, lastUseMetricUnits) }
         requestLayout()
     }
 
@@ -320,9 +366,14 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             )
             cancelButtonView.setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             goButtonView.setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            driversRouteChipView.setPadding(dp(6.5f), dp(2.5f), dp(6.5f), dp(2.5f))
+            driversRouteChipIcon.updateSizePx(dp(12.5f))
+            driversRouteChipView.setCompoundDrawablesRelative(driversRouteChipIcon, null, null, null)
             evUsageChipView.setPadding(dp(6.5f), dp(2.5f), dp(6.5f), dp(2.5f))
             AutoHudTextFit.applyScaledSingleLineText(destinationTitleView, 15.5f, isCompactLowDpi = true)
             AutoHudTextFit.applyScaledSingleLineText(primaryEtaDistanceView, PRIMARY_ETA_COMPACT_TEXT_SIZE_SP, isCompactLowDpi = true)
+            AutoHudTextFit.applyScaledSingleLineText(driversRouteChipView, EV_CHIP_TEXT_SIZE_SP, isCompactLowDpi = true)
+            driversRouteChipView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(evUsageChipView, EV_CHIP_TEXT_SIZE_SP, isCompactLowDpi = true)
             evUsageChipView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(summarySubtitleView, SECONDARY_SUMMARY_TEXT_SIZE_SP, isCompactLowDpi = true)
@@ -332,9 +383,14 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
             cancelButtonView.setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
             goButtonView.setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+            driversRouteChipView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            driversRouteChipIcon.updateSizePx(dp(13.5f))
+            driversRouteChipView.setCompoundDrawablesRelative(driversRouteChipIcon, null, null, null)
             evUsageChipView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
             AutoHudTextFit.applyScaledSingleLineText(destinationTitleView, 15.5f, isCompactLowDpi = false)
             AutoHudTextFit.applyScaledSingleLineText(primaryEtaDistanceView, PRIMARY_ETA_TEXT_SIZE_SP, isCompactLowDpi = false)
+            AutoHudTextFit.applyScaledSingleLineText(driversRouteChipView, EV_CHIP_TEXT_SIZE_SP, isCompactLowDpi = false)
+            driversRouteChipView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(evUsageChipView, EV_CHIP_TEXT_SIZE_SP, isCompactLowDpi = false)
             evUsageChipView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(summarySubtitleView, SECONDARY_SUMMARY_TEXT_SIZE_SP, isCompactLowDpi = false)
@@ -345,8 +401,11 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
 
     private fun fitPrimaryEtaAndEvChip(availWidthPx: Int) {
         val etaTextStr = primaryEtaDistanceView.text?.toString().orEmpty()
-        val chipTextStr = evUsageChipView.text?.toString().orEmpty()
-        if (etaTextStr.isEmpty() || chipTextStr.isEmpty() || availWidthPx <= 0) return
+        val hasDriversChip = driversRouteChipView.visibility == View.VISIBLE &&
+            driversRouteChipView.text?.isNotEmpty() == true
+        val hasEvChip = evUsageChipView.visibility == View.VISIBLE &&
+            evUsageChipView.text?.isNotEmpty() == true
+        if (etaTextStr.isEmpty() || (!hasDriversChip && !hasEvChip) || availWidthPx <= 0) return
 
         val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
             topHudFontScale = AutoHudTextFit.STANDARD_TEXT_SCALE,
@@ -363,26 +422,41 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             EV_CHIP_TEXT_SIZE_SP * effectiveScale,
             resources.displayMetrics
         )
-        val chipLp = evUsageChipView.layoutParams as? LayoutParams
-        val chipExtrasPx = evUsageChipView.paddingLeft + evUsageChipView.paddingRight +
-            (chipLp?.marginStart ?: 0) + (chipLp?.marginEnd ?: 0) + dp(2f)
+
+        var totalExtrasPx = 0
+        var totalDesiredTextW = 0f
 
         etaRowFitPaint.set(primaryEtaDistanceView.paint)
         etaRowFitPaint.textSize = desiredEtaPx
-        val desiredEtaW = etaRowFitPaint.measureText(etaTextStr)
+        totalDesiredTextW += etaRowFitPaint.measureText(etaTextStr)
 
-        etaRowFitPaint.set(evUsageChipView.paint)
-        etaRowFitPaint.textSize = desiredChipPx
-        val desiredChipW = etaRowFitPaint.measureText(chipTextStr)
+        if (hasDriversChip) {
+            val lp = driversRouteChipView.layoutParams as? LayoutParams
+            totalExtrasPx += driversRouteChipView.paddingLeft + driversRouteChipView.paddingRight +
+                driversRouteChipIcon.intrinsicWidth + driversRouteChipView.compoundDrawablePadding +
+                (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0) + dp(2f)
+            etaRowFitPaint.set(driversRouteChipView.paint)
+            etaRowFitPaint.textSize = desiredChipPx
+            totalDesiredTextW += etaRowFitPaint.measureText(driversRouteChipView.text.toString())
+        }
 
-        val totalDesiredPx = desiredEtaW + desiredChipW + chipExtrasPx
+        if (hasEvChip) {
+            val lp = evUsageChipView.layoutParams as? LayoutParams
+            totalExtrasPx += evUsageChipView.paddingLeft + evUsageChipView.paddingRight +
+                (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0) + dp(2f)
+            etaRowFitPaint.set(evUsageChipView.paint)
+            etaRowFitPaint.textSize = desiredChipPx
+            totalDesiredTextW += etaRowFitPaint.measureText(evUsageChipView.text.toString())
+        }
+
+        val totalDesiredPx = totalDesiredTextW + totalExtrasPx
         var targetEtaPx = desiredEtaPx
         var targetChipPx = desiredChipPx
         if (totalDesiredPx > availWidthPx && totalDesiredPx > 0f) {
             val minEtaPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12.5f, resources.displayMetrics)
             val minChipPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 9.5f, resources.displayMetrics)
-            val usableTextPx = (availWidthPx - chipExtrasPx).coerceAtLeast(1).toFloat()
-            val desiredTextSum = (desiredEtaW + desiredChipW).coerceAtLeast(1f)
+            val usableTextPx = (availWidthPx - totalExtrasPx).coerceAtLeast(1).toFloat()
+            val desiredTextSum = totalDesiredTextW.coerceAtLeast(1f)
             val scale = (usableTextPx / desiredTextSum * 0.97f).coerceIn(0.65f, 1f)
             targetEtaPx = (desiredEtaPx * scale).coerceIn(minEtaPx.coerceAtMost(desiredEtaPx), desiredEtaPx)
             targetChipPx = (desiredChipPx * scale).coerceIn(minChipPx.coerceAtMost(desiredChipPx), desiredChipPx)
@@ -390,7 +464,10 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         if (kotlin.math.abs(primaryEtaDistanceView.textSize - targetEtaPx) > 0.4f) {
             primaryEtaDistanceView.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetEtaPx)
         }
-        if (kotlin.math.abs(evUsageChipView.textSize - targetChipPx) > 0.4f) {
+        if (hasDriversChip && kotlin.math.abs(driversRouteChipView.textSize - targetChipPx) > 0.4f) {
+            driversRouteChipView.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetChipPx)
+        }
+        if (hasEvChip && kotlin.math.abs(evUsageChipView.textSize - targetChipPx) > 0.4f) {
             evUsageChipView.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetChipPx)
         }
     }
@@ -407,6 +484,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         useMetricUnits: Boolean = false
     ) {
         lastIsNight = isNight
+        lastUseMetricUnits = useMetricUnits
         lastAlternatives = alternatives
         destinationTitleView.text = destination.name.ifBlank { destination.address.ifBlank { "Selected Destination" } }
 
@@ -418,6 +496,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         val selectedEntry = snapshot.selectedEntry
         val selectedPlan = alternatives.getOrNull(snapshot.selectedIndex)
         val viaRoad = formatViaRoadLabel(selectedPlan?.routeSummary)
+        val fastestMinutes = snapshot.entries.minOfOrNull { it.canonicalMinutes } ?: selectedEntry?.canonicalMinutes ?: 0
         lastSelectedDurationMinutes = selectedEntry?.canonicalMinutes
 
         if (selectedEntry != null) {
@@ -441,6 +520,32 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             primaryEtaDistanceView.text = "Calculating routes..."
             summarySubtitleView.text = ""
             summarySubtitleView.visibility = View.GONE
+        }
+
+        if (selectedEntry != null && selectedPlan?.isDriversRoute == true) {
+            lastIsSelectedDriversRoute = true
+            val deltaFromFastest = if (snapshot.entries.size > 1) {
+                selectedEntry.canonicalMinutes - fastestMinutes
+            } else {
+                0
+            }
+            val driversLabel = formatDriversRouteBadgeLabel(deltaFromFastest)
+            if (driversRouteChipView.text != driversLabel) {
+                driversRouteChipView.text = driversLabel
+            }
+            driversRouteChipView.contentDescription = driversLabel
+            if (driversRouteChipView.visibility != View.VISIBLE) {
+                driversRouteChipView.visibility = View.VISIBLE
+            }
+        } else {
+            lastIsSelectedDriversRoute = false
+            if (driversRouteChipView.text.isNotEmpty()) {
+                driversRouteChipView.text = ""
+            }
+            driversRouteChipView.contentDescription = null
+            if (driversRouteChipView.visibility != View.GONE) {
+                driversRouteChipView.visibility = View.GONE
+            }
         }
 
         val resolvedEvEstimate = evUsageEstimate ?: selectedPlan?.let { plan ->
@@ -535,8 +640,10 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
     ) {
         routeChipsRow.removeAllViews()
         routeChipViews.clear()
+        val driversIndices = mutableListOf<Int>()
 
         if (snapshot.entries.isEmpty()) {
+            lastDriversRouteChipIndices = emptyList()
             routeChipsScrollView.visibility = View.GONE
             return
         }
@@ -547,14 +654,25 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
 
         val buttonSizePx = dp(48f)
         val buttonGapPx = dp(if (isCompactLowDpiMode) 6f else 8f)
+        val fastestMinutes = snapshot.entries.minOfOrNull { it.canonicalMinutes } ?: 0
 
         snapshot.entries.forEach { entry ->
             val idx = entry.routeIndex
             val isSelected = entry.isSelected
             val numberLabel = entry.routeNumber.toString()
+            val plan = alternatives.getOrNull(idx)
+            val isDriversRoute = plan?.isDriversRoute == true
+            if (isDriversRoute) {
+                driversIndices.add(idx)
+            }
             val distStr = formatRouteDistance(entry.distanceMeters, useMetricUnits)
-            val viaRoad = formatViaRoadLabel(alternatives.getOrNull(idx)?.routeSummary)
+            val viaRoad = formatViaRoadLabel(plan?.routeSummary)
             val viaDesc = viaRoad?.let { " via $it" }.orEmpty()
+            val deltaFromFastest = if (snapshot.entries.size > 1) {
+                entry.canonicalMinutes - fastestMinutes
+            } else {
+                0
+            }
 
             val chipBg = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -562,6 +680,14 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
                 if (isSelected) {
                     setColor(if (isNight) Color.rgb(2, 132, 199) else Color.rgb(3, 105, 161))
                     setStroke(dp(2.0f).coerceAtLeast(2), Color.rgb(0, 229, 255))
+                } else if (isDriversRoute) {
+                    if (isNight) {
+                        setColor(Color.argb(238, 12, 34, 58))
+                        setStroke(dp(1.6f).coerceAtLeast(2), Color.rgb(56, 189, 248))
+                    } else {
+                        setColor(Color.rgb(224, 242, 254))
+                        setStroke(dp(1.6f).coerceAtLeast(2), Color.rgb(2, 132, 199))
+                    }
                 } else {
                     if (isNight) {
                         setColor(Color.argb(235, 15, 23, 42))
@@ -573,30 +699,69 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
                 }
             }
 
+            val chipTextColor = when {
+                isSelected || isNight -> Color.WHITE
+                isDriversRoute -> Color.rgb(3, 105, 161)
+                else -> Color.rgb(15, 23, 42)
+            }
+
             val chip = TextView(context).apply {
-                text = numberLabel
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                maxLines = 1
-                includeFontPadding = false
-                minWidth = buttonSizePx
-                minHeight = buttonSizePx
-                setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
-                background = chipBg
-                setTextColor(if (isSelected || isNight) Color.WHITE else Color.rgb(15, 23, 42))
-                contentDescription = if (isSelected) {
-                    "Route $numberLabel selected, ${entry.canonicalMinutes} minutes, $distStr$viaDesc"
+                if (isDriversRoute) {
+                    val pillLabel = formatDriversRouteBadgeLabel(deltaFromFastest)
+                    val iconDrawable = SteeringWheelIconDrawable(
+                        sizePx = dp(if (isCompactLowDpiMode) 14f else 15f),
+                        tintColor = if (isSelected) Color.WHITE else if (isNight) Color.rgb(56, 189, 248) else Color.rgb(2, 132, 199)
+                    )
+                    text = pillLabel
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    includeFontPadding = false
+                    minWidth = buttonSizePx
+                    minHeight = buttonSizePx
+                    setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+                    compoundDrawablePadding = dp(5f)
+                    setCompoundDrawablesRelative(iconDrawable, null, null, null)
+                    background = chipBg
+                    setTextColor(chipTextColor)
+                    contentDescription = if (isSelected) {
+                        "Route $numberLabel, $DRIVERS_ROUTE_LABEL selected, ${entry.canonicalMinutes} minutes, $distStr$viaDesc"
+                    } else {
+                        "Select route $numberLabel, $DRIVERS_ROUTE_LABEL, ${entry.mapPill.text}, $distStr$viaDesc"
+                    }
+                    layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, buttonSizePx).apply {
+                        if (idx > 0) marginStart = buttonGapPx
+                    }
                 } else {
-                    "Select route $numberLabel, ${entry.mapPill.text}, $distStr$viaDesc"
-                }
-                layoutParams = LayoutParams(buttonSizePx, buttonSizePx).apply {
-                    if (idx > 0) marginStart = buttonGapPx
+                    text = numberLabel
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    includeFontPadding = false
+                    minWidth = buttonSizePx
+                    minHeight = buttonSizePx
+                    setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+                    background = chipBg
+                    setTextColor(chipTextColor)
+                    contentDescription = if (isSelected) {
+                        "Route $numberLabel selected, ${entry.canonicalMinutes} minutes, $distStr$viaDesc"
+                    } else {
+                        "Select route $numberLabel, ${entry.mapPill.text}, $distStr$viaDesc"
+                    }
+                    layoutParams = LayoutParams(buttonSizePx, buttonSizePx).apply {
+                        if (idx > 0) marginStart = buttonGapPx
+                    }
                 }
             }
-            AutoHudTextFit.applyScaledSingleLineText(chip, 16f, isCompactLowDpi = isCompactLowDpiMode)
+            AutoHudTextFit.applyScaledSingleLineText(
+                chip,
+                if (isDriversRoute) 13.5f else 16f,
+                isCompactLowDpi = isCompactLowDpiMode
+            )
             routeChipViews.add(idx to chip)
             routeChipsRow.addView(chip)
         }
+        lastDriversRouteChipIndices = driversIndices
     }
 
     fun scrollRouteChipsBy(dxPx: Int) {
@@ -627,12 +792,30 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             cancelButtonView.setTextColor(Color.rgb(15, 23, 42))
         }
 
+        applyDriversRouteChipTheme(isNight = isNight)
         applyEvChipTheme(isNight = isNight, tier = lastEvAlertTier)
 
         // Solid Emerald Go button with high-contrast bright border
         goBg.setColor(Color.rgb(4, 120, 87)) // #047857
         goBg.setStroke(dp(1.5f), Color.rgb(52, 211, 153))
         goButtonView.setTextColor(Color.WHITE)
+    }
+
+    private fun applyDriversRouteChipTheme(isNight: Boolean) {
+        val strokePx = dp(1.5f).coerceAtLeast(2)
+        if (isNight) {
+            driversRouteChipBg.setColor(Color.argb(238, 12, 34, 58))
+            driversRouteChipBg.setStroke(strokePx, Color.rgb(56, 189, 248))
+            val fg = Color.rgb(186, 230, 253)
+            driversRouteChipView.setTextColor(fg)
+            driversRouteChipIcon.setTintColor(Color.rgb(56, 189, 248))
+        } else {
+            driversRouteChipBg.setColor(Color.rgb(224, 242, 254))
+            driversRouteChipBg.setStroke(strokePx, Color.rgb(2, 132, 199))
+            val fg = Color.rgb(3, 105, 161)
+            driversRouteChipView.setTextColor(fg)
+            driversRouteChipIcon.setTintColor(fg)
+        }
     }
 
     private fun applyEvChipTheme(isNight: Boolean, tier: EvRangeAlertTier) {
@@ -719,11 +902,109 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         return screenX in left..right && screenY in top..bottom
     }
 
+    private class SteeringWheelIconDrawable(
+        private var sizePx: Int,
+        tintColor: Int
+    ) : Drawable() {
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = tintColor
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = tintColor
+        }
+
+        init {
+            setBounds(0, 0, sizePx, sizePx)
+        }
+
+        fun setTintColor(color: Int) {
+            strokePaint.color = color
+            fillPaint.color = color
+            invalidateSelf()
+        }
+
+        fun updateSizePx(newSizePx: Int) {
+            sizePx = newSizePx.coerceAtLeast(1)
+            setBounds(0, 0, sizePx, sizePx)
+            invalidateSelf()
+        }
+
+        override fun getIntrinsicWidth(): Int = sizePx
+        override fun getIntrinsicHeight(): Int = sizePx
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val dim = minOf(b.width(), b.height()).toFloat().coerceAtLeast(1f)
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val rimStroke = (dim * 0.14f).coerceAtLeast(1.5f)
+            val rimRadius = (dim / 2f) - (rimStroke / 2f)
+            val hubRadius = rimRadius * 0.25f
+
+            strokePaint.strokeWidth = rimStroke
+            canvas.drawCircle(cx, cy, rimRadius, strokePaint)
+            canvas.drawCircle(cx, cy, hubRadius, fillPaint)
+
+            strokePaint.strokeWidth = (rimStroke * 0.92f).coerceAtLeast(1.3f)
+            // Left spoke (9 o'clock)
+            canvas.drawLine(
+                cx - hubRadius * 0.7f,
+                cy,
+                cx - rimRadius * 0.92f,
+                cy - rimRadius * 0.12f,
+                strokePaint
+            )
+            // Right spoke (3 o'clock)
+            canvas.drawLine(
+                cx + hubRadius * 0.7f,
+                cy,
+                cx + rimRadius * 0.92f,
+                cy - rimRadius * 0.12f,
+                strokePaint
+            )
+            // Bottom spoke (6 o'clock)
+            canvas.drawLine(
+                cx,
+                cy + hubRadius * 0.7f,
+                cx,
+                cy + rimRadius * 0.92f,
+                strokePaint
+            )
+        }
+
+        override fun setAlpha(alpha: Int) {
+            strokePaint.alpha = alpha
+            fillPaint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            strokePaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
     companion object {
         const val PRIMARY_ETA_TEXT_SIZE_SP: Float = 19.5f
         const val PRIMARY_ETA_COMPACT_TEXT_SIZE_SP: Float = 18.5f
         const val EV_CHIP_TEXT_SIZE_SP: Float = 13f
         const val SECONDARY_SUMMARY_TEXT_SIZE_SP: Float = 13f
+        const val DRIVERS_ROUTE_LABEL: String = "Driver's Route"
+
+        /**
+         * Pure-JVM formatter for Android Auto Driver's Route pills and header badges,
+         * pairing `"Driver's Route"` with an optional `+X min` / `-X min` delta when non-zero.
+         */
+        fun formatDriversRouteBadgeLabel(deltaFromFastest: Int = 0): String = when {
+            deltaFromFastest > 0 -> "$DRIVERS_ROUTE_LABEL • +$deltaFromFastest min"
+            deltaFromFastest < 0 -> "$DRIVERS_ROUTE_LABEL • $deltaFromFastest min"
+            else -> DRIVERS_ROUTE_LABEL
+        }
 
         /**
          * Formats the Android Auto Route Overview EV chip with both estimated arrival battery %

@@ -120,11 +120,30 @@ internal fun resolveApiKeyStatusPill(
     }
 }
 
+internal fun formatApiKeyProviderRowTitle(
+    serviceName: String,
+    source: ApiKeySource,
+    verification: ApiKeyVerificationStatus
+): String {
+    val shortStatus = when {
+        verification.state == ApiKeyVerificationState.VERIFYING -> "Testing…"
+        verification.state == ApiKeyVerificationState.INVALID -> "Invalid Key"
+        verification.state == ApiKeyVerificationState.VALID && source == ApiKeySource.IN_APP_VAULT ->
+            "Active (BYOK)"
+        verification.state == ApiKeyVerificationState.VALID && source == ApiKeySource.BUILD_CONFIG ->
+            "Verified"
+        source == ApiKeySource.IN_APP_VAULT -> "Saved"
+        source == ApiKeySource.BUILD_CONFIG -> "Build Key"
+        else -> "Free Default"
+    }
+    return "$serviceName • $shortStatus"
+}
+
 @Composable
 internal fun SettingsApiKeysContent(
     viewModel: RadarHudViewModel,
-    isMotionLocked: Boolean,
-    onRequirePassengerConfirm: () -> Unit,
+    isMotionLocked: Boolean = false,
+    onRequirePassengerConfirm: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -132,10 +151,12 @@ internal fun SettingsApiKeysContent(
     val scope = rememberCoroutineScope()
     val vaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
 
+    var geminiExpanded by rememberSaveable { mutableStateOf(false) }
     var geminiInput by remember { mutableStateOf("") }
     var geminiFeedback by remember { mutableStateOf<String?>(null) }
     var geminiFeedbackIsError by remember { mutableStateOf(false) }
 
+    var tomTomExpanded by rememberSaveable { mutableStateOf(false) }
     var tomTomInput by remember { mutableStateOf("") }
     var tomTomFeedback by remember { mutableStateOf<String?>(null) }
     var tomTomFeedbackIsError by remember { mutableStateOf(false) }
@@ -241,7 +262,7 @@ internal fun SettingsApiKeysContent(
                     }
                 }
 
-                // Built-in Block 1: Google Gemini
+                // Built-in Block 1: Google Gemini (collapsed by default)
                 BuiltInApiKeyBlock(
                     serviceName = "Google Gemini",
                     serviceSubtitle = "AI Co-Pilot & Threat Brief",
@@ -250,10 +271,15 @@ internal fun SettingsApiKeysContent(
                     hasInAppKey = vaultState.hasInAppGeminiKey,
                     hasBuildConfigKey = vaultState.hasBuildConfigGeminiKey,
                     verification = vaultState.geminiVerification,
+                    expanded = geminiExpanded,
+                    onToggleExpanded = { geminiExpanded = !geminiExpanded },
+                    subAccordionTestTag = "settings_sub_accordion_api_key_gemini",
                     keyInput = geminiInput,
-                    onKeyInputChange = {
-                        geminiInput = it
-                        geminiFeedback = null
+                    onKeyInputChange = { next ->
+                        guardMotionLock {
+                            geminiInput = next
+                            geminiFeedback = null
+                        }
                     },
                     feedbackMessage = geminiFeedback,
                     feedbackIsError = geminiFeedbackIsError,
@@ -314,9 +340,7 @@ internal fun SettingsApiKeysContent(
                     }
                 )
 
-                HorizontalDivider(color = colors.divider)
-
-                // Built-in Block 2: TomTom
+                // Built-in Block 2: TomTom (collapsed by default)
                 BuiltInApiKeyBlock(
                     serviceName = "TomTom",
                     serviceSubtitle = "Maps, Live Traffic & Routing",
@@ -325,10 +349,15 @@ internal fun SettingsApiKeysContent(
                     hasInAppKey = vaultState.hasInAppTomTomKey,
                     hasBuildConfigKey = vaultState.hasBuildConfigTomTomKey,
                     verification = vaultState.tomTomVerification,
+                    expanded = tomTomExpanded,
+                    onToggleExpanded = { tomTomExpanded = !tomTomExpanded },
+                    subAccordionTestTag = "settings_sub_accordion_api_key_tomtom",
                     keyInput = tomTomInput,
-                    onKeyInputChange = {
-                        tomTomInput = it
-                        tomTomFeedback = null
+                    onKeyInputChange = { next ->
+                        guardMotionLock {
+                            tomTomInput = next
+                            tomTomFeedback = null
+                        }
                     },
                     feedbackMessage = tomTomFeedback,
                     feedbackIsError = tomTomFeedbackIsError,
@@ -607,6 +636,9 @@ private fun BuiltInApiKeyBlock(
     hasInAppKey: Boolean,
     hasBuildConfigKey: Boolean,
     verification: ApiKeyVerificationStatus,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    subAccordionTestTag: String,
     keyInput: String,
     onKeyInputChange: (String) -> Unit,
     feedbackMessage: String?,
@@ -624,57 +656,28 @@ private fun BuiltInApiKeyBlock(
     val isTesting = verification.state == ApiKeyVerificationState.VERIFYING
     var guideExpanded by rememberSaveable(testTagPrefix) { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .animateContentSize()
-            .testTag("${testTagPrefix}_block"),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+    SettingsSubAccordionCard(
+        title = formatApiKeyProviderRowTitle(
+            serviceName = serviceName,
+            source = source,
+            verification = verification
+        ),
+        subtitle = serviceSubtitle,
+        icon = Icons.Default.Key,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = subAccordionTestTag,
+        badgeText = statusPill.label,
+        badgeTestTag = "${testTagPrefix}_status_pill"
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .animateContentSize()
+                .testTag("${testTagPrefix}_block"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
-            ) {
-                Text(
-                    text = serviceName,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = serviceSubtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = statusPill.containerColor,
-                modifier = Modifier.testTag("${testTagPrefix}_status_pill")
-            ) {
-                Text(
-                    text = statusPill.label,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = statusPill.contentColor,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                )
-            }
-        }
-
-        // Read-only masked key readout (fixed 12-bullet prefix + last 6 chars only)
+            // Read-only masked key readout (fixed 12-bullet prefix + last 6 chars only)
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = colors.cardElevated,
@@ -891,6 +894,7 @@ private fun BuiltInApiKeyBlock(
                     }
                 }
             }
+        }
         }
     }
 }

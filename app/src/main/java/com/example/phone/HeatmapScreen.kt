@@ -1,6 +1,7 @@
 package com.example.phone
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -10,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -19,9 +21,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -30,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
@@ -37,12 +42,15 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -81,6 +89,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.MapThemeResolver
 import com.example.db.AlertSource
+import com.example.heatmap.IntelPackCodec
+import com.example.heatmap.IntelPackExportOptions
+import com.example.heatmap.IntelPackPreviewSummary
 import com.example.state.HeatmapBandQuickFilter
 import com.example.state.HeatmapRoadControlPin
 import com.example.state.HeatmapTimeWindow
@@ -170,6 +181,13 @@ fun HeatmapScreen(
     val showRoadControlsOverlay by viewModel.showRoadControlsOverlay.collectAsStateWithLifecycle()
     val roadControlPins by viewModel.heatmapRoadControlPins.collectAsStateWithLifecycle()
     val verifiedManualRoadControls by viewModel.verifiedManualRoadControlPins.collectAsStateWithLifecycle()
+    val shareIntelState by viewModel.shareIntelUiState.collectAsStateWithLifecycle()
+    val selectedIntelTotals = remember(shareIntelState.selectedTileIds, shareIntelState.tileCounts) {
+        computeSelectedIntelExportTotals(
+            selectedTileIds = shareIntelState.selectedTileIds,
+            tileCounts = shareIntelState.tileCounts
+        )
+    }
 
     val showWazeHeatmap = settings.showWazeHeatmapEnabled
     var sourceFilter by rememberSaveable { mutableStateOf(HeatmapSourceFilter.RADAR) }
@@ -188,6 +206,23 @@ fun HeatmapScreen(
     var mapFocusPoint by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var mapFocusZoom by remember { mutableStateOf(14.8) }
     var mapFocusNonce by remember { mutableStateOf(0) }
+    var showIntelExportSheet by rememberSaveable { mutableStateOf(false) }
+    var pendingIntelExportOptions by remember { mutableStateOf<IntelPackExportOptions?>(null) }
+    var isExportingIntelPack by remember { mutableStateOf(false) }
+    var pendingIntelImportPreview by remember {
+        mutableStateOf<Pair<String, IntelPackPreviewSummary>?>(null)
+    }
+    var isImportingIntelPack by remember { mutableStateOf(false) }
+    var showManageIntelPacksSheet by rememberSaveable { mutableStateOf(false) }
+    var removingIntelPackId by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = shareIntelState.isShareIntelMode) {
+        showIntelExportSheet = false
+        pendingIntelExportOptions = null
+        pendingIntelImportPreview = null
+        showManageIntelPacksSheet = false
+        viewModel.exitShareIntelMode(clearSelection = true)
+    }
 
     fun focusMapAt(lat: Double, lon: Double, zoom: Double) {
         HeatmapViewModelDelegate.updateDiscreteRoadControlAnchor(lat, lon)
@@ -196,8 +231,16 @@ fun HeatmapScreen(
         mapFocusNonce++
     }
 
-    val visibleRadarForHeat = remember(displayRadarEncounters, effectiveSourceFilter) {
-        if (effectiveSourceFilter == HeatmapSourceFilter.SABRE) emptyList() else displayRadarEncounters
+    val visibleRadarForHeat = remember(
+        displayRadarEncounters,
+        effectiveSourceFilter,
+        shareIntelState.isShareIntelMode
+    ) {
+        if (!shareIntelState.isShareIntelMode && effectiveSourceFilter == HeatmapSourceFilter.SABRE) {
+            emptyList()
+        } else {
+            displayRadarEncounters
+        }
     }
     val visibleSabreForHeat = remember(displaySabreHistory, effectiveSourceFilter, showWazeHeatmap) {
         if (!showWazeHeatmap || effectiveSourceFilter == HeatmapSourceFilter.RADAR) {
@@ -206,8 +249,16 @@ fun HeatmapScreen(
             displaySabreHistory
         }
     }
-    val visibleSpatialClusters = remember(spatialClusters, effectiveSourceFilter) {
-        if (effectiveSourceFilter == HeatmapSourceFilter.SABRE) emptyList() else spatialClusters
+    val visibleSpatialClusters = remember(
+        spatialClusters,
+        effectiveSourceFilter,
+        shareIntelState.isShareIntelMode
+    ) {
+        if (!shareIntelState.isShareIntelMode && effectiveSourceFilter == HeatmapSourceFilter.SABRE) {
+            emptyList()
+        } else {
+            spatialClusters
+        }
     }
     val visibleSabreGroups = remember(allGroups, effectiveSourceFilter, showWazeHeatmap) {
         if (!showWazeHeatmap || effectiveSourceFilter == HeatmapSourceFilter.RADAR) {
@@ -300,6 +351,177 @@ fun HeatmapScreen(
                     err.localizedMessage ?: context.getString(R.string.heatmap_backup_import_invalid),
                     null,
                     null
+                )
+            }
+        }
+    }
+
+    // Zero-permission SAF Intel Pack .json Export
+    val intelPackExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val options = pendingIntelExportOptions
+        pendingIntelExportOptions = null
+        if (uri == null || options == null) {
+            isExportingIntelPack = false
+            return@rememberLauncherForActivityResult
+        }
+        isExportingIntelPack = true
+        scope.launch {
+            runCatching {
+                val (doc, payload) = viewModel.exportIntelPackJson(options).getOrThrow()
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(payload.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("Unable to open destination file")
+                }
+                IntelPackCodec.summarizePack(doc)
+            }.onSuccess { summary ->
+                isExportingIntelPack = false
+                showIntelExportSheet = false
+                viewModel.exitShareIntelMode(clearSelection = true)
+                onShowFeedback(
+                    "Exported Intel Pack (${summary.totalItemCount} item(s) across ${summary.tileCount} tile(s))",
+                    null,
+                    null
+                )
+            }.onFailure { err ->
+                isExportingIntelPack = false
+                onShowFeedback(
+                    err.localizedMessage ?: "Failed to export Intel Pack",
+                    null,
+                    null
+                )
+            }
+        }
+    }
+
+    // Zero-permission SAF Intel Pack .json Import Preview
+    val intelPackImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val raw = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                        it.readText()
+                    } ?: error("Unable to read Intel Pack file")
+                }
+                val (_, preview) = viewModel.previewIntelPackJson(raw).getOrThrow()
+                raw to preview
+            }.onSuccess { previewPair ->
+                pendingIntelImportPreview = previewPair
+            }.onFailure { err ->
+                onShowFeedback(
+                    err.localizedMessage ?: "Invalid or unsupported Intel Pack file",
+                    null,
+                    null
+                )
+            }
+        }
+    }
+
+    fun toggleShareIntelMode() {
+        if (shareIntelState.isShareIntelMode) {
+            showIntelExportSheet = false
+            pendingIntelExportOptions = null
+            pendingIntelImportPreview = null
+            showManageIntelPacksSheet = false
+            viewModel.exitShareIntelMode(clearSelection = true)
+        } else {
+            selectedSpatialClusterId = null
+            selectedSabreGroupId = null
+            selectedRoadControlId = null
+            lastResolvedRoadControlPin = null
+            pendingManualInsertCoords = null
+            viewModel.enterShareIntelMode()
+        }
+    }
+
+    val shareIntelToolbarBlock: @Composable () -> Unit = {
+        FlowWrapRow(horizontalSpacing = 8.dp, verticalSpacing = 6.dp) {
+            FilterChip(
+                selected = shareIntelState.isShareIntelMode,
+                onClick = { toggleShareIntelMode() },
+                label = {
+                    Text(
+                        text = if (shareIntelState.isShareIntelMode) "Share Intel: On" else "Share Intel",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = colors.accentContainer,
+                    selectedLabelColor = colors.onAccentContainer,
+                    selectedLeadingIconColor = colors.onAccentContainer
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("heatmap_share_intel_toggle")
+            )
+
+            if (shareIntelState.isShareIntelMode) {
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        intelPackImportLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    label = {
+                        Text(
+                            text = "Import Pack",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("heatmap_share_intel_import_button")
+                )
+
+                FilterChip(
+                    selected = showManageIntelPacksSheet,
+                    onClick = { showManageIntelPacksSheet = true },
+                    label = {
+                        Text(
+                            text = "Imported Packs (${shareIntelState.importedPacks.size})",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Layers,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = colors.accentContainer,
+                        selectedLabelColor = colors.onAccentContainer,
+                        selectedLeadingIconColor = colors.onAccentContainer
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("heatmap_share_intel_manage_packs_button")
                 )
             }
         }
@@ -414,6 +636,10 @@ fun HeatmapScreen(
             onMapViewportSettled = { lat, lon ->
                 HeatmapViewModelDelegate.updateDiscreteRoadControlAnchor(lat, lon)
             },
+            isShareIntelMode = shareIntelState.isShareIntelMode,
+            selectedIntelTileIds = shareIntelState.selectedTileIds,
+            intelTileCounts = shareIntelState.tileCounts,
+            onToggleIntelTile = { tileId -> viewModel.toggleIntelExportTile(tileId) },
             modifier = mapModifier
         )
     }
@@ -1365,14 +1591,29 @@ fun HeatmapScreen(
                     .weight(1.15f)
                     .fillMaxHeight()
                     .testTag("heatmap_expanded_map_pane"),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 headerBlock()
-                mapCardBlock(
-                    Modifier
+                shareIntelToolbarBlock()
+                Box(
+                    modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                )
+                ) {
+                    mapCardBlock(Modifier.fillMaxSize())
+                    if (shareIntelState.isShareIntelMode) {
+                        ShareIntelFloatingSelectionBar(
+                            totals = selectedIntelTotals,
+                            isExpandedWidth = true,
+                            onCancel = { viewModel.exitShareIntelMode(clearSelection = true) },
+                            onExport = { showIntelExportSheet = true },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 12.dp, vertical = 12.dp)
+                                .navigationBarsPadding()
+                        )
+                    }
+                }
             }
             LazyColumn(
                 modifier = Modifier
@@ -1384,13 +1625,74 @@ fun HeatmapScreen(
                 content = controlsAndListsBlock
             )
         }
+    } else if (shareIntelState.isShareIntelMode) {
+        // Compact (< 600dp) Share Intel Mode: expand map to full screen with toolbar & floating bar
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 8.dp)
+                .testTag("heatmap_review_screen"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Share Intel Mode",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.accentContainer,
+                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                    modifier = Modifier.testTag("share_intel_tile_cap_badge")
+                ) {
+                    Text(
+                        text = "${selectedIntelTotals.tileCount}/${IntelPackCodec.MAX_SELECTED_TILES} TILES",
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onAccentContainer,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+            shareIntelToolbarBlock()
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("heatmap_share_intel_fullscreen_map_pane")
+            ) {
+                mapCardBlock(Modifier.fillMaxSize())
+                ShareIntelFloatingSelectionBar(
+                    totals = selectedIntelTotals,
+                    isExpandedWidth = false,
+                    onCancel = { viewModel.exitShareIntelMode(clearSelection = true) },
+                    onExport = { showIntelExportSheet = true },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                        .navigationBarsPadding()
+                )
+            }
+        }
     } else {
         Column(
             modifier = modifier
                 .fillMaxSize()
                 .testTag("heatmap_review_screen")
         ) {
-            // Top 45%: Compact header + pinned map canvas
+            // Top 45%: Compact header + Share Intel entry + pinned map canvas
             Column(
                 modifier = Modifier
                     .weight(0.45f)
@@ -1412,7 +1714,30 @@ fun HeatmapScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    FilterChip(
+                        selected = false,
+                        onClick = { toggleShareIntelMode() },
+                        label = {
+                            Text(
+                                text = "Share Intel",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("heatmap_share_intel_toggle")
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = colors.accentContainer,
@@ -1454,7 +1779,8 @@ fun HeatmapScreen(
     }
 
     // Modal Bottom Sheet for tapping a spatial radar cluster
-    selectedSpatialCluster?.let { cluster ->
+    if (!shareIntelState.isShareIntelMode) {
+        selectedSpatialCluster?.let { cluster ->
         ClusterSignatureBottomSheet(
             cluster = cluster,
             onMuteSignature = { signature, radiusMeters, matchHeading ->
@@ -1582,6 +1908,291 @@ fun HeatmapScreen(
             },
             onDismiss = { pendingManualInsertCoords = null }
         )
+    }
+    } // end if (!shareIntelState.isShareIntelMode)
+
+    // Share Intel Mode: Responsive Export Sheet -> SAF CreateDocument(.json)
+    if (showIntelExportSheet) {
+        ShareIntelExportSheet(
+            selectedTileIds = shareIntelState.selectedTileIds,
+            tileCounts = shareIntelState.tileCounts,
+            prefs = shareIntelState.prefs,
+            isExpandedWidth = isExpandedWidth,
+            isExporting = isExportingIntelPack,
+            onUpdateContributorHandle = { rawHandle ->
+                viewModel.updateIntelContributorHandle(rawHandle)
+            },
+            onRegenerateScoutHandle = {
+                viewModel.regenerateIntelScoutHandle()
+            },
+            onSetExportAnonymously = { anonymous ->
+                viewModel.setIntelExportAnonymously(anonymous)
+            },
+            onExportPack = { options ->
+                pendingIntelExportOptions = options
+                intelPackExportLauncher.launch(
+                    buildIntelPackExportFilename(
+                        regionTags = options.regionTags,
+                        createdAtMs = options.createdAtMs
+                    )
+                )
+            },
+            onDismiss = {
+                if (!isExportingIntelPack) {
+                    showIntelExportSheet = false
+                }
+            }
+        )
+    }
+
+    // Share Intel Mode: Responsive Import Preview Sheet
+    pendingIntelImportPreview?.let { (rawJson, previewSummary) ->
+        ShareIntelImportPreviewSheet(
+            summary = previewSummary,
+            isExpandedWidth = isExpandedWidth,
+            isImporting = isImportingIntelPack,
+            onConfirmImport = { importOptions ->
+                isImportingIntelPack = true
+                scope.launch {
+                    val result = viewModel.importIntelPackJson(
+                        rawJson = rawJson,
+                        options = importOptions
+                    )
+                    isImportingIntelPack = false
+                    result.onSuccess { imported ->
+                        pendingIntelImportPreview = null
+                        onShowFeedback(imported.summaryMessage(), null, null)
+                    }.onFailure { err ->
+                        onShowFeedback(
+                            err.localizedMessage ?: "Failed to import Intel Pack",
+                            null,
+                            null
+                        )
+                    }
+                }
+            },
+            onDismiss = {
+                if (!isImportingIntelPack) {
+                    pendingIntelImportPreview = null
+                }
+            }
+        )
+    }
+
+    // Share Intel Mode: Responsive Manage Imported Packs Sheet
+    if (showManageIntelPacksSheet) {
+        ShareIntelManagePacksSheet(
+            importedPacks = shareIntelState.importedPacks,
+            isExpandedWidth = isExpandedWidth,
+            removingPackId = removingIntelPackId,
+            onRemovePack = { packId ->
+                removingIntelPackId = packId
+                scope.launch {
+                    val result = viewModel.removeImportedIntelPack(packId)
+                    removingIntelPackId = null
+                    result.onSuccess { removed ->
+                        if (removed != null) {
+                            onShowFeedback(
+                                "Removed Intel Pack from ${removed.contributorHandle} (${removed.tileIds.size} tile(s))",
+                                null,
+                                null
+                            )
+                        }
+                    }.onFailure { err ->
+                        onShowFeedback(
+                            err.localizedMessage ?: "Failed to remove imported Intel Pack",
+                            null,
+                            null
+                        )
+                    }
+                }
+            },
+            onDismiss = {
+                if (removingIntelPackId == null) {
+                    showManageIntelPacksSheet = false
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Pure-JVM builder for privacy-safe SAF Intel Pack filenames (`intel_pack_REGION_YYYY-MM.json`).
+ */
+internal fun buildIntelPackExportFilename(
+    regionTags: List<String>,
+    createdAtMs: Long = System.currentTimeMillis()
+): String {
+    val primaryRegion = regionTags
+        .asSequence()
+        .map { sanitizeIntelRegionTagInput(it) }
+        .firstOrNull { it.isNotEmpty() }
+        ?: "GLOBAL"
+    val yearMonth = IntelPackCodec.coarsenTimestampToYearMonth(createdAtMs)
+    return "intel_pack_${primaryRegion}_${yearMonth}.json"
+}
+
+@Composable
+private fun ShareIntelFloatingSelectionBar(
+    totals: SelectedIntelExportTotals,
+    isExpandedWidth: Boolean,
+    onCancel: () -> Unit,
+    onExport: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val canExport = totals.tileCount > 0 && totals.totalItemCount > 0
+    val countsBreakdown = remember(totals) {
+        val parts = buildList {
+            if (totals.hotspotCount > 0) add("${totals.hotspotCount} hot")
+            if (totals.lockoutCount > 0) add("${totals.lockoutCount} lock")
+            if (totals.roadControlCount > 0) add("${totals.roadControlCount} ctrl")
+            if (totals.cameraCount > 0) add("${totals.cameraCount} cam")
+        }
+        if (parts.isEmpty()) "Tap populated tiles" else parts.joinToString(" • ")
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = colors.canvas.copy(alpha = 0.95f),
+        border = BorderStroke(1.25.dp, colors.accent.copy(alpha = 0.65f)),
+        tonalElevation = 8.dp,
+        shadowElevation = 6.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = if (isExpandedWidth) 640.dp else 520.dp)
+            .testTag("share_intel_floating_bar")
+    ) {
+        if (isExpandedWidth) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "${totals.tileCount} / ${IntelPackCodec.MAX_SELECTED_TILES} tiles • ${totals.totalItemCount} item(s)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = countsBreakdown,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("share_intel_bar_cancel_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = onExport,
+                    enabled = canExport,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("share_intel_bar_export_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Upload,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Export…")
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${totals.tileCount} / ${IntelPackCodec.MAX_SELECTED_TILES} tiles",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = countsBreakdown,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("share_intel_bar_cancel_button")
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = onExport,
+                        enabled = canExport,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .heightIn(min = 48.dp)
+                            .testTag("share_intel_bar_export_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Upload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Export…")
+                    }
+                }
+            }
+        }
     }
 }
 

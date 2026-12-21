@@ -97,6 +97,7 @@ import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.SabreStatus
 import com.example.state.TomTomHealthStatus
+import com.example.state.TopHudFontScale
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
@@ -104,17 +105,16 @@ import com.example.state.VehicleProfileClassifier
 import com.example.state.WazeAlertFilterConfig
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
-import java.util.Locale
 
 /**
- * Consolidated 9-Accordion Settings coordinator.
+ * Consolidated 10-Accordion Settings coordinator.
  *
  * - Keeps ONLY the top Active Vehicle Context + Driver Mode (`Standard` / `Enthusiast`) cards
  *   expanded by default (stacked vertically on `< 600dp`, side-by-side full-width row on `>= 600dp`).
- * - Groups all remaining settings into 9 collapsed-by-default expandable accordions with crisp
+ * - Groups all remaining settings into 10 collapsed-by-default expandable accordions with crisp
  *   1-line live summaries and `Modifier.animateContentSize()`.
- * - On unfolded screens (`>= 600dp`), arranges the 9 accordions in two balanced vertical columns
- *   (Left: 5, Right: 4) with `16.dp` spacing so expanding one column never leaves blank gaps
+ * - On unfolded screens (`>= 600dp`), arranges the 10 accordions in two balanced vertical columns
+ *   (Left: 5, Right: 5) with `16.dp` spacing so expanding one column never leaves blank gaps
  *   in the opposite column.
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -130,7 +130,7 @@ fun SettingsScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
     val uiPolicy = remember(driverMode) { DriverModeSilo.uiPolicyFor(driverMode) }
-    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val isProjectionMotionLocked by viewModel.isPassengerMotionLocked.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val vehicleProfilesMap by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
@@ -140,18 +140,18 @@ fun SettingsScreen(
     val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
     val gpsLossZones by viewModel.gpsLossZones.collectAsStateWithLifecycle()
 
-    val isMovingAboveLockSpeed = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH
-    val isDriverModeMotionLocked = isMovingAboveLockSpeed && !passengerOverrideConfirmed
+    val isMotionLocked = isProjectionMotionLocked && !passengerOverrideConfirmed
     var pendingDriverModeTarget by rememberSaveable { mutableStateOf<DriverMode?>(null) }
     var showPassengerConfirmDialog by rememberSaveable { mutableStateOf(false) }
     var showSetupWizardRerun by rememberSaveable { mutableStateOf(false) }
 
-    // All 9 top-level accordions collapsed by default
+    // All 10 top-level accordions collapsed by default
     var generalExpanded by rememberSaveable { mutableStateOf(false) }
     var radarExpanded by rememberSaveable { mutableStateOf(false) }
     var lockoutsGarageExpanded by rememberSaveable { mutableStateOf(false) }
     var audioExpanded by rememberSaveable { mutableStateOf(false) }
     var navigationMapExpanded by rememberSaveable { mutableStateOf(false) }
+    var hudGaugesTimingExpanded by rememberSaveable { mutableStateOf(false) }
     var camerasWzSabreExpanded by rememberSaveable { mutableStateOf(false) }
     var roadControlsExpanded by rememberSaveable { mutableStateOf(false) }
     var apiKeysExpanded by rememberSaveable { mutableStateOf(false) }
@@ -181,7 +181,7 @@ fun SettingsScreen(
 
     val handleRequestDriverModeChange: (DriverMode) -> Unit = { targetMode ->
         if (targetMode != driverMode) {
-            if (isDriverModeMotionLocked) {
+            if (isMotionLocked) {
                 pendingDriverModeTarget = targetMode
                 showPassengerConfirmDialog = true
             } else {
@@ -222,7 +222,7 @@ fun SettingsScreen(
             SettingsGeneralAndSetupContent(
                 viewModel = viewModel,
                 settings = settings,
-                isMotionLocked = isDriverModeMotionLocked,
+                isMotionLocked = isMotionLocked,
                 onRequirePassengerConfirm = onRequirePassengerConfirm,
                 onRerunSetupWizard = { showSetupWizardRerun = true }
             )
@@ -235,7 +235,9 @@ fun SettingsScreen(
             settings = settings,
             uiPolicy = uiPolicy,
             expanded = radarExpanded,
-            onToggleExpanded = { radarExpanded = !radarExpanded }
+            onToggleExpanded = { radarExpanded = !radarExpanded },
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
         )
     }
 
@@ -259,7 +261,7 @@ fun SettingsScreen(
                 settings = settings,
                 lockoutRules = lockoutRules,
                 gpsLossZones = gpsLossZones,
-                isMovingAboveLockSpeed = isDriverModeMotionLocked,
+                isMovingAboveLockSpeed = isMotionLocked,
                 onBlockedByMotionLock = onRequirePassengerConfirm,
                 onSetGarageMuteAllowKa = viewModel::setGarageMuteAllowKa,
                 onSetGarageMuteAllowLaser = viewModel::setGarageMuteAllowLaser,
@@ -275,23 +277,15 @@ fun SettingsScreen(
     }
 
     val renderAudioAccordion: @Composable () -> Unit = {
-        val ttsText = if (settings.ttsEnabled) "TTS On" else "TTS Off"
-        val duckingText = if (settings.audioDuckingEnabled) "Ducking On" else "Ducking Off"
-        val tonesText = if (settings.alertTonesEnabled) "Tones On" else "Tones Off"
-        SettingsAccordionCard(
-            title = "Audio & Voice",
-            summary = "$ttsText • $duckingText • $tonesText",
-            icon = Icons.Default.RecordVoiceOver,
+        SettingsAudioAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
             expanded = audioExpanded,
             onToggleExpanded = { audioExpanded = !audioExpanded },
-            testTag = "settings_accordion_audio"
-        ) {
-            SettingsAudioVoiceContent(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy
-            )
-        }
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
     }
 
     val renderNavigationMapAccordion: @Composable () -> Unit = {
@@ -301,7 +295,19 @@ fun SettingsScreen(
             uiPolicy = uiPolicy,
             expanded = navigationMapExpanded,
             onToggleExpanded = { navigationMapExpanded = !navigationMapExpanded },
-            isMotionLocked = isDriverModeMotionLocked,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+
+    val renderHudGaugesTimingAccordion: @Composable () -> Unit = {
+        SettingsHudGaugesTimingAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            expanded = hudGaugesTimingExpanded,
+            onToggleExpanded = { hudGaugesTimingExpanded = !hudGaugesTimingExpanded },
+            isMotionLocked = isMotionLocked,
             onRequirePassengerConfirm = onRequirePassengerConfirm
         )
     }
@@ -313,7 +319,7 @@ fun SettingsScreen(
             uiPolicy = uiPolicy,
             expanded = camerasWzSabreExpanded,
             onToggleExpanded = { camerasWzSabreExpanded = !camerasWzSabreExpanded },
-            isMotionLocked = isDriverModeMotionLocked,
+            isMotionLocked = isMotionLocked,
             onRequirePassengerConfirm = onRequirePassengerConfirm,
             modifier = Modifier.bringIntoViewRequester(mapCamerasBringIntoViewRequester)
         )
@@ -325,7 +331,7 @@ fun SettingsScreen(
             settings = settings,
             expanded = roadControlsExpanded,
             onToggleExpanded = { roadControlsExpanded = !roadControlsExpanded },
-            isMotionLocked = isDriverModeMotionLocked,
+            isMotionLocked = isMotionLocked,
             onRequirePassengerConfirm = onRequirePassengerConfirm
         )
     }
@@ -336,7 +342,7 @@ fun SettingsScreen(
             settings = settings,
             expanded = apiKeysExpanded,
             onToggleExpanded = { apiKeysExpanded = !apiKeysExpanded },
-            isMotionLocked = isDriverModeMotionLocked,
+            isMotionLocked = isMotionLocked,
             onRequirePassengerConfirm = onRequirePassengerConfirm,
             onOpenDiagnostics = onOpenDiagnostics,
             modifier = Modifier.bringIntoViewRequester(apiKeysBringIntoViewRequester)
@@ -349,7 +355,9 @@ fun SettingsScreen(
             settings = settings,
             uiPolicy = uiPolicy,
             expanded = tripsStorageExpanded,
-            onToggleExpanded = { tripsStorageExpanded = !tripsStorageExpanded }
+            onToggleExpanded = { tripsStorageExpanded = !tripsStorageExpanded },
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
         )
     }
 
@@ -384,8 +392,8 @@ fun SettingsScreen(
                 )
                 SettingsDriverModeSelectorCard(
                     activeMode = driverMode,
-                    isMotionLocked = isDriverModeMotionLocked,
-                    isMovingAboveLockSpeed = isMovingAboveLockSpeed,
+                    isMotionLocked = isMotionLocked,
+                    isMovingAboveLockSpeed = isProjectionMotionLocked,
                     passengerOverrideConfirmed = passengerOverrideConfirmed,
                     onSelectMode = handleRequestDriverModeChange,
                     onRequestPassengerConfirm = onRequirePassengerConfirm,
@@ -394,7 +402,7 @@ fun SettingsScreen(
                 )
             }
 
-            // Two balanced vertical accordion columns (Left: 5, Right: 4)
+            // Two balanced vertical accordion columns (Left: 5, Right: 5)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -418,6 +426,7 @@ fun SettingsScreen(
                         .testTag("settings_expanded_right_pane"),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    renderHudGaugesTimingAccordion()
                     renderCamerasWzSabreAccordion()
                     renderRoadControlsAccordion()
                     renderApiKeysAccordion()
@@ -431,8 +440,8 @@ fun SettingsScreen(
             )
             SettingsDriverModeSelectorCard(
                 activeMode = driverMode,
-                isMotionLocked = isDriverModeMotionLocked,
-                isMovingAboveLockSpeed = isMovingAboveLockSpeed,
+                isMotionLocked = isMotionLocked,
+                isMovingAboveLockSpeed = isProjectionMotionLocked,
                 passengerOverrideConfirmed = passengerOverrideConfirmed,
                 onSelectMode = handleRequestDriverModeChange,
                 onRequestPassengerConfirm = onRequirePassengerConfirm,
@@ -444,6 +453,7 @@ fun SettingsScreen(
             renderLockoutsGarageAccordion()
             renderAudioAccordion()
             renderNavigationMapAccordion()
+            renderHudGaugesTimingAccordion()
             renderCamerasWzSabreAccordion()
             renderRoadControlsAccordion()
             renderApiKeysAccordion()
@@ -635,7 +645,9 @@ private fun SettingsRadarAccordion(
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy,
     expanded: Boolean,
-    onToggleExpanded: () -> Unit
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
 ) {
     val quietText = if (settings.lowSpeedQuietMph > 0) "Quiet <${settings.lowSpeedQuietMph} mph" else "Quiet Off"
     val bsmText = if (settings.bsmFilterEnabled) "BSM Lvl ${settings.bsmSuppressionThreshold}" else "BSM Off"
@@ -652,7 +664,41 @@ private fun SettingsRadarAccordion(
         SettingsRadarQuietRideContent(
             viewModel = viewModel,
             settings = settings,
-            uiPolicy = uiPolicy
+            uiPolicy = uiPolicy,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+}
+
+@Composable
+private fun SettingsAudioAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
+) {
+    val ttsText = if (settings.ttsEnabled) "TTS On" else "TTS Off"
+    val duckingText = if (settings.audioDuckingEnabled) "Ducking On" else "Ducking Off"
+    val tonesText = if (settings.alertTonesEnabled) "Tones On" else "Tones Off"
+
+    SettingsAccordionCard(
+        title = "Audio & Voice",
+        summary = "$ttsText • $duckingText • $tonesText",
+        icon = Icons.Default.RecordVoiceOver,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "settings_accordion_audio"
+    ) {
+        SettingsAudioVoiceContent(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
         )
     }
 }
@@ -683,15 +729,15 @@ private fun SettingsNavigationMapAccordion(
     } else {
         "Zoom: Manual"
     }
-    val previewSummary = when {
-        uiPolicy.isStandardMode -> "Preview: Auto"
-        RadarHudSettings.isTurnPreviewAlways(settings.clampedHighwayPreGateLookaheadMiles) -> "Preview: Always"
-        else -> String.format(Locale.US, "Preview: %.1f mi", settings.clampedHighwayPreGateLookaheadMiles)
+    val routingSummary = when {
+        uiPolicy.isEnthusiastMode && settings.twistyRouteEnabled -> "Driver's Route"
+        settings.showTrafficLayer -> "Traffic On"
+        else -> "Traffic Off"
     }
 
     SettingsAccordionCard(
         title = "Navigation & Map",
-        summary = "$mapLabel • $zoomSummary • $previewSummary",
+        summary = "$mapLabel • $zoomSummary • $routingSummary",
         icon = Icons.Default.Map,
         expanded = expanded,
         onToggleExpanded = onToggleExpanded,
@@ -699,6 +745,45 @@ private fun SettingsNavigationMapAccordion(
         modifier = modifier
     ) {
         SettingsNavigationAndMapContent(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+}
+
+@Composable
+private fun SettingsHudGaugesTimingAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val topHudFontScale by viewModel.topHudFontScale.collectAsStateWithLifecycle()
+    val summary = formatHudGaugesTimingAccordionSummary(
+        topHudFontLabel = TopHudFontScale.fromScale(topHudFontScale).label,
+        upcomingStepsCount = settings.clampedCockpitUpcomingStepsCount,
+        showAltitudeInStatusPill = settings.showAltitudeInStatusPill,
+        isStandardMode = uiPolicy.isStandardMode,
+        telemetrySlotLabel = settings.telemetrySlotMode.shortLabel
+    )
+
+    SettingsAccordionCard(
+        title = "HUD, Gauges & Timing",
+        summary = summary,
+        icon = Icons.Default.Speed,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "settings_accordion_hud_gauges_timing",
+        modifier = modifier
+    ) {
+        SettingsHudGaugesTimingContent(
             viewModel = viewModel,
             settings = settings,
             uiPolicy = uiPolicy,
@@ -851,7 +936,9 @@ private fun SettingsTripsStorageAccordion(
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy,
     expanded: Boolean,
-    onToggleExpanded: () -> Unit
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
 ) {
     val cacheStats by viewModel.mapTileCacheStats.collectAsStateWithLifecycle()
     val breadcrumbsText = if (settings.showBreadcrumbs7Day) "Breadcrumbs On" else "Breadcrumbs Off"
@@ -867,7 +954,9 @@ private fun SettingsTripsStorageAccordion(
         SettingsTripsAndStorageContent(
             viewModel = viewModel,
             settings = settings,
-            uiPolicy = uiPolicy
+            uiPolicy = uiPolicy,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
         )
     }
 }

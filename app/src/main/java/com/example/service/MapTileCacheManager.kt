@@ -1,9 +1,12 @@
 package com.example.service
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.drawable.Drawable
+import com.example.state.DEFAULT_MAP_TILE_CACHE_MAX_MB
 import com.example.state.RadarAppState
 import com.example.state.SettingsStore
+import com.example.state.sanitizeMapTileCacheMaxMb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -14,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.ExpirableBitmapDrawable
 import org.osmdroid.tileprovider.MapTileProviderBasic
@@ -47,7 +51,20 @@ object MapTileCachePolicy {
 
     const val CACHE_MAX_BYTES: Long = 500L * 1024L * 1024L
     const val CACHE_TRIM_BYTES: Long = 400L * 1024L * 1024L
+    const val CACHE_TRIM_RATIO: Double = 0.90
     const val DEFAULT_AVG_TILE_BYTES: Long = 18_500L
+
+    /**
+     * Pure-JVM helper computing the maximum tile cache byte budget for a sanitized `250–750 MB` cap.
+     */
+    fun computeCacheMaxBytes(capMb: Int): Long =
+        sanitizeMapTileCacheMaxMb(capMb).toLong() * 1024L * 1024L
+
+    /**
+     * Pure-JVM helper computing the 90% trim target in bytes for a sanitized `250–750 MB` cap.
+     */
+    fun computeTrimTargetBytes(capMb: Int): Long =
+        (sanitizeMapTileCacheMaxMb(capMb) * CACHE_TRIM_RATIO).toLong() * 1024L * 1024L
 
     enum class TileCategory {
         STATIC_MAP,
@@ -551,6 +568,11 @@ object MapTileCacheManager {
     private val networkFetchesCount = AtomicLong(0L)
     private val estimatedBytesSavedCount = AtomicLong(0L)
     private val avgTileBytes = AtomicLong(MapTileCachePolicy.DEFAULT_AVG_TILE_BYTES)
+    private val activeMaxBytes = AtomicLong(MapTileCachePolicy.CACHE_MAX_BYTES)
+    private val activeTrimBytes = AtomicLong(MapTileCachePolicy.computeTrimTargetBytes(DEFAULT_MAP_TILE_CACHE_MAX_MB))
+
+    @Volatile
+    private var applicationContextRef: Context? = null
 
     @Volatile
     private var settingsStore: SettingsStore? = null
@@ -565,6 +587,143 @@ object MapTileCacheManager {
 
     private var persistJob: Job? = null
 
+    /**
+     * Pure-JVM helper delegating to [MapTileCachePolicy.computeCacheMaxBytes].
+     */
+    fun computeCacheMaxBytes(capMb: Int): Long = MapTileCachePolicy.computeCacheMaxBytes(capMb)
+
+    /**
+     * Pure-JVM helper delegating to [MapTileCachePolicy.computeTrimTargetBytes].
+     */
+    fun computeTrimTargetBytes(capMb: Int): Long = MapTileCachePolicy.computeTrimTargetBytes(capMb)
+
+    /**
+     * Updates osmdroid's live filesystem tile cache max/trim limits and published stats
+     * for the sanitized `250–750 MB` cap.
+     */
+    fun applyCacheLimitMb(capMb: Int) {
+        val sanitizedMb = sanitizeMapTileCacheMaxMb(capMb)
+        val maxBytes = MapTileCachePolicy.computeCacheMaxBytes(sanitizedMb)
+        val trimBytes = MapTileCachePolicy.computeTrimTargetBytes(sanitizedMb)
+        activeMaxBytes.set(maxBytes)
+        activeTrimBytes.set(trimBytes)
+        runCatching {
+            val osmConfig = Configuration.getInstance()
+            osmConfig.tileFileSystemCacheMaxBytes = maxBytes
+            osmConfig.tileFileSystemCacheTrimBytes = trimBytes
+        }
+        _stats.update { it.copy(maxBytes = maxBytes) }
+    }
+
+    /**
+     * Applies the sanitized `250–750 MB` cap and, when lowered below current on-disk cache usage,
+     * performs oldest-first eviction on [Dispatchers.IO] down to [computeTrimTargetBytes].
+     */
+    suspend fun trimCacheToLimitOnIo(capMb: Int) {
+        val sanitizedMb = sanitizeMapTileCacheMaxMb(capMb)
+        applyCacheLimitMb(sanitizedMb)
+        val maxBytes = MapTileCachePolicy.computeCacheMaxBytes(sanitizedMb)
+        val trimTargetBytes = MapTileCachePolicy.computeTrimTargetBytes(sanitizedMb)
+
+        withContext(Dispatchers.IO) {
+            val appContext = applicationContextRef
+            val currentUsedBytes = if (appContext != null) {
+                measureDiskCache(appContext).first
+            } else {
+                maxOf(_stats.value.usedBytes, runCatching { sharedSqlWriter?.size ?: 0L }.getOrDefault(0L))
+            }
+            if (currentUsedBytes <= maxBytes) {
+                if (appContext != null) {
+                    refreshStatsInternal(appContext)
+                }
+                return@withContext
+            }
+
+            var remainingBytes = currentUsedBytes
+
+            // 1. Evict stray filesystem tile files oldest-first by lastModified
+            val tileDir = resolveActiveTileCacheDir(appContext)
+            if (tileDir != null && tileDir.exists()) {
+                val strayFiles = runCatching {
+                    tileDir.walkTopDown()
+                        .filter { it.isFile && !it.name.startsWith("cache.db") }
+                        .sortedBy { it.lastModified() }
+                        .toList()
+                }.getOrDefault(emptyList())
+                for (file in strayFiles) {
+                    if (remainingBytes <= trimTargetBytes) break
+                    val len = file.length().coerceAtLeast(0L)
+                    if (runCatching { file.delete() }.getOrDefault(false)) {
+                        remainingBytes = (remainingBytes - len).coerceAtLeast(0L)
+                    }
+                }
+            }
+
+            // 2. Ask osmdroid's SqlTileWriter to run its oldest-first cleanup against updated trimBytes
+            if (remainingBytes > trimTargetBytes) {
+                runCatching { getOrCreateSqlWriter().runCleanupOperation() }
+                remainingBytes = if (appContext != null) {
+                    measureDiskCache(appContext).first
+                } else {
+                    runCatching { sharedSqlWriter?.size ?: remainingBytes }.getOrDefault(remainingBytes)
+                }
+            }
+
+            // 3. Enforce deterministic oldest-first SQLite eviction if cache.db still exceeds cap
+            if (remainingBytes > maxBytes && tileDir != null) {
+                val dbFile = File(tileDir, "cache.db")
+                if (dbFile.exists() && dbFile.isFile) {
+                    evictOldestSqliteTiles(dbFile, trimTargetBytes)
+                }
+            }
+
+            if (appContext != null) {
+                refreshStatsInternal(appContext)
+            } else {
+                val refreshedSize = runCatching { sharedSqlWriter?.size ?: remainingBytes }.getOrDefault(remainingBytes)
+                _stats.update { it.copy(usedBytes = refreshedSize.coerceAtLeast(0L), maxBytes = maxBytes) }
+            }
+        }
+    }
+
+    private fun resolveActiveTileCacheDir(appContext: Context?): File? {
+        if (appContext != null) {
+            return File(resolveDurableOsmBaseDir(appContext), "tiles")
+        }
+        return runCatching { Configuration.getInstance().osmdroidTileCache }.getOrNull()
+    }
+
+    private fun evictOldestSqliteTiles(dbFile: File, trimTargetBytes: Long) {
+        var db: SQLiteDatabase? = null
+        try {
+            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+            var deletedAny = false
+            val avgBytes = avgTileBytes.get().coerceIn(4_096L, 250_000L)
+            var estimatedBytes = dbFile.length()
+            var iterations = 0
+            while (estimatedBytes > trimTargetBytes && iterations < 512) {
+                iterations++
+                val rowsRemoved = runCatching {
+                    db.compileStatement(
+                        "DELETE FROM tiles WHERE rowid IN (" +
+                            "SELECT rowid FROM tiles ORDER BY COALESCE(expires, 0) ASC, rowid ASC LIMIT 256" +
+                            ")"
+                    ).use { stmt -> stmt.executeUpdateDelete() }
+                }.getOrDefault(0)
+                if (rowsRemoved <= 0) break
+                deletedAny = true
+                estimatedBytes = (estimatedBytes - rowsRemoved.toLong() * avgBytes).coerceAtLeast(0L)
+            }
+            if (deletedAny) {
+                runCatching { db.execSQL("VACUUM") }
+            }
+        } catch (_: Exception) {
+            // Non-fatal: osmdroid will continue managing cache.db on subsequent writes
+        } finally {
+            runCatching { db?.close() }
+        }
+    }
+
     fun resolveDurableOsmBaseDir(context: Context): File {
         val parent = runCatching { context.noBackupFilesDir }.getOrNull() ?: context.filesDir
         return File(parent, "osmdroid").apply { mkdirs() }
@@ -572,6 +731,8 @@ object MapTileCacheManager {
 
     fun init(context: Context) {
         val appContext = context.applicationContext
+        applicationContextRef = appContext
+        applyCacheLimitMb(RadarAppState.settings.value.clampedMapTileCacheMaxMb)
         val store = settingsStore ?: synchronized(this) {
             settingsStore ?: SettingsStore(appContext).also { settingsStore = it }
         }
@@ -635,6 +796,7 @@ object MapTileCacheManager {
         tileSource: ITileSource
     ): MapTileProviderBasic {
         val appContext = context.applicationContext
+        applicationContextRef = appContext
         if (settingsStore == null) init(appContext)
         val writer = getOrCreateSharedWriter()
         return DualTtlMapTileProvider(appContext, tileSource, writer)
@@ -695,6 +857,7 @@ object MapTileCacheManager {
 
     fun refreshStatsAsync(context: Context) {
         val appContext = context.applicationContext
+        applicationContextRef = appContext
         if (settingsStore == null) init(appContext)
         scope.launch {
             refreshStatsInternal(appContext)
@@ -703,6 +866,7 @@ object MapTileCacheManager {
 
     fun clearCacheAsync(context: Context) {
         val appContext = context.applicationContext
+        applicationContextRef = appContext
         if (settingsStore == null) init(appContext)
         _stats.update { it.copy(isClearing = true, lastStatusMessage = null) }
         scope.launch {
@@ -797,7 +961,7 @@ object MapTileCacheManager {
         _stats.update {
             it.copy(
                 usedBytes = used,
-                maxBytes = MapTileCachePolicy.CACHE_MAX_BYTES,
+                maxBytes = activeMaxBytes.get(),
                 cachedTileCount = count,
                 apiCallsSaved = apiCallsSavedCount.get(),
                 networkFetches = networkFetchesCount.get(),
@@ -839,12 +1003,15 @@ object MapTileCacheManager {
         persistJob?.cancel()
         persistJob = null
         customBaseTileBitmapLoader = null
+        applicationContextRef = null
         hydratedFromStore.set(false)
         settingsStore = null
         apiCallsSavedCount.set(statsOverride.apiCallsSaved)
         networkFetchesCount.set(statsOverride.networkFetches)
         estimatedBytesSavedCount.set(statsOverride.estimatedBytesSaved)
         avgTileBytes.set(MapTileCachePolicy.DEFAULT_AVG_TILE_BYTES)
+        activeMaxBytes.set(statsOverride.maxBytes)
+        activeTrimBytes.set(MapTileCachePolicy.computeTrimTargetBytes(DEFAULT_MAP_TILE_CACHE_MAX_MB))
         _stats.value = statsOverride
     }
 }

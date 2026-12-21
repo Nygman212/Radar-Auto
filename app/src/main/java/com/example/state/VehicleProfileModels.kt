@@ -2026,11 +2026,11 @@ object EvRangeEstimator {
     const val RECENT_EFFICIENCY_MIN_TIMED_MILES: Double = 0.75
     const val RECENT_EFFICIENCY_MIN_WINDOW_MS: Long = 45_000L
     const val RECENT_EFFICIENCY_MIN_BATTERY_DROP_PCT: Double = 0.5
-    const val RECENT_EFFICIENCY_SOC_ANCHOR_MIN_DROP_PCT: Double = 1.0
+    const val RECENT_EFFICIENCY_SOC_ANCHOR_MIN_DROP_PCT: Double = 2.0
     const val RECENT_EFFICIENCY_SAMPLE_SOC_EPSILON: Float = 0.05f
     const val RECENT_EFFICIENCY_SAMPLE_RANGE_EPSILON_METERS: Float = 160.9344f
     const val RECENT_EFFICIENCY_SAMPLE_DIST_CADENCE_MILES: Double = 0.25
-    const val RECENT_EFFICIENCY_EMA_ALPHA: Double = 0.35
+    const val RECENT_EFFICIENCY_EMA_ALPHA: Double = 0.25
     const val RECENT_EFFICIENCY_MAX_SAMPLES: Int = 48
 
     private const val ARRIVAL_EMA_ALPHA: Double = 0.35
@@ -2309,9 +2309,9 @@ object EvRangeEstimator {
      * Computes rolling recent EV efficiency (`Ins:`, canonical `mi/kWh`) over a tightened ~1.0–1.5 mi
      * rolling window:
      * - Primary fast signal: `rangeRemainingMeters` drop scaled by [effectiveBaselineMiPerKwh].
-     * - Energy anchor: `batteryPercent` + [usableBatteryKwh] when `deltaBattPct >= 1.0%` (blended with
-     *   the range signal when both are valid, or used directly when range is missing/flat/rising).
-     * - Applies fast EMA smoothing (`alpha = 0.35`) against [previousRecentWindowMiPerKwh] and clamps
+     * - Energy anchor: `batteryPercent` + [usableBatteryKwh] when `deltaBattPct >= 2.0%` (blended with
+     *   the range signal when both are valid, or used directly at `>= 0.5%` when range is missing/flat/rising).
+     * - Applies EMA smoothing (`alpha = 0.25`) against [previousRecentWindowMiPerKwh] and clamps
      *   the canonical output to `0.5..8.0 mi/kWh`.
      */
     fun computeRecentWindowMiPerKwh(
@@ -2648,7 +2648,8 @@ object EvRangeEstimator {
         persistedRollingMilesPerPercent: Double? = null,
         persistedLastKnownBatteryPercent: Float? = null,
         recentEfficiencySamples: List<EvEfficiencySample> = emptyList(),
-        previousRecentWindowMiPerKwh: Double? = null
+        previousRecentWindowMiPerKwh: Double? = null,
+        advanceRecentWindowEma: Boolean = true
     ): EstimateWithSmoothing {
         val normConfig = evConfig.normalized()
         val resolvedIsElectric = normConfig.isResolvedElectric(
@@ -2851,12 +2852,23 @@ object EvRangeEstimator {
         } else {
             normConfig.evBaselineMiPerKwh
         }
-        val recentWindowMiPerKwh = computeRecentWindowMiPerKwh(
-            samples = recentEfficiencySamples,
-            usableBatteryKwh = effectiveUsableKwh,
-            effectiveBaselineMiPerKwh = effectiveBaselineMiPerKwh,
-            previousRecentWindowMiPerKwh = previousRecentWindowMiPerKwh
-        )
+        val prevRecentClamped = previousRecentWindowMiPerKwh
+            ?.takeIf { it.isFinite() }
+            ?.coerceIn(RECENT_EFFICIENCY_MIN_MI_PER_KWH, RECENT_EFFICIENCY_MAX_MI_PER_KWH)
+        val recentWindowMiPerKwh = if (
+            !advanceRecentWindowEma &&
+            recentEfficiencySamples.size >= 2 &&
+            prevRecentClamped != null
+        ) {
+            prevRecentClamped
+        } else {
+            computeRecentWindowMiPerKwh(
+                samples = recentEfficiencySamples,
+                usableBatteryKwh = effectiveUsableKwh,
+                effectiveBaselineMiPerKwh = effectiveBaselineMiPerKwh,
+                previousRecentWindowMiPerKwh = previousRecentWindowMiPerKwh
+            )
+        }
 
         return EstimateWithSmoothing(
             state = EvTelemetryState(

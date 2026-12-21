@@ -224,13 +224,17 @@ internal object TurnSubPillBinder {
         return ageMs <= EV_TELEMETRY_STALE_WINDOW_MS
     }
 
+    const val EV_EFFICIENCY_PLACEHOLDER: String = "-.-"
+
     /**
      * Formats Trip Average and Instant rolling EV efficiency (`Avg: 2.5 • Ins: 2.3`, 1 decimal,
      * no unit suffix) using the active vehicle's [EvEfficiencyUnit] via
      * [EvRangeEstimator.formatEfficiencyOneDecimal].
      *
-     * Individually omits `Avg:` or `Ins:` while `null` (never renders `--` placeholders) so trip
-     * start remains compact and each metric appends cleanly as soon as it populates.
+     * Whenever fresh EV telemetry is active, always renders both slots using
+     * [EV_EFFICIENCY_PLACEHOLDER] (`"-.-"`) for any metric that has not yet registered so Line 3
+     * remains mounted from `0.0 mi` with zero mid-drive layout bounce. Returns `""` when not
+     * driving an EV or when telemetry is stale.
      */
     fun formatEvEfficiencySummary(
         evTelemetry: EvTelemetryState?,
@@ -241,37 +245,32 @@ internal object TurnSubPillBinder {
         if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
         val state = evTelemetry ?: return ""
         val resolvedUnit = EvEfficiencyUnit.resolve(efficiencyUnit, useMetricUnits)
-        val tripAvgPart = state.tripAvgMiPerKwh
+        val tripAvgValue = state.tripAvgMiPerKwh
             ?.takeIf { it.isFinite() && it > 0.0 }
             ?.let { raw ->
-                val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
-                if (formatted == "--") null else "Avg: $formatted"
+                EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
+                    .takeUnless { it == "--" }
             }
-        val recentPart = state.recentWindowMiPerKwh
+            ?: EV_EFFICIENCY_PLACEHOLDER
+        val recentValue = state.recentWindowMiPerKwh
             ?.takeIf { it.isFinite() && it > 0.0 }
             ?.let { raw ->
-                val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
-                if (formatted == "--") null else "Ins: $formatted"
+                EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
+                    .takeUnless { it == "--" }
             }
-        val parts = listOfNotNull(tripAvgPart, recentPart)
-        if (parts.isEmpty()) return ""
-        return parts.joinToString(" • ")
+            ?: EV_EFFICIENCY_PLACEHOLDER
+        return "Avg: $tripAvgValue • Ins: $recentValue"
     }
 
     /**
-     * Returns true when fresh EV telemetry currently includes at least one populated Trip Avg or
-     * Instant rolling efficiency value so the top-left HUD column can safely claim available slack.
+     * Returns true whenever fresh EV telemetry is active so Line 3 (`Avg: -.- • Ins: -.-`)
+     * stays mounted from `0.0 mi` with zero mid-drive layout bounce on both Free Drive and
+     * Active Nav, while returning `false` on ICE/hybrid vehicles or stale telemetry.
      */
     fun hasActiveEvEfficiencyReadout(
         evTelemetry: EvTelemetryState?,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
-        if (!isEvTelemetryFresh(evTelemetry, nowMs)) return false
-        val state = evTelemetry ?: return false
-        val hasTrip = state.tripAvgMiPerKwh?.let { it.isFinite() && it > 0.0 } == true
-        val hasRecent = state.recentWindowMiPerKwh?.let { it.isFinite() && it > 0.0 } == true
-        return hasTrip || hasRecent
-    }
+    ): Boolean = isEvTelemetryFresh(evTelemetry, nowMs)
 
     /**
      * Formats the primary Free-Drive EV telemetry row (`⚡ 86% • 208 mi` or `km` in Metric).

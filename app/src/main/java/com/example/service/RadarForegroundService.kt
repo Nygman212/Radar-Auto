@@ -1533,6 +1533,10 @@ class RadarForegroundService : Service() {
                 } else {
                     false
                 }
+                val persistedIgnoredStops = RoadControlLearningEngine.loadIgnoredStopSigns(
+                    ignoredStopSignsFile()
+                )
+                roadControlLearningEngine.hydrateIgnoredStopSignsIfEmpty(persistedIgnoredStops)
                 val activeNodes = roadControlLearningEngine.currentCachedExternalNodes()
                 if (activeNodes.isNotEmpty()) {
                     val lightCount = activeNodes.count { it.controlType == RoadControlType.TRAFFIC_LIGHT }
@@ -1547,7 +1551,7 @@ class RadarForegroundService : Service() {
                             )
                         }
                     }
-                    if (seededFromMemory || hydratedFromDisk) {
+                    if (seededFromMemory || hydratedFromDisk || persistedIgnoredStops.isNotEmpty()) {
                         recomputeUpcomingRoadControlsNow()
                     }
                 }
@@ -3233,6 +3237,7 @@ class RadarForegroundService : Service() {
             RadarCommand.ClearOsmRoadControlsCache -> {
                 roadControlOsmRefreshJob?.cancel()
                 roadControlOsmRefreshJob = null
+                roadControlLearningEngine.clearIgnoredStopSignsInMemory()
                 roadControlLearningEngine.updateCachedExternalNodes(emptyList())
                 roadControlLearningEngine.resetOsmRefreshThrottle()
                 lastWeeklyRoadControlAttemptAtMs = 0L
@@ -3249,12 +3254,15 @@ class RadarForegroundService : Service() {
                     runCatching {
                         RoadControlLearningEngine.clearPersistedExternalNodes(roadControlDiskCacheFile())
                     }
+                    runCatching {
+                        RoadControlLearningEngine.clearIgnoredStopSigns(ignoredStopSignsFile())
+                    }
                     runCatching { settingsStore.setRoadControlLastSyncEpochMs(0L) }
                 }
                 recomputeUpcomingRoadControlsNow()
                 RadarAppState.appendLog(
                     "ROAD CTRL",
-                    "Cleared cached OSM road controls (local overrides & lockouts preserved)"
+                    "Cleared cached OSM road controls & ignored stop signs (local overrides & lockouts preserved)"
                 )
             }
             RadarCommand.ClearLearnedRoadControls -> {
@@ -5434,6 +5442,31 @@ class RadarForegroundService : Service() {
     private fun roadControlDiskCacheFile(): File =
         File(filesDir, RoadControlLearningEngine.OSM_ROAD_CONTROLS_CACHE_FILENAME)
 
+    private fun ignoredStopSignsFile(): File =
+        File(filesDir, RoadControlLearningEngine.IGNORED_STOP_SIGNS_FILENAME)
+
+    /**
+     * Clears both confirmed directional stop-sign auto-ignores and pending single-pass records
+     * when the vehicle is parked (not projection motion-locked). Returns `true` when executed.
+     */
+    fun clearIgnoredStopSignsWhenParked(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (RadarAppState.evaluatePassengerMotionLockStaleness(nowMs)) {
+            return false
+        }
+        roadControlLearningEngine.clearIgnoredStopSignsInMemory()
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                RoadControlLearningEngine.clearIgnoredStopSigns(ignoredStopSignsFile())
+            }
+        }
+        recomputeUpcomingRoadControlsNow()
+        RadarAppState.appendLog(
+            "ROAD CTRL",
+            "Reset auto-ignored directional OSM stop signs (confirmed & pending)"
+        )
+        return true
+    }
+
     private fun recomputeUpcomingRoadControlsNow() {
         val settings = RadarAppState.settings.value
         if (!settings.showRoadControlsEnabled) {
@@ -5746,6 +5779,25 @@ class RadarForegroundService : Service() {
         )
         roadControlTickJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
+                RadarAppState.evaluatePassengerMotionLockStaleness(nowMs)
+                val passEval = roadControlLearningEngine.evaluateLiveStopSignPass(
+                    location = snapshotLoc,
+                    speedMph = speedMph,
+                    routePoints = routePts,
+                    nowMs = nowMs
+                )
+                if (passEval.changed) {
+                    RoadControlLearningEngine.saveIgnoredStopSigns(
+                        ignoredStopSignsFile(),
+                        passEval.updatedEntries
+                    )
+                    if (passEval.newlyIgnoredNodeIds.isNotEmpty()) {
+                        RadarAppState.appendLog(
+                            "ROAD CTRL",
+                            "Auto-ignored ${passEval.newlyIgnoredNodeIds.size} directional OSM stop sign(s) after rolling passes"
+                        )
+                    }
+                }
                 val upcoming = roadControlLearningEngine.processLocationTick(
                     location = snapshotLoc,
                     speedMph = speedMph,

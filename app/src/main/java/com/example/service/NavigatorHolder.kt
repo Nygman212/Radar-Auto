@@ -29,12 +29,15 @@ import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RoutePoi
 import com.example.state.RoutingFallbackNotice
+import com.example.state.TwistyDetourCap
 import com.example.state.legDistanceMeters
 import com.google.android.gms.location.LocationServices
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -52,6 +55,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Pure TomTom Turn-by-Turn Routing & Guidance engine providing:
@@ -146,6 +150,10 @@ object NavigatorHolder {
     private const val CACHED_LOOKUP_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS = 350.0
     const val FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS: Double = 120.0
     const val ENTRANCE_PIN_ORIGIN_SNAP_MAX_SPEED_MPH: Double = 12.0
+    internal const val DRIVERS_ROUTE_MIN_DISTANCE_METERS: Double = 8_046.72   // 5.0 miles
+    internal const val DRIVERS_ROUTE_MAX_DISTANCE_METERS: Double = 804_672.0  // 500.0 miles
+    internal const val DRIVERS_ROUTE_MIN_PATH_DIVERGENCE_RATIO: Double = 0.03 // 3%
+    private const val DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS: Double = 100.0
 
     private val HIGHWAY_ROAD_TAGS = setOf(
         "limitedaccess",
@@ -836,6 +844,191 @@ object NavigatorHolder {
             }
         }
         return unique
+    }
+
+    /**
+     * Pure-JVM eligibility gate for parallel Enthusiast Driver's Route (`routeType=thrilling`) fetch:
+     * requires `twistyEnabled && isInitialPlan && isTomTomActive` and route distance in
+     * `5.0..500.0` miles (`8_046.72..804_672.0` m).
+     */
+    internal fun isEligibleForDriversRoute(
+        twistyEnabled: Boolean,
+        primaryDistanceMeters: Double,
+        isInitialPlan: Boolean,
+        isTomTomActive: Boolean
+    ): Boolean {
+        if (!twistyEnabled || !isInitialPlan || !isTomTomActive) return false
+        if (!primaryDistanceMeters.isFinite()) return false
+        return primaryDistanceMeters in DRIVERS_ROUTE_MIN_DISTANCE_METERS..DRIVERS_ROUTE_MAX_DISTANCE_METERS
+    }
+
+    private fun subsampleRoutePoints(
+        points: List<LatLngPoint>,
+        maxPoints: Int = 128
+    ): List<LatLngPoint> {
+        if (points.size <= maxPoints || maxPoints < 2) return points
+        val lastIdx = points.lastIndex
+        return List(maxPoints) { i ->
+            val idx = ((i.toDouble() * lastIdx) / (maxPoints - 1)).roundToInt().coerceIn(0, lastIdx)
+            points[idx]
+        }
+    }
+
+    private fun pointToSegmentMeters(
+        point: LatLngPoint,
+        segStart: LatLngPoint,
+        segEnd: LatLngPoint
+    ): Double {
+        val refLatRad = Math.toRadians((segStart.lat + segEnd.lat) * 0.5)
+        val metersPerDegLat = 111_320.0
+        val metersPerDegLng = (111_320.0 * cos(refLatRad)).coerceAtLeast(1.0)
+        val px = (point.lng - segStart.lng) * metersPerDegLng
+        val py = (point.lat - segStart.lat) * metersPerDegLat
+        val sx = (segEnd.lng - segStart.lng) * metersPerDegLng
+        val sy = (segEnd.lat - segStart.lat) * metersPerDegLat
+        val segLenSq = sx * sx + sy * sy
+        val t = if (segLenSq <= 1e-6) {
+            0.0
+        } else {
+            ((px * sx + py * sy) / segLenSq).coerceIn(0.0, 1.0)
+        }
+        val dx = px - t * sx
+        val dy = py - t * sy
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    /**
+     * Pure-JVM length-weighted fraction (`0.0..1.0`) of [candidate]'s path whose segment midpoints
+     * lie more than [DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS] away from [fastest].
+     */
+    internal fun computeRoutePathDivergenceRatio(
+        fastest: OpenRoutePlan,
+        candidate: OpenRoutePlan
+    ): Double {
+        val fastPts = subsampleRoutePoints(fastest.points, maxPoints = 128)
+        val candPts = subsampleRoutePoints(candidate.points, maxPoints = 128)
+        if (fastPts.size < 2 || candPts.size < 2) {
+            val baseDist = fastest.totalDistanceMeters.coerceAtLeast(1).toDouble()
+            return abs(candidate.totalDistanceMeters - fastest.totalDistanceMeters) / baseDist
+        }
+        var totalCandLen = 0.0
+        var divergedLen = 0.0
+        for (i in 0 until candPts.lastIndex) {
+            val a = candPts[i]
+            val b = candPts[i + 1]
+            val segLen = AheadFilter.haversineMeters(a, b)
+            if (!segLen.isFinite() || segLen <= 0.0) continue
+            totalCandLen += segLen
+            val mid = LatLngPoint((a.lat + b.lat) * 0.5, (a.lng + b.lng) * 0.5)
+            var minDist = Double.POSITIVE_INFINITY
+            for (j in 0 until fastPts.lastIndex) {
+                val d = pointToSegmentMeters(mid, fastPts[j], fastPts[j + 1])
+                if (d < minDist) {
+                    minDist = d
+                    if (minDist <= DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS) break
+                }
+            }
+            if (minDist > DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS) {
+                divergedLen += segLen
+            }
+        }
+        if (totalCandLen <= 0.0) return 0.0
+        return (divergedLen / totalCandLen).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Pure-JVM filter deciding whether a TomTom thrilling alternative should be offered alongside
+     * [fastest]:
+     * - Rejects duplicates (equivalent polyline geometry, same normalized road summary, or `< 3%`
+     *   path divergence from [fastest]).
+     * - Enforces [cap]: `extraDurationSec <= fastest.totalDurationSeconds * cap.maxPercentOver`
+     *   AND `extraDurationSec <= cap.maxExtraMinutes * 60`.
+     */
+    internal fun shouldIncludeDriversRouteAlternative(
+        fastest: OpenRoutePlan,
+        thrilling: OpenRoutePlan,
+        cap: TwistyDetourCap
+    ): Boolean {
+        if (fastest.totalDurationSeconds <= 0 || thrilling.totalDurationSeconds <= 0) return false
+        val extraDurationSec = (thrilling.totalDurationSeconds - fastest.totalDurationSeconds).coerceAtLeast(0)
+        val maxPercentExtraSec = fastest.totalDurationSeconds * cap.maxPercentOver
+        val maxAbsoluteExtraSec = cap.maxExtraMinutes * 60
+        if (extraDurationSec.toDouble() > maxPercentExtraSec || extraDurationSec > maxAbsoluteExtraSec) {
+            return false
+        }
+        if (arePolylinesEquivalent(fastest, thrilling)) return false
+        val fastestSummary = normalizeCorridorName(extractCleanCorridorLabel(fastest))
+        val thrillingSummary = normalizeCorridorName(extractCleanCorridorLabel(thrilling))
+        if (fastestSummary.isNotBlank() && fastestSummary == thrillingSummary) {
+            return false
+        }
+        val divergenceRatio = computeRoutePathDivergenceRatio(fastest, thrilling)
+        if (divergenceRatio < DRIVERS_ROUTE_MIN_PATH_DIVERGENCE_RATIO) {
+            return false
+        }
+        return true
+    }
+
+    private suspend fun awaitAndAttachDriversRouteIfFenced(
+        thrillingDeferred: Deferred<OpenRoutePlan?>?,
+        requestToken: Long,
+        expectedDestinationPlaceId: String,
+        primaryPlan: OpenRoutePlan,
+        initialRankedPlans: List<OpenRoutePlan>,
+        usedOsrmFallback: Boolean,
+        twistyEnabled: Boolean,
+        detourCap: TwistyDetourCap
+    ) {
+        if (thrillingDeferred == null) return
+        val isTomTomActive = !usedOsrmFallback && !isOsrmFallbackPlan(primaryPlan)
+        if (!isEligibleForDriversRoute(
+                twistyEnabled = twistyEnabled,
+                primaryDistanceMeters = primaryPlan.totalDistanceMeters.toDouble(),
+                isInitialPlan = true,
+                isTomTomActive = isTomTomActive
+            )
+        ) {
+            thrillingDeferred.cancel()
+            return
+        }
+        val thrillingRaw = runCatching { thrillingDeferred.await() }.getOrNull() ?: return
+        if (routeRequestSeq.get() != requestToken ||
+            RadarAppState.activeDestination.value?.placeId != expectedDestinationPlaceId
+        ) {
+            return
+        }
+        val thrillingTagged = thrillingRaw.copy(isDriversRoute = true)
+        if (!shouldIncludeDriversRouteAlternative(
+                fastest = primaryPlan,
+                thrilling = thrillingTagged,
+                cap = detourCap
+            )
+        ) {
+            return
+        }
+        val currentAlternatives = alternativePlans.ifEmpty { initialRankedPlans }
+        if (currentAlternatives.any { existing ->
+                existing.isDriversRoute || arePolylinesEquivalent(existing, thrillingTagged)
+            }
+        ) {
+            return
+        }
+        if (routeRequestSeq.get() != requestToken ||
+            RadarAppState.activeDestination.value?.placeId != expectedDestinationPlaceId
+        ) {
+            return
+        }
+        val updatedAlternatives = currentAlternatives + thrillingTagged
+        alternativePlans = updatedAlternatives
+        val clampedSelectedIndex = activeAlternativeIndex.coerceIn(0, updatedAlternatives.lastIndex)
+        RadarAppState.updateRouteAlternatives(updatedAlternatives, clampedSelectedIndex)
+        val extraMin = ((thrillingTagged.totalDurationSeconds - primaryPlan.totalDurationSeconds + 30) / 60)
+            .coerceAtLeast(0)
+        val summaryText = thrillingTagged.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
+        RadarAppState.appendLog(
+            "NAV",
+            "Driver's Route alternative added$summaryText (+${extraMin}m, ${updatedAlternatives.size} routes)"
+        )
     }
 
     internal fun pruneRejectedCorridors(
@@ -2584,6 +2777,7 @@ object NavigatorHolder {
 
         rerouteInFlight = true
         routeCalculationJob = scope.launch {
+            var thrillingDeferred: Deferred<OpenRoutePlan?>? = null
             try {
                 val resolvedOrigin = if (resolvedOriginInfo == null) {
                     val fusedLast = resolveFusedLastLocation()
@@ -2596,6 +2790,30 @@ object NavigatorHolder {
                 } else {
                     initialOrigin
                 }
+                val settingsSnapshot = RadarAppState.settings.value
+                val preflightStraightDistMeters = AheadFilter.haversineMeters(
+                    resolvedOrigin,
+                    LatLngPoint(effectiveDestination.lat, effectiveDestination.lng)
+                )
+                val shouldLaunchThrilling = settingsSnapshot.twistyRouteEnabled &&
+                    TomTomRoutingClient.resolvePreFlightFallbackReason() == null &&
+                    preflightStraightDistMeters.isFinite() &&
+                    preflightStraightDistMeters >= DRIVERS_ROUTE_MIN_DISTANCE_METERS * 0.5 &&
+                    preflightStraightDistMeters <= DRIVERS_ROUTE_MAX_DISTANCE_METERS
+                if (shouldLaunchThrilling) {
+                    thrillingDeferred = async {
+                        TomTomRoutingClient.fetchThrillingRouteSuspend(
+                            origin = resolvedOrigin,
+                            destination = effectiveDestination,
+                            avoidTolls = settingsSnapshot.avoidTolls,
+                            avoidHighways = settingsSnapshot.avoidHighways,
+                            vehicleHeadingDeg = sanitizedHeading,
+                            windingness = settingsSnapshot.twistyWindingness,
+                            hilliness = settingsSnapshot.twistyHilliness,
+                            timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
+                        )
+                    }
+                }
                 val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = resolvedOrigin,
                     destination = effectiveDestination,
@@ -2606,6 +2824,7 @@ object NavigatorHolder {
                 if (routeRequestSeq.get() != requestToken ||
                     RadarAppState.activeDestination.value?.placeId != effectiveDestination.placeId
                 ) {
+                    thrillingDeferred?.cancel()
                     return@launch
                 }
                 val rankedPlans = result.routes
@@ -2619,6 +2838,10 @@ object NavigatorHolder {
                         usedOsrmFallback = result.usedOsrmFallback,
                         fallbackReason = result.fallbackReason
                     )
+                    if (routeRequestSeq.get() == requestToken) {
+                        rerouteInFlight = false
+                        clearRecalculatingUiFlags(effectiveDestination.placeId)
+                    }
                     val altSuffix = if (rankedPlans.size > 1) " (${rankedPlans.size} routes)" else ""
                     val trafficSuffix = if (primary.trafficDelaySeconds >= 60) {
                         " • +${(primary.trafficDelaySeconds / 60.0).roundToInt()}m traffic"
@@ -2637,7 +2860,18 @@ object NavigatorHolder {
                     if (autoSimulate) {
                         enableAutoDriveSimulation()
                     }
+                    awaitAndAttachDriversRouteIfFenced(
+                        thrillingDeferred = thrillingDeferred,
+                        requestToken = requestToken,
+                        expectedDestinationPlaceId = effectiveDestination.placeId,
+                        primaryPlan = primary,
+                        initialRankedPlans = rankedPlans,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        twistyEnabled = settingsSnapshot.twistyRouteEnabled,
+                        detourCap = settingsSnapshot.twistyMaxDetourCap
+                    )
                 } else {
+                    thrillingDeferred?.cancel()
                     val activatedCached = tryActivateCachedOfflineRoute(
                         origin = resolvedOrigin,
                         destination = effectiveDestination,
@@ -2655,6 +2889,7 @@ object NavigatorHolder {
                     }
                 }
             } finally {
+                thrillingDeferred?.cancel()
                 if (routeRequestSeq.get() == requestToken) {
                     rerouteInFlight = false
                     clearRecalculatingUiFlags(effectiveDestination.placeId)
@@ -2716,8 +2951,33 @@ object NavigatorHolder {
 
         routeCalculationJob = scope.launch {
             var applied = false
+            var thrillingDeferred: Deferred<OpenRoutePlan?>? = null
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
+                val preflightStraightDistMeters = AheadFilter.haversineMeters(
+                    origin,
+                    LatLngPoint(currentDest.lat, currentDest.lng)
+                )
+                val shouldLaunchThrilling = waypoint == null &&
+                    settings.twistyRouteEnabled &&
+                    TomTomRoutingClient.resolvePreFlightFallbackReason() == null &&
+                    preflightStraightDistMeters.isFinite() &&
+                    preflightStraightDistMeters >= DRIVERS_ROUTE_MIN_DISTANCE_METERS * 0.5 &&
+                    preflightStraightDistMeters <= DRIVERS_ROUTE_MAX_DISTANCE_METERS
+                if (shouldLaunchThrilling) {
+                    thrillingDeferred = async {
+                        TomTomRoutingClient.fetchThrillingRouteSuspend(
+                            origin = origin,
+                            destination = currentDest,
+                            avoidTolls = settings.avoidTolls,
+                            avoidHighways = settings.avoidHighways,
+                            vehicleHeadingDeg = sanitizedHeading,
+                            windingness = settings.twistyWindingness,
+                            hilliness = settings.twistyHilliness,
+                            timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
+                        )
+                    }
+                }
                 val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = origin,
                     destination = currentDest,
@@ -2731,6 +2991,7 @@ object NavigatorHolder {
                 if (!isRouteGenerationCurrent(requestToken) ||
                     RadarAppState.activeDestination.value?.placeId != currentDest.placeId
                 ) {
+                    thrillingDeferred?.cancel()
                     return@launch
                 }
                 val plans = result.routes
@@ -2746,10 +3007,27 @@ object NavigatorHolder {
                         fallbackReason = result.fallbackReason,
                         previousOriginOverride = origin
                     )
+                    if (routeRequestSeq.get() == requestToken) {
+                        rerouteInFlight = false
+                        clearRecalculatingUiFlags(currentDest.placeId)
+                    }
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated ($prefTags)")
                     RadarAppState.appendLog("NAV", "Recalculated ${chosen.routingProvider} route with preferences: $prefTags")
+                    if (waypoint == null) {
+                        awaitAndAttachDriversRouteIfFenced(
+                            thrillingDeferred = thrillingDeferred,
+                            requestToken = requestToken,
+                            expectedDestinationPlaceId = currentDest.placeId,
+                            primaryPlan = chosen,
+                            initialRankedPlans = plans,
+                            usedOsrmFallback = result.usedOsrmFallback,
+                            twistyEnabled = settings.twistyRouteEnabled,
+                            detourCap = settings.twistyMaxDetourCap
+                        )
+                    }
                 } else {
+                    thrillingDeferred?.cancel()
                     pendingTimeoutRetryReroute = true
                     val msg = when {
                         result.timedOut -> "Route update timed out (10s) — retrying on next fix"
@@ -2760,6 +3038,7 @@ object NavigatorHolder {
                     RadarAppState.appendLog("NAV", msg, isWarning = true)
                 }
             } finally {
+                thrillingDeferred?.cancel()
                 if (routeRequestSeq.get() == requestToken) {
                     rerouteInFlight = false
                     if (!applied) {
@@ -4087,16 +4366,16 @@ object NavigatorHolder {
     }
 
     /**
-     * Pure-JVM along-route arrival guard (Morning Drive #3):
+     * Pure-JVM along-route arrival guard (Morning Drive #3 / Phase 11.20.4f-1 fail-closed):
      * - Enforces live GNSS accuracy (`< 25 m`), non-dead-reckoning / non-GPS-loss state, and
      *   speed-aware straight-line proximity (`<= 45.72 m` at `<= 15 mph`, tightening to `22.86 m`
      *   at `>= 35 mph`).
-     * - Whenever one or more upcoming turn maneuvers remain ([remainingTurnManeuvers] > 0) and
-     *   [alongRouteRemainingMeters] is available, requires remaining **along-route** polyline
-     *   distance to also be within the speed-aware arrival radius so driving parallel/behind a
-     *   destination across a yard or block never triggers premature `Arrived`.
-     * - On the final destination leg (`remainingTurnManeuvers <= 0`), requires
-     *   [alongRouteRemainingMeters] (when known) to be within
+     * - Whenever one or more upcoming turn maneuvers remain ([remainingTurnManeuvers] > 0), fails
+     *   closed (`false`) if [alongRouteRemainingMeters] is `null`, non-finite, or exceeds
+     *   `effectiveRadiusMeters`, so driving parallel/behind a destination block or dropping route
+     *   projection can never trigger premature `Arrived`.
+     * - On the final destination leg (`remainingTurnManeuvers <= 0`), allows the `null`-projection
+     *   straight-line fallback, while any finite [alongRouteRemainingMeters] must still be within
      *   `maxOf(effectiveRadiusMeters, ARRIVAL_ALONG_ROUTE_FINAL_LEG_TOLERANCE_METERS)`.
      */
     fun shouldDeclareRouteArrival(
@@ -4124,20 +4403,58 @@ object NavigatorHolder {
         val effectiveRadiusMeters = computeSpeedAwareArrivalRadiusMeters(speedMph)
         if (straightLineDistToDestMeters > effectiveRadiusMeters) return false
 
-        if (alongRouteRemainingMeters != null && alongRouteRemainingMeters.isFinite()) {
+        if (remainingTurnManeuvers > 0) {
+            if (alongRouteRemainingMeters == null || !alongRouteRemainingMeters.isFinite()) {
+                return false
+            }
             val safeRemaining = alongRouteRemainingMeters.coerceAtLeast(0.0)
-            if (remainingTurnManeuvers > 0) {
-                if (safeRemaining > effectiveRadiusMeters) {
-                    return false
-                }
-            } else {
-                val finalLegTolerance = maxOf(effectiveRadiusMeters, ARRIVAL_ALONG_ROUTE_FINAL_LEG_TOLERANCE_METERS)
-                if (safeRemaining > finalLegTolerance) {
-                    return false
-                }
+            if (safeRemaining > effectiveRadiusMeters) {
+                return false
+            }
+        } else if (alongRouteRemainingMeters != null && alongRouteRemainingMeters.isFinite()) {
+            val safeRemaining = alongRouteRemainingMeters.coerceAtLeast(0.0)
+            val finalLegTolerance = maxOf(effectiveRadiusMeters, ARRIVAL_ALONG_ROUTE_FINAL_LEG_TOLERANCE_METERS)
+            if (safeRemaining > finalLegTolerance) {
+                return false
             }
         }
         return true
+    }
+
+    /**
+     * Pure-JVM arrival-projection selector (Phase 11.20.4f-1):
+     * When [remainingTurnManeuvers] > 0, refuses unguarded fallback projections so a passing leg
+     * near the destination block cannot snap onto the final polyline segment early.
+     */
+    fun resolveArrivalProjectedProgressMeters(
+        guardedProgressMeters: Double?,
+        fallbackProgressMeters: Double?,
+        remainingTurnManeuvers: Int
+    ): Double? {
+        val safeGuarded = guardedProgressMeters?.takeIf { it.isFinite() }
+        if (remainingTurnManeuvers > 0) return safeGuarded
+        return safeGuarded ?: fallbackProgressMeters?.takeIf { it.isFinite() }
+    }
+
+    /**
+     * Pure-JVM fail-closed gate for `TbtWatchdogAction.ClearPassedManeuver` (Phase 11.20.4f-1):
+     * Requires zero remaining turn maneuvers AND a finite [alongRouteRemainingMeters] within
+     * [arrivalRadiusMeters] so a dropped projection can never prematurely flip the HUD maneuver
+     * card to [ManeuverDirection.ARRIVE].
+     */
+    fun shouldClearPassedFinalStep(
+        remainingTurnManeuvers: Int,
+        alongRouteRemainingMeters: Double?,
+        arrivalRadiusMeters: Double = ARRIVAL_RADIUS_METERS
+    ): Boolean {
+        if (remainingTurnManeuvers != 0) return false
+        if (alongRouteRemainingMeters == null || !alongRouteRemainingMeters.isFinite()) return false
+        val safeRadius = if (arrivalRadiusMeters.isFinite()) {
+            arrivalRadiusMeters.coerceAtLeast(0.0)
+        } else {
+            ARRIVAL_RADIUS_METERS
+        }
+        return alongRouteRemainingMeters.coerceAtLeast(0.0) <= safeRadius
     }
 
     /**
@@ -4402,23 +4719,37 @@ object NavigatorHolder {
         } else {
             null
         }
-        val projectedProgressMeters = guardedProjection?.progressMeters
-            ?: AheadFilter.projectOntoRoute(carPt, plan.points)?.first
+        val currentRemainingTurnManeuvers = countRemainingTurnManeuvers(
+            steps = plan.steps,
+            activeStepIndex = activeStepIndex
+        )
+        val fallbackProjectedProgressMeters = if (guardedProjection == null) {
+            AheadFilter.projectOntoRoute(carPt, plan.points)?.first
+        } else {
+            null
+        }
+        val projectedProgressMeters = guardedProjection?.progressMeters ?: fallbackProjectedProgressMeters
         val alongRouteRemainingMeters = computeAlongRouteRemainingMeters(
             routePoints = plan.points,
             projectedProgressMeters = projectedProgressMeters,
             planTotalDistanceMeters = plan.totalDistanceMeters
         )
-        val currentRemainingTurnManeuvers = countRemainingTurnManeuvers(
-            steps = plan.steps,
-            activeStepIndex = activeStepIndex
+        val arrivalProjectedProgressMeters = resolveArrivalProjectedProgressMeters(
+            guardedProgressMeters = guardedProjection?.progressMeters,
+            fallbackProgressMeters = fallbackProjectedProgressMeters,
+            remainingTurnManeuvers = currentRemainingTurnManeuvers
+        )
+        val arrivalAlongRouteRemainingMeters = computeAlongRouteRemainingMeters(
+            routePoints = plan.points,
+            projectedProgressMeters = arrivalProjectedProgressMeters,
+            planTotalDistanceMeters = plan.totalDistanceMeters
         )
 
         if (shouldTriggerDestinationArrival(
                 distToDestMeters = distToDestMeters,
                 location = location,
                 speedMph = speedMph,
-                alongRouteRemainingMeters = alongRouteRemainingMeters,
+                alongRouteRemainingMeters = arrivalAlongRouteRemainingMeters,
                 remainingTurnManeuvers = currentRemainingTurnManeuvers
             )
         ) {
@@ -4744,10 +5075,11 @@ object NavigatorHolder {
                 }
                 is TbtWatchdogAction.ClearPassedManeuver -> {
                     val remainingTurnsAfterIdx = countRemainingTurnManeuvers(steps, idx)
-                    val stillFarAlongRoute = alongRouteRemainingMeters != null &&
-                        alongRouteRemainingMeters.isFinite() &&
-                        alongRouteRemainingMeters > ARRIVAL_RADIUS_METERS
-                    if (remainingTurnsAfterIdx == 0 && !stillFarAlongRoute) {
+                    if (shouldClearPassedFinalStep(
+                            remainingTurnManeuvers = remainingTurnsAfterIdx,
+                            alongRouteRemainingMeters = alongRouteRemainingMeters
+                        )
+                    ) {
                         clearedPassedFinalStep = true
                         RadarAppState.appendLog("TBT-WATCHDOG", "Cleared passed final step #${idx + 1}: ${action.reason}")
                     }

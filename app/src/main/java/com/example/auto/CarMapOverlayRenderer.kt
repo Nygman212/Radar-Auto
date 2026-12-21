@@ -154,6 +154,8 @@ class CarMapOverlayRenderer {
     private var lastRoadControlMapRef: WeakReference<MapView>? = null
     private val roadControlMarkerPool = HashMap<String, Marker>(48)
     private val roadControlBitmapCache = HashMap<String, Bitmap>(16)
+    private val activeRenderedRlcCameras = ArrayList<TrafficCamera>(32)
+    private var lastRenderedRedLightCamEnabled: Boolean = false
     private val routeGeometryCleanCache = PlannedRouteGeometryCleanCache(maxEntries = 16)
 
     fun routeOverlayList(): List<Overlay> = readOnlyRouteOverlays
@@ -1273,6 +1275,19 @@ class CarMapOverlayRenderer {
             visibleCameraAlphasScratch[idx] = fadeAlpha
             fadeHash = 31 * fadeHash + (fadeAlpha * 20f).roundToInt()
         }
+        lastRenderedRedLightCamEnabled = redLightCamEnabled
+        activeRenderedRlcCameras.clear()
+        if (redLightCamEnabled) {
+            for (i in 0 until visibleCamerasScratch.size) {
+                if (visibleCameraAlphasScratch[i] <= 0.01f) continue
+                val cam = visibleCamerasScratch[i]
+                if (cam.type == TrafficCameraType.RED_LIGHT_CAMERA ||
+                    cam.type == TrafficCameraType.COMBINED
+                ) {
+                    activeRenderedRlcCameras.add(cam)
+                }
+            }
+        }
         val orientationBucket = quantizeDirectionBucket(cleanOrientationDeg)
         val nextSig = computeCameraSignature(
             speedCamEnabled = speedCamEnabled,
@@ -1705,7 +1720,9 @@ class CarMapOverlayRenderer {
         carHeadingDeg: Double? = null,
         activeRoutePoints: List<LatLngPoint> = emptyList(),
         surfaceDensity: Float? = null,
-        isCompact: Boolean = false
+        isCompact: Boolean = false,
+        renderedCameras: List<TrafficCamera> = activeRenderedRlcCameras,
+        redLightCamEnabled: Boolean = lastRenderedRedLightCamEnabled
     ): Boolean {
         val normalizedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale)
         val density = (surfaceDensity ?: map.context?.resources?.displayMetrics?.density ?: 1.5f)
@@ -1716,6 +1733,11 @@ class CarMapOverlayRenderer {
             density = density,
             isCompact = effectiveCompact
         )
+        val filteredControls = filterRoadControlsSuppressedByRenderedRlc(
+            controls = controls,
+            renderedCameras = renderedCameras,
+            redLightCamEnabled = redLightCamEnabled
+        )
         val sig = computeRoadControlLayerSignature(
             showRoadControls = showRoadControls,
             normalizedHazardScale = normalizedScale,
@@ -1723,7 +1745,9 @@ class CarMapOverlayRenderer {
             controls = controls,
             carPoint = carPoint,
             carHeadingDeg = carHeadingDeg,
-            activeRoutePoints = activeRoutePoints
+            activeRoutePoints = activeRoutePoints,
+            renderedCameras = renderedCameras,
+            redLightCamEnabled = redLightCamEnabled
         )
         if (lastRoadControlSig == sig) return false
         lastRoadControlSig = sig
@@ -1738,11 +1762,11 @@ class CarMapOverlayRenderer {
             roadControlMarkers.clear()
         }
 
-        if (showRoadControls && controls.isNotEmpty()) {
+        if (showRoadControls && filteredControls.isNotEmpty()) {
             val ctx = map.context
-            val limit = minOf(controls.size, 32)
+            val limit = minOf(filteredControls.size, 32)
             for (i in 0 until limit) {
-                val rc = controls[i]
+                val rc = filteredControls[i]
                 if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
                         eventLat = rc.latitude,
                         eventLng = rc.longitude,
@@ -1919,6 +1943,8 @@ class CarMapOverlayRenderer {
         cachedDeadReckoningDashEffect = null
         cachedDeadReckoningDashDensity = Float.NaN
         visibleCamerasScratch.clear()
+        activeRenderedRlcCameras.clear()
+        lastRenderedRedLightCamEnabled = false
         visibleUserMarksScratch.clear()
         liveTailHistoryCount = 0
         liveTailLastSampleAtMs = 0L
@@ -2284,9 +2310,81 @@ class CarMapOverlayRenderer {
             return (fadeAlpha.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(1, 100)
         }
 
+        /** Intersection clustering radius within which an active rendered RLC/COMBINED camera replaces a Traffic Light marker. */
+        const val RLC_TRAFFIC_LIGHT_REPLACEMENT_RADIUS_METERS: Double = 50.0
+
         /**
-         * Pure-JVM marker-layer diff signature (`AUD-10`) including each rendered road control's
-         * quantized fade/cull visibility state so passed controls fade and cull reliably on 1 s ticks.
+         * Pure-JVM intersection icon priority filter (Phase 11.20.4f-1):
+         * Suppresses ONLY [RoadControlType.TRAFFIC_LIGHT] markers (never [RoadControlType.STOP_SIGN])
+         * when [redLightCamEnabled] is `true` AND at least one active rendered [TrafficCamera] of type
+         * [TrafficCameraType.RED_LIGHT_CAMERA] or [TrafficCameraType.COMBINED] lies within [radiusMeters].
+         */
+        fun shouldSuppressTrafficLightForColocatedRlc(
+            control: UpcomingRoadControl,
+            renderedCameras: List<TrafficCamera>,
+            redLightCamEnabled: Boolean,
+            radiusMeters: Double = RLC_TRAFFIC_LIGHT_REPLACEMENT_RADIUS_METERS
+        ): Boolean {
+            if (!redLightCamEnabled) return false
+            if (control.controlType != RoadControlType.TRAFFIC_LIGHT) return false
+            if (renderedCameras.isEmpty()) return false
+            if (!control.latitude.isFinite() || !control.longitude.isFinite()) return false
+            val safeRadius = if (radiusMeters.isFinite()) {
+                radiusMeters.coerceAtLeast(0.0)
+            } else {
+                RLC_TRAFFIC_LIGHT_REPLACEMENT_RADIUS_METERS
+            }
+            for (i in 0 until renderedCameras.size) {
+                val cam = renderedCameras[i]
+                if (cam.type != TrafficCameraType.RED_LIGHT_CAMERA &&
+                    cam.type != TrafficCameraType.COMBINED
+                ) {
+                    continue
+                }
+                if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+                val distMeters = haversineMeters(control.latitude, control.longitude, cam.lat, cam.lng)
+                if (distMeters.isFinite() && distMeters <= safeRadius) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Pure-JVM batch filter removing co-located [RoadControlType.TRAFFIC_LIGHT] markers when an
+         * active rendered RLC/COMBINED camera already owns that intersection (leaving all
+         * [RoadControlType.STOP_SIGN] markers and any intersection with RLC icons toggled off untouched).
+         */
+        fun filterRoadControlsSuppressedByRenderedRlc(
+            controls: List<UpcomingRoadControl>,
+            renderedCameras: List<TrafficCamera>,
+            redLightCamEnabled: Boolean,
+            radiusMeters: Double = RLC_TRAFFIC_LIGHT_REPLACEMENT_RADIUS_METERS
+        ): List<UpcomingRoadControl> {
+            if (!redLightCamEnabled || controls.isEmpty() || renderedCameras.isEmpty()) return controls
+            var anySuppressed = false
+            val out = ArrayList<UpcomingRoadControl>(controls.size)
+            for (i in 0 until controls.size) {
+                val rc = controls[i]
+                if (shouldSuppressTrafficLightForColocatedRlc(
+                        control = rc,
+                        renderedCameras = renderedCameras,
+                        redLightCamEnabled = redLightCamEnabled,
+                        radiusMeters = radiusMeters
+                    )
+                ) {
+                    anySuppressed = true
+                } else {
+                    out.add(rc)
+                }
+            }
+            return if (anySuppressed) out else controls
+        }
+
+        /**
+         * Pure-JVM marker-layer diff signature (`AUD-10` + Phase 11.20.4f-1 RLC priority) including
+         * each rendered road control's quantized fade/cull visibility state and active RLC suppression
+         * state so toggling RLC icons ON/OFF triggers an immediate clean redraw.
          */
         fun computeRoadControlLayerSignature(
             showRoadControls: Boolean,
@@ -2295,15 +2393,24 @@ class CarMapOverlayRenderer {
             controls: List<UpcomingRoadControl>,
             carPoint: LatLngPoint? = null,
             carHeadingDeg: Double? = null,
-            activeRoutePoints: List<LatLngPoint> = emptyList()
+            activeRoutePoints: List<LatLngPoint> = emptyList(),
+            renderedCameras: List<TrafficCamera> = emptyList(),
+            redLightCamEnabled: Boolean = false
         ): Int {
             var sig = if (showRoadControls) 1 else 0
             if (showRoadControls) {
+                val visibleControls = filterRoadControlsSuppressedByRenderedRlc(
+                    controls = controls,
+                    renderedCameras = renderedCameras,
+                    redLightCamEnabled = redLightCamEnabled
+                )
                 sig = 31 * sig + (normalizedHazardScale * 100f).roundToInt()
                 sig = 31 * sig + targetSizePx
-                val limit = minOf(controls.size, 32)
+                sig = 31 * sig + if (redLightCamEnabled) 1 else 0
+                sig = 31 * sig + visibleControls.size
+                val limit = minOf(visibleControls.size, 32)
                 for (i in 0 until limit) {
-                    val rc = controls[i]
+                    val rc = visibleControls[i]
                     val isCulled = WzSabreMarkerDrawables.isEventCulledAfterPassing(
                         eventLat = rc.latitude,
                         eventLng = rc.longitude,
@@ -2581,17 +2688,17 @@ class CarMapOverlayRenderer {
             if (bestSegIdx < 0 || bestPhysicalDistMeters > ROUTE_SNAP_MAX_OFF_TRACK_METERS) {
                 return null
             }
-            if (bestSegIdx == 0 && bestT <= 0.02) {
+            val splitPt = LatLngPoint(bestProjLat, bestProjLng)
+            if (bestSegIdx == 0 && haversineMeters(routePoints[0].lat, routePoints[0].lng, splitPt.lat, splitPt.lng) <= 1.0) {
                 return null
             }
 
-            val splitPt = LatLngPoint(bestProjLat, bestProjLng)
             val passed = ArrayList<LatLngPoint>(bestSegIdx + 2)
             for (i in 0..bestSegIdx) {
                 passed.add(routePoints[i])
             }
             val lastPassed = passed.last()
-            if (haversineMeters(lastPassed.lat, lastPassed.lng, splitPt.lat, splitPt.lng) > 1.5) {
+            if (haversineMeters(lastPassed.lat, lastPassed.lng, splitPt.lat, splitPt.lng) > 1.0) {
                 passed.add(splitPt)
             }
 
@@ -2698,52 +2805,127 @@ class CarMapOverlayRenderer {
             return merged
         }
 
-        private fun trimThreatSegmentToForwardRoute(
+        /**
+         * Pure-JVM forward threat-segment clipper (Phase 11.20.4f-1):
+         * Projects each segment vertex onto the continuous segments of [fullRoutePoints] (`index + t`),
+         * strictly drops every vertex and sub-segment behind `(passedSegmentIndex, passedSegmentT)`,
+         * and anchors any straddling segment cleanly at [splitPoint] with zero colored backward stubs.
+         */
+        fun trimThreatSegmentToForwardRoute(
             segmentPoints: List<LatLngPoint>,
             fullRoutePoints: List<LatLngPoint>,
             passedSegmentIndex: Int,
             passedSegmentT: Double,
             splitPoint: LatLngPoint
         ): List<LatLngPoint> {
-            if (segmentPoints.size < 2 || fullRoutePoints.size < 2) return segmentPoints
-            val passedProgress = passedSegmentIndex.toDouble() + passedSegmentT
-            var firstForwardIdx = -1
+            if (segmentPoints.size < 2 || fullRoutePoints.size < 2) return emptyList()
+            val maxSegIdx = (fullRoutePoints.size - 2).coerceAtLeast(0)
+            val safeSegIdx = passedSegmentIndex.coerceIn(0, maxSegIdx)
+            val safeT = if (passedSegmentT.isFinite()) passedSegmentT.coerceIn(0.0, 1.0) else 0.0
+            val passedProgress = safeSegIdx.toDouble() + safeT
+            val progressEps = 1e-6
+
+            val progresses = DoubleArray(segmentPoints.size)
+            var hasStrictlyAheadVertex = false
+            var startsBehindOrAtSplit = false
             for (i in 0 until segmentPoints.size) {
-                val pt = segmentPoints[i]
-                val progress = estimateRouteVertexProgress(pt, fullRoutePoints)
-                if (progress >= passedProgress - 0.02) {
-                    firstForwardIdx = i
-                    break
+                val progress = computePointRouteProgress(segmentPoints[i], fullRoutePoints)
+                progresses[i] = progress
+                if (i == 0 && progress <= passedProgress + progressEps) {
+                    startsBehindOrAtSplit = true
+                }
+                if (progress > passedProgress + progressEps) {
+                    hasStrictlyAheadVertex = true
                 }
             }
-            if (firstForwardIdx < 0) return emptyList()
-            if (firstForwardIdx == 0) return segmentPoints
-            val out = ArrayList<LatLngPoint>((segmentPoints.size - firstForwardIdx) + 1)
-            out.add(splitPoint)
-            for (i in firstForwardIdx until segmentPoints.size) {
+            if (!hasStrictlyAheadVertex) return emptyList()
+
+            val out = ArrayList<LatLngPoint>(segmentPoints.size + 1)
+            if (startsBehindOrAtSplit) {
+                out.add(splitPoint)
+            }
+            for (i in 0 until segmentPoints.size) {
+                if (progresses[i] <= passedProgress + progressEps) continue
                 val pt = segmentPoints[i]
-                if (haversineMeters(out.last().lat, out.last().lng, pt.lat, pt.lng) > 1.0 || i == segmentPoints.lastIndex) {
+                if (out.isEmpty()) {
                     out.add(pt)
+                } else {
+                    val distFromLast = haversineMeters(out.last().lat, out.last().lng, pt.lat, pt.lng)
+                    if (distFromLast > 1.0 || (i == segmentPoints.lastIndex && distFromLast > 0.05)) {
+                        out.add(pt)
+                    }
                 }
             }
-            return out
+            return if (out.size >= 2) out else emptyList()
         }
 
-        private fun estimateRouteVertexProgress(
+        /**
+         * Pure-JVM verification helper confirming whether any vertex in [trimmedSegmentPoints]
+         * projects behind `(passedSegmentIndex, passedSegmentT)` along [fullRoutePoints].
+         */
+        fun hasColoredVerticesBehindSplitPoint(
+            trimmedSegmentPoints: List<LatLngPoint>,
+            fullRoutePoints: List<LatLngPoint>,
+            passedSegmentIndex: Int,
+            passedSegmentT: Double,
+            toleranceProgress: Double = 1e-4
+        ): Boolean {
+            if (trimmedSegmentPoints.isEmpty() || fullRoutePoints.size < 2) return false
+            val safeSegIdx = passedSegmentIndex.coerceIn(0, (fullRoutePoints.size - 2).coerceAtLeast(0))
+            val safeT = if (passedSegmentT.isFinite()) passedSegmentT.coerceIn(0.0, 1.0) else 0.0
+            val passedProgress = safeSegIdx.toDouble() + safeT
+            val safeTol = if (toleranceProgress.isFinite()) toleranceProgress.coerceAtLeast(0.0) else 1e-4
+            for (i in 0 until trimmedSegmentPoints.size) {
+                val vertexProgress = computePointRouteProgress(trimmedSegmentPoints[i], fullRoutePoints)
+                if (vertexProgress < passedProgress - safeTol) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Projects [point] orthogonally onto each segment of [routePoints] in flat-earth meters,
+         * returning continuous fractional route progress (`segmentIndex + t`).
+         */
+        fun computePointRouteProgress(
             point: LatLngPoint,
             routePoints: List<LatLngPoint>
         ): Double {
-            var bestIdx = 0
-            var bestDist = Double.MAX_VALUE
-            for (i in 0 until routePoints.size) {
-                val r = routePoints[i]
-                val d = haversineMeters(point.lat, point.lng, r.lat, r.lng)
-                if (d < bestDist) {
-                    bestDist = d
-                    bestIdx = i
+            if (routePoints.size < 2 || !point.lat.isFinite() || !point.lng.isFinite()) return 0.0
+            val cosLat = cos(Math.toRadians(point.lat)).coerceAtLeast(0.1)
+            val mPerDegLat = 111_132.0
+            val mPerDegLng = 111_320.0 * cosLat
+
+            var bestSegIdx = 0
+            var bestT = 0.0
+            var bestDistMeters = Double.MAX_VALUE
+
+            for (i in 0 until routePoints.size - 1) {
+                val a = routePoints[i]
+                val b = routePoints[i + 1]
+                val ax = (a.lng - point.lng) * mPerDegLng
+                val ay = (a.lat - point.lat) * mPerDegLat
+                val bx = (b.lng - point.lng) * mPerDegLng
+                val by = (b.lat - point.lat) * mPerDegLat
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                val t = if (lenSq <= 1e-6) {
+                    0.0
+                } else {
+                    ((-ax * dx - ay * dy) / lenSq).coerceIn(0.0, 1.0)
+                }
+                val px = ax + dx * t
+                val py = ay + dy * t
+                val distMeters = sqrt(px * px + py * py)
+                if (distMeters < bestDistMeters) {
+                    bestDistMeters = distMeters
+                    bestSegIdx = i
+                    bestT = t
                 }
             }
-            return bestIdx.toDouble()
+            return bestSegIdx.toDouble() + bestT
         }
 
         /**

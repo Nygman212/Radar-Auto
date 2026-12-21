@@ -12,6 +12,7 @@ import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RouteLaneSection
 import com.example.state.RoutingFallbackNotice
+import com.example.state.TwistyLevel
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
@@ -267,6 +268,183 @@ object TomTomRoutingClient {
             networkError = true,
             fallbackReason = RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
         )
+    }
+
+    /**
+     * Fetches a single TomTom `routeType=thrilling` ("Driver's Route") alternative.
+     * - Returns `null` immediately when TomTom is unavailable / OSRM fallback is active (zero OSRM calls).
+     * - Attempts tuned `routeType=thrilling` with `hilliness` and `windingness` first; if the endpoint
+     *   returns HTTP `400` or `422` (e.g., Orbis backend rejecting tuning params), automatically retries
+     *   once with plain `routeType=thrilling` (`includeTuningParams = false`).
+     * - Tags the returned [OpenRoutePlan] with `isDriversRoute = true`.
+     */
+    suspend fun fetchThrillingRouteSuspend(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        waypoint: LatLngPoint? = null,
+        avoidTolls: Boolean = RadarAppState.settings.value.avoidTolls,
+        avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways,
+        vehicleHeadingDeg: Int? = null,
+        windingness: TwistyLevel = RadarAppState.settings.value.twistyWindingness,
+        hilliness: TwistyLevel = RadarAppState.settings.value.twistyHilliness,
+        timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS,
+        viaPoint: LatLngPoint? = null
+    ): OpenRoutePlan? {
+        val apiKey = MapsConfig.tomTomApiKey()
+        if (apiKey == null || resolvePreFlightFallbackReason() != null) {
+            return null
+        }
+        val effectiveTimeoutMs = timeoutMs.coerceIn(1_000L, ROUTE_REQUEST_TIMEOUT_MS)
+        val startMs = SystemClock.elapsedRealtime()
+
+        val tunedUrl = buildThrillingRoutingUrl(
+            origin = origin,
+            destination = destination,
+            apiKey = apiKey,
+            waypoint = waypoint,
+            avoidTolls = avoidTolls,
+            avoidHighways = avoidHighways,
+            vehicleHeadingDeg = vehicleHeadingDeg,
+            viaPoint = viaPoint,
+            windingness = windingness,
+            hilliness = hilliness,
+            includeTuningParams = true
+        )
+        val (tunedPlan, tunedHttpCode) = executeThrillingRequestSuspend(
+            url = tunedUrl,
+            origin = origin,
+            destination = destination,
+            timeoutMs = effectiveTimeoutMs
+        )
+        if (tunedPlan != null) {
+            return tunedPlan.copy(isDriversRoute = true)
+        }
+        if (shouldRetryThrillingWithoutTuningParams(tunedHttpCode, includeTuningParams = true)) {
+            val remainingTimeoutMs = (effectiveTimeoutMs - (SystemClock.elapsedRealtime() - startMs))
+                .coerceAtLeast(1_000L)
+            Log.w(
+                TAG,
+                "TomTom thrilling HTTP $tunedHttpCode — retrying once with plain routeType=thrilling"
+            )
+            val plainUrl = buildThrillingRoutingUrl(
+                origin = origin,
+                destination = destination,
+                apiKey = apiKey,
+                waypoint = waypoint,
+                avoidTolls = avoidTolls,
+                avoidHighways = avoidHighways,
+                vehicleHeadingDeg = vehicleHeadingDeg,
+                viaPoint = viaPoint,
+                windingness = null,
+                hilliness = null,
+                includeTuningParams = false
+            )
+            val (plainPlan, _) = executeThrillingRequestSuspend(
+                url = plainUrl,
+                origin = origin,
+                destination = destination,
+                timeoutMs = remainingTimeoutMs
+            )
+            return plainPlan?.copy(isDriversRoute = true)
+        }
+        return null
+    }
+
+    private suspend fun executeThrillingRequestSuspend(
+        url: String,
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        timeoutMs: Long
+    ): Pair<OpenRoutePlan?, Int?> {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+        val effectiveTimeoutMs = timeoutMs.coerceIn(1_000L, ROUTE_REQUEST_TIMEOUT_MS)
+        val startMs = SystemClock.elapsedRealtime()
+        var activeCall: Call? = null
+        val outcome = withTimeoutOrNull(effectiveTimeoutMs) {
+            suspendCancellableCoroutine<Pair<OpenRoutePlan?, Int?>> { cont ->
+                val call = httpClient.newCall(req)
+                activeCall = call
+                activeCalls.add(call)
+                cont.invokeOnCancellation {
+                    activeCalls.remove(call)
+                    runCatching { call.cancel() }
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        activeCalls.remove(call)
+                        if (!cont.isActive) return
+                        RadarAppState.recordTomTomApiResult(
+                            latencyMs = SystemClock.elapsedRealtime() - startMs,
+                            networkError = true,
+                            endpoint = "Routing"
+                        )
+                        Log.w(TAG, "TomTom thrilling routing request failed")
+                        cont.resume(null to null)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        activeCalls.remove(call)
+                        val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                        val result = runCatching {
+                            response.use { resp ->
+                                if (!resp.isSuccessful) {
+                                    if (resp.code == 401 || resp.code == 403 || resp.code == 429) {
+                                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROUTING)
+                                    }
+                                    RadarAppState.recordTomTomApiResult(
+                                        httpCode = resp.code,
+                                        latencyMs = elapsedMs,
+                                        endpoint = "Routing"
+                                    )
+                                    Log.w(TAG, "TomTom thrilling routing HTTP ${resp.code}")
+                                    null to resp.code
+                                } else {
+                                    RadarAppState.recordTomTomApiResult(
+                                        httpCode = resp.code,
+                                        latencyMs = elapsedMs,
+                                        endpoint = "Routing"
+                                    )
+                                    val body = resp.body?.string().orEmpty()
+                                    val parsed = parseTomTomRoutesJson(body, destination, origin)
+                                        .firstOrNull()
+                                        ?.copy(isDriversRoute = true)
+                                    parsed to resp.code
+                                }
+                            }
+                        }.getOrElse {
+                            RadarAppState.recordTomTomApiResult(
+                                latencyMs = SystemClock.elapsedRealtime() - startMs,
+                                networkError = true,
+                                endpoint = "Routing"
+                            )
+                            Log.w(TAG, "TomTom thrilling routing response read failed")
+                            null to null
+                        }
+                        if (cont.isActive) {
+                            cont.resume(result)
+                        }
+                    }
+                })
+            }
+        }
+        if (outcome == null) {
+            activeCall?.let { call ->
+                activeCalls.remove(call)
+                runCatching { call.cancel() }
+            }
+            RadarAppState.recordTomTomApiResult(
+                latencyMs = SystemClock.elapsedRealtime() - startMs,
+                networkError = true,
+                endpoint = "Routing"
+            )
+            Log.w(TAG, "TomTom thrilling routing timed out after ${effectiveTimeoutMs}ms")
+            return null to null
+        }
+        return outcome
     }
 
     fun fetchRoutes(
@@ -682,6 +860,66 @@ object TomTomRoutingClient {
             headingParam +
             avoidParam +
             alternativesParam
+    }
+
+    internal fun shouldRetryThrillingWithoutTuningParams(
+        httpStatusCode: Int?,
+        includeTuningParams: Boolean
+    ): Boolean = includeTuningParams && (httpStatusCode == 400 || httpStatusCode == 422)
+
+    internal fun buildThrillingRoutingUrl(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        apiKey: String,
+        waypoint: LatLngPoint? = null,
+        avoidTolls: Boolean = false,
+        avoidHighways: Boolean = false,
+        vehicleHeadingDeg: Int? = null,
+        viaPoint: LatLngPoint? = null,
+        windingness: TwistyLevel? = TwistyLevel.NORMAL,
+        hilliness: TwistyLevel? = TwistyLevel.NORMAL,
+        includeTuningParams: Boolean = true
+    ): String {
+        val orderedPoints = buildList {
+            add(origin)
+            if (viaPoint != null) add(viaPoint)
+            if (waypoint != null) add(waypoint)
+            add(LatLngPoint(destination.lat, destination.lng))
+        }
+        val locations = orderedPoints.joinToString(":") { pt ->
+            String.format(Locale.US, "%.6f,%.6f", pt.lat, pt.lng)
+        }
+        val normalizedHeading = vehicleHeadingDeg?.let { ((it % 360) + 360) % 360 }
+        val headingParam = if (normalizedHeading != null) "&vehicleHeading=$normalizedHeading" else ""
+        val avoidList = buildList {
+            if (avoidTolls) add("tollRoads")
+            if (avoidHighways) add("motorways")
+        }
+        val avoidParam = avoidList.joinToString("") { "&avoid=$it" }
+        val tuningParams = if (includeTuningParams) {
+            buildString {
+                hilliness?.let { append("&hilliness=${it.apiParam}") }
+                windingness?.let { append("&windingness=${it.apiParam}") }
+            }
+        } else {
+            ""
+        }
+        return "${MapsConfig.TOMTOM_ROUTING_BASE_URL}/$locations/json" +
+            "?key=$apiKey" +
+            "&traffic=true" +
+            "&departAt=now" +
+            "&computeTravelTimeFor=all" +
+            "&instructionsType=text" +
+            "&sectionType=lanes" +
+            "&sectionType=motorway" +
+            "&sectionType=traffic" +
+            "&sectionType=tunnel" +
+            "&routeType=thrilling" +
+            "&maxAlternatives=0" +
+            "&travelMode=car" +
+            tuningParams +
+            headingParam +
+            avoidParam
     }
 
     /**

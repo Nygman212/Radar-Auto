@@ -150,15 +150,20 @@ class Step1118VerificationTest {
             updatedAtMs = nowMs
         )
         assertEquals(
-            "⚡ 75% • 200 mi • Avg 3.2 • Rec 3.8 mi/kWh",
+            "⚡ 75% • 200 mi",
             TurnSubPillBinder.formatFreeDriveEvTelemetry(evState, useMetricUnits = false, nowMs = nowMs)
         )
         assertEquals(
-            "Avg 5.1 • Rec 6.1 km/kWh",
-            TurnSubPillBinder.formatEvEfficiencySummary(evState, useMetricUnits = true, nowMs = nowMs)
+            "Avg: 5.1 • Ins: 6.1",
+            TurnSubPillBinder.formatEvEfficiencySummary(
+                evState,
+                useMetricUnits = true,
+                nowMs = nowMs,
+                efficiencyUnit = com.example.state.EvEfficiencyUnit.KM_PER_KWH
+            )
         )
         assertEquals(
-            "Avg 3.2 • Rec 3.8 mi/kWh",
+            "Avg: 3.2 • Ins: 3.8",
             formatCockpitEvEfficiencySummary(evState, useMetricUnits = false, nowMs = nowMs)
         )
 
@@ -271,20 +276,20 @@ class Step1118VerificationTest {
             isActiveNavigation = false,
             isRouteOverview = true
         )
-        assertEquals(CarMapOverlayRenderer.HEATMAP_ROUTE_OVERVIEW_ALPHA, rfOverlay.currentEffectiveDrawAlpha())
-        assertEquals(CarMapOverlayRenderer.HEATMAP_ROUTE_OVERVIEW_ALPHA, sabreOverlay.currentEffectiveDrawAlpha())
+        assertEquals(HeatmapOsmdroidOverlay.ROUTE_OVERVIEW_DIMMED_ALPHA, rfOverlay.currentEffectiveDrawAlpha())
+        assertEquals(HeatmapOsmdroidOverlay.ROUTE_OVERVIEW_DIMMED_ALPHA, sabreOverlay.currentEffectiveDrawAlpha())
         assertTrue(overlays.indexOf(pillMarker) > overlays.indexOf(rfOverlay))
         assertTrue(overlays.indexOf(pillMarker) > overlays.indexOf(sabreOverlay))
 
-        // HighwayFollowZoomMode: WIDE default, per-profile JSON persistence, TIGHT 14.8 floor across 45-50 mph
+        // HighwayFollowZoomMode: TIGHT default (migrated), per-profile JSON persistence, TIGHT 14.8 floor across 45-50 mph
         val defaultSettings = RadarHudSettings()
-        assertEquals(HighwayFollowZoomMode.WIDE, defaultSettings.highwayFollowZoomMode)
-        val tightProfileJson = DriverModeSilo.encodeProfileSnapshot(
-            defaultSettings.copy(highwayFollowZoomMode = HighwayFollowZoomMode.TIGHT)
+        assertEquals(HighwayFollowZoomMode.TIGHT, defaultSettings.highwayFollowZoomMode)
+        val wideProfileJson = DriverModeSilo.encodeProfileSnapshot(
+            defaultSettings.copy(highwayFollowZoomMode = HighwayFollowZoomMode.WIDE)
         )
         assertEquals(
-            HighwayFollowZoomMode.TIGHT,
-            DriverModeSilo.decodeProfileSnapshot(tightProfileJson, defaultSettings).highwayFollowZoomMode
+            HighwayFollowZoomMode.WIDE,
+            DriverModeSilo.decodeProfileSnapshot(wideProfileJson, defaultSettings).highwayFollowZoomMode
         )
 
         val wideOffset = RadarNavSurfaceController.resolveEffectiveZoomOffset(

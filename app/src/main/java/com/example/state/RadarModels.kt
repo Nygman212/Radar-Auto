@@ -714,7 +714,8 @@ data class OpenRoutePlan(
     val laneSections: List<RouteLaneSection> = emptyList(),
     val motorwayPointRanges: List<IntRange> = emptyList(),
     val trafficSections: List<RouteTrafficSection> = emptyList(),
-    val tunnelPointRanges: List<IntRange> = emptyList()
+    val tunnelPointRanges: List<IntRange> = emptyList(),
+    val isDriversRoute: Boolean = false
 )
 
 data class FasterRouteOffer(
@@ -869,6 +870,58 @@ enum class HighwayFollowZoomMode(
     }
 }
 
+enum class TwistyLevel(val apiParam: String, val label: String) {
+    LOW("low", "Low"),
+    NORMAL("normal", "Normal"),
+    HIGH("high", "High");
+
+    companion object {
+        fun fromStorageName(raw: String?): TwistyLevel {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return NORMAL
+            return entries.firstOrNull {
+                it.name.equals(cleaned, ignoreCase = true) ||
+                    it.apiParam.equals(cleaned, ignoreCase = true)
+            } ?: NORMAL
+        }
+    }
+}
+
+enum class TwistyDetourCap(
+    val maxPercentOver: Double,
+    val maxExtraMinutes: Int,
+    val label: String
+) {
+    TIGHT(0.25, 15, "Tight (+25%/+15m)"),
+    BALANCED(0.45, 30, "Balanced (+45%/+30m)"),
+    OPEN(0.75, 45, "Open (+75%/+45m)");
+
+    companion object {
+        fun fromStorageName(raw: String?): TwistyDetourCap {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return BALANCED
+            return entries.firstOrNull { it.name.equals(cleaned, ignoreCase = true) } ?: BALANCED
+        }
+    }
+}
+
+const val MIN_MAP_TILE_CACHE_MAX_MB: Int = 250
+const val MAX_MAP_TILE_CACHE_MAX_MB: Int = 750
+const val STEP_MAP_TILE_CACHE_MAX_MB: Int = 50
+const val DEFAULT_MAP_TILE_CACHE_MAX_MB: Int = 500
+
+/**
+ * Pure-JVM sanitizer clamping the offline/disk map tile cache cap to `250..750 MB`
+ * snapped to `50 MB` steps.
+ */
+fun sanitizeMapTileCacheMaxMb(mb: Int): Int {
+    val clamped = mb.coerceIn(MIN_MAP_TILE_CACHE_MAX_MB, MAX_MAP_TILE_CACHE_MAX_MB)
+    val offset = clamped - MIN_MAP_TILE_CACHE_MAX_MB
+    val steps = (offset + STEP_MAP_TILE_CACHE_MAX_MB / 2) / STEP_MAP_TILE_CACHE_MAX_MB
+    return (MIN_MAP_TILE_CACHE_MAX_MB + steps * STEP_MAP_TILE_CACHE_MAX_MB)
+        .coerceIn(MIN_MAP_TILE_CACHE_MAX_MB, MAX_MAP_TILE_CACHE_MAX_MB)
+}
+
 data class RadarHudSettings(
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val alertThresholdMiles: Float = 1.5f,
@@ -1000,8 +1053,16 @@ data class RadarHudSettings(
     val garageMuteAllowKa: Boolean = true,
     val garageMuteAllowLaser: Boolean = true,
     val garageMuteAllowPop: Boolean = true,
-    val garagePriorityExemptZoneIds: Set<String> = emptySet()
+    val garagePriorityExemptZoneIds: Set<String> = emptySet(),
+    val twistyRouteEnabled: Boolean = false,
+    val twistyWindingness: TwistyLevel = TwistyLevel.NORMAL,
+    val twistyHilliness: TwistyLevel = TwistyLevel.NORMAL,
+    val twistyMaxDetourCap: TwistyDetourCap = TwistyDetourCap.BALANCED,
+    val mapTileCacheMaxMb: Int = DEFAULT_MAP_TILE_CACHE_MAX_MB
 ) {
+    val clampedMapTileCacheMaxMb: Int
+        get() = sanitizeMapTileCacheMaxMb(mapTileCacheMaxMb)
+
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)
 

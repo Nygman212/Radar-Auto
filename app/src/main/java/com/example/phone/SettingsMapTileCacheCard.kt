@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
@@ -25,13 +26,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,22 +49,33 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.service.MapTileCachePolicy
 import com.example.service.MapTileCacheStats
+import com.example.state.DEFAULT_MAP_TILE_CACHE_MAX_MB
+import com.example.state.MAX_MAP_TILE_CACHE_MAX_MB
+import com.example.state.MIN_MAP_TILE_CACHE_MAX_MB
+import com.example.state.sanitizeMapTileCacheMaxMb
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import java.text.NumberFormat
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
- * Settings card showing durable 21-day map tile cache disk usage (500 MB cap),
+ * Settings card showing durable 21-day map tile cache disk usage (configurable 250–750 MB cap),
  * API calls & estimated mobile data saved, and a safe one-tap Clear Map Cache control.
  */
 @Composable
 internal fun SettingsMapTileCacheCard(
     viewModel: RadarHudViewModel,
-    embeddedInAccordion: Boolean = false
+    embeddedInAccordion: Boolean = false,
+    mapTileCacheMaxMb: Int? = null,
+    isMotionLocked: Boolean = false,
+    onRequirePassengerConfirm: () -> Unit = {}
 ) {
     val stats by viewModel.mapTileCacheStats.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val effectiveCapMb = sanitizeMapTileCacheMaxMb(mapTileCacheMaxMb ?: settings.mapTileCacheMaxMb)
 
     LaunchedEffect(Unit) {
         viewModel.refreshMapTileCacheStats()
@@ -69,7 +85,13 @@ internal fun SettingsMapTileCacheCard(
         stats = stats,
         onRefresh = { viewModel.refreshMapTileCacheStats() },
         onClearCache = { viewModel.clearMapTileCache() },
-        embeddedInAccordion = embeddedInAccordion
+        embeddedInAccordion = embeddedInAccordion,
+        mapTileCacheMaxMb = effectiveCapMb,
+        onCommitMapTileCacheMaxMb = { capMb ->
+            viewModel.setMapTileCacheMaxMb(sanitizeMapTileCacheMaxMb(capMb))
+        },
+        isMotionLocked = isMotionLocked,
+        onRequirePassengerConfirm = onRequirePassengerConfirm
     )
 }
 
@@ -78,11 +100,29 @@ internal fun MapTileCacheCardContent(
     stats: MapTileCacheStats,
     onRefresh: () -> Unit,
     onClearCache: () -> Unit,
-    embeddedInAccordion: Boolean = false
+    embeddedInAccordion: Boolean = false,
+    mapTileCacheMaxMb: Int = sanitizeMapTileCacheMaxMb(
+        (stats.maxBytes / (1024L * 1024L)).toInt().takeIf { it > 0 } ?: DEFAULT_MAP_TILE_CACHE_MAX_MB
+    ),
+    onCommitMapTileCacheMaxMb: (Int) -> Unit = {},
+    isMotionLocked: Boolean = false,
+    onRequirePassengerConfirm: () -> Unit = {}
 ) {
     val colors = RadarTheme.colors
     var showConfirmClear by rememberSaveable { mutableStateOf(false) }
     val numberFmt = NumberFormat.getIntegerInstance(Locale.US)
+
+    val persistedCapMb = sanitizeMapTileCacheMaxMb(mapTileCacheMaxMb)
+    var sliderCapMb by remember(persistedCapMb) {
+        mutableFloatStateOf(persistedCapMb.toFloat())
+    }
+    val previewCapMb = sanitizeMapTileCacheMaxMb(sliderCapMb.roundToInt())
+    val effectiveMaxBytes = MapTileCachePolicy.computeCacheMaxBytes(previewCapMb)
+    val usedFraction = if (effectiveMaxBytes <= 0L) {
+        0f
+    } else {
+        (stats.usedBytes.toDouble() / effectiveMaxBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+    }
 
     if (showConfirmClear) {
         AlertDialog(
@@ -93,7 +133,11 @@ internal fun MapTileCacheCardContent(
                 TextButton(
                     onClick = {
                         showConfirmClear = false
-                        onClearCache()
+                        if (isMotionLocked) {
+                            onRequirePassengerConfirm()
+                        } else {
+                            onClearCache()
+                        }
                     },
                     modifier = Modifier.testTag("confirm_clear_map_cache_button")
                 ) {
@@ -155,9 +199,10 @@ internal fun MapTileCacheCardContent(
                     }
                 }
                 SolidStatusBadge(
-                    text = "${stats.retentionDays}D • ${stats.formattedMaxMb()}",
+                    text = "${stats.retentionDays}D • $previewCapMb MB",
                     containerColor = colors.accentContainer,
-                    contentColor = colors.onAccentContainer
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("map_cache_cap_badge")
                 )
             }
 
@@ -174,7 +219,7 @@ internal fun MapTileCacheCardContent(
                         color = colors.textSecondary
                     )
                     Text(
-                        text = "${stats.formattedUsedMb()} / ${stats.formattedMaxMb()}",
+                        text = "${stats.formattedUsedMb()} / $previewCapMb MB",
                         fontFamily = MonoFontFamily,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                         color = colors.textPrimary,
@@ -182,12 +227,12 @@ internal fun MapTileCacheCardContent(
                     )
                 }
                 LinearProgressIndicator(
-                    progress = { stats.usedFraction },
+                    progress = { usedFraction },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(8.dp)
                         .clip(RoundedCornerShape(4.dp)),
-                    color = if (stats.usedFraction > 0.85f) colors.warningAccent else colors.accent,
+                    color = if (usedFraction > 0.85f) colors.warningAccent else colors.accent,
                     trackColor = colors.cardElevated
                 )
                 Text(
@@ -196,6 +241,93 @@ internal fun MapTileCacheCardContent(
                     color = colors.textMuted,
                     modifier = Modifier.testTag("map_cache_tile_count_text")
                 )
+            }
+
+            // Configurable 250–750 MB Max Cache Size Slider (visible in Standard & Enthusiast)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Max Cache Limit",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.textPrimary
+                        )
+                        if (isMotionLocked) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "Motion locked",
+                                tint = colors.warningAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (previewCapMb == DEFAULT_MAP_TILE_CACHE_MAX_MB) {
+                            "$previewCapMb MB (Default)"
+                        } else {
+                            "$previewCapMb MB"
+                        },
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = colors.accent,
+                        modifier = Modifier.testTag("map_cache_cap_value_text")
+                    )
+                }
+                Slider(
+                    value = sliderCapMb,
+                    onValueChange = { raw ->
+                        sliderCapMb = sanitizeMapTileCacheMaxMb(raw.roundToInt()).toFloat()
+                    },
+                    valueRange = MIN_MAP_TILE_CACHE_MAX_MB.toFloat()..MAX_MAP_TILE_CACHE_MAX_MB.toFloat(),
+                    steps = 9,
+                    onValueChangeFinished = {
+                        val committedCapMb = sanitizeMapTileCacheMaxMb(sliderCapMb.roundToInt())
+                        if (isMotionLocked) {
+                            sliderCapMb = persistedCapMb.toFloat()
+                            onRequirePassengerConfirm()
+                        } else {
+                            sliderCapMb = committedCapMb.toFloat()
+                            if (committedCapMb != persistedCapMb) {
+                                onCommitMapTileCacheMaxMb(committedCapMb)
+                            }
+                        }
+                    },
+                    colors = SliderDefaults.colors(
+                        thumbColor = colors.accent,
+                        activeTrackColor = colors.accent,
+                        inactiveTrackColor = colors.outline
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("map_cache_cap_slider")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "$MIN_MAP_TILE_CACHE_MAX_MB MB",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted
+                    )
+                    Text(
+                        text = "$DEFAULT_MAP_TILE_CACHE_MAX_MB MB default",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted
+                    )
+                    Text(
+                        text = "$MAX_MAP_TILE_CACHE_MAX_MB MB",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted
+                    )
+                }
             }
 
             // API Calls Saved + Estimated Data Saved Metric Chips
@@ -307,7 +439,13 @@ internal fun MapTileCacheCardContent(
                 }
 
                 OutlinedButton(
-                    onClick = { showConfirmClear = true },
+                    onClick = {
+                        if (isMotionLocked) {
+                            onRequirePassengerConfirm()
+                        } else {
+                            showConfirmClear = true
+                        }
+                    },
                     enabled = !stats.isClearing,
                     border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.65f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.dangerAccent),
@@ -318,7 +456,7 @@ internal fun MapTileCacheCardContent(
                         .testTag("map_cache_clear_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.DeleteSweep,
+                        imageVector = if (isMotionLocked) Icons.Default.Lock else Icons.Default.DeleteSweep,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )

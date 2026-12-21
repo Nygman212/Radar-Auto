@@ -5,12 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Point
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.location.Location
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -70,6 +72,9 @@ import com.example.heatmap.HeatmapAlertGroup
 import com.example.heatmap.HeatmapColorScheme
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.HeatmapSpatialCluster
+import com.example.heatmap.IntelPackCodec
+import com.example.heatmap.IntelTileCountSummary
+import com.example.heatmap.IntelTileKey
 import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.overlays.ProximityRingStyle
 import com.example.overlays.WzSabreMarkerDrawables
@@ -102,6 +107,7 @@ import org.osmdroid.views.overlay.Polygon
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -149,6 +155,63 @@ fun evaluateHeatmapLongPressGate(
     }
 }
 
+sealed class ShareIntelTileTapDecision {
+    data class ToggleTile(val tileId: String, val willSelect: Boolean) : ShareIntelTileTapDecision()
+    data class EmptyTile(val tileId: String) : ShareIntelTileTapDecision()
+    data class MaxTilesReached(val tileId: String, val maxTiles: Int) : ShareIntelTileTapDecision()
+    data object InvalidCoordinate : ShareIntelTileTapDecision()
+}
+
+/**
+ * Pure-JVM ground-truth road-control filter for Share Intel Mode: strips raw cached OSM nodes
+ * and non-manual rows, retaining only manually confirmed `USER_LOCKED` road-control overrides.
+ */
+internal fun filterGroundTruthRoadControlPinsForShareIntel(
+    pins: List<HeatmapRoadControlPin>
+): List<HeatmapRoadControlPin> = pins.filter { pin ->
+    pin.userLocked && pin.source == RoadControlSource.USER_LOCKED
+}
+
+/**
+ * Pure-JVM ground-truth lockout filter for Share Intel Mode: retains only active, export-eligible
+ * directional radar lockouts (excluding SABRE zones, Ka/Laser/POP, and non-exportable zones).
+ */
+internal fun filterGroundTruthLockoutZonesForShareIntel(
+    zones: List<AutoMuteZoneEntity>
+): List<AutoMuteZoneEntity> = zones.filter { zone ->
+    IntelPackCodec.isEligibleLockoutForExport(zone)
+}
+
+/**
+ * Pure-JVM tap evaluator for the fixed `0.25° × 0.25°` Share Intel tile grid.
+ * Empty tiles (0 exportable ground-truth items) are non-selectable; already-selected tiles can
+ * always be deselected; new selections enforce [maxTiles] (`20`).
+ */
+internal fun evaluateShareIntelTileTap(
+    lat: Double,
+    lon: Double,
+    tileCounts: Map<String, IntelTileCountSummary>,
+    selectedTileIds: Set<String>,
+    maxTiles: Int = IntelPackCodec.MAX_SELECTED_TILES
+): ShareIntelTileTapDecision {
+    if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+        return ShareIntelTileTapDecision.InvalidCoordinate
+    }
+    val tileId = IntelPackCodec.tileKeyFor(lat, lon).tileId
+    if (tileId in selectedTileIds) {
+        return ShareIntelTileTapDecision.ToggleTile(tileId = tileId, willSelect = false)
+    }
+    val itemCount = tileCounts[tileId]?.totalCount ?: 0
+    if (itemCount <= 0) {
+        return ShareIntelTileTapDecision.EmptyTile(tileId = tileId)
+    }
+    val safeCap = maxTiles.coerceAtLeast(1)
+    if (selectedTileIds.size >= safeCap) {
+        return ShareIntelTileTapDecision.MaxTilesReached(tileId = tileId, maxTiles = safeCap)
+    }
+    return ShareIntelTileTapDecision.ToggleTile(tileId = tileId, willSelect = true)
+}
+
 /**
  * Interactive osmdroid Alert Heatmap with:
  * - Unique-session Gaussian heatmap color shading
@@ -182,7 +245,11 @@ internal fun GroupedAlertHeatmapCard(
     isMapTabActive: Boolean = true,
     focusZoomLevel: Double = 14.8,
     onRoadControlLongPressed: (lat: Double, lon: Double, zoomLevel: Double) -> Unit = { _, _, _ -> },
-    onMapViewportSettled: (lat: Double, lon: Double) -> Unit = { _, _ -> }
+    onMapViewportSettled: (lat: Double, lon: Double) -> Unit = { _, _ -> },
+    isShareIntelMode: Boolean = false,
+    selectedIntelTileIds: Set<String> = emptySet(),
+    intelTileCounts: Map<String, IntelTileCountSummary> = emptyMap(),
+    onToggleIntelTile: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -205,8 +272,45 @@ internal fun GroupedAlertHeatmapCard(
     val latestOnRoadControlTapped by rememberUpdatedState(onRoadControlTapped)
     val latestOnRoadControlLongPressed by rememberUpdatedState(onRoadControlLongPressed)
     val latestOnMapViewportSettled by rememberUpdatedState(onMapViewportSettled)
+    val latestIsShareIntelMode by rememberUpdatedState(isShareIntelMode)
+    val latestSelectedIntelTileIds by rememberUpdatedState(selectedIntelTileIds)
+    val latestIntelTileCounts by rememberUpdatedState(intelTileCounts)
+    val latestOnToggleIntelTile by rememberUpdatedState(onToggleIntelTile)
     val density = context.resources.displayMetrics.density
     var mapViewportPx by remember { mutableStateOf(IntSize.Zero) }
+
+    fun handleShareIntelMapTap(lat: Double, lon: Double): Boolean {
+        return when (
+            val decision = evaluateShareIntelTileTap(
+                lat = lat,
+                lon = lon,
+                tileCounts = latestIntelTileCounts,
+                selectedTileIds = latestSelectedIntelTileIds
+            )
+        ) {
+            is ShareIntelTileTapDecision.ToggleTile -> {
+                latestOnToggleIntelTile(decision.tileId)
+                true
+            }
+            is ShareIntelTileTapDecision.EmptyTile -> {
+                Toast.makeText(
+                    context,
+                    "No shareable ground-truth intel in this tile",
+                    Toast.LENGTH_SHORT
+                ).show()
+                true
+            }
+            is ShareIntelTileTapDecision.MaxTilesReached -> {
+                Toast.makeText(
+                    context,
+                    "Maximum ${decision.maxTiles} tiles selected",
+                    Toast.LENGTH_SHORT
+                ).show()
+                true
+            }
+            ShareIntelTileTapDecision.InvalidCoordinate -> false
+        }
+    }
 
     val mapView = remember {
         val initialStack = MapThemeResolver.resolveTileStack(
@@ -256,12 +360,19 @@ internal fun GroupedAlertHeatmapCard(
     val zoneBadgeOverlay = remember(context) {
         ZoneLabelBadgeOverlay(density = context.resources.displayMetrics.density)
     }
+    val intelTileGridOverlay = remember(context) {
+        ShareIntelTileGridOverlay(density = context.resources.displayMetrics.density)
+    }
     val mapEventsOverlay = remember(mapView) {
         MapEventsOverlay(
             object : MapEventsReceiver {
-                override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean = false
+                override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
+                    if (!latestIsShareIntelMode || p == null) return false
+                    return handleShareIntelMapTap(p.latitude, p.longitude)
+                }
 
                 override fun longPressHelper(p: GeoPoint?): Boolean {
+                    if (latestIsShareIntelMode) return false
                     if (p == null || !p.latitude.isFinite() || !p.longitude.isFinite()) return false
                     latestOnRoadControlLongPressed(
                         p.latitude,
@@ -383,6 +494,7 @@ internal fun GroupedAlertHeatmapCard(
             var roadControlPins: List<HeatmapRoadControlPin>? = null
             var selectedRoadControlId: String? = null
             var showRoadControls: Boolean? = null
+            var isShareIntelMode: Boolean? = null
         }
     }
 
@@ -477,6 +589,10 @@ internal fun GroupedAlertHeatmapCard(
                 }
             }
             mutedZonePolygons.clear()
+            runCatching {
+                mapView.overlays.remove(intelTileGridOverlay)
+                intelTileGridOverlay.onDetach(mapView)
+            }
             runCatching {
                 mapView.overlays.remove(mapEventsOverlay)
                 mapEventsOverlay.onDetach(mapView)
@@ -600,11 +716,12 @@ internal fun GroupedAlertHeatmapCard(
                         dirty = true
                     }
 
-                    // 2. SABRE heatmap layer
-                    if (sabreHistory.isNotEmpty()) {
-                        if (cache.sabreList != sabreHistory || !view.overlays.contains(sabreHeatOverlay)) {
-                            val updated = sabreHeatProvider.updateSabreAlerts(sabreHistory)
-                            cache.sabreList = sabreHistory
+                    // 2. SABRE heatmap layer (strictly hidden in Share Intel ground-truth mode)
+                    val effectiveSabreHistory = if (isShareIntelMode) emptyList() else sabreHistory
+                    if (effectiveSabreHistory.isNotEmpty()) {
+                        if (cache.sabreList != effectiveSabreHistory || !view.overlays.contains(sabreHeatOverlay)) {
+                            val updated = sabreHeatProvider.updateSabreAlerts(effectiveSabreHistory)
+                            cache.sabreList = effectiveSabreHistory
                             sabreHeatOverlay.isEnabled = true
                             if (!view.overlays.contains(sabreHeatOverlay)) view.overlays.add(sabreHeatOverlay)
                             if (updated) sabreHeatOverlay.invalidateTiles(view)
@@ -618,19 +735,28 @@ internal fun GroupedAlertHeatmapCard(
                     }
 
                     // 3. Toggleable Mute Zones geofence circles + directional heading cones
-                    val enabledZones = if (showMutedZones) savedZones.filter { it.enabled } else emptyList()
+                    val effectiveShowMutedZones = if (isShareIntelMode) true else showMutedZones
+                    val enabledZones = if (effectiveShowMutedZones) {
+                        if (isShareIntelMode) {
+                            filterGroundTruthLockoutZonesForShareIntel(savedZones)
+                        } else {
+                            savedZones.filter { it.enabled }
+                        }
+                    } else {
+                        emptyList()
+                    }
                     val enabledZonesSig = enabledZones.map {
                         "${it.id}:${it.lat}:${it.lng}:${it.radiusMeters}:${it.matchHeading}:${it.bearingDeg}:${it.headingToleranceDeg}:${it.radarBand}"
                     }
-                    if (cache.enabledZonesSig != enabledZonesSig || cache.showMuted != showMutedZones) {
+                    if (cache.enabledZonesSig != enabledZonesSig || cache.showMuted != effectiveShowMutedZones) {
                         cache.enabledZonesSig = enabledZonesSig
-                        cache.showMuted = showMutedZones
+                        cache.showMuted = effectiveShowMutedZones
                         mutedZonePolygons.forEach { polygon ->
                             view.overlays.remove(polygon)
                             runCatching { polygon.onDetach(view) }
                         }
                         mutedZonePolygons.clear()
-                        if (showMutedZones) {
+                        if (effectiveShowMutedZones) {
                             val ringDensity = context.resources.displayMetrics.density
                             enabledZones.forEach { zone ->
                                 val circlePoly = Polygon(view).apply {
@@ -640,6 +766,13 @@ internal fun GroupedAlertHeatmapCard(
                                     )
                                     ProximityRingStyle.applyDashedProximityRingStyle(this, ringDensity)
                                     title = "Muted: ${zone.roadName}"
+                                    setOnClickListener { _, _, eventPos ->
+                                        if (latestIsShareIntelMode && eventPos != null) {
+                                            handleShareIntelMapTap(eventPos.latitude, eventPos.longitude)
+                                        } else {
+                                            false
+                                        }
+                                    }
                                 }
                                 mutedZonePolygons.add(circlePoly)
                                 view.overlays.add(circlePoly)
@@ -659,6 +792,13 @@ internal fun GroupedAlertHeatmapCard(
                                         outlinePaint.color = android.graphics.Color.argb(235, 255, 213, 79)
                                         outlinePaint.strokeWidth = 3.5f
                                         title = "Heading ${AutoMuteIntelligenceEngine.formatCardinalHeading(bearing)} ±${zone.headingToleranceDeg.toInt()}°"
+                                        setOnClickListener { _, _, eventPos ->
+                                            if (latestIsShareIntelMode && eventPos != null) {
+                                                handleShareIntelMapTap(eventPos.latitude, eventPos.longitude)
+                                            } else {
+                                                false
+                                            }
+                                        }
                                     }
                                     mutedZonePolygons.add(wedgePoly)
                                     view.overlays.add(wedgePoly)
@@ -668,15 +808,18 @@ internal fun GroupedAlertHeatmapCard(
                         dirty = true
                     }
 
-                    // 4. Independently toggleable alert-count circles (full rebuild vs. selection-only swap)
+                    // 4. Independently toggleable alert-count circles (SABRE hidden in Share Intel mode)
+                    val effectiveSabreGroups = if (isShareIntelMode) emptyList() else sabreGroups
+                    val shareModeChanged = cache.isShareIntelMode != isShareIntelMode
                     val clusterDataChanged = cache.spatialClusters != spatialClusters ||
-                        cache.sabreGroups != sabreGroups ||
-                        cache.showCircles != showCountCircles
+                        cache.sabreGroups != effectiveSabreGroups ||
+                        cache.showCircles != showCountCircles ||
+                        shareModeChanged
                     val clusterSelectionChanged = cache.selectedSpatialId != selectedSpatialClusterId ||
                         cache.selectedSabreId != selectedSabreGroupId
                     if (clusterDataChanged) {
                         cache.spatialClusters = spatialClusters
-                        cache.sabreGroups = sabreGroups
+                        cache.sabreGroups = effectiveSabreGroups
                         cache.selectedSpatialId = selectedSpatialClusterId
                         cache.selectedSabreId = selectedSabreGroupId
                         cache.showCircles = showCountCircles
@@ -696,7 +839,7 @@ internal fun GroupedAlertHeatmapCard(
                                 badgeDrawableCache.clear()
                             }
                             spatialClusters.forEach { cluster ->
-                                val isSelected = cluster.id == selectedSpatialClusterId
+                                val isSelected = !isShareIntelMode && cluster.id == selectedSpatialClusterId
                                 val marker = Marker(view).apply {
                                     position = GeoPoint(cluster.centerLat, cluster.centerLng)
                                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -705,8 +848,12 @@ internal fun GroupedAlertHeatmapCard(
                                     title = "${cluster.roadName} (${cluster.totalSessionCount}×)"
                                     icon = spatialClusterIcon(cluster, isSelected)
                                     setOnMarkerClickListener { _, _ ->
-                                        latestOnSpatialClusterTapped(cluster)
-                                        true
+                                        if (latestIsShareIntelMode) {
+                                            handleShareIntelMapTap(cluster.centerLat, cluster.centerLng)
+                                        } else {
+                                            latestOnSpatialClusterTapped(cluster)
+                                            true
+                                        }
                                     }
                                 }
                                 clusterMarkers.add(marker)
@@ -715,7 +862,7 @@ internal fun GroupedAlertHeatmapCard(
                                 view.overlays.add(marker)
                             }
 
-                            sabreGroups.forEach { group ->
+                            effectiveSabreGroups.forEach { group ->
                                 val isSelected = group.id == selectedSabreGroupId
                                 val marker = Marker(view).apply {
                                     position = GeoPoint(group.centerLat, group.centerLng)
@@ -751,12 +898,14 @@ internal fun GroupedAlertHeatmapCard(
                                         dirty = true
                                     }
                                 }
-                                selectedSpatialClusterId?.let { id ->
-                                    val m = clusterMarkerBySpatialId[id]
-                                    val c = spatialClusterById[id]
-                                    if (m != null && c != null) {
-                                        m.icon = spatialClusterIcon(c, isSelected = true)
-                                        dirty = true
+                                if (!isShareIntelMode) {
+                                    selectedSpatialClusterId?.let { id ->
+                                        val m = clusterMarkerBySpatialId[id]
+                                        val c = spatialClusterById[id]
+                                        if (m != null && c != null) {
+                                            m.icon = spatialClusterIcon(c, isSelected = true)
+                                            dirty = true
+                                        }
                                     }
                                 }
                             }
@@ -781,14 +930,21 @@ internal fun GroupedAlertHeatmapCard(
                         }
                     }
 
-                    // 4b. OFF-by-default editable Road Controls layer (full rebuild vs. selection-only swap)
-                    val roadControlDataChanged = cache.roadControlPins != roadControlPins ||
-                        cache.showRoadControls != showRoadControls
+                    // 4b. Editable Road Controls layer (raw OSM hidden in Share Intel ground-truth mode)
+                    val effectiveShowRoadControls = if (isShareIntelMode) true else showRoadControls
+                    val effectiveRoadControlPins = if (isShareIntelMode) {
+                        filterGroundTruthRoadControlPinsForShareIntel(roadControlPins)
+                    } else {
+                        roadControlPins
+                    }
+                    val roadControlDataChanged = cache.roadControlPins != effectiveRoadControlPins ||
+                        cache.showRoadControls != effectiveShowRoadControls ||
+                        shareModeChanged
                     val roadControlSelectionChanged = cache.selectedRoadControlId != selectedRoadControlId
                     if (roadControlDataChanged) {
-                        cache.roadControlPins = roadControlPins
+                        cache.roadControlPins = effectiveRoadControlPins
                         cache.selectedRoadControlId = selectedRoadControlId
-                        cache.showRoadControls = showRoadControls
+                        cache.showRoadControls = effectiveShowRoadControls
 
                         roadControlMarkers.forEach { oldMarker ->
                             view.overlays.remove(oldMarker)
@@ -798,9 +954,9 @@ internal fun GroupedAlertHeatmapCard(
                         roadControlMarkerById.clear()
                         roadControlPinById.clear()
 
-                        if (showRoadControls && roadControlPins.isNotEmpty()) {
-                            roadControlPins.forEach { pin ->
-                                val isSelected = pin.id == selectedRoadControlId
+                        if (effectiveShowRoadControls && effectiveRoadControlPins.isNotEmpty()) {
+                            effectiveRoadControlPins.forEach { pin ->
+                                val isSelected = !isShareIntelMode && pin.id == selectedRoadControlId
                                 val marker = Marker(view).apply {
                                     position = GeoPoint(pin.latitude, pin.longitude)
                                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -811,8 +967,12 @@ internal fun GroupedAlertHeatmapCard(
                                     snippet = pin.roadName.ifBlank { pin.source.label }
                                     icon = roadControlIcon(pin, isSelected)
                                     setOnMarkerClickListener { _, _ ->
-                                        latestOnRoadControlTapped(pin)
-                                        true
+                                        if (latestIsShareIntelMode) {
+                                            handleShareIntelMapTap(pin.latitude, pin.longitude)
+                                        } else {
+                                            latestOnRoadControlTapped(pin)
+                                            true
+                                        }
                                     }
                                 }
                                 roadControlMarkers.add(marker)
@@ -825,7 +985,7 @@ internal fun GroupedAlertHeatmapCard(
                     } else if (roadControlSelectionChanged) {
                         val prevRoadControlId = cache.selectedRoadControlId
                         cache.selectedRoadControlId = selectedRoadControlId
-                        if (showRoadControls) {
+                        if (effectiveShowRoadControls) {
                             prevRoadControlId?.let { id ->
                                 val m = roadControlMarkerById[id]
                                 val p = roadControlPinById[id]
@@ -835,27 +995,29 @@ internal fun GroupedAlertHeatmapCard(
                                     dirty = true
                                 }
                             }
-                            selectedRoadControlId?.let { id ->
-                                val m = roadControlMarkerById[id]
-                                val p = roadControlPinById[id]
-                                if (m != null && p != null) {
-                                    m.alpha = 1.0f
-                                    m.icon = roadControlIcon(p, isSelected = true)
-                                    dirty = true
+                            if (!isShareIntelMode) {
+                                selectedRoadControlId?.let { id ->
+                                    val m = roadControlMarkerById[id]
+                                    val p = roadControlPinById[id]
+                                    if (m != null && p != null) {
+                                        m.alpha = 1.0f
+                                        m.icon = roadControlIcon(p, isSelected = true)
+                                        dirty = true
+                                    }
                                 }
                             }
                         }
                     }
 
                     // 5. High-contrast upright pill badges pinned cleanly below count circles when visible
-                    //    (no 1 Hz vehicle avatar context or phantom avatar exclusion on Heatmap)
+                    //    (SABRE badges omitted in Share Intel mode)
                     if (zoneBadgeOverlay.updateVerticalAnchorOffsetDp(if (showCountCircles) 30f else 0f)) {
                         dirty = true
                     }
                     val zoneBadges = buildList {
                         spatialClusters.forEach { add(ZoneLabelBadgeOverlay.fromSpatialCluster(it)) }
-                        sabreGroups.forEach { add(ZoneLabelBadgeOverlay.fromSabreGroup(it)) }
-                        if (showMutedZones) {
+                        effectiveSabreGroups.forEach { add(ZoneLabelBadgeOverlay.fromSabreGroup(it)) }
+                        if (effectiveShowMutedZones) {
                             enabledZones.forEach { add(ZoneLabelBadgeOverlay.fromLockoutZone(it)) }
                         }
                     }
@@ -869,6 +1031,31 @@ internal fun GroupedAlertHeatmapCard(
                         }
                     } else if (view.overlays.contains(zoneBadgeOverlay)) {
                         view.overlays.remove(zoneBadgeOverlay)
+                        dirty = true
+                    }
+
+                    // 6. Share Intel Mode 0.25° × 0.25° tile grid selector overlay
+                    cache.isShareIntelMode = isShareIntelMode
+                    val gridUpdated = intelTileGridOverlay.updateState(
+                        enabled = isShareIntelMode,
+                        useDarkMap = useDarkMap,
+                        accentArgb = colors.accent.toArgb(),
+                        selectedArgb = SignalEmerald.toArgb(),
+                        tileCounts = intelTileCounts,
+                        selectedTileIds = selectedIntelTileIds
+                    )
+                    if (gridUpdated) dirty = true
+                    if (isShareIntelMode) {
+                        if (!view.overlays.contains(intelTileGridOverlay)) {
+                            view.overlays.add(intelTileGridOverlay)
+                            dirty = true
+                        } else if (view.overlays.lastOrNull() !== intelTileGridOverlay) {
+                            view.overlays.remove(intelTileGridOverlay)
+                            view.overlays.add(intelTileGridOverlay)
+                            dirty = true
+                        }
+                    } else if (view.overlays.contains(intelTileGridOverlay)) {
+                        view.overlays.remove(intelTileGridOverlay)
                         dirty = true
                     }
 
@@ -918,12 +1105,18 @@ internal fun GroupedAlertHeatmapCard(
                     )
                     Text(
                         text = when {
+                            isShareIntelMode ->
+                                "Share Intel • ${selectedIntelTileIds.size}/${IntelPackCodec.MAX_SELECTED_TILES} tiles • Tap populated tiles"
                             !hasTomTomKey -> "Add TomTom key in Settings → API Keys & Integrations"
                             !showCountCircles -> "Shading only • Count circles hidden"
                             else -> "$totalClusterCount cluster(s) • Tap circle for signatures"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (hasTomTomKey) colors.textPrimary else RadarAmber,
+                        color = when {
+                            isShareIntelMode -> colors.accent
+                            hasTomTomKey -> colors.textPrimary
+                            else -> RadarAmber
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1162,3 +1355,293 @@ private fun createSelectedRoadControlMarkerDrawable(
     baseDrawable.draw(canvas)
     return BitmapDrawable(context.resources, bmp)
 }
+
+/**
+ * Lightweight zero-bitmap osmdroid [Overlay] rendering the fixed `0.25° × 0.25°` Share Intel
+ * tile grid directly onto the map [Canvas]:
+ * - Empty tiles (`count == 0`): faint hairline outline only (no fill tint, no count badge).
+ * - Populated tiles (`count > 0`): subtle fill wash, crisp border, and centered count badge.
+ * - Selected tiles: highlighted emerald fill tint, bold border, and high-contrast count badge.
+ */
+private class ShareIntelTileGridOverlay(
+    private val density: Float = 1.5f
+) : Overlay() {
+
+    private companion object {
+        const val MAX_HAIRLINE_CELLS = 400
+    }
+
+    @Volatile
+    private var useDarkMap: Boolean = true
+
+    @Volatile
+    private var accentArgb: Int = android.graphics.Color.rgb(0, 229, 255)
+
+    @Volatile
+    private var selectedArgb: Int = android.graphics.Color.rgb(16, 185, 129)
+
+    @Volatile
+    private var tileCounts: Map<String, IntelTileCountSummary> = emptyMap()
+
+    @Volatile
+    private var selectedTileIds: Set<String> = emptySet()
+
+    private val scratchNwGeo = GeoPoint(0.0, 0.0)
+    private val scratchSeGeo = GeoPoint(0.0, 0.0)
+    private val scratchNwPt = Point()
+    private val scratchSePt = Point()
+    private val scratchTileRect = RectF()
+    private val scratchBadgeRect = RectF()
+
+    private val emptyHairlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.0f * density
+    }
+    private val populatedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val populatedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+    }
+    private val selectedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val selectedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.8f * density
+    }
+    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val badgeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * density
+    }
+    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textSize = 11f * density
+        textAlign = Paint.Align.CENTER
+    }
+
+    fun updateState(
+        enabled: Boolean,
+        useDarkMap: Boolean,
+        accentArgb: Int,
+        selectedArgb: Int,
+        tileCounts: Map<String, IntelTileCountSummary>,
+        selectedTileIds: Set<String>
+    ): Boolean {
+        val changed = this.isEnabled != enabled ||
+            this.useDarkMap != useDarkMap ||
+            this.accentArgb != accentArgb ||
+            this.selectedArgb != selectedArgb ||
+            this.tileCounts != tileCounts ||
+            this.selectedTileIds != selectedTileIds
+        if (!changed) return false
+        this.isEnabled = enabled
+        this.useDarkMap = useDarkMap
+        this.accentArgb = accentArgb
+        this.selectedArgb = selectedArgb
+        this.tileCounts = tileCounts
+        this.selectedTileIds = selectedTileIds
+        return true
+    }
+
+    override fun draw(canvas: Canvas, mapView: MapView, shadow: Boolean) {
+        if (shadow || !isEnabled) return
+        val projection = mapView.projection ?: return
+        val bbox = mapView.boundingBox ?: return
+        if (mapView.width <= 0 || mapView.height <= 0) return
+
+        val dark = useDarkMap
+        val accent = accentArgb
+        val selected = selectedArgb
+        val countsSnapshot = tileCounts
+        val selectedSnapshot = selectedTileIds
+
+        emptyHairlinePaint.color = if (dark) {
+            android.graphics.Color.argb(46, 148, 163, 184)
+        } else {
+            android.graphics.Color.argb(58, 51, 65, 85)
+        }
+        populatedFillPaint.color = accent
+        populatedFillPaint.alpha = if (dark) 36 else 32
+        populatedStrokePaint.color = accent
+        populatedStrokePaint.alpha = if (dark) 168 else 190
+
+        selectedFillPaint.color = selected
+        selectedFillPaint.alpha = if (dark) 78 else 64
+        selectedStrokePaint.color = selected
+        selectedStrokePaint.alpha = 245
+
+        val minLat = bbox.latSouth.coerceIn(-89.75, 89.75)
+        val maxLat = bbox.latNorth.coerceIn(-89.75, 89.75)
+        val minLon = bbox.lonWest.coerceIn(-179.75, 179.75)
+        val maxLon = bbox.lonEast.coerceIn(-179.75, 179.75)
+
+        val crossesAntimeridian = minLon > maxLon
+        val minLatIdx = floor(minLat / IntelPackCodec.TILE_SIZE_DEG).toInt().coerceIn(-360, 359)
+        val maxLatIdx = floor(maxLat / IntelPackCodec.TILE_SIZE_DEG).toInt().coerceIn(-360, 359)
+        val minLonIdx = floor(minLon / IntelPackCodec.TILE_SIZE_DEG).toInt().coerceIn(-720, 719)
+        val maxLonIdx = floor(maxLon / IntelPackCodec.TILE_SIZE_DEG).toInt().coerceIn(-720, 719)
+
+        val latSpan = (maxLatIdx - minLatIdx + 1).coerceAtLeast(0)
+        val lonSpan = if (crossesAntimeridian) Int.MAX_VALUE else (maxLonIdx - minLonIdx + 1).coerceAtLeast(0)
+        val drawFullHairlineGrid = !crossesAntimeridian &&
+            latSpan > 0 &&
+            lonSpan > 0 &&
+            latSpan.toLong() * lonSpan.toLong() <= MAX_HAIRLINE_CELLS.toLong()
+
+        val populatedVisible = ArrayList<Pair<IntelTileKey, Int>>()
+        val selectedVisible = ArrayList<Pair<IntelTileKey, Int>>()
+
+        if (drawFullHairlineGrid) {
+            // Pass 1: Faint hairline outlines for empty tiles only (zero fill, zero count badge)
+            for (latIdx in minLatIdx..maxLatIdx) {
+                for (lonIdx in minLonIdx..maxLonIdx) {
+                    val key = IntelTileKey(latIndex = latIdx, lonIndex = lonIdx)
+                    val tileId = key.tileId
+                    val itemCount = countsSnapshot[tileId]?.totalCount ?: 0
+                    val isSelected = tileId in selectedSnapshot
+                    when {
+                        isSelected -> selectedVisible.add(key to itemCount)
+                        itemCount > 0 -> populatedVisible.add(key to itemCount)
+                        else -> {
+                            if (projectTileRect(projection, key, scratchTileRect)) {
+                                canvas.drawRect(scratchTileRect, emptyHairlinePaint)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Extreme zoom-out or antimeridian: render populated and selected tiles without flooding hairlines
+            val keysSeen = HashSet<String>()
+            for ((tileId, summary) in countsSnapshot) {
+                if (summary.totalCount <= 0 && tileId !in selectedSnapshot) continue
+                val key = IntelPackCodec.parseTileId(tileId) ?: continue
+                if (!keysSeen.add(tileId)) continue
+                if (tileId in selectedSnapshot) {
+                    selectedVisible.add(key to summary.totalCount)
+                } else {
+                    populatedVisible.add(key to summary.totalCount)
+                }
+            }
+            for (tileId in selectedSnapshot) {
+                if (!keysSeen.add(tileId)) continue
+                val key = IntelPackCodec.parseTileId(tileId) ?: continue
+                selectedVisible.add(key to (countsSnapshot[tileId]?.totalCount ?: 0))
+            }
+        }
+
+        // Pass 2: Populated unselected tiles (subtle wash + border + count badge)
+        for (i in populatedVisible.indices) {
+            val (key, itemCount) = populatedVisible[i]
+            if (!projectTileRect(projection, key, scratchTileRect)) continue
+            canvas.drawRect(scratchTileRect, populatedFillPaint)
+            canvas.drawRect(scratchTileRect, populatedStrokePaint)
+            drawCountBadge(
+                canvas = canvas,
+                tileRect = scratchTileRect,
+                count = itemCount,
+                isSelected = false,
+                useDarkMap = dark,
+                accentArgb = accent,
+                selectedArgb = selected
+            )
+        }
+
+        // Pass 3: Selected tiles drawn last so highlighted borders and badges stay crisp on top
+        for (i in selectedVisible.indices) {
+            val (key, itemCount) = selectedVisible[i]
+            if (!projectTileRect(projection, key, scratchTileRect)) continue
+            canvas.drawRect(scratchTileRect, selectedFillPaint)
+            canvas.drawRect(scratchTileRect, selectedStrokePaint)
+            drawCountBadge(
+                canvas = canvas,
+                tileRect = scratchTileRect,
+                count = itemCount,
+                isSelected = true,
+                useDarkMap = dark,
+                accentArgb = accent,
+                selectedArgb = selected
+            )
+        }
+    }
+
+    private fun projectTileRect(
+        projection: org.osmdroid.views.Projection,
+        key: IntelTileKey,
+        outRect: RectF
+    ): Boolean {
+        val bounds = IntelPackCodec.tileBounds(key)
+        scratchNwGeo.setCoords(bounds.maxLat, bounds.minLon)
+        scratchSeGeo.setCoords(bounds.minLat, bounds.maxLon)
+        projection.toPixels(scratchNwGeo, scratchNwPt)
+        projection.toPixels(scratchSeGeo, scratchSePt)
+        val left = minOf(scratchNwPt.x, scratchSePt.x).toFloat()
+        val right = maxOf(scratchNwPt.x, scratchSePt.x).toFloat()
+        val top = minOf(scratchNwPt.y, scratchSePt.y).toFloat()
+        val bottom = maxOf(scratchNwPt.y, scratchSePt.y).toFloat()
+        if (!left.isFinite() || !right.isFinite() || !top.isFinite() || !bottom.isFinite()) {
+            return false
+        }
+        if (right - left < 2f || bottom - top < 2f) return false
+        outRect.set(left, top, right, bottom)
+        return true
+    }
+
+    private fun drawCountBadge(
+        canvas: Canvas,
+        tileRect: RectF,
+        count: Int,
+        isSelected: Boolean,
+        useDarkMap: Boolean,
+        accentArgb: Int,
+        selectedArgb: Int
+    ) {
+        if (tileRect.width() < 26f * density || tileRect.height() < 20f * density) return
+        val label = if (isSelected) "✓ $count" else count.toString()
+        val textW = badgeTextPaint.measureText(label)
+        val padH = 7f * density
+        val pillW = (textW + padH * 2f).coerceAtLeast(24f * density)
+        val pillH = 20f * density
+        val cx = tileRect.centerX()
+        val cy = tileRect.centerY()
+        scratchBadgeRect.set(
+            cx - pillW * 0.5f,
+            cy - pillH * 0.5f,
+            cx + pillW * 0.5f,
+            cy + pillH * 0.5f
+        )
+        val cornerRadius = pillH * 0.5f
+
+        if (isSelected) {
+            badgeBgPaint.color = selectedArgb
+            badgeBgPaint.alpha = 242
+            badgeStrokePaint.color = android.graphics.Color.WHITE
+            badgeStrokePaint.alpha = 235
+            badgeTextPaint.color = android.graphics.Color.rgb(9, 14, 24)
+        } else {
+            badgeBgPaint.color = if (useDarkMap) {
+                android.graphics.Color.argb(230, 12, 19, 34)
+            } else {
+                android.graphics.Color.argb(238, 255, 255, 255)
+            }
+            badgeStrokePaint.color = accentArgb
+            badgeStrokePaint.alpha = 225
+            badgeTextPaint.color = if (useDarkMap) {
+                android.graphics.Color.WHITE
+            } else {
+                android.graphics.Color.rgb(15, 23, 42)
+            }
+        }
+
+        canvas.drawRoundRect(scratchBadgeRect, cornerRadius, cornerRadius, badgeBgPaint)
+        canvas.drawRoundRect(scratchBadgeRect, cornerRadius, cornerRadius, badgeStrokePaint)
+        val textY = cy - (badgeTextPaint.descent() + badgeTextPaint.ascent()) * 0.5f
+        canvas.drawText(label, cx, textY, badgeTextPaint)
+    }
+}
+
