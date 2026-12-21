@@ -1261,6 +1261,118 @@ class TrafficCameraRepository(
                 nowMs = nowMs
             )
         }
+
+        /**
+         * Fail-closed pure-JVM additive union merge for cached OpenStreetMap cameras.
+         *
+         * - If [incoming] has no valid coordinate rows, returns [existing] unchanged.
+         * - Preserves all [existing] cached cameras (never deletes old markers on update).
+         * - Deduplicates incoming rows by exact [TrafficCamera.id] first, then by tight
+         *   Haversine proximity (<= [dedupeRadiusMeters], default 35 m) + matching
+         *   [TrafficCamera.type], upgrading missing road-name / speed-limit / bearing metadata
+         *   and refreshing [TrafficCamera.updatedAtMs] without duplicating co-located pins.
+         */
+        fun mergeAdditiveOsmCameras(
+            existing: List<TrafficCamera>,
+            incoming: List<TrafficCamera>,
+            dedupeRadiusMeters: Double = DEDUP_RADIUS_METERS
+        ): List<TrafficCamera> {
+            val validIncoming = incoming.filter { cam ->
+                cam.id.isNotBlank() && CameraLocationResolver.isValidLatLng(cam.lat, cam.lng)
+            }
+            if (validIncoming.isEmpty()) return existing
+
+            val safeRadius = if (dedupeRadiusMeters.isFinite() && dedupeRadiusMeters > 0.0) {
+                dedupeRadiusMeters
+            } else {
+                DEDUP_RADIUS_METERS
+            }
+            val latCellDeg = maxOf(GRID_CELL_DEG, safeRadius / 111_000.0)
+            val lngCellDeg = maxOf(GRID_CELL_DEG * 4.0, safeRadius / 25_000.0)
+
+            val merged = ArrayList<TrafficCamera>(existing.size + validIncoming.size)
+            val idToIndex = HashMap<String, Int>(existing.size + validIncoming.size)
+            val grid = HashMap<Long, MutableList<Int>>(existing.size + validIncoming.size)
+
+            fun cellKey(cx: Int, cy: Int): Long = (cx.toLong() shl 32) xor (cy.toLong() and 0xFFFF_FFFFL)
+
+            for (cam in existing) {
+                val idx = merged.size
+                merged.add(cam)
+                if (cam.id.isNotBlank() && !idToIndex.containsKey(cam.id)) {
+                    idToIndex[cam.id] = idx
+                }
+                if (CameraLocationResolver.isValidLatLng(cam.lat, cam.lng)) {
+                    val cx = floor(cam.lat / latCellDeg).toInt()
+                    val cy = floor(cam.lng / lngCellDeg).toInt()
+                    grid.getOrPut(cellKey(cx, cy)) { ArrayList(2) }.add(idx)
+                }
+            }
+
+            for (inc in validIncoming) {
+                val exactIdx = idToIndex[inc.id]
+                if (exactIdx != null) {
+                    val cur = merged[exactIdx]
+                    val mergedType = if (cur.type == inc.type) {
+                        cur.type
+                    } else {
+                        TrafficCameraType.COMBINED
+                    }
+                    merged[exactIdx] = cur.copy(
+                        type = mergedType,
+                        bearingDeg = cur.bearingDeg ?: inc.bearingDeg,
+                        speedLimitMph = cur.speedLimitMph ?: inc.speedLimitMph,
+                        roadName = cur.roadName.ifBlank { inc.roadName },
+                        source = cur.source.ifBlank { inc.source },
+                        updatedAtMs = maxOf(cur.updatedAtMs, inc.updatedAtMs)
+                    )
+                    continue
+                }
+
+                val cx = floor(inc.lat / latCellDeg).toInt()
+                val cy = floor(inc.lng / lngCellDeg).toInt()
+                val incPt = LatLngPoint(inc.lat, inc.lng)
+                var bestIdx = -1
+                var bestDist = Double.POSITIVE_INFINITY
+
+                for (dx in -1..1) {
+                    for (dy in -1..1) {
+                        val bucket = grid[cellKey(cx + dx, cy + dy)] ?: continue
+                        for (idx in bucket) {
+                            val candidate = merged[idx]
+                            if (candidate.type != inc.type) continue
+                            if (!CameraLocationResolver.isValidLatLng(candidate.lat, candidate.lng)) continue
+                            val dist = AheadFilter.haversineMeters(
+                                incPt,
+                                LatLngPoint(candidate.lat, candidate.lng)
+                            )
+                            if (dist.isFinite() && dist <= safeRadius && dist < bestDist) {
+                                bestDist = dist
+                                bestIdx = idx
+                            }
+                        }
+                    }
+                }
+
+                if (bestIdx >= 0) {
+                    val cur = merged[bestIdx]
+                    merged[bestIdx] = cur.copy(
+                        bearingDeg = cur.bearingDeg ?: inc.bearingDeg,
+                        speedLimitMph = cur.speedLimitMph ?: inc.speedLimitMph,
+                        roadName = cur.roadName.ifBlank { inc.roadName },
+                        source = cur.source.ifBlank { inc.source },
+                        updatedAtMs = maxOf(cur.updatedAtMs, inc.updatedAtMs)
+                    )
+                } else {
+                    val newIdx = merged.size
+                    merged.add(inc)
+                    idToIndex[inc.id] = newIdx
+                    grid.getOrPut(cellKey(cx, cy)) { ArrayList(2) }.add(newIdx)
+                }
+            }
+
+            return merged
+        }
     }
 
     @Volatile
@@ -1296,11 +1408,11 @@ class TrafficCameraRepository(
     }
 
     /**
-     * Manual on-demand regional Overpass camera refresh. Works on both Wi-Fi and cellular,
-     * queries all three OSM camera schemas within [radiusMiles] (`10`, `15`, or `25`),
-     * atomically updates the cached OSM cameras on success (preserving live SABRE cameras),
-     * and NEVER overwrites or clears the existing cache if Overpass fails, times out, or is
-     * rate-limited.
+     * Regional Overpass camera refresh. Works on both Wi-Fi and cellular, queries all three OSM
+     * camera schemas within [radiusMiles] (`10`, `15`, or `25`), defaults to fail-closed additive
+     * merge (`replaceExisting = false`) so previously cached OSM cameras are preserved across
+     * regions, and NEVER overwrites or clears the existing cache if Overpass fails, times out,
+     * is rate-limited, or returns an empty camera list.
      */
     suspend fun refreshRegionalCamerasNow(
         location: Location,
@@ -1309,6 +1421,7 @@ class TrafficCameraRepository(
         centerSourceLabel: String = "GPS",
         isWeeklyAutoRefresh: Boolean = false,
         logContext: Context? = appContext,
+        replaceExisting: Boolean = false,
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult = withContext(Dispatchers.IO) {
         val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
@@ -1342,12 +1455,35 @@ class TrafficCameraRepository(
             onMirrorAttempt = onMirrorAttempt
         )
         if (outcome.success) {
-            val dedupedOsm = deduplicateCameras(
-                overpassCameras = outcome.cameras,
-                sabreCameras = emptyList(),
-                radiusMeters = DEDUP_RADIUS_METERS
-            )
-            dao.replaceOsmCameras(dedupedOsm.map { TrafficCameraEntity.fromModel(it) })
+            val validIncoming = outcome.cameras.filter { cam ->
+                cam.id.isNotBlank() && CameraLocationResolver.isValidLatLng(cam.lat, cam.lng)
+            }
+            if (validIncoming.isNotEmpty()) {
+                if (replaceExisting) {
+                    val dedupedOsm = mergeAdditiveOsmCameras(
+                        existing = emptyList(),
+                        incoming = validIncoming,
+                        dedupeRadiusMeters = DEDUP_RADIUS_METERS
+                    )
+                    if (dedupedOsm.isNotEmpty()) {
+                        dao.replaceOsmCameras(dedupedOsm.map { TrafficCameraEntity.fromModel(it) })
+                    }
+                } else {
+                    val existingOsm = dao.getAllCameras()
+                        .map { it.toModel() }
+                        .filter { it.source.equals("OSM", ignoreCase = true) }
+                    val mergedOsm = mergeAdditiveOsmCameras(
+                        existing = existingOsm,
+                        incoming = validIncoming,
+                        dedupeRadiusMeters = DEDUP_RADIUS_METERS
+                    )
+                    val existingById = existingOsm.associateBy { it.id }
+                    val toUpsert = mergedOsm.filter { cam -> existingById[cam.id] != cam }
+                    if (toUpsert.isNotEmpty()) {
+                        dao.mergeOsmCameras(toUpsert.map { TrafficCameraEntity.fromModel(it) })
+                    }
+                }
+            }
             val merged = loadMergedDeduplicatedCameras()
             val counts = TrafficCameraDbStatus.countsFromCameras(merged).copy(
                 lastFailureSummary = null
@@ -1443,6 +1579,7 @@ class TrafficCameraRepository(
         cachedCameraCount: Int,
         nowMs: Long = System.currentTimeMillis(),
         centerSourceLabel: String = "GPS",
+        replaceExisting: Boolean = false,
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult? = withContext(Dispatchers.IO) {
         val effectiveLogCtx = OsmCameraSyncLogger.resolveContext(appContext ?: context)
@@ -1470,6 +1607,7 @@ class TrafficCameraRepository(
             centerSourceLabel = centerSourceLabel,
             isWeeklyAutoRefresh = true,
             logContext = effectiveLogCtx,
+            replaceExisting = replaceExisting,
             onMirrorAttempt = onMirrorAttempt
         )
     }

@@ -72,6 +72,7 @@ import com.example.uniden.UnidenR8BleManager
 import com.example.voice.VoiceCommandCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -5244,8 +5245,8 @@ class RadarForegroundService : Service() {
         if (!settings.cameraWeeklyWifiAutoRefreshEnabled) return
         val dbStatus = RadarAppState.trafficCameraDbStatus.value
         val snapshotLoc = location?.let { Location(it) }
-        cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
-            runCatching {
+        val launchedJob = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
                 runCatching { OsmCameraSyncLogger.init(applicationContext) }
                 val center = resolveCameraDownloadCenter(snapshotLoc) ?: return@launch
                 val radiusMi = settings.clampedCameraDownloadRadiusMi
@@ -5258,7 +5259,8 @@ class RadarForegroundService : Service() {
                     cachedCameraCount = cachedTrafficCameras.size.takeIf { it > 0 }
                         ?: RadarAppState.cachedTrafficCameraCount(),
                     nowMs = nowMs,
-                    centerSourceLabel = center.sourceLabel
+                    centerSourceLabel = center.sourceLabel,
+                    replaceExisting = false
                 ) ?: return@launch
 
                 cachedTrafficCameras = result.cameras
@@ -5294,10 +5296,18 @@ class RadarForegroundService : Service() {
                         isWarning = true
                     )
                 }
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal background refresh error; preserve existing camera cache.
+            } finally {
+                if (cameraRefreshJob === coroutineContext[Job]) {
+                    cameraRefreshJob = null
+                }
             }
         }
+        cameraRefreshJob = launchedJob
+        launchedJob.start()
     }
 
     private fun refreshRegionalCamerasNowAsync() {
@@ -5318,8 +5328,8 @@ class RadarForegroundService : Service() {
                 isFallback = false
             )
         )
-        cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
-            runCatching {
+        val launchedJob = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
                 runCatching { OsmCameraSyncLogger.init(applicationContext) }
                 val center = resolveCameraDownloadCenter(RadarAppState.currentLocation.value)
                 if (center == null) {
@@ -5345,6 +5355,7 @@ class RadarForegroundService : Service() {
                     centerSourceLabel = center.sourceLabel,
                     isWeeklyAutoRefresh = false,
                     logContext = applicationContext,
+                    replaceExisting = false,
                     onMirrorAttempt = { label, isFallback ->
                         RadarAppState.updateTrafficCameraRefreshState(
                             isRefreshing = true,
@@ -5397,8 +5408,9 @@ class RadarForegroundService : Service() {
                         isWarning = true
                     )
                 }
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 val safeErr = ApiKeyVault.redactSecrets(err.localizedMessage ?: "Error")
                 OsmCameraSyncLogger.logSyncFailure(
                     context = applicationContext,
@@ -5416,8 +5428,20 @@ class RadarForegroundService : Service() {
                     "Regional Overpass refresh failed ($safeErr) — keeping cached cameras",
                     isWarning = true
                 )
+            } finally {
+                val ownsJob = cameraRefreshJob === coroutineContext[Job]
+                if (ownsJob) {
+                    cameraRefreshJob = null
+                }
+                if ((ownsJob || cameraRefreshJob == null) &&
+                    RadarAppState.trafficCameraDbStatus.value.isRefreshing
+                ) {
+                    RadarAppState.updateTrafficCameraRefreshState(isRefreshing = false)
+                }
             }
         }
+        cameraRefreshJob = launchedJob
+        launchedJob.start()
     }
 
     private suspend fun cleanupOrphanedRlcLockoutsAt(lat: Double, lng: Double) {
@@ -5532,7 +5556,7 @@ class RadarForegroundService : Service() {
         }
         val radiusMi = sanitizeRoadControlRadiusMi(settings.roadControlDownloadRadiusMi)
         val previousResult = roadControlLearningEngine.lastSyncResult()
-        roadControlOsmRefreshJob = serviceScope.launch(Dispatchers.IO) {
+        val launchedJob = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
                 val apiKey = runCatching { ApiKeyVault.effectiveOverpassApiKey() }.getOrNull()
                 roadControlLearningEngine.maybeRefreshOsmRoadControls(
@@ -5594,8 +5618,14 @@ class RadarForegroundService : Service() {
                         redactSecrets = ApiKeyVault::redactSecrets
                     )
                 }
+            } finally {
+                if (roadControlOsmRefreshJob === coroutineContext[Job]) {
+                    roadControlOsmRefreshJob = null
+                }
             }
         }
+        roadControlOsmRefreshJob = launchedJob
+        launchedJob.start()
     }
 
     private fun maybeRunWeeklyWifiRoadControlRefreshAsync(
@@ -5644,12 +5674,12 @@ class RadarForegroundService : Service() {
         SettingsStore.updateRoadControlCacheSyncState { current ->
             current.copy(isSyncing = true, lastError = null)
         }
-        roadControlOsmRefreshJob = serviceScope.launch(Dispatchers.IO) {
+        val launchedJob = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
                 val center = resolveCameraDownloadCenter(snapshotLoc)
                 if (center == null) {
                     if (forceRefresh) {
-                        val missingFixMsg = "GPS fix or saved Home address required to sync road controls."
+                        val missingFixMsg = "Location unavailable — existing cache preserved."
                         SettingsStore.updateRoadControlCacheSyncState { current ->
                             buildRoadControlSyncStateFromResult(
                                 previous = current,
@@ -5662,10 +5692,6 @@ class RadarForegroundService : Service() {
                             )
                         }
                         RadarAppState.appendLog("ROAD CTRL", missingFixMsg, isWarning = true)
-                    } else {
-                        SettingsStore.updateRoadControlCacheSyncState { current ->
-                            current.copy(isSyncing = false)
-                        }
                     }
                     return@launch
                 }
@@ -5673,6 +5699,15 @@ class RadarForegroundService : Service() {
                 val settings = RadarAppState.settings.value
                 val radiusMi = sanitizeRoadControlRadiusMi(settings.roadControlDownloadRadiusMi)
                 val nowMs = System.currentTimeMillis()
+                if (!roadControlLearningEngine.shouldRefreshOsmRoadControlsNow(
+                        currentPoint = centerPoint,
+                        radiusMiles = radiusMi,
+                        nowMs = nowMs,
+                        forceRefresh = forceRefresh
+                    )
+                ) {
+                    return@launch
+                }
                 val apiKey = runCatching { ApiKeyVault.effectiveOverpassApiKey() }.getOrNull()
                 val result = roadControlLearningEngine.refreshRoadControls(
                     centerLat = centerPoint.lat,
@@ -5751,8 +5786,20 @@ class RadarForegroundService : Service() {
                     "Road-control sync failed ($safeErr) — keeping existing cache",
                     isWarning = true
                 )
+            } finally {
+                val ownsJob = roadControlOsmRefreshJob === coroutineContext[Job]
+                if (ownsJob) {
+                    roadControlOsmRefreshJob = null
+                }
+                if (ownsJob || roadControlOsmRefreshJob == null) {
+                    SettingsStore.updateRoadControlCacheSyncState { current ->
+                        if (current.isSyncing) current.copy(isSyncing = false) else current
+                    }
+                }
             }
         }
+        roadControlOsmRefreshJob = launchedJob
+        launchedJob.start()
     }
 
     private fun processRoadControlTickAsync(

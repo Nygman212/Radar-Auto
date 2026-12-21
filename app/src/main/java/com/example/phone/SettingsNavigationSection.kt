@@ -63,6 +63,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -2386,27 +2387,53 @@ internal fun SettingsCamerasAndWzSabreContent(
                         ),
                         color = colors.textPrimary
                     )
-                    Text(
-                        text = if (cameraDbStatus.isRefreshing) {
-                            cameraDbStatus.lastRefreshMessage ?: "Syncing regional OSM cameras…"
-                        } else {
-                            "Last updated: $cameraLastUpdatedLabel"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (cameraDbStatus.lastRefreshWasError && !cameraDbStatus.isRefreshing) {
-                            colors.warningAccent
-                        } else {
-                            colors.textSecondary
-                        }
-                    )
-                    if (!cameraDbStatus.isRefreshing &&
-                        cameraDbStatus.lastRefreshWasError &&
-                        !cameraDbStatus.lastRefreshMessage.isNullOrBlank()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        if (cameraDbStatus.isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accent
+                            )
+                        }
                         Text(
-                            text = cameraDbStatus.lastRefreshMessage.orEmpty(),
+                            text = if (cameraDbStatus.isRefreshing) {
+                                cameraDbStatus.lastRefreshMessage?.takeIf { it.isNotBlank() }
+                                    ?: "Syncing regional OSM cameras..."
+                            } else {
+                                "Last updated: $cameraLastUpdatedLabel"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when {
+                                cameraDbStatus.isRefreshing -> colors.accent
+                                cameraDbStatus.lastRefreshWasError -> colors.warningAccent
+                                else -> colors.textSecondary
+                            },
+                            modifier = Modifier.testTag("settings_osm_camera_status_line")
+                        )
+                    }
+                    val cameraFeedbackMsg = if (!cameraDbStatus.isRefreshing) {
+                        cameraDbStatus.lastRefreshMessage?.takeIf { it.isNotBlank() }
+                            ?: if (cameraDbStatus.lastRefreshWasError) {
+                                cameraDbStatus.lastFailureSummary?.takeIf { it.isNotBlank() }
+                            } else {
+                                null
+                            }
+                    } else {
+                        null
+                    }
+                    if (cameraFeedbackMsg != null) {
+                        Text(
+                            text = cameraFeedbackMsg,
                             style = MaterialTheme.typography.labelSmall,
-                            color = colors.warningAccent
+                            color = if (cameraDbStatus.lastRefreshWasError) {
+                                colors.warningAccent
+                            } else {
+                                colors.successAccent
+                            },
+                            modifier = Modifier.testTag("settings_osm_camera_sync_feedback")
                         )
                     }
                 }
@@ -2534,7 +2561,7 @@ internal fun SettingsCamerasAndWzSabreContent(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Syncing…",
+                                text = "Syncing...",
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis
@@ -2611,6 +2638,13 @@ internal fun SettingsCamerasAndWzSabreContent(
                     }
                 }
             }
+
+            Text(
+                text = "Updates add and merge new regional cameras while preserving existing cached marks. Hold Clear Cache to wipe and start fresh.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("settings_osm_camera_additive_note")
+            )
         }
 
         // 4. Show Waze on Heatmap Toggle (OFF by default — Radar-only Heatmap unless enabled)
@@ -2911,6 +2945,27 @@ internal fun SettingsRoadControlsContent(
         initialValue = initialUpcomingControlsCount
     )
     val syncState by viewModel.roadControlCacheSyncState.collectAsStateWithLifecycle()
+    var manualSyncRequested by remember { mutableStateOf(false) }
+    var sawManualSyncRunning by remember { mutableStateOf(false) }
+    var manualSyncCompletedCount by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(syncState.isSyncing, syncState.lastError, syncState.totalCachedCount) {
+        if (syncState.isSyncing) {
+            if (manualSyncRequested) {
+                sawManualSyncRunning = true
+                manualSyncCompletedCount = null
+            }
+        } else if (manualSyncRequested && sawManualSyncRunning) {
+            manualSyncRequested = false
+            sawManualSyncRunning = false
+            if (syncState.lastError.isNullOrBlank()) {
+                manualSyncCompletedCount = syncState.totalCachedCount
+            }
+        } else if (manualSyncRequested && !syncState.lastError.isNullOrBlank()) {
+            manualSyncRequested = false
+            sawManualSyncRunning = false
+            manualSyncCompletedCount = null
+        }
+    }
 
     val overridePartition = remember(learnedControls) {
         RoadControlLearningEngine.partitionManualRoadControlOverrides(
@@ -3128,21 +3183,30 @@ internal fun SettingsRoadControlsContent(
                             .orEmpty()
                         Text(
                             text = if (syncState.isSyncing) {
-                                "Syncing regional OSM intersections…"
+                                "Syncing regional OSM intersections..."
                             } else {
                                 "Last updated: $lastUpdatedLabel$providerSuffix"
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
+                            color = if (syncState.isSyncing) colors.accent else colors.textSecondary,
                             modifier = Modifier.testTag("osm_road_controls_last_updated_value")
                         )
                     }
-                    syncState.lastError?.takeIf { it.isNotBlank() && !syncState.isSyncing }?.let { errMsg ->
+                    val roadControlErrMsg = syncState.lastError?.takeIf { it.isNotBlank() && !syncState.isSyncing }
+                    val completedCount = manualSyncCompletedCount?.takeIf { !syncState.isSyncing }
+                    if (roadControlErrMsg != null) {
                         Text(
-                            text = errMsg,
+                            text = roadControlErrMsg,
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.warningAccent,
                             modifier = Modifier.testTag("osm_road_controls_error_text")
+                        )
+                    } else if (completedCount != null) {
+                        Text(
+                            text = "Sync complete — $completedCount regional marks cached.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.successAccent,
+                            modifier = Modifier.testTag("osm_road_controls_sync_feedback")
                         )
                     }
                 }
@@ -3222,7 +3286,12 @@ internal fun SettingsRoadControlsContent(
                 val renderSyncNow: @Composable (Modifier) -> Unit = { btnMod ->
                     FilledTonalButton(
                         onClick = {
-                            guardPassengerEdit { viewModel.syncOsmRoadControlsNow(forceRefresh = true) }
+                            guardPassengerEdit {
+                                manualSyncRequested = true
+                                sawManualSyncRunning = false
+                                manualSyncCompletedCount = null
+                                viewModel.syncOsmRoadControlsNow(forceRefresh = true)
+                            }
                         },
                         enabled = !syncState.isSyncing,
                         colors = settingsThemePrimaryButtonColors(),
@@ -3240,7 +3309,7 @@ internal fun SettingsRoadControlsContent(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Syncing…",
+                                text = "Syncing...",
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis
@@ -3310,6 +3379,13 @@ internal fun SettingsRoadControlsContent(
                     }
                 }
             }
+
+            Text(
+                text = "Updates merge new regional intersections into your cache without erasing existing marks. Use Clear Cache to reset.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("osm_road_controls_additive_note")
+            )
         }
 
         Text(

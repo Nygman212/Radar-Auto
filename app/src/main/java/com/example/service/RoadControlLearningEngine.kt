@@ -901,8 +901,11 @@ class RoadControlLearningEngine(
 
         /**
          * Pure-JVM post-success throttle decision helper (`AUD-04`):
-         * - Suppresses retries during the [failureBackoffMs] window after a failed attempt.
-         * - Triggers a refresh when no prior success exists, when [sanitizedRadiusMi] upgrades
+         * - When [forceRefresh] is `true` and [currentPoint] has finite coordinates, returns `true`
+         *   immediately, bypassing both [lastSuccess] (location/radius/TTL) and [lastFailureAtMs]
+         *   (30 s failure backoff) so repeat manual **Sync Now** taps always execute a fresh pull.
+         * - Otherwise suppresses retries during the [failureBackoffMs] window after a failed attempt,
+         *   and triggers a refresh when no prior success exists, when [sanitizedRadiusMi] upgrades
          *   above [OsmRefreshThrottleSnapshot.radiusMi], when [ttlMs] has elapsed, or when
          *   Haversine displacement from [OsmRefreshThrottleSnapshot.anchor] reaches
          *   [minDisplacementMeters].
@@ -915,9 +918,11 @@ class RoadControlLearningEngine(
             lastFailureAtMs: Long,
             ttlMs: Long = OSM_REFRESH_TTL_MS,
             minDisplacementMeters: Double = OSM_REFRESH_MIN_DISPLACEMENT_METERS,
-            failureBackoffMs: Long = OSM_REFRESH_FAILURE_BACKOFF_MS
+            failureBackoffMs: Long = OSM_REFRESH_FAILURE_BACKOFF_MS,
+            forceRefresh: Boolean = false
         ): Boolean {
             if (!currentPoint.lat.isFinite() || !currentPoint.lng.isFinite()) return false
+            if (forceRefresh) return true
             val safeBackoffMs = failureBackoffMs.coerceAtLeast(0L)
             if (lastFailureAtMs > 0L && nowMs >= lastFailureAtMs && (nowMs - lastFailureAtMs) < safeBackoffMs) {
                 return false
@@ -1923,11 +1928,25 @@ class RoadControlLearningEngine(
         return result
     }
 
+    fun shouldRefreshOsmRoadControlsNow(
+        currentPoint: LatLngPoint,
+        radiusMiles: Int = DEFAULT_ROAD_CONTROL_RADIUS_MI,
+        nowMs: Long = System.currentTimeMillis(),
+        forceRefresh: Boolean = false
+    ): Boolean = shouldRefreshOsmRoadControls(
+        currentPoint = currentPoint,
+        sanitizedRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles),
+        nowMs = nowMs,
+        lastSuccess = lastOsmRefreshSuccess,
+        lastFailureAtMs = lastOsmRefreshFailureAtMs,
+        forceRefresh = forceRefresh
+    )
+
     /**
      * Lazily/opportunistically fetches nearby road controls via [sourceProvider] when
      * `showRoadControlsEnabled == true`, gated by [shouldRefreshOsmRoadControls] (distance `4 km`,
-     * TTL `30 min`, radius upgrades, and `30 s` failure backoff) without retaining mutable
-     * [Location] state.
+     * TTL `30 min`, radius upgrades, and `30 s` failure backoff) unless [force] is `true`, without
+     * retaining mutable [Location] state.
      */
     suspend fun maybeRefreshOsmRoadControls(
         location: Location,
@@ -1942,12 +1961,13 @@ class RoadControlLearningEngine(
 
         val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
         val currentPoint = LatLngPoint(location.latitude, location.longitude)
-        if (!force && !shouldRefreshOsmRoadControls(
+        if (!shouldRefreshOsmRoadControls(
                 currentPoint = currentPoint,
                 sanitizedRadiusMi = safeRadiusMi,
                 nowMs = nowMs,
                 lastSuccess = lastOsmRefreshSuccess,
-                lastFailureAtMs = lastOsmRefreshFailureAtMs
+                lastFailureAtMs = lastOsmRefreshFailureAtMs,
+                forceRefresh = force
             )
         ) {
             return
@@ -1960,7 +1980,8 @@ class RoadControlLearningEngine(
             radiusMiles = safeRadiusMi,
             customEndpointUrl = settings.overpassEndpointUrl.takeIf { it.isNotBlank() },
             apiKey = resolvedApiKey,
-            nowMs = nowMs
+            nowMs = nowMs,
+            replaceExisting = false
         )
     }
 

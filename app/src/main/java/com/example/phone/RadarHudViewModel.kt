@@ -97,6 +97,7 @@ import com.example.voice.VoiceCommandCoordinator
 import com.example.voice.VoiceListeningState
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -889,7 +890,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                                 weeklyWifiAutoRefreshEnabled = true,
                                 lastUpdatedMs = persistedStatus?.lastUpdatedMs ?: 0L,
                                 cachedCameraCount = cached.size,
-                                nowMs = nowMs
+                                nowMs = nowMs,
+                                replaceExisting = false
                             )
                             if (result != null && result.success) {
                                 RadarAppState.updateTrafficCameras(result.cameras)
@@ -1213,7 +1215,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         SettingsStore.updateRoadControlCacheSyncState { current ->
             current.copy(isSyncing = true, lastError = null)
         }
-        val launchedJob = viewModelScope.launch(Dispatchers.IO) {
+        val launchedJob = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
                 val favorites = RadarAppState.favoriteDestinations.value.ifEmpty {
                     try {
@@ -1231,7 +1233,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     settings = currentSettings
                 )
                 if (center == null) {
-                    val missingFixMsg = "GPS fix or saved Home address required to sync road controls."
+                    val missingFixMsg = "Location unavailable — existing cache preserved."
                     SettingsStore.updateRoadControlCacheSyncState { current ->
                         buildRoadControlSyncStateFromResult(
                             previous = current,
@@ -1362,12 +1364,19 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     isWarning = true
                 )
             } finally {
-                if (standaloneRoadControlSyncJob === coroutineContext[Job]) {
+                val ownsJob = standaloneRoadControlSyncJob === coroutineContext[Job]
+                if (ownsJob) {
                     standaloneRoadControlSyncJob = null
+                }
+                if (ownsJob || (!serviceRunning.value && standaloneRoadControlSyncJob == null)) {
+                    SettingsStore.updateRoadControlCacheSyncState { current ->
+                        if (current.isSyncing) current.copy(isSyncing = false) else current
+                    }
                 }
             }
         }
         standaloneRoadControlSyncJob = launchedJob
+        launchedJob.start()
     }
 
     fun clearOsmRoadControlsCache() {
@@ -1466,11 +1475,16 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             )
         )
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+            try {
                 val appCtx = getApplication<Application>()
                 val favorites = RadarAppState.favoriteDestinations.value.ifEmpty {
-                    runCatching { favoriteDestinationsStore.favoriteDestinationsFlow.first() }
-                        .getOrDefault(emptyList())
+                    try {
+                        favoriteDestinationsStore.favoriteDestinationsFlow.first()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
                 }
                 val currentSettings = settings.value
                 val center = com.example.service.CameraLocationResolver.resolveDownloadCenter(
@@ -1500,6 +1514,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     nowMs = nowMs,
                     centerSourceLabel = center.sourceLabel,
                     isWeeklyAutoRefresh = false,
+                    replaceExisting = false,
                     onMirrorAttempt = { label, isFallback ->
                         RadarAppState.updateTrafficCameraRefreshState(
                             isRefreshing = true,
@@ -1551,7 +1566,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                         isWarning = true
                     )
                 }
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 val safeErr = com.example.service.ApiKeyVault.redactSecrets(err.localizedMessage ?: "Error")
                 com.example.service.OsmCameraSyncLogger.logSyncFailure(
                     context = getApplication<Application>(),
@@ -1569,6 +1586,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     "Regional Overpass refresh failed ($safeErr) — keeping cached cameras",
                     isWarning = true
                 )
+            } finally {
+                if (RadarAppState.trafficCameraDbStatus.value.isRefreshing) {
+                    RadarAppState.updateTrafficCameraRefreshState(isRefreshing = false)
+                }
             }
         }
     }

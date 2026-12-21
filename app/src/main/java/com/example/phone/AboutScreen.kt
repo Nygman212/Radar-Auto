@@ -13,6 +13,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -71,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.BuildConfig
@@ -150,6 +152,26 @@ class VersionTapTracker(
     }
 }
 
+/**
+ * Formats the About screen Version pill label without mid-number truncation on narrow
+ * folded cover displays (`< 400dp`).
+ *
+ * - Compact width (`isCompactWidth == true`): `"v105.11.20.5b-1 (#105)"`
+ * - Regular / expanded width (`isCompactWidth == false`): `"v105.11.20.5b-1 (Build 105)"`
+ */
+fun formatCompactVersionLabel(
+    versionName: String,
+    versionCode: Int,
+    isCompactWidth: Boolean
+): String {
+    val trimmed = versionName.trim().removePrefix("v").removePrefix("V")
+    return if (isCompactWidth) {
+        "v$trimmed (#$versionCode)"
+    } else {
+        "v$trimmed (Build $versionCode)"
+    }
+}
+
 data class HelpGuideTopic(
     val key: String,
     val titleRes: Int,
@@ -157,7 +179,8 @@ data class HelpGuideTopic(
     val icon: ImageVector,
     val badgeText: String,
     val testTag: String,
-    val bullets: List<Pair<String, String>>
+    val bullets: List<Pair<String, String>>,
+    val compactSubtitle: String? = null
 )
 
 internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
@@ -168,11 +191,12 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         icon = Icons.Filled.Key,
         badgeText = "Setup",
         testTag = "about_help_card_setup",
+        compactSubtitle = "Zero-key OSM, BYOK keys & WzSabre",
         bullets = listOf(
-            "Zero-Key Mode & First-Install Wizard" to "RadarHUD works out of the box with zero API keys using OpenStreetMap tiles, Nominatim search, OSRM routing, Open-Meteo weather, and Overpass camera/road-control data. New installs walk through a parked-only 4-step Setup Wizard.",
-            "Optional BYOK Free API Keys (Settings)" to "Open Settings → API Keys & Services while parked to paste your own free TomTom Developer or Google AI Studio Gemini keys (or tap the one-tap registration links), encrypted via Android Keystore and masked to the last 6 characters.",
-            "Optional .env Source Keys & Cooldowns" to "For self-compiled source builds, set TOMTOM_API_KEY and GEMINI_API_KEY in .env; any key saved in Settings takes precedence, and per-endpoint TomTom quota cooldowns automatically fall back to OSM/OSRM until midnight UTC.",
-            "Optional WzSabre Companion" to "When optional WzSabre (app.sabre.wzsabre) is installed, RadarHUD receives crowd-sourced police and hazard alerts via local IPC. Dismissed alerts stay pinned on the map in a grayed-out style until passed (> 150 ft), and the map REPORT button hides automatically when WzSabre is absent."
+            "Zero-Key Mode & First-Install Wizard" to "RadarHUD works out of the box with zero API keys using OpenStreetMap tiles, Photon/Nominatim search, OSRM routing, Open-Meteo weather, and Overpass regional traffic cameras and road controls (traffic lights & stop signs). New installs walk through a parked-only 4-step Setup Wizard.",
+            "Optional BYOK Free API Keys (Settings)" to "Open Settings → API Keys & Services while parked to add your own free TomTom Developer or Gemini API keys (with one-tap registration links), encrypted via Android Keystore and masked to the last 6 characters.",
+            "Automatic Provider Quota Fallback" to "If an optional TomTom key reaches its daily quota, per-endpoint cooldowns automatically fall back to free OSM, OSRM, and Photon services until midnight UTC so routing and search keep working seamlessly.",
+            "Optional WzSabre Companion" to "When optional WzSabre (app.sabre.wzsabre) is installed, RadarHUD receives crowd-sourced police, camera, and hazard alerts via local IPC. Dismissed alerts stay pinned on the map in a grayed-out style until passed (> 150 ft), and the map REPORT button hides automatically when WzSabre is absent."
         )
     ),
     HelpGuideTopic(
@@ -182,10 +206,11 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         icon = Icons.Filled.Radar,
         badgeText = "Driving",
         testTag = "about_help_card_cockpit",
+        compactSubtitle = "EV range, Twisty Route, breadcrumbs & AA",
         bullets = listOf(
-            "Live Telemetry & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies (including K 23.936 GHz), V1 K-Verifier junk filtering, and compact SESSION badges (Ka, K, L, X, M, W). Tap the Enforcement Risk circle for 2-way hardware/app mute & unmute, or watch explicit MUTED status badges.",
-            "Map Views & 0.5-Mile Road Controls" to "Switch between Street, Satellite, and Hybrid map views in Settings or on the Phone Map (capability-gated by active provider), and optionally enable 0.5-mile Traffic Light & Stop Sign pins with passive 3-pass stop learning.",
-            "Android Auto NEXT/THEN & Safe Rerouting" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, inline Waze banner reasons (e.g., 0.9 mi • Turn Closed), live-GPS off-route recalculation, non-blocking Free OSRM notices when zero-key routing lacks toll/highway avoidance or live traffic, and CarHardware wheel-speed fallback when GPS drops.",
+            "Live Telemetry, EV Range & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies (including K 23.936 GHz), V1 K-Verifier junk filtering, and compact SESSION badges (Ka, K, L, X, M, W). EV profiles also display arrival battery % with Avg/Ins efficiency, and tapping the Enforcement Risk circle toggles 2-way hardware/app mute.",
+            "Driver's Route, Breadcrumbs & Road Controls" to "Enable Driver's Route / Twisty Route (> 5 mi steering-wheel badge) for engaging back-road routes, trace 7-day Electric Cyan breadcrumbs on both Phone Map and Android Auto, and view on-route OSM Traffic Lights & Stop Signs with Directional Stop-Sign Auto-Ignore so side-street stops stay quiet.",
+            "Android Auto HUD, Quick Reroute & Waze Dismiss" to "Follow the always-on Primary Turn Card with NEXT/THEN cascading pills, trigger 1-tap Quick Reroute around traffic or closures, dismiss active Waze banners with a single tap on DISMISS, and rely on CarHardware wheel-speed fallback when GPS drops.",
             "Startup Chips, Entrance Pins & Saved Trips" to "Use Smart Home/Work Startup Destination Chips for one-tap routing, customize Favorite Entrance Pins, and review the 30-trip FIFO Saved Trips history (with up to 5 pinned trips) for CSV/JSON export."
         )
     ),
@@ -196,11 +221,12 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         icon = Icons.Filled.Garage,
         badgeText = "Vehicles",
         testTag = "about_help_card_garage",
+        compactSubtitle = "EV profiles, Garage mutes & BLE detectors",
         bullets = listOf(
-            "Garage vs. Guest Profiles" to "New installs include a pre-loaded Vapor Blue Mustang Mach-E as a ready-to-use example you can drive, customize, or test with (EV readouts never apply to ICE vehicles). Once you pair or add your own car in Garage, toggle Keep in Garage on, move it to #1 with ↑ / ↓ for standalone launches, and optionally delete the example starter car anytime via 1.5-second hold-to-forget. Unrecognized rentals appear in Guest and auto-prune after 45 days without connection, and all profiles can be backed up via SAF JSON export/import.",
-            "Pinned Preview & Standardized Editor" to "Customize 10 vehicle bodies using the standardized editor order: Vehicle Model, Color & Finish (clean model-specific paint names across factory and generic models), Stripes (including Motorcycle), Roof/Trim & Cabin, Reactive Effects, and Map Scale & Storage.",
-            "Custom .zip Themes & Scale Calibration" to "Import shareable .zip Custom Theme Packs with canonical car-body footprint calibration matching stock silhouettes across 1.0x–2.5x Map Icon Scale, or preview the Enthusiast Pit Wall suite with ephemeral preview chips.",
-            "BLE Detectors, Modes & Full-Trip Cluster" to "Choose Auto-Detect, Uniden (R4/R4w, R8/R8w, R9/R9w), or Valentine One V1 Gen2 (also compatible with V1 Gen1 ESP via V1connection LE) in Devices. Switch V1 Analyzer Modes (All Bogeys, Logic, Advanced Logic), send remote mute, export/clear the 5 MB BLE hex log (.txt), check WzSabre status, and project 1 Hz Full-Trip guidance to your cluster."
+            "Garage, Guest & EV Profiles" to "Set up ICE or EV vehicles with per-vehicle EV Range & Efficiency settings (EV readouts never apply to ICE cars). New installs include a starter Vapor Blue Mustang Mach-E you can customize or remove via 1.5-second hold-to-forget; pair your own car, toggle Keep in Garage, sort with ↑ / ↓, and back up via SAF JSON export/import.",
+            "GPS-Loss-Only Garage Mute Zones" to "Silence recurring false K/X alerts inside parking garages or underground lots using GPS-Loss-Only Garage Mute Zones while Ka, Laser, and POP stay permanently protected.",
+            "Pinned Preview & Custom .zip Themes" to "Customize 10 vehicle bodies with factory paint names, stripes (including Motorcycle), roof/trim, and reactive effects, or import shareable .zip Custom Theme Packs with canonical footprint calibration across 1.0x–2.5x Map Icon Scale.",
+            "BLE Detector Parity & Full-Trip Cluster" to "Choose Auto-Detect, Uniden (R4/R4w, R8/R8w, R9/R9w), or Valentine One V1 Gen2 / V1 Gen1 ESP (via V1connection LE) with full feature parity. Switch V1 Analyzer Modes, send remote mute, export/clear the 5 MB BLE hex log (.txt), check WzSabre status, and project 1 Hz Full-Trip guidance to your cluster."
         )
     ),
     HelpGuideTopic(
@@ -210,10 +236,11 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         icon = Icons.Filled.Speed,
         badgeText = "Telemetry",
         testTag = "about_help_card_performance",
+        compactSubtitle = "0–60 runs, G-meter, altimeter & exports",
         bullets = listOf(
             "Dual-Unit GPS Benchmarks" to "Capture simultaneous Imperial (0–60, 0–100 mph, 1/8 & 1/4 mi, 0–X–0 Accel-Brake) and Metric runs, view Global record-owner mini avatars, and hold any record for 2 seconds to reset.",
-            "Full-Bleed G-Meter & Altimeter" to "Display the unified barometer-filtered Altimeter and Full-Bleed Telemetry Grid G-Meter (with 4-way peak pips and directional edge glow) next to the speedometer—tap to swap when set to Both.",
-            "L / 1 / 2 Trip Buckets & Zeroing" to "Use Live (L, clears 10s after trip end) or persistent Trip 1 / Trip 2 peak-hold slots (hold 1 or 2 to reset), tune the 0–5s G-force comet tail, and calibrate resting mount offsets while parked.",
+            "Full-Bleed G-Meter & Altimeter" to "Configure your cockpit gauge slot in Settings → HUD, Gauges & Timing to display the barometer-filtered Altimeter, Full-Bleed Telemetry Grid G-Meter (with 4-way peak pips and directional edge glow), or Both (tap to swap).",
+            "L / 1 / 2 Trip Buckets & Zeroing" to "Use Live (L, clears 10s after trip end) or persistent Trip 1 / Trip 2 peak-hold slots (hold 1 or 2 to reset), tune the 0–5s G-force comet tail in Settings → HUD, Gauges & Timing, and calibrate resting mount offsets while parked.",
             "25 MB FIFO CSV / JSON Export" to "Export 2-second downsampled G-force and elevation logs with preserved Trip 1 and Trip 2 peak metadata via Android Share or Save to Files."
         )
     ),
@@ -224,10 +251,12 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         icon = Icons.Filled.Whatshot,
         badgeText = "Analysis",
         testTag = "about_help_card_heatmap",
+        compactSubtitle = "Share Intel packs, lockouts & voice",
         bullets = listOf(
-            "Band & Timeframe Filtering" to "Filter historical radar and road alert clusters across Ka, K, X, MRCD, and Laser bands over 7-day, 30-day, 90-day, or All-Time windows.",
-            "Lockouts & Auto-Mute Suggestions" to "Inspect cluster frequency signatures, review stationary K/X auto-mute suggestions, and manage directional (default ±45°, configurable 20°–60° for R8/R9) or omnidirectional (R4) mute zones while Ka, Laser, and POP stay protected.",
-            "Heatmap JSON Backup & Voice Control" to "Export or import Curated (or optional Full) Room JSON backups—including encounter history, mute zones, GPS-loss mute zones, curated road controls, and traffic cameras—plus hands-free voice commands (\"mute\", \"unmute\", or \"lockout\" for K/X/MRCD with Ka/Laser safety refusal)."
+            "Radar-Only Heatmap & Band Filters" to "Filter historical Ka, K, X, MRCD, and Laser clusters over 7-day, 30-day, 90-day, or All-Time windows. Heatmap defaults to Radar-Only for a clean enforcement view, with an optional Show Waze on Heatmap toggle in Settings.",
+            "Share Intel Mode & Regional Packs" to "Open Share Intel Mode to select 0.25° map tiles and export privacy-scrubbed regional intel packs, then review shared packs with Import Preview and organize installed packs under Manage Packs.",
+            "Additive OSM Updates & Road-Control Overrides" to "Regional OSM camera and road-control updates add new marks without erasing your existing cache. Zoom in to >= 16.5x and long-press any intersection to create, edit, or hide local Road-Control overrides, and manage 75 m RLC/MRCD linked lockouts while Ka, Laser, and POP stay protected.",
+            "Backup & Hands-Free Voice Control" to "Export or import Curated (or Full) JSON backups—including encounter history, mute zones, GPS-loss mute zones, road-control overrides, and cameras—plus hands-free voice commands (\"mute\", \"unmute\", or \"lockout\" for K/X/MRCD)."
         )
     ),
     HelpGuideTopic(
@@ -237,9 +266,10 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         icon = Icons.Filled.AutoAwesome,
         badgeText = "AI",
         testTag = "about_help_card_copilot",
+        compactSubtitle = "Live threat briefs, Q&A & voice cues",
         bullets = listOf(
-            "Live Drive Threat Briefs" to "Generate concise situational summaries combining active radar hits, active mute context, upcoming road alerts, enforcement risk, and route traffic via the direct Gemini REST API.",
-            "Interactive Radar & Band Q&A" to "Ask natural-language questions about Ka 34.7/35.5 GHz, MRCD, K-band false filtering, corridor sizing, or detector behavior using your key from Settings or .env.",
+            "Live Drive Threat Briefs" to "Generate concise situational summaries combining active radar hits, active mute context, upcoming road alerts, enforcement risk, and route traffic using your optional Gemini API key.",
+            "Interactive Radar & Band Q&A" to "Ask natural-language questions about Ka 34.7/35.5 GHz, MRCD, K-band false filtering, corridor sizing, or detector behavior directly from the Co-Pilot screen.",
             "Automated Encounter Tagging" to "Classify recent radar encounters into likely enforcement vs. stationary false patterns to keep your history organized.",
             "Hands-Free Voice Briefings" to "Trigger spoken threat summaries or Co-Pilot answers with audio ducking and themed voice cues so your eyes stay on the road."
         )
@@ -251,11 +281,12 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         icon = Icons.Filled.Settings,
         badgeText = "Controls",
         testTag = "about_help_card_settings",
+        compactSubtitle = "10 accordions, Custom mode & tile cache",
         bullets = listOf(
-            "Driver Mode (Enthusiast vs. Standard)" to "Switch between Enthusiast mode for full telemetry and granular radar controls or Standard mode for a calmer everyday display with separate saved profile snapshots.",
-            "Direct OpenStreetMap Camera Cache & Road Controls" to "Toggle Speed & Red-Light Camera alerts and 0.5-mi road controls in Settings → Map, Cameras & Navigation. Offline regional OpenStreetMap camera caches refresh automatically in the background (with Weekly Wi-Fi updates) and merge seamlessly with live WzSabre cameras when installed.",
-            "Lockout Sizing, IO Ka Tail & Filters" to "In Enthusiast mode, tune Default Lockout Radius (100–300 m), Default Heading Cone (20°–60°), and IO Ka Ghost Tail Duration (0–10 s, shared across Phone & Android Auto). Adjust the X-Band Alert Threshold slider (2–8 bars) and customize Waze Alert Filters across 7 categories (Stopped Car on Shoulder defaults to OFF).",
-            "HUD Scaling, Quiet Ride & BSM Filters" to "Adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), grouped Speed-Limit Audio Suppression and Low-Speed Quiet Ride rules, manufacturer-aware K-band BSM suppression & V1 K-Verifier junk filtering, and >5 mph passenger confirmation locks."
+            "10-Accordion Layout & Unified Settings" to "Browse 10 organized Settings accordions with collapsed sub-accordions (including HUD, Gauges & Timing). Settings stay unified across modes—toggling extra controls in Standard mode switches cleanly to a non-destructive Custom badge without wiping your Enthusiast preferences.",
+            "OSM Cameras, Road Controls & Map Tile Cache" to "Sync regional OSM traffic cameras and road controls additively (with 7-day Wi-Fi auto-refresh and explicit Clear Cache resets), and size offline map storage using the 250–750 MB Map Tile Cache slider.",
+            "Lockout Sizing, IO Ka Tail & Filters" to "Tune Default Lockout Radius (100–300 m), Default Heading Cone (20°–60°), IO Ka Ghost Tail Duration (0–10 s, shared across Phone & Android Auto), X-Band Alert Threshold (2–8 bars), and 7 Waze Alert Filter categories (Stopped Car on Shoulder defaults to OFF).",
+            "Passenger Motion Lock, HUD & BSM Filters" to "Projection-only Passenger Motion Lock protects complex edits above 5 mph on Android Auto, alongside Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), Speed-Limit Audio Suppression, Low-Speed Quiet Ride, and K-band BSM / V1 K-Verifier junk filtering."
         )
     )
 )
@@ -455,11 +486,6 @@ internal fun AboutHeaderCard(
     val colors = RadarTheme.colors
     val context = LocalContext.current
     var creditsExpanded by remember { mutableStateOf(false) }
-    val versionDisplay = stringResource(
-        R.string.about_version_format,
-        BuildConfig.VERSION_NAME,
-        BuildConfig.VERSION_CODE
-    )
 
     Card(
         modifier = modifier
@@ -535,49 +561,69 @@ internal fun AboutHeaderCard(
                     )
                     .testTag("about_version_row")
             ) {
-                Row(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Info,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.about_version_label),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            softWrap = false
+                    val isCompactWidth = maxWidth < 340.dp
+                    val versionDisplay = remember(isCompactWidth) {
+                        formatCompactVersionLabel(
+                            versionName = BuildConfig.VERSION_NAME,
+                            versionCode = BuildConfig.VERSION_CODE,
+                            isCompactWidth = isCompactWidth
                         )
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 5.dp else 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Info,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.about_version_label),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
 
-                    Text(
-                        text = versionDisplay,
-                        fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.Bold
-                        ),
-                        color = colors.accent,
-                        textAlign = TextAlign.End,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .padding(start = 8.dp)
-                            .testTag("about_version_value")
-                    )
+                        Text(
+                            text = versionDisplay,
+                            fontFamily = MonoFontFamily,
+                            style = if (isCompactWidth) {
+                                MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = (-0.2).sp
+                                )
+                            } else {
+                                MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            color = colors.accent,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(start = 6.dp)
+                                .testTag("about_version_value")
+                        )
+                    }
                 }
             }
 
@@ -648,10 +694,10 @@ internal fun AboutHeaderCard(
                         val rdForumCd = stringResource(R.string.about_credits_rdforum_cd)
                         val rdForumNoBrowserToast = stringResource(R.string.about_credits_rdforum_no_browser_toast)
                         Text(
-                            text = "Mapping & Live Routing: TomTom Maps, TomTom Orbis Live Traffic & Extended Routing.\n" +
-                                "Speed Limits & Camera Data: OpenStreetMap (OSM) & Overpass API contributors.\n" +
-                                "Radar Hardware Telemetry: Uniden R4/R8/R9 & Valentine One V1 Gen2 / V1 Gen1 ESP (V1connection LE) Bluetooth Low Energy (BLE) telemetry.\n" +
-                                "Crowdsourced Road Alerts: WzSabre (SABRE v1.2 IPC) police, speed trap, camera & hazard feed.\n" +
+                            text = "Mapping & Live Routing: TomTom Maps, TomTom Orbis Live Traffic & Extended Routing, plus zero-key OSRM routing & Photon geocoding.\n" +
+                                "Road Controls, Speed Limits & Cameras: OpenStreetMap (OSM) & Overpass API contributors (traffic lights, stop signs, speed & red-light cameras).\n" +
+                                "Radar Hardware Telemetry: Uniden R4/R8/R8W/R9W & Valentine One V1 Gen2 / V1 Gen1 ESP (V1connection LE) Bluetooth Low Energy (BLE) telemetry.\n" +
+                                "Crowdsourced Road Alerts: WzSabre (SABRE IPC) police, speed trap, camera & hazard feed.\n" +
                                 "Weather & Aviation Overlays: Open-Meteo, NOAA / IEM NEXRAD weather radar & ADS-B Exchange.\n" +
                                 vortexThanksText,
                             style = MaterialTheme.typography.bodySmall,
@@ -732,7 +778,7 @@ internal fun HelpGuideTopicCard(
     val colors = RadarTheme.colors
     CollapsibleSectionCard(
         title = stringResource(topic.titleRes),
-        subtitle = stringResource(topic.subtitleRes),
+        subtitle = topic.compactSubtitle ?: stringResource(topic.subtitleRes),
         icon = topic.icon,
         badgeText = topic.badgeText,
         initiallyExpanded = initiallyExpanded,

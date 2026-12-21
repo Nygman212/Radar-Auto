@@ -174,6 +174,14 @@ interface TrafficCameraDao {
         }
     }
 
+    @androidx.room.Transaction
+    suspend fun mergeOsmCameras(cameras: List<TrafficCameraEntity>) {
+        if (cameras.isEmpty()) return
+        cameras.chunked(500).forEach { chunk ->
+            upsertCameras(chunk)
+        }
+    }
+
     @Query("DELETE FROM traffic_cameras WHERE updatedAtMs < :cutoffMs")
     suspend fun pruneOlderThan(cutoffMs: Long): Int
 

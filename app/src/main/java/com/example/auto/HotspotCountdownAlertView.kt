@@ -51,6 +51,23 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         const val MAX_CARD_WIDTH_DP: Float = 224f
         const val COMPACT_MAX_CARD_WIDTH_DP: Float = 204f
         const val HOTSPOT_COUNT_DISPLAY_CAP: Int = 20
+        const val HEADER_BASE_TEXT_SP: Float = 12f
+        const val COMPACT_HEADER_BASE_TEXT_SP: Float = 11f
+        const val HEADER_DEFAULT_LETTER_SPACING: Float = 0.03f
+        const val MIN_SINGLE_LINE_TEXT_SP: Float = 8.0f
+
+        /**
+         * Pure-JVM helper that trims title letter-spacing down to `0f` whenever the natural
+         * single-line header width exceeds the available text-column width so `"HOTSPOT AHEAD"`
+         * fits cleanly next to the distance badge without mid-word clipping (`"HOTSPOT AHE..."`).
+         */
+        fun resolveHeaderLetterSpacing(
+            naturalTextWidthPx: Float,
+            availableWidthPx: Int
+        ): Float {
+            if (availableWidthPx <= 0 || !naturalTextWidthPx.isFinite()) return 0f
+            return if (naturalTextWidthPx > availableWidthPx.toFloat()) 0f else HEADER_DEFAULT_LETTER_SPACING
+        }
 
         fun formatFeetCountdown(distanceFeet: Int): String =
             ThreatDistanceFormatter.formatDistanceFeet(distanceFeet)
@@ -212,9 +229,26 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
                 val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
                 if (mode != MeasureSpec.UNSPECIFIED && availW > 0) {
                     if (isCompactStripMode) {
-                        fitSingleLineHotspotText(headerView, 11f, availW)
-                    } else if (subtitleView.visibility == View.VISIBLE) {
-                        fitSingleLineHotspotText(subtitleView, 11.5f, availW)
+                        fitSingleLineHotspotText(
+                            textView = headerView,
+                            baseSp = COMPACT_HEADER_BASE_TEXT_SP,
+                            availWidthPx = availW,
+                            trimLetterSpacingWhenTight = true
+                        )
+                    } else {
+                        fitSingleLineHotspotText(
+                            textView = headerView,
+                            baseSp = HEADER_BASE_TEXT_SP,
+                            availWidthPx = availW,
+                            trimLetterSpacingWhenTight = true
+                        )
+                        if (subtitleView.visibility == View.VISIBLE) {
+                            fitSingleLineHotspotText(
+                                textView = subtitleView,
+                                baseSp = 11.5f,
+                                availWidthPx = availW
+                            )
+                        }
                     }
                 }
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec)
@@ -228,12 +262,13 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
 
         headerView = TextView(context).apply {
             text = "HOTSPOT AHEAD"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            letterSpacing = 0.03f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, HEADER_BASE_TEXT_SP)
+            letterSpacing = HEADER_DEFAULT_LETTER_SPACING
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             includeFontPadding = false
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            isSingleLine = true
+            ellipsize = null
         }
 
         subtitleView = TextView(context).apply {
@@ -318,7 +353,13 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             countdownPillDrawable.cornerRadius = dp(7f).toFloat()
             setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             subtitleView.visibility = View.GONE
-            AutoHudTextFit.applyScaledSingleLineText(headerView, 11f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(
+                headerView,
+                COMPACT_HEADER_BASE_TEXT_SP,
+                isCompactLowDpi = lowDpi,
+                topHudFontScale = fontScale
+            )
+            headerView.letterSpacing = HEADER_DEFAULT_LETTER_SPACING
             headerView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(countdownView, 12.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
             countdownView.ellipsize = null
@@ -330,7 +371,14 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             val vPad = if (lowDpi) dp(6f) else dp(7f)
             setPadding(hPad, vPad, hPad, vPad)
             subtitleView.visibility = View.VISIBLE
-            AutoHudTextFit.applyScaledSingleLineText(headerView, 12f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(
+                headerView,
+                HEADER_BASE_TEXT_SP,
+                isCompactLowDpi = lowDpi,
+                topHudFontScale = fontScale
+            )
+            headerView.letterSpacing = HEADER_DEFAULT_LETTER_SPACING
+            headerView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(subtitleView, 11.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
             subtitleView.ellipsize = null
             AutoHudTextFit.applyScaledSingleLineText(countdownView, 14.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
@@ -343,7 +391,8 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     private fun fitSingleLineHotspotText(
         textView: TextView,
         baseSp: Float,
-        availWidthPx: Int
+        availWidthPx: Int,
+        trimLetterSpacingWhenTight: Boolean = false
     ) {
         val label = textView.text?.toString().orEmpty()
         if (label.isEmpty() || availWidthPx <= 0) return
@@ -358,10 +407,23 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         )
         val minPx = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP,
-            8.0f,
+            MIN_SINGLE_LINE_TEXT_SP,
             resources.displayMetrics
         ).coerceAtMost(desiredPx)
         textFitPaint.set(textView.paint)
+        if (trimLetterSpacingWhenTight) {
+            textFitPaint.textSize = desiredPx
+            textFitPaint.letterSpacing = HEADER_DEFAULT_LETTER_SPACING
+            val naturalWidthPx = textFitPaint.measureText(label)
+            val targetSpacing = resolveHeaderLetterSpacing(
+                naturalTextWidthPx = naturalWidthPx,
+                availableWidthPx = availWidthPx
+            )
+            if (kotlin.math.abs(textView.letterSpacing - targetSpacing) > 0.001f) {
+                textView.letterSpacing = targetSpacing
+            }
+            textFitPaint.letterSpacing = targetSpacing
+        }
         val fittedPx = AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = textFitPaint,
             text = label,

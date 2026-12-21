@@ -843,6 +843,29 @@ object DriverModeSilo {
                 enth.tbtSurfaceAdvanceFeet,
                 defaults.tbtSurfaceAdvanceFeet
             ).coerceIn(300, 1500),
+            telemetrySlotMode = if (
+                sanitizedLive.telemetrySlotMode == TelemetrySlotMode.NONE &&
+                enth.telemetrySlotMode != TelemetrySlotMode.NONE
+            ) {
+                enth.telemetrySlotMode
+            } else {
+                sanitizedLive.telemetrySlotMode
+            },
+            activeTelemetryGauge = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.activeTelemetryGauge,
+                enth.activeTelemetryGauge,
+                defaults.activeTelemetryGauge
+            ),
+            telemetryTripMode = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.telemetryTripMode,
+                enth.telemetryTripMode,
+                defaults.telemetryTripMode
+            ),
+            showTelemetryGaugeOnAuto = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.showTelemetryGaugeOnAuto,
+                enth.showTelemetryGaugeOnAuto,
+                defaults.showTelemetryGaugeOnAuto
+            ),
             gForceCometTailSeconds = preserveEnthusiastIfLiveAtDefault(
                 sanitizedLive.gForceCometTailSeconds,
                 enth.gForceCometTailSeconds,
