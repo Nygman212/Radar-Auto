@@ -66,6 +66,79 @@ import kotlin.math.sqrt
  * - Silent off-route recalculation keeping live vehicle arrow tracking uninterrupted
  * - Intermediate Pit-Stop waypoint support with 80m arrival auto-clear and 1-tap Skip Stop
  */
+/**
+ * Pure-JVM continuous hold gate for Build 108 Bug E (Outdoor Multi-Route Upgrade).
+ * Requires live, non-dead-reckoned GNSS (`accuracyMeters <= 35.0f`, `!isGpsLost`,
+ * `!rawMultipathJump`, `!isDeadReckoning`) AND validated internet connectivity
+ * (`isValidatedInternetConnected == true`) to be held continuously for [requiredHoldMs]
+ * (`4_000L ms`) before returning `true`. Any transient drop resets the hold timer.
+ */
+class OutdoorMultiRouteUpgradeGate(
+    private val requiredHoldMs: Long = NavigatorHolder.OUTDOOR_UPGRADE_HOLD_MS,
+    private val maxAccuracyMeters: Float = NavigatorHolder.OUTDOOR_UPGRADE_MAX_ACCURACY_METERS
+) {
+    private var holdStartedAtMs: Long? = null
+
+    @Synchronized
+    fun reset() {
+        holdStartedAtMs = null
+    }
+
+    @Synchronized
+    fun holdStartTimestampMs(): Long? = holdStartedAtMs
+
+    @Synchronized
+    fun isSampleEligible(
+        accuracyMeters: Float?,
+        isGpsLost: Boolean,
+        isDeadReckoning: Boolean,
+        rawMultipathJump: Boolean,
+        isValidatedInternetConnected: Boolean
+    ): Boolean {
+        if (isGpsLost || isDeadReckoning || rawMultipathJump || !isValidatedInternetConnected) {
+            return false
+        }
+        val acc = accuracyMeters ?: return false
+        if (!acc.isFinite() || acc <= 0f || acc > maxAccuracyMeters) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Evaluates a live telemetry sample at [nowMs]. Returns `true` once all eligibility
+     * criteria have been held continuously for at least [requiredHoldMs]. Resets the hold
+     * timer immediately on any ineligible sample or backward clock jump.
+     */
+    @Synchronized
+    fun evaluate(
+        nowMs: Long,
+        accuracyMeters: Float?,
+        isGpsLost: Boolean,
+        isDeadReckoning: Boolean,
+        rawMultipathJump: Boolean,
+        isValidatedInternetConnected: Boolean
+    ): Boolean {
+        if (!isSampleEligible(
+                accuracyMeters = accuracyMeters,
+                isGpsLost = isGpsLost,
+                isDeadReckoning = isDeadReckoning,
+                rawMultipathJump = rawMultipathJump,
+                isValidatedInternetConnected = isValidatedInternetConnected
+            )
+        ) {
+            holdStartedAtMs = null
+            return false
+        }
+        val started = holdStartedAtMs
+        if (started == null || nowMs < started) {
+            holdStartedAtMs = nowMs
+            return requiredHoldMs <= 0L
+        }
+        return (nowMs - started) >= requiredHoldMs
+    }
+}
+
 object NavigatorHolder {
 
     private const val STEP_ADVANCE_RADIUS_METERS = 25.0 // ~82 ft deterministic step advance radius
@@ -146,6 +219,12 @@ object NavigatorHolder {
     internal val PREFETCH_BACKOFF_SCHEDULE_MS = longArrayOf(30_000L, 60_000L, 120_000L)
     internal const val CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS = 10_000L
     internal const val CACHED_OFFLINE_MIN_UPGRADE_GAP_MS = 5_000L
+    internal const val OUTDOOR_UPGRADE_MAX_ACCURACY_METERS = 35.0f
+    internal const val OUTDOOR_UPGRADE_HOLD_MS = 4_000L
+    internal const val OUTDOOR_UPGRADE_SWAP_MIN_SAVINGS_SECONDS = TRAFFIC_MIN_SAVINGS_SECONDS
+    internal const val OUTDOOR_UPGRADE_BACKOFF_RETRY_DELAY_MS = 10_000L
+    internal const val OUTDOOR_UPGRADE_MAX_BACKOFF_RETRIES = 1
+    internal const val HIGHWAY_POSTED_SPEED_LIMIT_MIN_MPH = 45
     private const val MAX_PENDING_PREFETCH_BATCHES = 3
     private const val CACHED_LOOKUP_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS = 350.0
     const val FAVORITE_ENTRANCE_ORIGIN_MATCH_RADIUS_METERS: Double = 120.0
@@ -173,6 +252,7 @@ object NavigatorHolder {
     private val routeRequestSeq = AtomicLong(0L)
     private val trafficReevalSeq = AtomicLong(0L)
     private val cachedOfflineUpgradeSeq = AtomicLong(0L)
+    private val outdoorUpgradeSeq = AtomicLong(0L)
 
     @Volatile
     private var activePlan: OpenRoutePlan? = null
@@ -342,6 +422,20 @@ object NavigatorHolder {
     private val pendingPrefetchBatches = ArrayDeque<PendingReturnPrefetchBatch>()
     private val prefetchDrainInFlight = AtomicBoolean(false)
     private val cachedOfflineUpgradeInFlight = AtomicBoolean(false)
+    private val outdoorUpgradeInFlight = AtomicBoolean(false)
+    private val outdoorUpgradeGate = OutdoorMultiRouteUpgradeGate()
+
+    @Volatile
+    private var pendingOutdoorMultiRouteUpgrade: Boolean = false
+
+    @Volatile
+    private var outdoorUpgradeJob: Job? = null
+
+    @Volatile
+    private var outdoorUpgradeBackoffJob: Job? = null
+
+    @Volatile
+    private var outdoorUpgradeBackoffAttempt: Int = 0
 
     @Volatile
     private var prefetchBackoffAttempt: Int = 0
@@ -377,6 +471,20 @@ object NavigatorHolder {
         cachedOfflineUpgradeInFlight.set(false)
     }
 
+    internal fun cancelOutdoorMultiRouteUpgrade(clearPending: Boolean = true) {
+        if (clearPending) {
+            pendingOutdoorMultiRouteUpgrade = false
+        }
+        outdoorUpgradeSeq.incrementAndGet()
+        outdoorUpgradeGate.reset()
+        outdoorUpgradeBackoffAttempt = 0
+        outdoorUpgradeJob?.cancel()
+        outdoorUpgradeJob = null
+        outdoorUpgradeBackoffJob?.cancel()
+        outdoorUpgradeBackoffJob = null
+        outdoorUpgradeInFlight.set(false)
+    }
+
     private val networkCallbackLock = Any()
     private val validatedNetworks = mutableMapOf<Network, Boolean>()
 
@@ -392,6 +500,14 @@ object NavigatorHolder {
     internal fun isPendingFirstFixReroute(): Boolean = pendingFirstFixReroute
 
     internal fun isPendingTimeoutRetryReroute(): Boolean = pendingTimeoutRetryReroute
+
+    internal fun isPendingOutdoorMultiRouteUpgrade(): Boolean = pendingOutdoorMultiRouteUpgrade
+
+    internal fun armPendingOutdoorMultiRouteUpgradeForTest(armed: Boolean = true) {
+        pendingOutdoorMultiRouteUpgrade = armed
+        outdoorUpgradeGate.reset()
+        outdoorUpgradeBackoffAttempt = 0
+    }
 
     internal fun isRerouteInFlight(): Boolean = rerouteInFlight
 
@@ -1679,7 +1795,9 @@ object NavigatorHolder {
         }
 
     private fun ensureNetworkCallbackRegisteredIfNeeded() {
-        val needsCallback = hasPendingReturnRoutePrefetch() || _isUsingCachedOfflineRoute.value
+        val needsCallback = hasPendingReturnRoutePrefetch() ||
+            _isUsingCachedOfflineRoute.value ||
+            pendingOutdoorMultiRouteUpgrade
         if (!needsCallback) {
             unregisterNetworkCallbackIfIdle()
             return
@@ -1707,7 +1825,10 @@ object NavigatorHolder {
     }
 
     private fun unregisterNetworkCallbackIfIdle() {
-        if (hasPendingReturnRoutePrefetch() || _isUsingCachedOfflineRoute.value) {
+        if (hasPendingReturnRoutePrefetch() ||
+            _isUsingCachedOfflineRoute.value ||
+            pendingOutdoorMultiRouteUpgrade
+        ) {
             return
         }
         prefetchBackoffJob?.cancel()
@@ -1747,6 +1868,7 @@ object NavigatorHolder {
         networkDebounceJob?.cancel()
         networkDebounceJob = null
         cancelCachedOfflineUpgradeJobs()
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         prefetchDrainInFlight.set(false)
         lastCachedOfflineUpgradeAttemptMs = 0L
         clearCachedOfflineRouteState(unregisterIfIdle = false)
@@ -1754,7 +1876,10 @@ object NavigatorHolder {
     }
 
     private fun onValidatedNetworkBecameAvailable() {
-        if (!hasPendingReturnRoutePrefetch() && !_isUsingCachedOfflineRoute.value) {
+        if (!hasPendingReturnRoutePrefetch() &&
+            !_isUsingCachedOfflineRoute.value &&
+            !pendingOutdoorMultiRouteUpgrade
+        ) {
             unregisterNetworkCallbackIfIdle()
             return
         }
@@ -1763,9 +1888,8 @@ object NavigatorHolder {
             delay(PREFETCH_NETWORK_DEBOUNCE_MS)
             if (!isActive) return@launch
             if (!isValidatedInternetConnected()) return@launch
-            if (_isUsingCachedOfflineRoute.value) {
-                attemptSilentLiveUpgradeForCachedRoute(reason = "validated_network")
-            }
+            // Cached-offline / outdoor multi-route upgrades are gated by OutdoorMultiRouteUpgradeGate
+            // (4s continuous live non-DR GNSS <= 35m + validated internet) inside onLocationUpdated.
             if (hasPendingReturnRoutePrefetch()) {
                 prefetchBackoffAttempt = 0
                 prefetchBackoffJob?.cancel()
@@ -2089,6 +2213,9 @@ object NavigatorHolder {
             isCachedOfflinePlan = true
         )
         pendingTimeoutRetryReroute = true
+        pendingOutdoorMultiRouteUpgrade = true
+        outdoorUpgradeGate.reset()
+        outdoorUpgradeBackoffAttempt = 0
         cachedOfflineNoticeActive = true
         RadarAppState.updateTrafficSavingsNotice(CACHED_OFFLINE_LABEL)
         RadarAppState.updateNavSdkStatus(
@@ -2097,10 +2224,9 @@ object NavigatorHolder {
         )
         RadarAppState.appendLog(
             "RETURN-CACHE",
-            "Loaded $CACHED_OFFLINE_LABEL return route -> ${destination.name} (${cachedPlan.points.size} pts, ${cachedPlan.steps.size} steps); armed silent live upgrade"
+            "Loaded $CACHED_OFFLINE_LABEL return route -> ${destination.name} (${cachedPlan.points.size} pts, ${cachedPlan.steps.size} steps); armed 4s outdoor multi-route upgrade"
         )
         ensureNetworkCallbackRegisteredIfNeeded()
-        startCachedOfflineLiveUpgradeLoop(destination = destination)
         return true
     }
 
@@ -2135,55 +2261,489 @@ object NavigatorHolder {
         }
     }
 
-    private fun startCachedOfflineLiveUpgradeLoop(
-        destination: RouteDestination
+    internal data class OutdoorMultiRouteUpgradeResolution(
+        val shouldSwapPrimary: Boolean,
+        val primaryPlan: OpenRoutePlan,
+        val alternativePlans: List<OpenRoutePlan>,
+        val activeAlternativeIndex: Int,
+        val savedSeconds: Int,
+        val matchedActiveCorridorLivePlan: OpenRoutePlan?
+    )
+
+    internal fun shouldArmOutdoorMultiRouteUpgrade(
+        isGpsLost: Boolean,
+        usedFallbackOrigin: Boolean,
+        isValidatedInternetConnected: Boolean,
+        isUsingCachedOfflineRoute: Boolean,
+        usedOsrmFallback: Boolean,
+        rankedPlanCount: Int,
+        maxAlternatives: Int = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES
+    ): Boolean {
+        return isGpsLost ||
+            usedFallbackOrigin ||
+            !isValidatedInternetConnected ||
+            isUsingCachedOfflineRoute ||
+            usedOsrmFallback ||
+            (maxAlternatives > 1 && rankedPlanCount <= 1)
+    }
+
+    internal fun isSameCorridorAsActive(
+        activePlan: OpenRoutePlan,
+        candidate: OpenRoutePlan
+    ): Boolean {
+        if (arePolylinesEquivalent(activePlan, candidate)) return true
+        val activeSummary = normalizeCorridorName(extractCleanCorridorLabel(activePlan))
+        val candidateSummary = normalizeCorridorName(extractCleanCorridorLabel(candidate))
+        if (activeSummary.isNotBlank() && candidateSummary.isNotBlank()) {
+            return activeSummary == candidateSummary
+        }
+        if (activePlan.points.size >= 2 && candidate.points.size >= 2) {
+            return computeRoutePathDivergenceRatio(activePlan, candidate) < DRIVERS_ROUTE_MIN_PATH_DIVERGENCE_RATIO
+        }
+        return false
+    }
+
+    private fun normalizeSplitPointPlanTraffic(plan: OpenRoutePlan): OpenRoutePlan {
+        val effDuration = plan.totalDurationSeconds.coerceAtLeast(0)
+        val effNoTraffic = when {
+            plan.noTrafficDurationSeconds > 0 -> plan.noTrafficDurationSeconds
+            effDuration > plan.trafficDelaySeconds -> effDuration - plan.trafficDelaySeconds
+            else -> effDuration
+        }.coerceAtLeast(0)
+        val effDelay = computeSeparatedTrafficDelaySeconds(
+            trafficAdjustedSeconds = effDuration,
+            freeFlowSeconds = effNoTraffic,
+            reportedDelaySeconds = plan.trafficDelaySeconds
+        )
+        return plan.copy(
+            totalDurationSeconds = effDuration,
+            noTrafficDurationSeconds = effNoTraffic,
+            trafficDelaySeconds = effDelay
+        )
+    }
+
+    /**
+     * Pure-JVM Build 108 Bug E upgrade resolution:
+     * - Normalizes split-point `totalDurationSeconds`, `noTrafficDurationSeconds`, and
+     *   `trafficDelaySeconds` across all fetched plans so Build 109 alternative comparison
+     *   retains full per-plan traffic fidelity alongside `activeAlternativeIndex`.
+     * - Swaps direct-corridor placeholder previews immediately.
+     * - Otherwise preserves the current active corridor as primary (`selectedIndex = 0`)
+     *   without modifying its geometry or active turn sequence (refreshing live traffic/ETA
+     *   in place and attaching distinct fetched corridors to `alternativePlans`) UNLESS a
+     *   distinct non-thrilling faster corridor saves at least [minSwapSavingsSeconds]
+     *   (`180 s` / 3 min) remaining ETA.
+     */
+    internal fun resolveOutdoorMultiRouteUpgradeOutcome(
+        currentPlan: OpenRoutePlan,
+        currentRemainingSeconds: Int,
+        currentRemainingDistanceMeters: Int = currentPlan.totalDistanceMeters,
+        fetchedPlans: List<OpenRoutePlan>,
+        minSwapSavingsSeconds: Int = OUTDOOR_UPGRADE_SWAP_MIN_SAVINGS_SECONDS
+    ): OutdoorMultiRouteUpgradeResolution? {
+        val normalizedFetched = deduplicateRoutesByPolyline(
+            fetchedPlans.map { normalizeSplitPointPlanTraffic(it) }
+        )
+        if (normalizedFetched.isEmpty()) return null
+
+        if (isDirectCorridorPreviewPlan(currentPlan)) {
+            val primary = normalizedFetched.first()
+            return OutdoorMultiRouteUpgradeResolution(
+                shouldSwapPrimary = true,
+                primaryPlan = primary,
+                alternativePlans = normalizedFetched,
+                activeAlternativeIndex = 0,
+                savedSeconds = 0,
+                matchedActiveCorridorLivePlan = primary
+            )
+        }
+
+        val matchedActiveCorridor = normalizedFetched.firstOrNull { isSameCorridorAsActive(currentPlan, it) }
+        val distinctCandidates = normalizedFetched.filterNot { isSameCorridorAsActive(currentPlan, it) }
+        val fastestDistinct = distinctCandidates
+            .filter { !it.isDriversRoute && it.totalDurationSeconds > 0 }
+            .minByOrNull { it.totalDurationSeconds }
+
+        val baselineRemainingSec = currentRemainingSeconds.takeIf { it > 0 }
+            ?: matchedActiveCorridor?.totalDurationSeconds?.takeIf { it > 0 }
+            ?: currentPlan.totalDurationSeconds.coerceAtLeast(0)
+
+        val savedSeconds = if (fastestDistinct != null && baselineRemainingSec > 0) {
+            (baselineRemainingSec - fastestDistinct.totalDurationSeconds).coerceAtLeast(0)
+        } else {
+            0
+        }
+
+        if (fastestDistinct != null && savedSeconds >= minSwapSavingsSeconds) {
+            val orderedAlternatives = buildList(normalizedFetched.size) {
+                add(fastestDistinct)
+                normalizedFetched.forEach { plan ->
+                    if (plan !== fastestDistinct && !arePolylinesEquivalent(plan, fastestDistinct)) {
+                        add(plan)
+                    }
+                }
+            }
+            return OutdoorMultiRouteUpgradeResolution(
+                shouldSwapPrimary = true,
+                primaryPlan = fastestDistinct,
+                alternativePlans = orderedAlternatives,
+                activeAlternativeIndex = 0,
+                savedSeconds = savedSeconds,
+                matchedActiveCorridorLivePlan = matchedActiveCorridor
+            )
+        }
+
+        val liveProvider = matchedActiveCorridor?.routingProvider?.takeIf { it.isNotBlank() }
+            ?: normalizedFetched.first().routingProvider.takeIf { it.isNotBlank() }
+            ?: currentPlan.routingProvider
+
+        val effectiveRemainingDist = currentRemainingDistanceMeters
+            .takeIf { it > 0 }
+            ?: matchedActiveCorridor?.totalDistanceMeters?.takeIf { it > 0 }
+            ?: currentPlan.totalDistanceMeters.coerceAtLeast(0)
+        val remainingRatio = if (currentPlan.totalDistanceMeters > 0 && effectiveRemainingDist > 0) {
+            (effectiveRemainingDist.toDouble() / currentPlan.totalDistanceMeters.toDouble()).coerceIn(0.05, 1.0)
+        } else {
+            1.0
+        }
+
+        val splitPrimaryDurationSec = matchedActiveCorridor?.totalDurationSeconds?.takeIf { it > 0 }
+            ?: baselineRemainingSec
+        val splitPrimaryNoTrafficSec = matchedActiveCorridor?.noTrafficDurationSeconds?.takeIf { it > 0 }
+            ?: computeRemainingFreeFlowSeconds(currentPlan, remainingRatio)
+        val splitPrimaryDelaySec = matchedActiveCorridor?.trafficDelaySeconds
+            ?: computeSeparatedTrafficDelaySeconds(
+                trafficAdjustedSeconds = splitPrimaryDurationSec,
+                freeFlowSeconds = splitPrimaryNoTrafficSec,
+                reportedDelaySeconds = (currentPlan.trafficDelaySeconds * remainingRatio).roundToInt().coerceAtLeast(0)
+            )
+        val splitPrimaryHistoricSec = matchedActiveCorridor?.historicDurationSeconds?.takeIf { it > 0 }
+            ?: (currentPlan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
+
+        val splitPrimarySummaryPlan = if (matchedActiveCorridor != null) {
+            matchedActiveCorridor.copy(
+                routeSummary = currentPlan.routeSummary.ifBlank { matchedActiveCorridor.routeSummary },
+                routingProvider = liveProvider
+            )
+        } else {
+            currentPlan.copy(
+                totalDistanceMeters = effectiveRemainingDist,
+                totalDurationSeconds = splitPrimaryDurationSec,
+                noTrafficDurationSeconds = splitPrimaryNoTrafficSec,
+                trafficDelaySeconds = splitPrimaryDelaySec,
+                historicDurationSeconds = splitPrimaryHistoricSec,
+                routingProvider = liveProvider
+            )
+        }
+
+        val lastStepCumSec = currentPlan.steps.lastOrNull()?.cumulativeTravelTimeSeconds ?: 0
+        val updatedFullDurationSec = if (remainingRatio >= 0.98) {
+            splitPrimaryDurationSec.coerceAtLeast(lastStepCumSec)
+        } else {
+            val deltaSec = splitPrimaryDurationSec - baselineRemainingSec
+            (currentPlan.totalDurationSeconds + deltaSec)
+                .coerceAtLeast(maxOf(splitPrimaryDurationSec, lastStepCumSec))
+        }
+        val updatedFullNoTrafficSec = if (remainingRatio >= 0.98) {
+            splitPrimaryNoTrafficSec
+        } else {
+            (splitPrimaryNoTrafficSec / remainingRatio).roundToInt().coerceAtLeast(0)
+        }
+        val updatedFullDelaySec = if (remainingRatio >= 0.98) {
+            splitPrimaryDelaySec
+        } else {
+            (splitPrimaryDelaySec / remainingRatio).roundToInt().coerceAtLeast(0)
+        }
+        val refreshedPrimaryPlan = currentPlan.copy(
+            totalDurationSeconds = updatedFullDurationSec,
+            noTrafficDurationSeconds = updatedFullNoTrafficSec,
+            trafficDelaySeconds = updatedFullDelaySec,
+            historicDurationSeconds = if (remainingRatio >= 0.98) {
+                splitPrimaryHistoricSec
+            } else {
+                (splitPrimaryHistoricSec / remainingRatio).roundToInt().coerceAtLeast(0)
+            },
+            liveTrafficIncidentsDurationSeconds = matchedActiveCorridor?.liveTrafficIncidentsDurationSeconds
+                ?: currentPlan.liveTrafficIncidentsDurationSeconds,
+            routingProvider = liveProvider,
+            routeSummary = currentPlan.routeSummary.ifBlank { matchedActiveCorridor?.routeSummary.orEmpty() }
+        )
+
+        val upgradedAlternatives = buildList(1 + distinctCandidates.size) {
+            add(splitPrimarySummaryPlan)
+            distinctCandidates.forEach { candidate ->
+                if (!arePolylinesEquivalent(candidate, splitPrimarySummaryPlan)) {
+                    add(candidate)
+                }
+            }
+        }
+
+        return OutdoorMultiRouteUpgradeResolution(
+            shouldSwapPrimary = false,
+            primaryPlan = refreshedPrimaryPlan,
+            alternativePlans = upgradedAlternatives,
+            activeAlternativeIndex = 0,
+            savedSeconds = savedSeconds,
+            matchedActiveCorridorLivePlan = matchedActiveCorridor
+        )
+    }
+
+    private fun commitPreservedPrimaryOutdoorUpgrade(
+        previousPlan: OpenRoutePlan,
+        resolution: OutdoorMultiRouteUpgradeResolution,
+        origin: LatLngPoint,
+        preUpgradePassedIndex: Int,
+        usedOsrmFallback: Boolean,
+        fallbackReason: String?,
+        liveStatusMessage: String
     ) {
-        val expectedRouteToken = routeRequestSeq.get()
-        cachedOfflineUpgradeJob?.cancel()
-        cachedOfflineUpgradeJob = scope.launch {
-            while (isActive &&
-                isRouteGenerationCurrent(expectedRouteToken) &&
-                _isUsingCachedOfflineRoute.value &&
-                RadarAppState.activeDestination.value?.placeId == destination.placeId
+        val nowMs = System.currentTimeMillis()
+        if (!isDirectCorridorPreviewPlan(previousPlan) && previousPlan.points.size >= 2) {
+            val traversedPrefix = extractTraversedPrefix(
+                routePoints = previousPlan.points,
+                carPoint = origin,
+                fallbackPassedIndex = preUpgradePassedIndex
+            )
+            if (traversedPrefix.size >= 2) {
+                appendTraversedRouteSegment(traversedPrefix)
+            }
+        }
+        val refreshedPrimary = resolution.primaryPlan
+        val splitSummary = resolution.alternativePlans.firstOrNull() ?: refreshedPrimary
+        activePlan = refreshedPrimary
+        alternativePlans = resolution.alternativePlans
+        activeAlternativeIndex = resolution.activeAlternativeIndex.coerceIn(
+            0,
+            (resolution.alternativePlans.size - 1).coerceAtLeast(0)
+        )
+        passedPolylineIndex = preUpgradePassedIndex.coerceIn(0, (refreshedPrimary.points.size - 1).coerceAtLeast(0))
+        lastMatchedRoutePointIndex = passedPolylineIndex
+        resetAlternativeCycleTracking(
+            fetchedAtMs = nowMs,
+            originCoord = origin,
+            selectedIndex = activeAlternativeIndex
+        )
+        RadarAppState.updatePassedPolylineIndex(passedPolylineIndex)
+        RadarAppState.updateRouteAlternatives(resolution.alternativePlans, activeAlternativeIndex)
+
+        val steps = refreshedPrimary.steps
+        val safeStepIdx = if (steps.isEmpty()) 0 else activeStepIndex.coerceIn(0, steps.lastIndex)
+        RadarAppState.updateActiveRouteStepState(refreshedPrimary, safeStepIdx)
+
+        val prevNav = RadarAppState.activeNavigationState.value
+        val prevPreview = RadarAppState.navStepPreview.value
+        val activeStep = steps.getOrNull(safeStepIdx)
+        val remainingMeters = splitSummary.totalDistanceMeters.takeIf { it > 0 }
+            ?: prevNav.destinationRemainingMeters.takeIf { it > 0 }
+            ?: refreshedPrimary.totalDistanceMeters
+        val remainingSec = clampDisplayedRemainingSeconds(
+            remainingSeconds = splitSummary.totalDurationSeconds.takeIf { it > 0 }
+                ?: prevNav.destinationRemainingSeconds.takeIf { it > 0 }
+                ?: refreshedPrimary.totalDurationSeconds,
+            remainingMeters = remainingMeters.toDouble()
+        )
+        val freeFlowSec = splitSummary.noTrafficDurationSeconds.coerceAtLeast(0)
+        val delaySec = computeSeparatedTrafficDelaySeconds(
+            trafficAdjustedSeconds = remainingSec,
+            freeFlowSeconds = freeFlowSec,
+            reportedDelaySeconds = splitSummary.trafficDelaySeconds
+        )
+        val historicSec = splitSummary.historicDurationSeconds.coerceAtLeast(0)
+        val stepDist = prevPreview?.distanceMeters?.coerceAtLeast(0)
+            ?: prevNav.remainingManeuverDistanceMeters.coerceAtLeast(0)
+        val updatedPreview = if (prevPreview != null) {
+            prevPreview.copy(
+                remainingMeters = remainingMeters,
+                remainingSeconds = remainingSec,
+                isRecalculating = false,
+                trafficDelaySeconds = delaySec,
+                historicDurationSeconds = historicSec,
+                noTrafficDurationSeconds = freeFlowSec,
+                routingProvider = refreshedPrimary.routingProvider
+            )
+        } else {
+            NavStepPreview(
+                instruction = activeStep?.instruction ?: "Proceed toward ${refreshedPrimary.destination.name}",
+                roadName = activeStep?.roadName.orEmpty(),
+                distanceMeters = stepDist,
+                remainingMeters = remainingMeters,
+                remainingSeconds = remainingSec,
+                maneuverDirection = activeStep?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
+                isRecalculating = false,
+                trafficDelaySeconds = delaySec,
+                historicDurationSeconds = historicSec,
+                noTrafficDurationSeconds = freeFlowSec,
+                routingProvider = refreshedPrimary.routingProvider,
+                stepInitialDistanceMeters = currentStepInitialDistanceMeters.coerceAtLeast(150),
+                exitNumber = activeStep?.exitNumber
+            )
+        }
+        val resolvedNavStepIdx = if (prevNav.isActive &&
+            prevNav.destination?.placeId == refreshedPrimary.destination.placeId &&
+            prevNav.activeStepIndex in steps.indices
+        ) {
+            prevNav.activeStepIndex
+        } else if (steps.isEmpty()) {
+            -1
+        } else {
+            safeStepIdx
+        }
+        val resolvedLaneGuidance = if (prevNav.isActive &&
+            prevNav.destination?.placeId == refreshedPrimary.destination.placeId &&
+            prevNav.laneGuidance.isNotEmpty()
+        ) {
+            prevNav.laneGuidance
+        } else {
+            updatedPreview.laneGuidance
+        }
+        val resolvedCurrentRoad = if (prevNav.isActive &&
+            prevNav.destination?.placeId == refreshedPrimary.destination.placeId &&
+            prevNav.currentRoad.isNotBlank()
+        ) {
+            prevNav.currentRoad
+        } else {
+            resolveCurrentRoadForNavState(
+                currentRoadName = RadarAppState.currentRoadName.value,
+                activeStepRoadName = activeStep?.roadName,
+                isHighway = updatedPreview.isHighwayRoad
+            )
+        }
+        val atomicNavState = ActiveNavigationState.fromRoute(
+            destination = refreshedPrimary.destination,
+            steps = steps,
+            requestedStepIndex = resolvedNavStepIdx,
+            remainingManeuverDistanceMeters = stepDist,
+            laneGuidance = resolvedLaneGuidance,
+            destinationRemainingMeters = remainingMeters,
+            destinationRemainingSeconds = remainingSec,
+            trafficDelaySeconds = delaySec,
+            historicDurationSeconds = historicSec,
+            noTrafficDurationSeconds = freeFlowSec,
+            currentRoad = resolvedCurrentRoad,
+            isRerouting = false,
+            activeStepPreview = updatedPreview,
+            nowEpochMs = nowMs
+        )
+        RadarAppState.updateActiveNavigationState(atomicNavState)
+        RadarAppState.updateNavStepPreview(updatedPreview)
+        publishRoutingFallbackNoticeForPlan(
+            plan = refreshedPrimary,
+            usedOsrmFallback = usedOsrmFallback,
+            fallbackReason = fallbackReason,
+            emitNewEventId = false
+        )
+        clearCachedOfflineRouteState(
+            restoreNavStatusMessage = liveStatusMessage,
+            unregisterIfIdle = false
+        )
+    }
+
+    private fun scheduleOutdoorUpgradeBackoffRetry(
+        expectedRouteToken: Long,
+        destination: RouteDestination,
+        reason: String
+    ) {
+        if (outdoorUpgradeBackoffAttempt >= OUTDOOR_UPGRADE_MAX_BACKOFF_RETRIES) {
+            pendingOutdoorMultiRouteUpgrade = false
+            outdoorUpgradeGate.reset()
+            unregisterNetworkCallbackIfIdle()
+            RadarAppState.appendLog(
+                "OUTDOOR-UPGRADE",
+                "Outdoor multi-route upgrade retry budget exhausted ($reason); keeping current corridor",
+                isWarning = true
+            )
+            return
+        }
+        outdoorUpgradeBackoffAttempt++
+        outdoorUpgradeGate.reset()
+        outdoorUpgradeBackoffJob?.cancel()
+        outdoorUpgradeBackoffJob = scope.launch {
+            delay(OUTDOOR_UPGRADE_BACKOFF_RETRY_DELAY_MS)
+            outdoorUpgradeBackoffJob = null
+            if (!isActive ||
+                !isRouteGenerationCurrent(expectedRouteToken) ||
+                !pendingOutdoorMultiRouteUpgrade ||
+                rerouteInFlight ||
+                RadarAppState.activeDestination.value?.placeId != destination.placeId
             ) {
-                delay(CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS)
-                if (!isActive || !isRouteGenerationCurrent(expectedRouteToken) || !_isUsingCachedOfflineRoute.value) {
-                    break
-                }
-                if (isValidatedInternetConnected()) {
-                    attemptSilentLiveUpgradeForCachedRoute(reason = "periodic_10s")
-                }
+                return@launch
+            }
+            if (!isValidatedInternetConnected()) return@launch
+            val liveLoc = lastValidLiveLocation ?: return@launch
+            val nowMs = System.currentTimeMillis()
+            val isDr = liveLoc.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING ||
+                RadarAppState.deadReckoningState.value.isActive
+            val acc = if (liveLoc.hasAccuracy()) liveLoc.accuracy else null
+            if (outdoorUpgradeGate.isSampleEligible(
+                    accuracyMeters = acc,
+                    isGpsLost = RadarAppState.gpsLossMuteState.value.isGpsLost,
+                    isDeadReckoning = isDr,
+                    rawMultipathJump = (nowMs - lastMultipathJumpAtMs) in 0L until MULTIPATH_JUMP_COOLDOWN_MS,
+                    isValidatedInternetConnected = true
+                )
+            ) {
+                attemptSilentOutdoorMultiRouteUpgrade(
+                    origin = LatLngPoint(liveLoc.latitude, liveLoc.longitude),
+                    destination = destination,
+                    reason = "backoff_retry_1"
+                )
             }
         }
     }
 
-    private fun attemptSilentLiveUpgradeForCachedRoute(reason: String) {
-        if (!_isUsingCachedOfflineRoute.value || isSimulationActive() || rerouteInFlight) return
-        val activeDest = RadarAppState.activeDestination.value ?: return
+    private fun attemptSilentOutdoorMultiRouteUpgrade(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        reason: String
+    ) {
+        if (isSimulationActive() || rerouteInFlight) return
+        if (!pendingOutdoorMultiRouteUpgrade && !_isUsingCachedOfflineRoute.value) return
+        if (RadarAppState.activeDestination.value?.placeId != destination.placeId) return
         if (!isValidatedInternetConnected()) return
-        val nowMs = System.currentTimeMillis()
-        if ((nowMs - lastCachedOfflineUpgradeAttemptMs) in 0L until CACHED_OFFLINE_MIN_UPGRADE_GAP_MS) {
-            return
-        }
-        val origin = resolveStrictLiveOrigin(nowMs = nowMs)
-            ?: resolveOriginForRouting(nowMs = nowMs)?.point
-            ?: return
-        if (!cachedOfflineUpgradeInFlight.compareAndSet(false, true)) return
+        if (!outdoorUpgradeInFlight.compareAndSet(false, true)) return
 
+        val nowMs = System.currentTimeMillis()
         lastCachedOfflineUpgradeAttemptMs = nowMs
-        val expectedToken = routeRequestSeq.get()
-        val upgradeToken = cachedOfflineUpgradeSeq.incrementAndGet()
+        val expectedRouteToken = routeRequestSeq.get()
+        val upgradeToken = outdoorUpgradeSeq.incrementAndGet()
         val activeStop = RadarAppState.activePitStop.value
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
         val settings = RadarAppState.settings.value
 
-        cachedOfflineUpgradeRequestJob?.cancel()
-        cachedOfflineUpgradeRequestJob = scope.launch {
+        outdoorUpgradeBackoffJob?.cancel()
+        outdoorUpgradeBackoffJob = null
+        outdoorUpgradeJob?.cancel()
+        outdoorUpgradeJob = scope.launch {
+            var thrillingDeferred: Deferred<OpenRoutePlan?>? = null
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
+                val preflightStraightDistMeters = AheadFilter.haversineMeters(
+                    origin,
+                    LatLngPoint(destination.lat, destination.lng)
+                )
+                val shouldLaunchThrilling = waypoint == null &&
+                    settings.twistyRouteEnabled &&
+                    TomTomRoutingClient.resolvePreFlightFallbackReason() == null &&
+                    preflightStraightDistMeters.isFinite() &&
+                    preflightStraightDistMeters >= DRIVERS_ROUTE_MIN_DISTANCE_METERS * 0.5 &&
+                    preflightStraightDistMeters <= DRIVERS_ROUTE_MAX_DISTANCE_METERS
+                if (shouldLaunchThrilling) {
+                    thrillingDeferred = async {
+                        TomTomRoutingClient.fetchThrillingRouteSuspend(
+                            origin = origin,
+                            destination = destination,
+                            avoidTolls = settings.avoidTolls,
+                            avoidHighways = settings.avoidHighways,
+                            vehicleHeadingDeg = sanitizedHeading,
+                            windingness = settings.twistyWindingness,
+                            hilliness = settings.twistyHilliness,
+                            timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
+                        )
+                    }
+                }
                 val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = origin,
-                    destination = activeDest,
+                    destination = destination,
                     waypoint = waypoint,
                     avoidTolls = settings.avoidTolls,
                     avoidHighways = settings.avoidHighways,
@@ -2191,49 +2751,168 @@ object NavigatorHolder {
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
-                if (!isRouteGenerationCurrent(expectedToken) ||
-                    cachedOfflineUpgradeSeq.get() != upgradeToken ||
-                    RadarAppState.activeDestination.value?.placeId != activeDest.placeId ||
-                    !_isUsingCachedOfflineRoute.value
+                if (!isRouteGenerationCurrent(expectedRouteToken) ||
+                    outdoorUpgradeSeq.get() != upgradeToken ||
+                    RadarAppState.activeDestination.value?.placeId != destination.placeId ||
+                    (!pendingOutdoorMultiRouteUpgrade && !_isUsingCachedOfflineRoute.value)
+                ) {
+                    thrillingDeferred?.cancel()
+                    return@launch
+                }
+
+                val currentActive = activePlan
+                val rankedPlans = result.routes
+                val firstFetched = rankedPlans.firstOrNull()
+                val fetchedIsOsrm = firstFetched != null &&
+                    (result.usedOsrmFallback || isOsrmFallbackPlan(firstFetched))
+                val upgradeUnresolved = firstFetched == null ||
+                    (fetchedIsOsrm && !_isUsingCachedOfflineRoute.value && !isDirectCorridorPreviewPlan(currentActive))
+
+                if (upgradeUnresolved) {
+                    thrillingDeferred?.cancel()
+                    scheduleOutdoorUpgradeBackoffRetry(
+                        expectedRouteToken = expectedRouteToken,
+                        destination = destination,
+                        reason = if (firstFetched == null) "empty_fetch" else "osrm_only"
+                    )
+                    return@launch
+                }
+
+                val combinedFetched = buildList(rankedPlans.size + 1) {
+                    addAll(rankedPlans)
+                    if (thrillingDeferred != null &&
+                        !fetchedIsOsrm &&
+                        isEligibleForDriversRoute(
+                            twistyEnabled = settings.twistyRouteEnabled,
+                            primaryDistanceMeters = firstFetched.totalDistanceMeters.toDouble(),
+                            isInitialPlan = true,
+                            isTomTomActive = true
+                        )
+                    ) {
+                        val thrillingRaw = runCatching {
+                            withTimeoutOrNull(2_000L) { thrillingDeferred.await() }
+                        }.getOrNull()
+                        if (thrillingRaw != null) {
+                            val thrillingTagged = thrillingRaw.copy(isDriversRoute = true)
+                            if (shouldIncludeDriversRouteAlternative(
+                                    fastest = firstFetched,
+                                    thrilling = thrillingTagged,
+                                    cap = settings.twistyMaxDetourCap
+                                )
+                            ) {
+                                add(thrillingTagged)
+                            }
+                        }
+                    }
+                }
+                if (!isRouteGenerationCurrent(expectedRouteToken) ||
+                    outdoorUpgradeSeq.get() != upgradeToken ||
+                    RadarAppState.activeDestination.value?.placeId != destination.placeId ||
+                    (!pendingOutdoorMultiRouteUpgrade && !_isUsingCachedOfflineRoute.value)
                 ) {
                     return@launch
                 }
-                val rankedPlans = result.routes
-                val primary = rankedPlans.firstOrNull()
-                if (primary != null) {
-                    pendingTimeoutRetryReroute = false
-                    pendingFirstFixReroute = false
-                    lastTrafficReevalAtMs = System.currentTimeMillis()
-                    val altSuffix = if (rankedPlans.size > 1) " (${rankedPlans.size} routes)" else ""
-                    val trafficSuffix = if (primary.trafficDelaySeconds >= 60) {
-                        " • +${(primary.trafficDelaySeconds / 60.0).roundToInt()}m traffic"
-                    } else {
-                        ""
-                    }
-                    val liveStatusMessage = "Guiding to ${activeDest.name}$trafficSuffix$altSuffix"
+
+                val preUpgradePassedIndex = maxOf(passedPolylineIndex, lastMatchedRoutePointIndex)
+                val navStateNow = RadarAppState.activeNavigationState.value
+                val previewNow = RadarAppState.navStepPreview.value
+                val liveRemainingSec = navStateNow.destinationRemainingSeconds.takeIf { navStateNow.isActive && it > 0 }
+                    ?: previewNow?.remainingSeconds?.takeIf { it > 0 }
+                    ?: currentActive?.totalDurationSeconds
+                    ?: 0
+                val liveRemainingDist = navStateNow.destinationRemainingMeters.takeIf { navStateNow.isActive && it > 0 }
+                    ?: previewNow?.remainingMeters?.takeIf { it > 0 }
+                    ?: currentActive?.totalDistanceMeters
+                    ?: 0
+
+                val resolution = if (currentActive != null) {
+                    resolveOutdoorMultiRouteUpgradeOutcome(
+                        currentPlan = currentActive,
+                        currentRemainingSeconds = liveRemainingSec,
+                        currentRemainingDistanceMeters = liveRemainingDist,
+                        fetchedPlans = combinedFetched,
+                        minSwapSavingsSeconds = OUTDOOR_UPGRADE_SWAP_MIN_SAVINGS_SECONDS
+                    )
+                } else {
+                    val primary = combinedFetched.first()
+                    OutdoorMultiRouteUpgradeResolution(
+                        shouldSwapPrimary = true,
+                        primaryPlan = primary,
+                        alternativePlans = combinedFetched,
+                        activeAlternativeIndex = 0,
+                        savedSeconds = 0,
+                        matchedActiveCorridorLivePlan = primary
+                    )
+                } ?: return@launch
+
+                val altSuffix = if (resolution.alternativePlans.size > 1) {
+                    " (${resolution.alternativePlans.size} routes)"
+                } else {
+                    ""
+                }
+                val primaryDelaySec = resolution.alternativePlans.firstOrNull()?.trafficDelaySeconds
+                    ?: resolution.primaryPlan.trafficDelaySeconds
+                val trafficSuffix = if (primaryDelaySec >= 60) {
+                    " • +${(primaryDelaySec / 60.0).roundToInt()}m traffic"
+                } else {
+                    ""
+                }
+                val liveStatusMessage = "Guiding to ${destination.name}$trafficSuffix$altSuffix"
+
+                if (resolution.shouldSwapPrimary || currentActive == null) {
                     applyPlan(
-                        plan = primary,
-                        alternatives = rankedPlans,
-                        selectedIndex = 0,
+                        plan = resolution.primaryPlan,
+                        alternatives = resolution.alternativePlans,
+                        selectedIndex = resolution.activeAlternativeIndex,
                         usedOsrmFallback = result.usedOsrmFallback,
                         fallbackReason = result.fallbackReason,
                         isCachedOfflinePlan = false,
-                        previousOriginOverride = origin
+                        previousOriginOverride = origin,
+                        previousPassedIndexOverride = preUpgradePassedIndex
                     )
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, liveStatusMessage)
+                    val savedTag = if (resolution.savedSeconds >= OUTDOOR_UPGRADE_SWAP_MIN_SAVINGS_SECONDS) {
+                        " (-${(resolution.savedSeconds + 30) / 60}m faster)"
+                    } else {
+                        ""
+                    }
                     RadarAppState.appendLog(
-                        "RETURN-CACHE",
-                        "Silently upgraded $CACHED_OFFLINE_LABEL route -> live ${primary.routingProvider} (${activeDest.name}, trigger=$reason)"
+                        "OUTDOOR-UPGRADE",
+                        "Swapped to ${resolution.primaryPlan.routingProvider} multi-route$savedTag (${resolution.alternativePlans.size} routes, trigger=$reason)"
                     )
-                    enqueueReturnRoutePrefetch(
-                        origin = resolveReturnOriginForDestination(activeDest),
-                        lastTripOrigin = origin,
-                        sourceTag = "live_upgrade_success"
+                } else {
+                    commitPreservedPrimaryOutdoorUpgrade(
+                        previousPlan = currentActive,
+                        resolution = resolution,
+                        origin = origin,
+                        preUpgradePassedIndex = preUpgradePassedIndex,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason,
+                        liveStatusMessage = liveStatusMessage
+                    )
+                    RadarAppState.appendLog(
+                        "OUTDOOR-UPGRADE",
+                        "Preserved active corridor & attached ${resolution.alternativePlans.size} live routes (best delta=${resolution.savedSeconds}s < ${OUTDOOR_UPGRADE_SWAP_MIN_SAVINGS_SECONDS}s, trigger=$reason)"
                     )
                 }
+
+                pendingOutdoorMultiRouteUpgrade = false
+                pendingFirstFixReroute = false
+                pendingTimeoutRetryReroute = false
+                outdoorUpgradeGate.reset()
+                outdoorUpgradeBackoffAttempt = 0
+                lastTrafficReevalAtMs = System.currentTimeMillis()
+                unregisterNetworkCallbackIfIdle()
+
+                enqueueReturnRoutePrefetch(
+                    origin = resolveReturnOriginForDestination(destination),
+                    lastTripOrigin = origin,
+                    sourceTag = "outdoor_upgrade_success"
+                )
             } finally {
-                if (cachedOfflineUpgradeSeq.get() == upgradeToken) {
-                    cachedOfflineUpgradeInFlight.set(false)
+                thrillingDeferred?.cancel()
+                if (outdoorUpgradeSeq.get() == upgradeToken) {
+                    outdoorUpgradeInFlight.set(false)
                 }
             }
         }
@@ -2697,6 +3376,7 @@ object NavigatorHolder {
         rerouteInFlight = false
         isTrafficReevaluating = false
         pendingTimeoutRetryReroute = false
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         lastTrafficReevalAtMs = System.currentTimeMillis()
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
@@ -2709,6 +3389,8 @@ object NavigatorHolder {
         RadarAppState.clearRoutingFallbackNotice()
 
         val nowMs = System.currentTimeMillis()
+        val startedWithGpsLost = RadarAppState.gpsLossMuteState.value.isGpsLost
+        val startedWithValidatedInternet = isValidatedInternetConnected()
         val strictOrigin = resolveStrictLiveOrigin(nowMs = nowMs)
         val resolvedOriginInfo = if (strictOrigin != null) {
             ResolvedRoutingOrigin(point = strictOrigin, usedDeadZoneFallback = false)
@@ -2730,6 +3412,18 @@ object NavigatorHolder {
         val liveLoc = RadarAppState.currentLocation.value
         val usedFallbackOrigin = resolvedOriginInfo == null || resolvedOriginInfo.usedDeadZoneFallback
         pendingFirstFixReroute = usedFallbackOrigin
+        pendingOutdoorMultiRouteUpgrade = shouldArmOutdoorMultiRouteUpgrade(
+            isGpsLost = startedWithGpsLost,
+            usedFallbackOrigin = usedFallbackOrigin,
+            isValidatedInternetConnected = startedWithValidatedInternet,
+            isUsingCachedOfflineRoute = _isUsingCachedOfflineRoute.value,
+            usedOsrmFallback = false,
+            rankedPlanCount = 0,
+            maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES
+        )
+        if (pendingOutdoorMultiRouteUpgrade) {
+            ensureNetworkCallbackRegisteredIfNeeded()
+        }
         if (liveLoc != null && isLiveLocationFreshAndAccurate(liveLoc, nowMs)) {
             lastKnownLocation = Location(liveLoc)
             lastValidLiveLocation = Location(liveLoc)
@@ -2838,6 +3532,23 @@ object NavigatorHolder {
                         usedOsrmFallback = result.usedOsrmFallback,
                         fallbackReason = result.fallbackReason
                     )
+                    val shouldArmPostFetchUpgrade = shouldArmOutdoorMultiRouteUpgrade(
+                        isGpsLost = startedWithGpsLost || RadarAppState.gpsLossMuteState.value.isGpsLost,
+                        usedFallbackOrigin = usedFallbackOrigin,
+                        isValidatedInternetConnected = startedWithValidatedInternet && isValidatedInternetConnected(),
+                        isUsingCachedOfflineRoute = _isUsingCachedOfflineRoute.value,
+                        usedOsrmFallback = result.usedOsrmFallback || isOsrmFallbackPlan(primary),
+                        rankedPlanCount = rankedPlans.size,
+                        maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES
+                    )
+                    pendingOutdoorMultiRouteUpgrade = shouldArmPostFetchUpgrade
+                    if (shouldArmPostFetchUpgrade) {
+                        outdoorUpgradeGate.reset()
+                        outdoorUpgradeBackoffAttempt = 0
+                        ensureNetworkCallbackRegisteredIfNeeded()
+                    } else {
+                        unregisterNetworkCallbackIfIdle()
+                    }
                     if (routeRequestSeq.get() == requestToken) {
                         rerouteInFlight = false
                         clearRecalculatingUiFlags(effectiveDestination.placeId)
@@ -2879,6 +3590,10 @@ object NavigatorHolder {
                     )
                     if (!activatedCached) {
                         pendingTimeoutRetryReroute = true
+                        pendingOutdoorMultiRouteUpgrade = true
+                        outdoorUpgradeGate.reset()
+                        outdoorUpgradeBackoffAttempt = 0
+                        ensureNetworkCallbackRegisteredIfNeeded()
                         val statusMsg = when {
                             result.timedOut -> "Route timed out (10s) — retrying on next fix"
                             result.rejectedDetached -> "Route detached from GPS — retrying on next fix"
@@ -2903,6 +3618,7 @@ object NavigatorHolder {
      */
     fun recalculateForRoutePreferences() {
         if (isSimulationActive()) return
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         val currentDest = RadarAppState.activeDestination.value ?: return
         val nowMs = System.currentTimeMillis()
         val origin = resolveStrictLiveOrigin(nowMs = nowMs) ?: run {
@@ -3057,6 +3773,7 @@ object NavigatorHolder {
      */
     fun setPitStopWaypoint(poi: RoutePoi) {
         if (isSimulationActive()) return
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         val currentDest = RadarAppState.activeDestination.value
         if (currentDest == null) {
             RadarAppState.startNavigation(poi.toRouteDestination())
@@ -3158,6 +3875,7 @@ object NavigatorHolder {
      */
     fun clearPitStopWaypoint(reason: String = "Skipped pit-stop") {
         if (isSimulationActive()) return
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         val previousStop = RadarAppState.activePitStop.value ?: return
         RadarAppState.updateActivePitStop(null)
         RadarAppState.appendLog("PIT-STOP", "$reason: ${previousStop.name}")
@@ -3261,6 +3979,7 @@ object NavigatorHolder {
      */
     fun reroute(bypassDetour: Boolean = false) {
         if (isSimulationActive()) return
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         val logTag = if (bypassDetour) "DETOUR" else "REROUTE"
         val currentDest = RadarAppState.activeDestination.value ?: run {
             RadarAppState.appendLog(logTag, "No active destination for manual reroute", isWarning = true)
@@ -3582,9 +4301,13 @@ object NavigatorHolder {
         publishCycleNotice: Boolean
     ): Boolean {
         if (isSimulationActive()) return false
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         val currentAlternatives = alternativePlans
         val selectedPlan = currentAlternatives.getOrNull(index) ?: return false
-        if (index == activeAlternativeIndex && activePlan === selectedPlan) {
+        if (index == activeAlternativeIndex &&
+            activePlan != null &&
+            (activePlan === selectedPlan || isSameCorridorAsActive(activePlan!!, selectedPlan))
+        ) {
             return true
         }
         // AUD-06/AUD-13: Fence against stale in-flight reroutes, traffic re-evals, and cached upgrades.
@@ -3852,7 +4575,11 @@ object NavigatorHolder {
                 trafficDelaySeconds = separatedDelaySec,
                 historicDurationSeconds = plan.historicDurationSeconds,
                 noTrafficDurationSeconds = plan.noTrafficDurationSeconds,
-                currentRoad = RadarAppState.currentRoadName.value ?: upcoming?.roadName,
+                currentRoad = resolveCurrentRoadForNavState(
+                    currentRoadName = RadarAppState.currentRoadName.value,
+                    activeStepRoadName = upcoming?.roadName,
+                    isHighway = initialIsHighway
+                ),
                 isRerouting = false,
                 activeStepPreview = initialPreview
             )
@@ -3980,6 +4707,7 @@ object NavigatorHolder {
         fasterRouteDismissJob?.cancel()
         fasterRouteDismissJob = null
         cancelCachedOfflineUpgradeJobs()
+        cancelOutdoorMultiRouteUpgrade(clearPending = false)
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         isTrafficReevaluating = false
@@ -4027,6 +4755,9 @@ object NavigatorHolder {
                 val primary = resolved.firstOrNull()
                 if (primary != null) {
                     pendingTimeoutRetryReroute = false
+                    if (resolved.size > 1 && !result.usedOsrmFallback && !isOsrmFallbackPlan(primary)) {
+                        cancelOutdoorMultiRouteUpgrade(clearPending = true)
+                    }
                     applyPlan(
                         plan = primary,
                         alternatives = resolved,
@@ -4190,6 +4921,7 @@ object NavigatorHolder {
         fasterRouteDismissJob?.cancel()
         fasterRouteDismissJob = null
         cancelCachedOfflineUpgradeJobs()
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         rerouteInFlight = false
@@ -4650,33 +5382,47 @@ object NavigatorHolder {
         }
         val activeDest = RadarAppState.activeDestination.value ?: return
 
-        // If the route started before a live GNSS fix existed, immediately recalculate from the
-        // first valid live fix (even while Route Overview Preview is open).
-        if (pendingFirstFixReroute && liveFixFreshAndAccurate && !rawMultipathJump) {
-            if (_isUsingCachedOfflineRoute.value) {
-                if (isValidatedInternetConnected()) {
-                    attemptSilentLiveUpgradeForCachedRoute(reason = "first_fix_validated")
+        // Unified Build 108 Bug E Outdoor Multi-Route Upgrade gate:
+        // Requires continuous live non-DR GNSS (acc <= 35m, !isGpsLost, !rawMultipathJump)
+        // AND validated internet connectivity held continuously for 4_000L ms before firing
+        // a single-flight TomTom multi-route upgrade (superseding unguarded first-fix and
+        // cached-offline upgrade triggers).
+        if (pendingOutdoorMultiRouteUpgrade || _isUsingCachedOfflineRoute.value || pendingFirstFixReroute) {
+            val isDrTick = location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING ||
+                RadarAppState.deadReckoningState.value.isActive
+            val isGpsLostNow = RadarAppState.gpsLossMuteState.value.isGpsLost
+            val locationAccuracyMeters: Float? = if (location.hasAccuracy()) location.accuracy else null
+            val validatedInternetNow = isValidatedInternetConnected()
+            val gateReady = outdoorUpgradeGate.evaluate(
+                nowMs = nowMs,
+                accuracyMeters = locationAccuracyMeters,
+                isGpsLost = isGpsLostNow,
+                isDeadReckoning = isDrTick,
+                rawMultipathJump = rawMultipathJump,
+                isValidatedInternetConnected = validatedInternetNow
+            )
+            if (gateReady &&
+                !rerouteInFlight &&
+                !outdoorUpgradeInFlight.get() &&
+                outdoorUpgradeBackoffJob?.isActive != true
+            ) {
+                if (!pendingOutdoorMultiRouteUpgrade && !_isUsingCachedOfflineRoute.value && pendingFirstFixReroute) {
+                    triggerFirstFixRecalculation(carPt, activeDest)
+                    return
+                } else {
+                    attemptSilentOutdoorMultiRouteUpgrade(
+                        origin = carPt,
+                        destination = activeDest,
+                        reason = if (_isUsingCachedOfflineRoute.value) "outdoor_4s_cached" else "outdoor_4s_hold"
+                    )
                 }
-            } else {
-                triggerFirstFixRecalculation(carPt, activeDest)
-                return
             }
         }
 
-        // If guiding on a cached offline return route, silently upgrade to live TomTom traffic
-        // as soon as validated connectivity is available (without disrupting live guidance).
-        if (_isUsingCachedOfflineRoute.value &&
-            !rerouteInFlight &&
-            !rawMultipathJump &&
-            isValidatedInternetConnected() &&
-            (nowMs - lastCachedOfflineUpgradeAttemptMs) >= CACHED_OFFLINE_LIVE_UPGRADE_INTERVAL_MS
-        ) {
-            attemptSilentLiveUpgradeForCachedRoute(reason = "gps_tick_validated")
-        }
-
-        // If a previous routing/reroute call timed out or failed offline, auto-retry cleanly
+        // If a previous manual routing/reroute call timed out or failed offline, auto-retry cleanly
         // on the next valid location update once connectivity returns.
         if (pendingTimeoutRetryReroute &&
+            !pendingOutdoorMultiRouteUpgrade &&
             !_isUsingCachedOfflineRoute.value &&
             !rerouteInFlight &&
             isValidLiveLocationForRetry(location, nowMs) &&
@@ -5199,16 +5945,17 @@ object NavigatorHolder {
             val scaledHistoricSec = (plan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
 
             val rawIsHighway = isHighwayRoadForStep(plan = plan, step = currentStep, carPointIndex = carPointIdx)
-            val isHighway = if (stepWatchdog.currentRoadTier() == OverpassRoadTier.SURFACE &&
-                !stepWatchdog.hasTraversedRampLink() &&
-                !TbtStepWatchdog.isRampManeuver(currentStep.maneuverDirection)
-            ) {
-                false
-            } else {
-                rawIsHighway
-            }
+            val isInsideMotorwayRanges = isCarInsideMotorwayPointRanges(plan = plan, carPointIndex = carPointIdx)
+            val isHighway = resolveEffectiveHighwaySegmentState(
+                rawIsHighway = rawIsHighway,
+                isInsideMotorwayPointRanges = isInsideMotorwayRanges,
+                currentRoadTier = stepWatchdog.currentRoadTier(),
+                hasTraversedRampLink = stepWatchdog.hasTraversedRampLink(),
+                isRampManeuver = TbtStepWatchdog.isRampManeuver(currentStep.maneuverDirection)
+            )
             // Lock speed-limit matching to the active route segment (±30° bearing tolerance, <= 25m lateral distance,
-            // and road-class continuity) so parallel limited-access highways cannot hijack a surface street limit.
+            // and road-class continuity) so parallel limited-access highways cannot hijack a surface street limit,
+            // while protecting posted highway speed limits (>= 45 mph) from 25 mph surface fallback overwrites.
             val currentPostedLimit = RadarAppState.speedLimitMph.value
             val lockedSpeedLimit = resolveActiveRouteSegmentLockedSpeedLimitMph(
                 candidateSpeedLimitMph = currentPostedLimit,
@@ -5217,10 +5964,17 @@ object NavigatorHolder {
                 activeSegmentIsHighway = isHighway,
                 lateralDistanceMeters = guardedProjection?.lateralMeters ?: 0.0,
                 activeSegmentBearingDeg = guardedProjection?.segmentBearingDeg,
-                candidateBearingDeg = vehicleBearingDeg
+                candidateBearingDeg = vehicleBearingDeg,
+                existingPostedSpeedLimitMph = currentPostedLimit
             )
             if (lockedSpeedLimit != null && lockedSpeedLimit != currentPostedLimit) {
-                RadarAppState.updateSpeedLimitMph(lockedSpeedLimit)
+                val wouldDowngradePostedHighwayLimit = isHighway &&
+                    currentPostedLimit != null &&
+                    currentPostedLimit >= HIGHWAY_POSTED_SPEED_LIMIT_MIN_MPH &&
+                    lockedSpeedLimit < HIGHWAY_POSTED_SPEED_LIMIT_MIN_MPH
+                if (!wouldDowngradePostedHighwayLimit) {
+                    RadarAppState.updateSpeedLimitMph(lockedSpeedLimit)
+                }
             }
 
             val activeLanes = if (clearedPassedFinalStep) {
@@ -5282,7 +6036,11 @@ object NavigatorHolder {
                 alongRouteRemainingMeters = alongRouteRemainingMeters ?: totalRemainingMeters.toDouble(),
                 remainingTurnManeuvers = postStepRemainingTurns
             )
-            val rawCurrentRoadForNavState = RadarAppState.currentRoadName.value ?: currentStep.roadName
+            val rawCurrentRoadForNavState = resolveCurrentRoadForNavState(
+                currentRoadName = RadarAppState.currentRoadName.value,
+                activeStepRoadName = currentStep.roadName,
+                isHighway = isHighway
+            )
             val guardedCurrentRoadForNavState = if (allowFinalApproachHouseNumber) {
                 rawCurrentRoadForNavState
             } else {
@@ -5323,12 +6081,15 @@ object NavigatorHolder {
         }
     }
 
+    fun stopRoute() = stopGuidance()
+
     fun stopGuidance() {
         if (isSimulationActive()) return
         routeRequestSeq.incrementAndGet()
         routeCalculationJob?.cancel()
         TomTomRoutingClient.cancelInFlightCalls()
         simulationJob?.cancel()
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         clearActivePlanState()
         RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, "Cruise Mode (No active route)")
         RadarAppState.appendLog("NAV", "Guidance stopped; returned to Cruise Mode")
@@ -5441,6 +6202,7 @@ object NavigatorHolder {
         isTrafficReevaluating = false
         pendingFirstFixReroute = false
         pendingTimeoutRetryReroute = false
+        cancelOutdoorMultiRouteUpgrade(clearPending = true)
         lastValidRoadSnappedPoint = null
         lastDeadReckonedPoint = null
         lastDeadReckonedTimeMs = 0L
@@ -5621,11 +6383,61 @@ object NavigatorHolder {
         return drivingMode == DrivingEnvironmentMode.HIGHWAY
     }
 
+    internal fun isCarInsideMotorwayPointRanges(
+        plan: OpenRoutePlan,
+        carPointIndex: Int
+    ): Boolean = carPointIndex >= 0 && plan.motorwayPointRanges.any { carPointIndex in it }
+
+    internal fun resolveEffectiveHighwaySegmentState(
+        rawIsHighway: Boolean,
+        isInsideMotorwayPointRanges: Boolean,
+        currentRoadTier: OverpassRoadTier,
+        hasTraversedRampLink: Boolean,
+        isRampManeuver: Boolean
+    ): Boolean {
+        if (isInsideMotorwayPointRanges) return true
+        return if (currentRoadTier == OverpassRoadTier.SURFACE &&
+            !hasTraversedRampLink &&
+            !isRampManeuver
+        ) {
+            false
+        } else {
+            rawIsHighway
+        }
+    }
+
+    internal fun looksLikeHighwayRoadName(roadName: String?): Boolean =
+        !roadName.isNullOrBlank() && HIGHWAY_SHIELD_REGEX.containsMatchIn(roadName)
+
+    /**
+     * Pure-JVM road-name precedence resolver for `ActiveNavigationState.currentRoad` (Build 108 Bug D):
+     * When [isHighway] is `true` (including whenever `carPointIndex in plan.motorwayPointRanges`),
+     * never allow a non-highway [currentRoadName] (such as an underpass or frontage road) to
+     * overwrite a non-blank motorway [activeStepRoadName]. When [isHighway] is `false`, preserves
+     * `currentRoadName ?: activeStepRoadName` (including `<= 20 m` `routeStartLegStreet` priority).
+     */
+    internal fun resolveCurrentRoadForNavState(
+        currentRoadName: String?,
+        activeStepRoadName: String?,
+        isHighway: Boolean
+    ): String? {
+        val cleanCurrent = currentRoadName?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanStep = activeStepRoadName?.trim()?.takeIf { it.isNotEmpty() }
+        if (isHighway && cleanStep != null) {
+            if (cleanCurrent == null || !looksLikeHighwayRoadName(cleanCurrent)) {
+                return cleanStep
+            }
+        }
+        return cleanCurrent ?: cleanStep
+    }
+
     /**
      * Restricts speed-limit lookups to the currently snapped active route segment using road-class
      * continuity, a `±30°` bearing tolerance, and lateral corridor distance (`<= 25m`), preventing
      * parallel limited-access highways (e.g., Henry Hudson Pkwy / NY-9A while driving north on
-     * Columbus Ave) from hijacking `LIMIT` (`50`) on a `25 mph` urban surface street.
+     * Columbus Ave) from hijacking `LIMIT` (`50`) on a `25 mph` urban surface street, while never
+     * overwriting an existing posted highway speed limit (`>= 45 mph`) with [fallbackSurfaceLimitMph]
+     * when the active segment or step is a highway.
      */
     internal fun resolveActiveRouteSegmentLockedSpeedLimitMph(
         candidateSpeedLimitMph: Int?,
@@ -5635,21 +6447,26 @@ object NavigatorHolder {
         lateralDistanceMeters: Double,
         activeSegmentBearingDeg: Double?,
         candidateBearingDeg: Double?,
-        fallbackSurfaceLimitMph: Int = 25
+        fallbackSurfaceLimitMph: Int = 25,
+        existingPostedSpeedLimitMph: Int? = null
     ): Int? {
+        val activeStepLooksHighway = looksLikeHighwayRoadName(activeStepRoadName)
+        val effectiveActiveIsHighway = activeSegmentIsHighway || activeStepLooksHighway
+        val preservedHighwayLimit = existingPostedSpeedLimitMph
+            ?.takeIf { it >= HIGHWAY_POSTED_SPEED_LIMIT_MIN_MPH }
+
         if (candidateSpeedLimitMph == null || candidateSpeedLimitMph <= 0) {
-            return if (!activeSegmentIsHighway && !activeStepRoadName.isNullOrBlank()) {
+            if (effectiveActiveIsHighway) {
+                return preservedHighwayLimit ?: candidateSpeedLimitMph
+            }
+            return if (!activeStepRoadName.isNullOrBlank()) {
                 fallbackSurfaceLimitMph
             } else {
                 candidateSpeedLimitMph
             }
         }
-        val candidateLooksHighway = (!candidateRoadName.isNullOrBlank() &&
-            HIGHWAY_SHIELD_REGEX.containsMatchIn(candidateRoadName)) ||
-            candidateSpeedLimitMph >= 45
-        val activeStepLooksHighway = !activeStepRoadName.isNullOrBlank() &&
-            HIGHWAY_SHIELD_REGEX.containsMatchIn(activeStepRoadName)
-        val effectiveActiveIsHighway = activeSegmentIsHighway || activeStepLooksHighway
+        val candidateLooksHighway = looksLikeHighwayRoadName(candidateRoadName) ||
+            candidateSpeedLimitMph >= HIGHWAY_POSTED_SPEED_LIMIT_MIN_MPH
 
         val isLockedToActiveSegment = TbtStepWatchdog.isCandidateLockedToActiveRouteSegment(
             lateralDistanceMeters = lateralDistanceMeters,
@@ -5659,11 +6476,18 @@ object NavigatorHolder {
             candidateIsHighway = candidateLooksHighway
         )
         return if (isLockedToActiveSegment) {
-            candidateSpeedLimitMph
+            if (effectiveActiveIsHighway &&
+                preservedHighwayLimit != null &&
+                candidateSpeedLimitMph < HIGHWAY_POSTED_SPEED_LIMIT_MIN_MPH
+            ) {
+                preservedHighwayLimit
+            } else {
+                candidateSpeedLimitMph
+            }
         } else if (!effectiveActiveIsHighway) {
             fallbackSurfaceLimitMph
         } else {
-            candidateSpeedLimitMph
+            preservedHighwayLimit ?: candidateSpeedLimitMph
         }
     }
 

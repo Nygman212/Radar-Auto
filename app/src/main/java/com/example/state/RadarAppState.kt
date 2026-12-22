@@ -475,9 +475,12 @@ object RadarAppState {
     val carWasConnectedInSession: StateFlow<Boolean> = _carWasConnectedInSession.asStateFlow()
 
     const val PASSENGER_MOTION_LOCK_SPEED_MPH: Double = 5.0
+    const val PASSENGER_LOCK_RELEASE_SPEED_MPH: Double = 3.0
+    const val PASSENGER_LOCK_LOW_SPEED_HOLD_MS: Long = 5_000L
     const val PASSENGER_MOTION_LOCK_MAX_GPS_ACCURACY_METERS: Float = 35f
     const val PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS: Int = 2
     const val PASSENGER_MOTION_LOCK_STALE_SPEED_MS: Long = 5_000L
+    const val CAR_HARDWARE_SPEED_PRIORITY_WINDOW_MS: Long = 2_500L
 
     private val passengerMotionLockMonitor = Any()
     private var passengerMotionConsecutiveAboveTicks: Int = 0
@@ -485,17 +488,23 @@ object RadarAppState {
     private var passengerMotionLastValidAccuracyMeters: Float? = null
     private var passengerMotionLastIsCarHardwareSpeed: Boolean = false
     private var passengerMotionLastValidSpeedMs: Long = 0L
+    private var lastCarHardwareSpeedMs: Long = 0L
+    private var lowSpeedHoldSinceMs: Long? = null
 
     private val _isPassengerMotionLocked = MutableStateFlow(false)
     val isPassengerMotionLocked: StateFlow<Boolean> = _isPassengerMotionLocked.asStateFlow()
 
     /**
-     * Pure-JVM projection-only passenger motion lock evaluator:
-     * - Strictly unlocked (`false`) whenever Android Auto projection is inactive
-     *   (`carSessionActive == false`), keeping phone-only/basement/stationary sessions unlocked.
-     * - Requires `>= 2` consecutive valid ticks strictly `> 5.0 mph` backed by either car hardware
-     *   wheel speed (`isCarHardwareSpeed == true`) or crisp GNSS (`accuracyMeters <= 35f`).
-     * - Unlocks immediately on any valid speed `<= 5.0 mph` or after `5_000L` ms stale-speed decay.
+     * Pure-JVM projection-only passenger motion lock evaluator with release hysteresis:
+     * - Strictly unlocked (`false`) in `0 ms` whenever Android Auto projection is inactive
+     *   (`carSessionActive == false`), bypassing any low-speed hold.
+     * - **Engage (`currentlyLocked == false`):** Requires `>= 2` consecutive valid fresh ticks
+     *   strictly `> 5.0 mph` backed by car hardware wheel speed (`isCarHardwareSpeed == true`)
+     *   or crisp GNSS (`accuracyMeters <= 35f`).
+     * - **Hold / Hysteresis (`currentlyLocked == true`):** Stays locked across fresh valid speeds
+     *   `> 3.0 mph`; when speed drops `<= 3.0 mph` or goes stale, holds locked until low/stale
+     *   speed persists continuously for `>= 5_000L ms`, then releases to `false`.
+     * - Backward-compatible with existing 7-arg callers via default parameters.
      */
     fun evaluateProjectionMotionLock(
         carSessionActive: Boolean,
@@ -504,20 +513,34 @@ object RadarAppState {
         isCarHardwareSpeed: Boolean,
         consecutiveAboveTicks: Int,
         lastValidSpeedMs: Long,
-        nowMs: Long
+        nowMs: Long,
+        currentlyLocked: Boolean = false,
+        lowSpeedSinceMs: Long? = null
     ): Boolean {
         if (!carSessionActive) return false
-        if (lastValidSpeedMs <= 0L || nowMs < lastValidSpeedMs) return false
-        if ((nowMs - lastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS) return false
-        if (!speedMph.isFinite() || speedMph <= PASSENGER_MOTION_LOCK_SPEED_MPH) return false
+        val isFresh = lastValidSpeedMs > 0L &&
+            nowMs >= lastValidSpeedMs &&
+            (nowMs - lastValidSpeedMs) <= PASSENGER_MOTION_LOCK_STALE_SPEED_MS
         val hasValidAccuracy = isCarHardwareSpeed || (
             accuracyMeters != null &&
                 accuracyMeters.isFinite() &&
                 accuracyMeters > 0f &&
                 accuracyMeters <= PASSENGER_MOTION_LOCK_MAX_GPS_ACCURACY_METERS
             )
-        if (!hasValidAccuracy) return false
-        return consecutiveAboveTicks >= PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS
+        if (!currentlyLocked) {
+            if (!isFresh) return false
+            if (!speedMph.isFinite() || speedMph <= PASSENGER_MOTION_LOCK_SPEED_MPH) return false
+            if (!hasValidAccuracy) return false
+            return consecutiveAboveTicks >= PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS
+        }
+        val isAboveReleaseSpeed = isFresh &&
+            hasValidAccuracy &&
+            speedMph.isFinite() &&
+            speedMph > PASSENGER_LOCK_RELEASE_SPEED_MPH
+        if (isAboveReleaseSpeed) return true
+        val holdStartMs = lowSpeedSinceMs ?: return true
+        if (nowMs < holdStartMs) return true
+        return (nowMs - holdStartMs) < PASSENGER_LOCK_LOW_SPEED_HOLD_MS
     }
 
     fun updatePassengerMotionSpeedSample(
@@ -528,34 +551,79 @@ object RadarAppState {
     ): Boolean {
         return synchronized(passengerMotionLockMonitor) {
             if (!_carSessionActive.value) {
-                passengerMotionConsecutiveAboveTicks = 0
-                _isPassengerMotionLocked.value = false
+                clearPassengerMotionLockStateLocked(clearOverride = true)
                 return@synchronized false
             }
+            val validSpeed = speedMph.isFinite() && speedMph >= 0.0
+            if (isCarHardwareSpeed) {
+                if (validSpeed) {
+                    lastCarHardwareSpeedMs = nowMs
+                }
+            } else {
+                val carSpeedFresh = lastCarHardwareSpeedMs > 0L &&
+                    nowMs >= lastCarHardwareSpeedMs &&
+                    (nowMs - lastCarHardwareSpeedMs) <= CAR_HARDWARE_SPEED_PRIORITY_WINDOW_MS
+                if (carSpeedFresh) {
+                    return@synchronized _isPassengerMotionLocked.value
+                }
+            }
+
+            val wasLocked = _isPassengerMotionLocked.value
             val validSource = isCarHardwareSpeed || (
                 accuracyMeters != null &&
                     accuracyMeters.isFinite() &&
                     accuracyMeters > 0f &&
                     accuracyMeters <= PASSENGER_MOTION_LOCK_MAX_GPS_ACCURACY_METERS
                 )
-            val validSpeed = speedMph.isFinite() && speedMph >= 0.0
             if (validSource && validSpeed) {
-                if (passengerMotionLastValidSpeedMs > 0L &&
+                val priorSpeedWasStale = passengerMotionLastValidSpeedMs > 0L &&
+                    nowMs >= passengerMotionLastValidSpeedMs &&
                     (nowMs - passengerMotionLastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS
-                ) {
+                if (priorSpeedWasStale) {
                     passengerMotionConsecutiveAboveTicks = 0
+                    if (wasLocked && lowSpeedHoldSinceMs == null) {
+                        lowSpeedHoldSinceMs =
+                            (passengerMotionLastValidSpeedMs + PASSENGER_MOTION_LOCK_STALE_SPEED_MS)
+                                .coerceAtMost(nowMs)
+                    }
                 }
                 passengerMotionLastValidSpeedMph = speedMph
                 passengerMotionLastValidAccuracyMeters = accuracyMeters
                 passengerMotionLastIsCarHardwareSpeed = isCarHardwareSpeed
                 passengerMotionLastValidSpeedMs = nowMs
-                if (speedMph > PASSENGER_MOTION_LOCK_SPEED_MPH) {
-                    passengerMotionConsecutiveAboveTicks = (passengerMotionConsecutiveAboveTicks + 1)
-                        .coerceAtMost(PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS)
-                } else {
-                    passengerMotionConsecutiveAboveTicks = 0
+                when {
+                    speedMph > PASSENGER_MOTION_LOCK_SPEED_MPH -> {
+                        passengerMotionConsecutiveAboveTicks = (passengerMotionConsecutiveAboveTicks + 1)
+                            .coerceAtMost(PASSENGER_MOTION_LOCK_MIN_CONSECUTIVE_TICKS)
+                        lowSpeedHoldSinceMs = null
+                    }
+                    speedMph > PASSENGER_LOCK_RELEASE_SPEED_MPH -> {
+                        passengerMotionConsecutiveAboveTicks = 0
+                        if (wasLocked) {
+                            lowSpeedHoldSinceMs = null
+                        }
+                    }
+                    else -> {
+                        passengerMotionConsecutiveAboveTicks = 0
+                        if (wasLocked && lowSpeedHoldSinceMs == null) {
+                            lowSpeedHoldSinceMs = nowMs
+                        }
+                    }
+                }
+            } else if (wasLocked) {
+                val isStale = passengerMotionLastValidSpeedMs <= 0L ||
+                    nowMs < passengerMotionLastValidSpeedMs ||
+                    (nowMs - passengerMotionLastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS
+                if (isStale && lowSpeedHoldSinceMs == null) {
+                    lowSpeedHoldSinceMs = if (passengerMotionLastValidSpeedMs > 0L && nowMs >= passengerMotionLastValidSpeedMs) {
+                        (passengerMotionLastValidSpeedMs + PASSENGER_MOTION_LOCK_STALE_SPEED_MS)
+                            .coerceAtMost(nowMs)
+                    } else {
+                        nowMs
+                    }
                 }
             }
+
             val locked = evaluateProjectionMotionLock(
                 carSessionActive = _carSessionActive.value,
                 speedMph = passengerMotionLastValidSpeedMph,
@@ -563,13 +631,17 @@ object RadarAppState {
                 isCarHardwareSpeed = passengerMotionLastIsCarHardwareSpeed,
                 consecutiveAboveTicks = passengerMotionConsecutiveAboveTicks,
                 lastValidSpeedMs = passengerMotionLastValidSpeedMs,
-                nowMs = nowMs
+                nowMs = nowMs,
+                currentlyLocked = wasLocked,
+                lowSpeedSinceMs = lowSpeedHoldSinceMs
             )
-            if (!locked &&
-                passengerMotionLastValidSpeedMs > 0L &&
-                (nowMs - passengerMotionLastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS
-            ) {
-                passengerMotionConsecutiveAboveTicks = 0
+            if (!locked) {
+                lowSpeedHoldSinceMs = null
+                if (passengerMotionLastValidSpeedMs > 0L &&
+                    (nowMs - passengerMotionLastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS
+                ) {
+                    passengerMotionConsecutiveAboveTicks = 0
+                }
             }
             _isPassengerMotionLocked.value = locked
             locked
@@ -578,6 +650,25 @@ object RadarAppState {
 
     fun evaluatePassengerMotionLockStaleness(nowMs: Long = System.currentTimeMillis()): Boolean {
         return synchronized(passengerMotionLockMonitor) {
+            if (!_carSessionActive.value) {
+                clearPassengerMotionLockStateLocked(clearOverride = true)
+                return@synchronized false
+            }
+            val wasLocked = _isPassengerMotionLocked.value
+            val isStale = passengerMotionLastValidSpeedMs <= 0L ||
+                nowMs < passengerMotionLastValidSpeedMs ||
+                (nowMs - passengerMotionLastValidSpeedMs) > PASSENGER_MOTION_LOCK_STALE_SPEED_MS
+            val isLowOrStale = isStale ||
+                !passengerMotionLastValidSpeedMph.isFinite() ||
+                passengerMotionLastValidSpeedMph <= PASSENGER_LOCK_RELEASE_SPEED_MPH
+            if (wasLocked && isLowOrStale && lowSpeedHoldSinceMs == null) {
+                lowSpeedHoldSinceMs = if (isStale && passengerMotionLastValidSpeedMs > 0L && nowMs >= passengerMotionLastValidSpeedMs) {
+                    (passengerMotionLastValidSpeedMs + PASSENGER_MOTION_LOCK_STALE_SPEED_MS)
+                        .coerceAtMost(nowMs)
+                } else {
+                    nowMs
+                }
+            }
             val locked = evaluateProjectionMotionLock(
                 carSessionActive = _carSessionActive.value,
                 speedMph = passengerMotionLastValidSpeedMph,
@@ -585,24 +676,36 @@ object RadarAppState {
                 isCarHardwareSpeed = passengerMotionLastIsCarHardwareSpeed,
                 consecutiveAboveTicks = passengerMotionConsecutiveAboveTicks,
                 lastValidSpeedMs = passengerMotionLastValidSpeedMs,
-                nowMs = nowMs
+                nowMs = nowMs,
+                currentlyLocked = wasLocked,
+                lowSpeedSinceMs = lowSpeedHoldSinceMs
             )
             if (!locked) {
                 passengerMotionConsecutiveAboveTicks = 0
+                lowSpeedHoldSinceMs = null
             }
             _isPassengerMotionLocked.value = locked
             locked
         }
     }
 
+    private fun clearPassengerMotionLockStateLocked(clearOverride: Boolean) {
+        passengerMotionConsecutiveAboveTicks = 0
+        passengerMotionLastValidSpeedMph = 0.0
+        passengerMotionLastValidAccuracyMeters = null
+        passengerMotionLastIsCarHardwareSpeed = false
+        passengerMotionLastValidSpeedMs = 0L
+        lastCarHardwareSpeedMs = 0L
+        lowSpeedHoldSinceMs = null
+        _isPassengerMotionLocked.value = false
+        if (clearOverride) {
+            _passengerOverrideConfirmed.value = false
+        }
+    }
+
     private fun resetPassengerMotionLockState() {
         synchronized(passengerMotionLockMonitor) {
-            passengerMotionConsecutiveAboveTicks = 0
-            passengerMotionLastValidSpeedMph = 0.0
-            passengerMotionLastValidAccuracyMeters = null
-            passengerMotionLastIsCarHardwareSpeed = false
-            passengerMotionLastValidSpeedMs = 0L
-            _isPassengerMotionLocked.value = false
+            clearPassengerMotionLockStateLocked(clearOverride = true)
         }
     }
 

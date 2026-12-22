@@ -34,6 +34,24 @@ object AddressDisplayFormatter {
     /** Distance radius from active route start within which the route's current leg street name is preferred. */
     const val ROUTE_START_PREFERENCE_RADIUS_METERS: Double = 20.0
 
+    /** Maximum heading delta (degrees) treated as driving straight through an intersection. */
+    const val CROSS_STREET_STRAIGHT_HOLD_MAX_DEG: Double = 35.0
+
+    /** Minimum heading delta (degrees) indicating an intentional turn for immediate tick-1 street commit. */
+    const val CROSS_STREET_TURN_BYPASS_MIN_DEG: Double = 45.0
+
+    /** Minimum vehicle speed (mph) for Free-Drive straight-through cross-street flash guarding. */
+    const val CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH: Double = 5.0
+
+    /** Minimum consecutive agreeing ticks required before a straight-through cross-street candidate can commit. */
+    const val CROSS_STREET_CONFIRM_MIN_TICKS: Int = 2
+
+    /** Minimum dwell duration (ms) required before a straight-through cross-street candidate can commit. */
+    const val CROSS_STREET_CONFIRM_MIN_MS: Long = 2_500L
+
+    /** Active Nav distance ceiling (meters) to a non-straight turn maneuver allowing tick-1 commit onto nextStep.roadName. */
+    const val CROSS_STREET_TURN_MANEUVER_BYPASS_METERS: Int = 35
+
     private const val EARTH_RADIUS_METERS: Double = 6_371_000.0
 
     private val LEADING_HOUSE_NUMBER_REGEX =
@@ -1031,24 +1049,39 @@ object AddressDisplayFormatter {
     }
 
     /**
-     * Stateful driveway-exit street-switch debouncer.
+     * Stateful driveway-exit and cross-street intersection flash street-switch debouncer.
      *
-     * Below [LOW_SPEED_STREET_DEBOUNCE_MAX_MPH] (`10.0 mph`), holds the current street name
-     * instead of snapping to an adjacent cross-street until EITHER:
-     * - vehicle heading remains stable (within ±[LOW_SPEED_HEADING_STABLE_TOLERANCE_DEG]°) for
-     *   at least [LOW_SPEED_HEADING_STABLE_MS] (`2.5 s`), OR
-     * - displacement reaches at least [LOW_SPEED_SWITCH_DISPLACEMENT_METERS] (`25 m`) along the
-     *   new bearing.
-     *
-     * Same-street refinements (such as adding a leading house number on the current street) and
-     * normal-speed (`>= 10 mph`) turns pass through immediately without delay.
+     * 1. **Zero-lag bypass (`0 ms`, tick 1):** Commits immediately whenever:
+     *    - `currentStreet` is blank or matches the same normalized street (e.g., house-number
+     *      enrichment `"Bryant Ave"` -> `"120 Bryant Ave"`), preserving raw route/shield tokens
+     *      (`"I-95 S"`, `"NY-153"`) untouched on the returned display string;
+     *    - heading delta exceeds `> [turnBypassMinDeg]` (`45.0°`) from the active route-leg
+     *      bearing or committed street bearing; OR
+     *    - Active Nav advances `activeStepIndex` or enters `<= [turnManeuverBypassMeters]`
+     *      (`35 m`) of a non-straight turn maneuver onto a matching `nextStepRoadName`.
+     * 2. **Straight-through intersection flash guard (`<= [straightHoldMaxDeg]` / `35.0°`):**
+     *    When `currentStreet` is non-blank and vehicle heading stays within `±35.0°` of the active
+     *    route-leg bearing (during Active Nav away from a scheduled turn) or
+     *    `committedStreetBearingDeg` (during Free Drive at `>= 5.0 mph`), holds `currentStreet`
+     *    unless the cross-street candidate repeats for `>= [crossStreetConfirmMinTicks]` (`2`)
+     *    consecutive ticks AND `>= [crossStreetConfirmMinMs]` (`2,500 ms`).
+     * 3. **Low-speed driveway-exit debounce (`< [lowSpeedMaxMph]` / `10.0 mph`):**
+     *    Holds the current street name until EITHER heading remains stable (within
+     *    `±[headingToleranceDeg]`°) for `>= [headingStableMs]` (`2.5 s`), OR displacement reaches
+     *    `>= [switchDisplacementMeters]` (`25 m`) along the new bearing.
      */
     class LowSpeedStreetSwitchDebouncer(
         private val lowSpeedMaxMph: Double = LOW_SPEED_STREET_DEBOUNCE_MAX_MPH,
         private val headingStableMs: Long = LOW_SPEED_HEADING_STABLE_MS,
         private val headingToleranceDeg: Double = LOW_SPEED_HEADING_STABLE_TOLERANCE_DEG,
         private val switchDisplacementMeters: Double = LOW_SPEED_SWITCH_DISPLACEMENT_METERS,
-        private val travelAlignmentMaxDeg: Double = LOW_SPEED_TRAVEL_ALIGNMENT_MAX_DEG
+        private val travelAlignmentMaxDeg: Double = LOW_SPEED_TRAVEL_ALIGNMENT_MAX_DEG,
+        private val straightHoldMaxDeg: Double = CROSS_STREET_STRAIGHT_HOLD_MAX_DEG,
+        private val turnBypassMinDeg: Double = CROSS_STREET_TURN_BYPASS_MIN_DEG,
+        private val freeDriveGuardMinSpeedMph: Double = CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH,
+        private val crossStreetConfirmMinTicks: Int = CROSS_STREET_CONFIRM_MIN_TICKS,
+        private val crossStreetConfirmMinMs: Long = CROSS_STREET_CONFIRM_MIN_MS,
+        private val turnManeuverBypassMeters: Int = CROSS_STREET_TURN_MANEUVER_BYPASS_METERS
     ) {
         private var pendingStreetKey: String = ""
         private var anchorLat: Double? = null
@@ -1056,12 +1089,33 @@ object AddressDisplayFormatter {
         private var anchorBearingDeg: Double? = null
         private var headingStableSinceMs: Long = 0L
 
+        private var crossPendingStreetKey: String = ""
+        private var crossPendingFirstSeenMs: Long = 0L
+        private var crossPendingConsecutiveTicks: Int = 0
+        private var lastEvaluatedStepIndex: Int? = null
+        private var internalCommittedBearingDeg: Double? = null
+        private var internalCommittedStreetKey: String = ""
+
         fun reset() {
+            clearLowSpeedPending()
+            clearCrossStreetPending()
+            lastEvaluatedStepIndex = null
+            internalCommittedBearingDeg = null
+            internalCommittedStreetKey = ""
+        }
+
+        private fun clearLowSpeedPending() {
             pendingStreetKey = ""
             anchorLat = null
             anchorLng = null
             anchorBearingDeg = null
             headingStableSinceMs = 0L
+        }
+
+        private fun clearCrossStreetPending() {
+            crossPendingStreetKey = ""
+            crossPendingFirstSeenMs = 0L
+            crossPendingConsecutiveTicks = 0
         }
 
         fun evaluate(
@@ -1071,26 +1125,133 @@ object AddressDisplayFormatter {
             lat: Double?,
             lng: Double?,
             bearingDeg: Double?,
-            nowMs: Long
+            nowMs: Long,
+            activeRouteLegBearingDeg: Double? = null,
+            committedStreetBearingDeg: Double? = null,
+            isActiveNav: Boolean = false,
+            activeStepIndex: Int? = null,
+            activeStepIndexAdvanced: Boolean = false,
+            remainingManeuverDistanceMeters: Int? = null,
+            isNonStraightTurnManeuver: Boolean = false,
+            nextStepRoadName: String? = null
         ): String {
             val cleanedCurrent = normalizeWhitespace(currentStreet)
             val cleanedCandidate = normalizeWhitespace(candidateStreet)
-            if (cleanedCandidate.isEmpty()) return cleanedCurrent
-            if (cleanedCurrent.isEmpty() || doStreetNamesMatch(cleanedCurrent, cleanedCandidate)) {
-                reset()
-                return cleanedCandidate
+            val validBearing = normalizeBearingDeg(bearingDeg)
+
+            val prevStepIndex = lastEvaluatedStepIndex
+            if (isActiveNav && activeStepIndex != null) {
+                lastEvaluatedStepIndex = activeStepIndex
+            } else if (!isActiveNav) {
+                lastEvaluatedStepIndex = null
             }
-            if (!speedMph.isFinite() || speedMph >= lowSpeedMaxMph) {
-                reset()
+
+            if (cleanedCandidate.isEmpty()) return cleanedCurrent
+
+            val candidateKey = normalizeStreetNameForComparison(cleanedCandidate)
+            val currentKey = normalizeStreetNameForComparison(cleanedCurrent)
+            if (currentKey.isNotEmpty() && currentKey != internalCommittedStreetKey) {
+                internalCommittedStreetKey = currentKey
+                internalCommittedBearingDeg = normalizeBearingDeg(committedStreetBearingDeg)
+            }
+
+            // Bypass (c): blank currentStreet or same normalized street (e.g., house-number enrichment)
+            if (cleanedCurrent.isEmpty() || doStreetNamesMatch(cleanedCurrent, cleanedCandidate)) {
+                clearLowSpeedPending()
+                clearCrossStreetPending()
+                if (candidateKey.isNotEmpty()) {
+                    internalCommittedStreetKey = candidateKey
+                }
+                if (validBearing != null) {
+                    internalCommittedBearingDeg = validBearing
+                }
                 return cleanedCandidate
             }
 
-            val candidateKey = normalizeStreetNameForComparison(cleanedCandidate)
             if (candidateKey.isEmpty()) return cleanedCurrent
+
+            val cleanActiveLegBearing = normalizeBearingDeg(activeRouteLegBearingDeg)
+            val cleanCommittedBearing = normalizeBearingDeg(committedStreetBearingDeg)
+                ?: internalCommittedBearingDeg
+            val referenceBearingDeg = if (isActiveNav) {
+                cleanActiveLegBearing ?: cleanCommittedBearing
+            } else {
+                cleanCommittedBearing
+            }
+            val headingDeltaDeg = if (validBearing != null && referenceBearingDeg != null) {
+                angularDeltaDegrees(validBearing, referenceBearingDeg)
+            } else {
+                null
+            }
+
+            // Bypass (a): intentional turn (> 45.0 deg heading delta from prior/leg bearing)
+            val turnHeadingBypass = headingDeltaDeg != null && headingDeltaDeg > turnBypassMinDeg
+
+            // Bypass (b): Active Nav step advance OR <= 35 m to a non-straight turn maneuver onto matching nextStep.roadName
+            val detectedStepAdvance = isActiveNav &&
+                activeStepIndex != null &&
+                prevStepIndex != null &&
+                activeStepIndex != prevStepIndex
+            val stepAdvanceBypass = isActiveNav && (activeStepIndexAdvanced || detectedStepAdvance)
+            val turnManeuverBypass = isActiveNav &&
+                isNonStraightTurnManeuver &&
+                remainingManeuverDistanceMeters != null &&
+                remainingManeuverDistanceMeters in 0..turnManeuverBypassMeters &&
+                !nextStepRoadName.isNullOrBlank() &&
+                doStreetNamesMatch(cleanedCandidate, nextStepRoadName)
+
+            if (turnHeadingBypass || stepAdvanceBypass || turnManeuverBypass) {
+                clearLowSpeedPending()
+                clearCrossStreetPending()
+                internalCommittedStreetKey = candidateKey
+                if (validBearing != null) {
+                    internalCommittedBearingDeg = validBearing
+                }
+                return cleanedCandidate
+            }
+
+            // Straight-through intersection flash guard (<= 35.0 deg):
+            // Active during Active Nav (away from scheduled turn) or Free Drive at >= 5.0 mph.
+            val straightThroughGuardEligible = headingDeltaDeg != null &&
+                headingDeltaDeg <= straightHoldMaxDeg &&
+                (isActiveNav || (speedMph.isFinite() && speedMph >= freeDriveGuardMinSpeedMph))
+
+            if (straightThroughGuardEligible) {
+                if (candidateKey != crossPendingStreetKey || nowMs < crossPendingFirstSeenMs) {
+                    crossPendingStreetKey = candidateKey
+                    crossPendingFirstSeenMs = nowMs
+                    crossPendingConsecutiveTicks = 1
+                    return cleanedCurrent
+                }
+                crossPendingConsecutiveTicks++
+                val elapsedMs = (nowMs - crossPendingFirstSeenMs).coerceAtLeast(0L)
+                if (crossPendingConsecutiveTicks >= crossStreetConfirmMinTicks.coerceAtLeast(1) &&
+                    elapsedMs >= crossStreetConfirmMinMs.coerceAtLeast(0L)
+                ) {
+                    clearLowSpeedPending()
+                    clearCrossStreetPending()
+                    internalCommittedStreetKey = candidateKey
+                    if (validBearing != null) {
+                        internalCommittedBearingDeg = validBearing
+                    }
+                    return cleanedCandidate
+                }
+                return cleanedCurrent
+            }
+
+            clearCrossStreetPending()
+
+            if (!speedMph.isFinite() || speedMph >= lowSpeedMaxMph) {
+                clearLowSpeedPending()
+                internalCommittedStreetKey = candidateKey
+                if (validBearing != null) {
+                    internalCommittedBearingDeg = validBearing
+                }
+                return cleanedCandidate
+            }
 
             val validLat = lat?.takeIf { it.isFinite() }
             val validLng = lng?.takeIf { it.isFinite() }
-            val validBearing = normalizeBearingDeg(bearingDeg)
 
             if (candidateKey != pendingStreetKey) {
                 pendingStreetKey = candidateKey
@@ -1144,12 +1305,23 @@ object AddressDisplayFormatter {
             }
 
             if (headingConfirmed || displacementConfirmed) {
-                reset()
+                clearLowSpeedPending()
+                internalCommittedStreetKey = candidateKey
+                if (validBearing != null) {
+                    internalCommittedBearingDeg = validBearing
+                }
                 return cleanedCandidate
             }
             return cleanedCurrent
         }
     }
+
+    internal fun bearingBetweenCoordinatesDeg(
+        lat1: Double,
+        lng1: Double,
+        lat2: Double,
+        lng2: Double
+    ): Double = bearingBetweenDegrees(lat1, lng1, lat2, lng2)
 
     private fun normalizeBearingDeg(bearingDeg: Double?): Double? {
         if (bearingDeg == null || !bearingDeg.isFinite()) return null

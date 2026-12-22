@@ -376,6 +376,77 @@ class UnidenTelemetryCoordinator(
                 settings = settings
             )
         }
+
+        /**
+         * Pure-JVM decision helper (`Bug A` BLE `field[7]` sync) determining whether an app-side
+         * lockout or Saved Garage Mute should dispatch/retry `DetectorCommand.Mute` (`BTreqMUTE:1`)
+         * while connected Uniden telemetry still reports `field[7] == 1` (audible).
+         *
+         * - Rejects protected bands (`KA`, `LASER`, `POP`) unless explicitly permitted by an
+         *   allowed Saved Garage rule (`isAllowedByGarageRule == true`; unplanned road `GPS:LOST`
+         *   and app lockouts always pass `false`).
+         * - Rejects when remote mute is unsupported, hardware already reports muted
+         *   (`field[7] in 2..6`), post-TX mute holdover is active, or [cooldownMs] (`1,500 ms`)
+         *   has not yet elapsed.
+         * - Permits retry when connected Uniden telemetry explicitly reports `field[7] == 1`
+         *   (audible) and post-TX holdover is inactive, gated solely by [cooldownMs] (`1,500 ms`).
+         */
+        fun shouldRetryAppSuppressionBleMute(
+            band: RadarBand,
+            hardwareMuteCode: Int?,
+            isUnidenAdapter: Boolean,
+            supportsRemoteMute: Boolean,
+            isPostMuteHoldoverActive: Boolean,
+            nowMs: Long,
+            lastAutoBleMuteTxAtMs: Long,
+            isAllowedByGarageRule: Boolean = false,
+            cooldownMs: Long = AUTO_BLE_MUTE_COOLDOWN_MS
+        ): Boolean {
+            if (!supportsRemoteMute) return false
+            if (!isUnidenAdapter) return false
+            if (AutoMuteIntelligenceEngine.isRadarBandProtected(band) && !isAllowedByGarageRule) {
+                return false
+            }
+            if (hardwareMuteCode != 1) return false
+            if (isPostMuteHoldoverActive) return false
+            val safeCooldownMs = cooldownMs.coerceAtLeast(0L)
+            if (lastAutoBleMuteTxAtMs > 0L && (nowMs - lastAutoBleMuteTxAtMs) in 0L until safeCooldownMs) {
+                return false
+            }
+            return true
+        }
+
+        /**
+         * Pure-JVM helper (`Bug A` HUD/BLE sync) gating `effectiveAlert.isMuted = true` on
+         * app-side lockout matches so the HUD never falsely paints muted solely from a
+         * phone-location lockout match while connected Uniden telemetry reports `field[7] == 1`
+         * (audible) and post-TX mute holdover has expired.
+         *
+         * - Confirmed `field[7] in 2..6` (excluding `LASER` Quiet-Ride `6`) -> `true`.
+         * - Connected Uniden with `field[7] == 1` -> `true` ONLY while post-TX mute holdover is
+         *   active and expecting mute; `false` once holdover expires while `field[7] == 1` persists.
+         * - Non-Uniden adapters or alerts without `field[7]` telemetry (`hardwareMuteCode == null`)
+         *   preserve existing app-side lockout `isMuted = true`.
+         */
+        fun resolveEffectiveLockoutHudMuted(
+            band: RadarBand,
+            hardwareMuteCode: Int?,
+            isAlertAlreadyMuted: Boolean,
+            isUnidenAdapter: Boolean,
+            isPostMuteHoldoverActive: Boolean,
+            postMuteHoldoverExpectedMuted: Boolean? = if (isPostMuteHoldoverActive) true else null
+        ): Boolean {
+            val isLaserQuietRide = band == RadarBand.LASER && hardwareMuteCode == 6
+            val confirmedField7Muted = !isLaserQuietRide &&
+                com.example.uniden.RadarAdapterCoordinator.isHardwareReportedMutedCode(hardwareMuteCode)
+            if (confirmedField7Muted) return true
+            if (isUnidenAdapter && hardwareMuteCode == 1) {
+                return isPostMuteHoldoverActive && postMuteHoldoverExpectedMuted == true
+            }
+            if (isPostMuteHoldoverActive && postMuteHoldoverExpectedMuted == true) return true
+            if (!isUnidenAdapter || hardwareMuteCode == null) return true
+            return isAlertAlreadyMuted
+        }
     }
 
     private data class ReturningLockoutCacheEntry(
@@ -1264,14 +1335,32 @@ class UnidenTelemetryCoordinator(
         nowMs: Long,
         isQuietRideMuted: Boolean = false,
         hardwareMuteCode: Int? = null,
-        signatureKey: String? = null
+        signatureKey: String? = null,
+        band: RadarBand? = null
     ): Boolean {
+        val isUnidenAdapter = capabilities.adapterType == com.example.state.AdapterType.UNIDEN
+        val isPostMuteHoldoverActive = isUnidenAdapter &&
+            com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(nowMs)
+        val lastAutoTxAtMs = synchronized(coordinatorStateLock) { lastAutoBleMuteTxAtMs }
+        val isField7AudibleLockoutRetry = isLockout &&
+            band != null &&
+            shouldRetryAppSuppressionBleMute(
+                band = band,
+                hardwareMuteCode = hardwareMuteCode,
+                isUnidenAdapter = isUnidenAdapter,
+                supportsRemoteMute = capabilities.supportsRemoteMute,
+                isPostMuteHoldoverActive = isPostMuteHoldoverActive,
+                nowMs = nowMs,
+                lastAutoBleMuteTxAtMs = lastAutoTxAtMs,
+                isAllowedByGarageRule = false
+            )
         if (isHardwareMuted ||
             isQuietRideMuted ||
             com.example.uniden.RadarAdapterCoordinator.isHardwareReportedMutedCode(hardwareMuteCode) ||
-            com.example.uniden.RadarAdapterCoordinator.isHardwareDetectorMuted() ||
+            (!isField7AudibleLockoutRetry && com.example.uniden.RadarAdapterCoordinator.isHardwareDetectorMuted()) ||
             com.example.uniden.RadarAdapterCoordinator.isPriorityAlertQuietRideMuted() ||
-            !capabilities.supportsRemoteMute
+            !capabilities.supportsRemoteMute ||
+            isPostMuteHoldoverActive
         ) {
             return false
         }
@@ -1293,7 +1382,7 @@ class UnidenTelemetryCoordinator(
                 isNewAlert = lastSpeedQuietMuteAlertId != alertId
                 elapsedMs = nowMs - lastSpeedQuietMuteAtMs
             }
-            if (!isNewAlert && elapsedMs <= 15_000L) {
+            if (!isField7AudibleLockoutRetry && !isNewAlert && elapsedMs <= 15_000L) {
                 false
             } else {
                 if (isLockout) {
@@ -2190,14 +2279,35 @@ class UnidenTelemetryCoordinator(
                 capabilityNormalizedAlert.frequencyMhz,
                 capabilityNormalizedAlert.frequencyGhz
             )
+            val isUnidenAdapter = capabilities.adapterType == com.example.state.AdapterType.UNIDEN
+            val isPostMuteHoldoverActive = isUnidenAdapter &&
+                com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(nowMs)
+            val lastAutoTxAtMs = synchronized(coordinatorStateLock) { lastAutoBleMuteTxAtMs }
+            val isAllowedByGarageRule = !gpsLossState.matchedZoneId.isNullOrBlank() &&
+                GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(
+                    state = gpsLossState,
+                    band = capabilityNormalizedAlert.band,
+                    settings = settings
+                )
+            val shouldRetryAudibleField7 = shouldRetryAppSuppressionBleMute(
+                band = capabilityNormalizedAlert.band,
+                hardwareMuteCode = capabilityNormalizedAlert.hardwareMuteCode,
+                isUnidenAdapter = isUnidenAdapter,
+                supportsRemoteMute = capabilities.supportsRemoteMute,
+                isPostMuteHoldoverActive = isPostMuteHoldoverActive,
+                nowMs = nowMs,
+                lastAutoBleMuteTxAtMs = lastAutoTxAtMs,
+                isAllowedByGarageRule = isAllowedByGarageRule
+            )
             if (!isAlertHardwareReportedMuted(capabilityNormalizedAlert) &&
-                !com.example.uniden.RadarAdapterCoordinator.isHardwareDetectorMuted() &&
+                (!com.example.uniden.RadarAdapterCoordinator.isHardwareDetectorMuted() || shouldRetryAudibleField7) &&
                 !com.example.uniden.RadarAdapterCoordinator.isPriorityAlertQuietRideMuted() &&
                 capabilities.supportsRemoteMute &&
+                !isPostMuteHoldoverActive &&
                 !isAutoBleMuteCooldownActive(nowMs)
             ) {
                 val shouldTxGpsLossMute = synchronized(coordinatorStateLock) {
-                    if ((nowMs - lastGpsLossMuteTxAtMs) > 10_000L) {
+                    if (shouldRetryAudibleField7 || (nowMs - lastGpsLossMuteTxAtMs) > 10_000L) {
                         lastGpsLossMuteTxAtMs = nowMs
                         true
                     } else {
@@ -2472,15 +2582,7 @@ class UnidenTelemetryCoordinator(
                     ),
                     nowMs = nowMs
                 )
-                RadarAppState.updateRfIntelligence(
-                    bogeys = maxOf(RadarAppState.activeBogeyCount.value, frameBogeyCount, 1),
-                    instantOn = false,
-                    suppressionReason = effectiveLockoutSuppression
-                )
-                RadarAppState.updateActiveRadarAlert(
-                    preserveLaserMetadata(effectiveAlert.copy(isMuted = true), effectiveAlert)
-                )
-                onActiveRadarVisualChanged()
+                val isUnidenAdapter = capabilities.adapterType == com.example.state.AdapterType.UNIDEN
                 dispatchHardwareMuteIfNeeded(
                     alertId = effectiveAlert.id,
                     isHardwareMuted = isAlertHardwareReportedMuted(effectiveAlert),
@@ -2490,8 +2592,33 @@ class UnidenTelemetryCoordinator(
                     nowMs = nowMs,
                     isQuietRideMuted = effectiveAlert.hardwareMuteCode == 6,
                     hardwareMuteCode = effectiveAlert.hardwareMuteCode,
-                    signatureKey = lockoutSigKey
+                    signatureKey = lockoutSigKey,
+                    band = effectiveAlert.band
                 )
+                val isPostMuteHoldoverActive = isUnidenAdapter &&
+                    com.example.uniden.RadarAdapterCoordinator.isPostMuteTxSilenceHoldoverActive(nowMs)
+                val postMuteHoldoverExpectedMuted = if (isPostMuteHoldoverActive) {
+                    com.example.uniden.RadarAdapterCoordinator.getPostMuteTxHoldoverExpectedMuted(nowMs)
+                } else {
+                    null
+                }
+                val hudLockoutMuted = resolveEffectiveLockoutHudMuted(
+                    band = effectiveAlert.band,
+                    hardwareMuteCode = effectiveAlert.hardwareMuteCode,
+                    isAlertAlreadyMuted = effectiveAlert.isMuted,
+                    isUnidenAdapter = isUnidenAdapter,
+                    isPostMuteHoldoverActive = isPostMuteHoldoverActive,
+                    postMuteHoldoverExpectedMuted = postMuteHoldoverExpectedMuted
+                )
+                RadarAppState.updateRfIntelligence(
+                    bogeys = maxOf(RadarAppState.activeBogeyCount.value, frameBogeyCount, 1),
+                    instantOn = false,
+                    suppressionReason = if (hudLockoutMuted) effectiveLockoutSuppression else null
+                )
+                RadarAppState.updateActiveRadarAlert(
+                    preserveLaserMetadata(effectiveAlert.copy(isMuted = hudLockoutMuted), effectiveAlert)
+                )
+                onActiveRadarVisualChanged()
                 return
             }
         }
