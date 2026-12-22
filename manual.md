@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 107.0.0 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 108.11.20.6 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---

@@ -2,14 +2,18 @@
 
 RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-detector telemetry, and driver situational-awareness cockpit built with Kotlin and Jetpack Compose.
 
+> **Quick Install:** Download the latest signed APK and follow the Android Auto sideload guide in [`INSTALL_APK.md`](INSTALL_APK.md).
+
 ---
 
 
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Current Release: Build 107 (`107.0.0`)
+## Current Release: Build 108 (`108.11.20.6`)
 
+- **108.11.20.6 Release (Build 108):**
+  - **Build 108 Release Baseline:** Updated `versionCode = 108` / `versionName = "108.11.20.6"` signed release baseline with full Phase 11 feature parity—Share Intel Mode, Enthusiast Driver's Route, directional stop-sign auto-ignore, streamlined 10-accordion Settings with motion-lock safety and `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability improvements. See [`INSTALL_APK.md`](INSTALL_APK.md) for Android Auto sideload instructions.
 - **107.0.0 Release (Tag `v107.0.0`):**
   - **Build 107 Release Baseline:** Confirmed `versionCode = 107` / `versionName = "107.0.0"` release consolidating Phase 11 features—Share Intel Mode (`0.25° × 0.25°` privacy-scrubbed regional packs), Enthusiast Driver's Route (twisty routing on initial routes `> 5 mi`), directional stop-sign auto-ignore, streamlined 10-accordion Settings with motion-lock safety and `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability improvements.
 - **105.11.20.4 Release (Phase 11.20.4 — Phase 11 Complete):**

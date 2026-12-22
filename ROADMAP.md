@@ -2,7 +2,9 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 107 (`107.0.0` — Phase 11 Complete)
+## Current Baseline: Build 108 (`108.11.20.6` — Phase 11 Complete)
+* **Build 108 (`108.11.20.6`):**
+  * **Release Baseline:** Confirmed `versionCode = 108` / `versionName = "108.11.20.6"` baseline consolidating Phase 11 capabilities and Android Auto sideload packaging (`INSTALL_APK.md`).
 * **Build 107 (`107.0.0` — Tag `v107.0.0`):**
   * **Release Baseline:** Confirmed `versionCode = 107` / `versionName = "107.0.0"` baseline consolidating Phase 11 capabilities (Share Intel Mode, Enthusiast Driver's Route, directional stop-sign auto-ignore, streamlined 10-accordion Settings, `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability).
 * **Build 105 (`105.11.20.4` — Phase 11.20.4):**
