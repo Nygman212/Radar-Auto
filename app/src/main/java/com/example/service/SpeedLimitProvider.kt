@@ -240,6 +240,13 @@ class SpeedLimitProvider(
 
     internal fun spatialCacheSizeForTest(): Int = synchronized(cacheLock) { spatialLimitCache.size }
 
+    fun resetQueryThrottleOnStreetUnlock() {
+        lastQueryLocation = null
+        lastQueryTimeMs = 0L
+        lastResidentialFallbackLocation = null
+        lastResidentialFallbackTimeMs = 0L
+    }
+
     fun shouldQuery(
         location: Location,
         nowMs: Long = System.currentTimeMillis(),
@@ -344,7 +351,8 @@ class SpeedLimitProvider(
                 val rawResolved = parseTomTomReverseGeocodeJson(
                     rawJson = body,
                     currentSpeedMph = effectiveSpeedMph,
-                    isHighwayContext = isHighwayContext
+                    isHighwayContext = isHighwayContext,
+                    currentCommittedRoadName = lastResolvedRoadName
                 )
                 val resolved = applyHighwayParallelRoadGuard(
                     candidate = rawResolved,
@@ -484,7 +492,8 @@ class SpeedLimitProvider(
                 val parsed = parseTomTomReverseGeocodeJson(
                     rawJson = body,
                     currentSpeedMph = currentSpeedMph,
-                    isHighwayContext = false
+                    isHighwayContext = false,
+                    currentCommittedRoadName = lastResolvedRoadName
                 )
                 lastResidentialFallbackLocation = Location(location)
                 lastResidentialFallbackTimeMs = nowMs
@@ -611,7 +620,8 @@ class SpeedLimitProvider(
     internal fun parseTomTomReverseGeocodeJson(
         rawJson: String,
         currentSpeedMph: Double = 0.0,
-        isHighwayContext: Boolean = false
+        isHighwayContext: Boolean = false,
+        currentCommittedRoadName: String? = null
     ): ResolvedRoadLimit {
         if (rawJson.isBlank()) return ResolvedRoadLimit(null)
         val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ResolvedRoadLimit(null)
@@ -633,6 +643,19 @@ class SpeedLimitProvider(
             }
             if (highwayCandidate != null) {
                 return highwayCandidate
+            }
+        }
+        if (candidates.size > 1 &&
+            currentSpeedMph.isFinite() &&
+            currentSpeedMph < AddressDisplayFormatter.CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH &&
+            !currentCommittedRoadName.isNullOrBlank()
+        ) {
+            val committedCandidate = candidates.firstOrNull { cand ->
+                AddressDisplayFormatter.doStreetNamesMatch(cand.roadName, currentCommittedRoadName) ||
+                    AddressDisplayFormatter.doStreetNamesMatch(cand.formattedAddress, currentCommittedRoadName)
+            }
+            if (committedCandidate != null) {
+                return committedCandidate
             }
         }
         return candidates.first()

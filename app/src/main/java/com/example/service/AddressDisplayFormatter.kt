@@ -52,6 +52,15 @@ object AddressDisplayFormatter {
     /** Active Nav distance ceiling (meters) to a non-straight turn maneuver allowing tick-1 commit onto nextStep.roadName. */
     const val CROSS_STREET_TURN_MANEUVER_BYPASS_METERS: Int = 35
 
+    /** Maximum speed (mph) treated as stationary for cross-street freeze and low-speed heading confirmation gating. */
+    const val STATIONARY_STREET_FREEZE_MAX_MPH: Double = 2.0
+
+    /** Minimum displacement (meters) required alongside stable heading to confirm a low-speed cross-street switch when coordinates are available. */
+    const val LOW_SPEED_HEADING_MIN_MOVE_METERS: Double = 5.0
+
+    /** Expiry duration (ms) for an armed Active Nav step-advance bypass latch before it auto-clears. */
+    const val STEP_ADVANCE_BYPASS_EXPIRY_MS: Long = 15_000L
+
     private const val EARTH_RADIUS_METERS: Double = 6_371_000.0
 
     private val LEADING_HOUSE_NUMBER_REGEX =
@@ -1081,7 +1090,10 @@ object AddressDisplayFormatter {
         private val freeDriveGuardMinSpeedMph: Double = CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH,
         private val crossStreetConfirmMinTicks: Int = CROSS_STREET_CONFIRM_MIN_TICKS,
         private val crossStreetConfirmMinMs: Long = CROSS_STREET_CONFIRM_MIN_MS,
-        private val turnManeuverBypassMeters: Int = CROSS_STREET_TURN_MANEUVER_BYPASS_METERS
+        private val turnManeuverBypassMeters: Int = CROSS_STREET_TURN_MANEUVER_BYPASS_METERS,
+        private val stationaryFreezeMaxMph: Double = STATIONARY_STREET_FREEZE_MAX_MPH,
+        private val lowSpeedHeadingMinMoveMeters: Double = LOW_SPEED_HEADING_MIN_MOVE_METERS,
+        private val stepAdvanceBypassExpiryMs: Long = STEP_ADVANCE_BYPASS_EXPIRY_MS
     ) {
         private var pendingStreetKey: String = ""
         private var anchorLat: Double? = null
@@ -1093,12 +1105,15 @@ object AddressDisplayFormatter {
         private var crossPendingFirstSeenMs: Long = 0L
         private var crossPendingConsecutiveTicks: Int = 0
         private var lastEvaluatedStepIndex: Int? = null
+        private var pendingStepAdvanceBypass: Boolean = false
+        private var pendingStepAdvanceAtMs: Long = 0L
         private var internalCommittedBearingDeg: Double? = null
         private var internalCommittedStreetKey: String = ""
 
         fun reset() {
             clearLowSpeedPending()
             clearCrossStreetPending()
+            clearStepAdvanceBypass()
             lastEvaluatedStepIndex = null
             internalCommittedBearingDeg = null
             internalCommittedStreetKey = ""
@@ -1116,6 +1131,11 @@ object AddressDisplayFormatter {
             crossPendingStreetKey = ""
             crossPendingFirstSeenMs = 0L
             crossPendingConsecutiveTicks = 0
+        }
+
+        private fun clearStepAdvanceBypass() {
+            pendingStepAdvanceBypass = false
+            pendingStepAdvanceAtMs = 0L
         }
 
         fun evaluate(
@@ -1144,6 +1164,22 @@ object AddressDisplayFormatter {
                 lastEvaluatedStepIndex = activeStepIndex
             } else if (!isActiveNav) {
                 lastEvaluatedStepIndex = null
+                clearStepAdvanceBypass()
+            }
+
+            if (pendingStepAdvanceBypass &&
+                (nowMs < pendingStepAdvanceAtMs || (nowMs - pendingStepAdvanceAtMs) > stepAdvanceBypassExpiryMs)
+            ) {
+                clearStepAdvanceBypass()
+            }
+
+            val detectedStepAdvance = isActiveNav &&
+                prevStepIndex != null &&
+                activeStepIndex != null &&
+                activeStepIndex != prevStepIndex
+            if (isActiveNav && (activeStepIndexAdvanced || detectedStepAdvance)) {
+                pendingStepAdvanceBypass = true
+                pendingStepAdvanceAtMs = nowMs
             }
 
             if (cleanedCandidate.isEmpty()) return cleanedCurrent
@@ -1156,6 +1192,7 @@ object AddressDisplayFormatter {
             }
 
             // Bypass (c): blank currentStreet or same normalized street (e.g., house-number enrichment)
+            // Keep above stationary freeze and do NOT clear pendingStepAdvanceBypass here.
             if (cleanedCurrent.isEmpty() || doStreetNamesMatch(cleanedCurrent, cleanedCandidate)) {
                 clearLowSpeedPending()
                 clearCrossStreetPending()
@@ -1187,12 +1224,8 @@ object AddressDisplayFormatter {
             // Bypass (a): intentional turn (> 45.0 deg heading delta from prior/leg bearing)
             val turnHeadingBypass = headingDeltaDeg != null && headingDeltaDeg > turnBypassMinDeg
 
-            // Bypass (b): Active Nav step advance OR <= 35 m to a non-straight turn maneuver onto matching nextStep.roadName
-            val detectedStepAdvance = isActiveNav &&
-                activeStepIndex != null &&
-                prevStepIndex != null &&
-                activeStepIndex != prevStepIndex
-            val stepAdvanceBypass = isActiveNav && (activeStepIndexAdvanced || detectedStepAdvance)
+            // Bypass (b): Active Nav step advance (live or latched) OR <= 35 m to a non-straight turn maneuver onto matching nextStep.roadName
+            val stepAdvanceBypass = isActiveNav && pendingStepAdvanceBypass
             val turnManeuverBypass = isActiveNav &&
                 isNonStraightTurnManeuver &&
                 remainingManeuverDistanceMeters != null &&
@@ -1200,9 +1233,22 @@ object AddressDisplayFormatter {
                 !nextStepRoadName.isNullOrBlank() &&
                 doStreetNamesMatch(cleanedCandidate, nextStepRoadName)
 
+            // HF-04: Stationary cross-street freeze (< 2.0 mph) unless Active Nav stepAdvanceBypass or turnManeuverBypass fired
+            if (cleanedCurrent.isNotEmpty() &&
+                speedMph.isFinite() &&
+                speedMph < stationaryFreezeMaxMph &&
+                !stepAdvanceBypass &&
+                !turnManeuverBypass
+            ) {
+                return cleanedCurrent
+            }
+
             if (turnHeadingBypass || stepAdvanceBypass || turnManeuverBypass) {
                 clearLowSpeedPending()
                 clearCrossStreetPending()
+                if (candidateKey != currentKey) {
+                    clearStepAdvanceBypass()
+                }
                 internalCommittedStreetKey = candidateKey
                 if (validBearing != null) {
                     internalCommittedBearingDeg = validBearing
@@ -1230,6 +1276,9 @@ object AddressDisplayFormatter {
                 ) {
                     clearLowSpeedPending()
                     clearCrossStreetPending()
+                    if (candidateKey != currentKey) {
+                        clearStepAdvanceBypass()
+                    }
                     internalCommittedStreetKey = candidateKey
                     if (validBearing != null) {
                         internalCommittedBearingDeg = validBearing
@@ -1243,6 +1292,9 @@ object AddressDisplayFormatter {
 
             if (!speedMph.isFinite() || speedMph >= lowSpeedMaxMph) {
                 clearLowSpeedPending()
+                if (candidateKey != currentKey) {
+                    clearStepAdvanceBypass()
+                }
                 internalCommittedStreetKey = candidateKey
                 if (validBearing != null) {
                     internalCommittedBearingDeg = validBearing
@@ -1267,6 +1319,14 @@ object AddressDisplayFormatter {
                 anchorLng = validLng
             }
 
+            val startLat = anchorLat
+            val startLng = anchorLng
+            val movedMeters: Double? = if (startLat != null && startLng != null && validLat != null && validLng != null) {
+                haversineMeters(startLat, startLng, validLat, validLng)
+            } else {
+                null
+            }
+
             var headingConfirmed = false
             if (validBearing != null) {
                 val prevAnchorBearing = anchorBearingDeg
@@ -1275,7 +1335,11 @@ object AddressDisplayFormatter {
                     headingStableSinceMs = nowMs
                 } else if (angularDeltaDegrees(validBearing, prevAnchorBearing) <= headingToleranceDeg) {
                     val stableDurationMs = (nowMs - headingStableSinceMs).coerceAtLeast(0L)
-                    if (stableDurationMs >= headingStableMs) {
+                    val movedEnoughForHeading = movedMeters == null || movedMeters >= lowSpeedHeadingMinMoveMeters
+                    if (stableDurationMs >= headingStableMs &&
+                        speedMph >= stationaryFreezeMaxMph &&
+                        movedEnoughForHeading
+                    ) {
                         headingConfirmed = true
                     }
                 } else {
@@ -1288,24 +1352,22 @@ object AddressDisplayFormatter {
             }
 
             var displacementConfirmed = false
-            val startLat = anchorLat
-            val startLng = anchorLng
-            if (startLat != null && startLng != null && validLat != null && validLng != null) {
-                val movedMeters = haversineMeters(startLat, startLng, validLat, validLng)
-                if (movedMeters >= switchDisplacementMeters) {
-                    val travelBearing = bearingBetweenDegrees(startLat, startLng, validLat, validLng)
-                    val alignedWithBearing = validBearing == null ||
-                        angularDeltaDegrees(travelBearing, validBearing) <= travelAlignmentMaxDeg ||
-                        (anchorBearingDeg != null &&
-                            angularDeltaDegrees(travelBearing, anchorBearingDeg!!) <= travelAlignmentMaxDeg)
-                    if (alignedWithBearing) {
-                        displacementConfirmed = true
-                    }
+            if (movedMeters != null && movedMeters >= switchDisplacementMeters) {
+                val travelBearing = bearingBetweenDegrees(startLat!!, startLng!!, validLat!!, validLng!!)
+                val alignedWithBearing = validBearing == null ||
+                    angularDeltaDegrees(travelBearing, validBearing) <= travelAlignmentMaxDeg ||
+                    (anchorBearingDeg != null &&
+                        angularDeltaDegrees(travelBearing, anchorBearingDeg!!) <= travelAlignmentMaxDeg)
+                if (alignedWithBearing) {
+                    displacementConfirmed = true
                 }
             }
 
             if (headingConfirmed || displacementConfirmed) {
                 clearLowSpeedPending()
+                if (candidateKey != currentKey) {
+                    clearStepAdvanceBypass()
+                }
                 internalCommittedStreetKey = candidateKey
                 if (validBearing != null) {
                     internalCommittedBearingDeg = validBearing

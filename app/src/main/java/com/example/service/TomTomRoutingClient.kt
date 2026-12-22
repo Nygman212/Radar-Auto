@@ -740,8 +740,47 @@ object TomTomRoutingClient {
                                 val type = maneuver?.optString("type", "").orEmpty()
                                 val modifier = maneuver?.optString("modifier", "").orEmpty()
                                 val direction = mapOsrmManeuver(type, modifier)
-                                val roadName = stepObj.optString("name", "").trim()
-                                    .ifBlank { stepObj.optString("ref", "").trim() }
+                                val destinationsRaw = stepObj.optString("destinations", "").trim()
+                                val exitsRaw = stepObj.optString("exits", "").trim()
+                                val exitNumber = exitsRaw.takeIf { it.isNotBlank() }?.let(::normalizeExitNumber)
+                                    ?: if (type.equals("off ramp", ignoreCase = true) || type.equals("motorway_exit", ignoreCase = true)) {
+                                        extractExitNumber(
+                                            explicitExitNumber = null,
+                                            signpostExitNumber = null,
+                                            maneuverRaw = type,
+                                            message = destinationsRaw
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                val rawName = stepObj.optString("name", "").trim()
+                                val rawRef = stepObj.optString("ref", "").trim()
+                                val baseRoadName = rawName.ifBlank { rawRef }
+                                val isOsrmInterchange = type.equals("fork", ignoreCase = true) ||
+                                    type.equals("off ramp", ignoreCase = true) ||
+                                    type.equals("on ramp", ignoreCase = true) ||
+                                    type.equals("merge", ignoreCase = true) ||
+                                    type.equals("new name", ignoreCase = true)
+                                val destinationShield = if (destinationsRaw.isNotBlank() && (isOsrmInterchange || baseRoadName.isBlank())) {
+                                    extractPromotedDestinationShield(
+                                        currentRoadLabel = baseRoadName,
+                                        signpostText = destinationsRaw,
+                                        message = ""
+                                    )
+                                } else {
+                                    null
+                                }
+                                val roadName = when {
+                                    destinationShield != null && (baseRoadName.isBlank() || isOsrmInterchange) -> destinationShield
+                                    baseRoadName.isNotBlank() -> baseRoadName
+                                    destinationsRaw.isNotBlank() -> destinationsRaw
+                                        .substringBefore(':')
+                                        .substringBefore(',')
+                                        .substringBefore('/')
+                                        .trim()
+                                        .let { AddressDisplayFormatter.normalizeTriStateRoadName(it).ifBlank { it } }
+                                    else -> ""
+                                }
                                 if (primaryRoad.isBlank() && roadName.isNotBlank() && direction != ManeuverDirection.DEPART) {
                                     primaryRoad = roadName
                                 }
@@ -753,8 +792,20 @@ object TomTomRoutingClient {
                                 val instruction = when (direction) {
                                     ManeuverDirection.ARRIVE -> "Arrive at ${destination.name}"
                                     ManeuverDirection.DEPART -> if (roadName.isNotBlank()) "Head on $roadName" else "Depart"
-                                    else -> if (roadName.isNotBlank()) "${direction.shortLabel} onto $roadName" else direction.shortLabel
+                                    else -> when {
+                                        exitNumber != null && roadName.isNotBlank() -> "Exit $exitNumber onto $roadName"
+                                        exitNumber != null -> "Take Exit $exitNumber"
+                                        roadName.isNotBlank() -> "${direction.shortLabel} onto $roadName"
+                                        else -> direction.shortLabel
+                                    }
                                 }
+                                val isHighwayApproach = exitNumber != null ||
+                                    direction == ManeuverDirection.RAMP_LEFT ||
+                                    direction == ManeuverDirection.RAMP_RIGHT ||
+                                    rawRef.startsWith("I-", ignoreCase = true) ||
+                                    rawRef.startsWith("US-", ignoreCase = true) ||
+                                    roadName.startsWith("I-", ignoreCase = true) ||
+                                    roadName.startsWith("US-", ignoreCase = true)
                                 steps.add(
                                     OpenRouteStep(
                                         instruction = instruction,
@@ -764,8 +815,10 @@ object TomTomRoutingClient {
                                         distanceMeters = segDist,
                                         durationSeconds = segDur,
                                         maneuverDirection = direction,
+                                        exitNumber = exitNumber,
                                         routeOffsetMeters = offsetMeters,
-                                        cumulativeTravelTimeSeconds = cumulativeSec
+                                        cumulativeTravelTimeSeconds = cumulativeSec,
+                                        isHighwayApproach = isHighwayApproach
                                     )
                                 )
                                 offsetMeters += segDist
@@ -1048,7 +1101,17 @@ object TomTomRoutingClient {
             for (i in 0 until count) {
                 val ins = rawInstructions.optJSONObject(i) ?: continue
                 val maneuverRaw = ins.optString("maneuver", "")
-                val direction = mapTomTomManeuver(maneuverRaw)
+                val rawMessage = ins.optString("message", "").trim()
+                val turnAngleDeg = if (ins.has("turnAngleInDecimalDegrees") && !ins.isNull("turnAngleInDecimalDegrees")) {
+                    ins.optDouble("turnAngleInDecimalDegrees", Double.NaN).takeIf { it.isFinite() }
+                } else {
+                    null
+                }
+                val direction = mapTomTomManeuver(
+                    maneuver = maneuverRaw,
+                    message = rawMessage,
+                    turnAngleDeg = turnAngleDeg
+                )
                 val street = ins.optString("street", "").trim()
                 val roadNumbersArr = ins.optJSONArray("roadNumbers")
                 val roadNum = if (roadNumbersArr != null && roadNumbersArr.length() > 0) {
@@ -1056,13 +1119,44 @@ object TomTomRoutingClient {
                 } else {
                     ""
                 }
-                val roadLabel = when {
+                val baseRoadLabel = when {
                     roadNum.isNotBlank() && street.isNotBlank() && !street.contains(roadNum, ignoreCase = true) ->
                         "$roadNum • $street"
                     street.isNotBlank() -> street
                     roadNum.isNotBlank() -> roadNum
                     else -> ""
                 }
+                val signpostObj = ins.optJSONObject("signpost")
+                val signpostText = ins.optString("signpostText", "").trim()
+                    .ifBlank { signpostObj?.optString("signpostText", "")?.trim().orEmpty() }
+                    .ifBlank { signpostObj?.optString("towardName", "")?.trim().orEmpty() }
+
+                val upperManeuver = maneuverRaw.trim().uppercase(Locale.US)
+                val isInterchangeManeuver = upperManeuver.contains("KEEP_LEFT") ||
+                    upperManeuver.contains("KEEP_RIGHT") ||
+                    upperManeuver.contains("SWITCH_MOTORWAY") ||
+                    upperManeuver.contains("MOTORWAY_EXIT") ||
+                    upperManeuver.contains("EXIT_LEFT") ||
+                    upperManeuver.contains("EXIT_RIGHT") ||
+                    upperManeuver.contains("ENTER_MOTORWAY") ||
+                    upperManeuver.contains("ENTER_HIGHWAY") ||
+                    upperManeuver.contains("BEAR_LEFT") ||
+                    upperManeuver.contains("BEAR_RIGHT") ||
+                    direction == ManeuverDirection.FORK_LEFT ||
+                    direction == ManeuverDirection.FORK_RIGHT ||
+                    direction == ManeuverDirection.RAMP_LEFT ||
+                    direction == ManeuverDirection.RAMP_RIGHT ||
+                    direction == ManeuverDirection.MERGE
+                val promotedInterchangeShield = if (isInterchangeManeuver) {
+                    extractPromotedDestinationShield(
+                        currentRoadLabel = baseRoadLabel,
+                        signpostText = signpostText,
+                        message = rawMessage
+                    )
+                } else {
+                    null
+                }
+                val roadLabel = promotedInterchangeShield ?: baseRoadLabel
                 if (primaryRoadSummary.isBlank() && roadLabel.isNotBlank() && direction != ManeuverDirection.DEPART) {
                     primaryRoadSummary = roadLabel
                 }
@@ -1094,7 +1188,7 @@ object TomTomRoutingClient {
                 }
                 val segDur = (nextTimeSec - timeSec).coerceAtLeast(0)
 
-                val message = ins.optString("message", "").trim().ifBlank {
+                val message = rawMessage.ifBlank {
                     when (direction) {
                         ManeuverDirection.ARRIVE -> "Arrive at ${destination.name}"
                         ManeuverDirection.DEPART -> if (roadLabel.isNotBlank()) "Head on $roadLabel" else "Depart"
@@ -1104,19 +1198,20 @@ object TomTomRoutingClient {
 
                 val exitNumber = extractExitNumber(
                     explicitExitNumber = ins.optString("exitNumber", ""),
-                    signpostExitNumber = ins.optJSONObject("signpost")?.optString("exitNumber", ""),
+                    signpostExitNumber = signpostObj?.optString("exitNumber", ""),
                     maneuverRaw = maneuverRaw,
                     message = message
                 )
 
-                val upperManeuver = maneuverRaw.trim().uppercase(Locale.US)
                 val isHighwayApproach = exitNumber != null ||
                     upperManeuver.contains("MOTORWAY") ||
                     upperManeuver.contains("HIGHWAY") ||
                     direction == ManeuverDirection.RAMP_LEFT ||
                     direction == ManeuverDirection.RAMP_RIGHT ||
                     roadNum.startsWith("I-", ignoreCase = true) ||
-                    roadNum.startsWith("US-", ignoreCase = true)
+                    roadNum.startsWith("US-", ignoreCase = true) ||
+                    roadLabel.startsWith("I-", ignoreCase = true) ||
+                    roadLabel.startsWith("US-", ignoreCase = true)
 
                 steps.add(
                     OpenRouteStep(
@@ -1275,8 +1370,39 @@ object TomTomRoutingClient {
         }
     }
 
-    internal fun mapTomTomManeuver(maneuver: String): ManeuverDirection {
+    private val INTERCHANGE_HIGHWAY_SHIELD_REGEX = Regex(
+        """\b((?:I|US|NY|NJ|CT|PA|MA|VT|NH|ME|MD|DE|VA|SR|CR)-\d{1,4}[A-Za-z]?(?:\s+(?:North|South|East|West|N|S|E|W)\b)?|Interstate\s+\d{1,3}[A-Za-z]?(?:\s+(?:North|South|East|West|N|S|E|W)\b)?)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal fun extractPromotedDestinationShield(
+        currentRoadLabel: String,
+        signpostText: String,
+        message: String
+    ): String? {
+        val currentKey = com.example.state.ActiveNavigationState.roadNameComparisonKey(currentRoadLabel)
+        fun findDistinctShield(source: String): String? {
+            if (source.isBlank()) return null
+            for (match in INTERCHANGE_HIGHWAY_SHIELD_REGEX.findAll(source)) {
+                val normalized = AddressDisplayFormatter.normalizeTriStateRoadName(match.groupValues[1])
+                if (normalized.isBlank()) continue
+                val key = com.example.state.ActiveNavigationState.roadNameComparisonKey(normalized)
+                if (key.isNotEmpty() && key != currentKey) {
+                    return normalized
+                }
+            }
+            return null
+        }
+        return findDistinctShield(signpostText) ?: findDistinctShield(message)
+    }
+
+    internal fun mapTomTomManeuver(
+        maneuver: String,
+        message: String = "",
+        turnAngleDeg: Double? = null
+    ): ManeuverDirection {
         val m = maneuver.trim().uppercase(Locale.US)
+        val msg = message.trim().lowercase(Locale.US)
         return when {
             m.startsWith("ARRIVE") -> ManeuverDirection.ARRIVE
             m == "DEPART" -> ManeuverDirection.DEPART
@@ -1288,6 +1414,15 @@ object TomTomRoutingClient {
             m.contains("BEAR_RIGHT") || m.contains("SLIGHT_RIGHT") -> ManeuverDirection.SLIGHT_RIGHT
             m.contains("KEEP_LEFT") -> ManeuverDirection.FORK_LEFT
             m.contains("KEEP_RIGHT") -> ManeuverDirection.FORK_RIGHT
+            m.contains("SWITCH_MOTORWAY") -> when {
+                m.contains("LEFT") -> ManeuverDirection.FORK_LEFT
+                m.contains("RIGHT") -> ManeuverDirection.FORK_RIGHT
+                msg.contains("left") -> ManeuverDirection.FORK_LEFT
+                msg.contains("right") -> ManeuverDirection.FORK_RIGHT
+                turnAngleDeg != null && turnAngleDeg.isFinite() && turnAngleDeg < 0.0 -> ManeuverDirection.FORK_LEFT
+                turnAngleDeg != null && turnAngleDeg.isFinite() && turnAngleDeg > 0.0 -> ManeuverDirection.FORK_RIGHT
+                else -> ManeuverDirection.MERGE
+            }
             m.contains("EXIT_LEFT") || m.contains("MOTORWAY_EXIT_LEFT") -> ManeuverDirection.RAMP_LEFT
             m.contains("EXIT_RIGHT") || m.contains("MOTORWAY_EXIT_RIGHT") -> ManeuverDirection.RAMP_RIGHT
             m.contains("ENTER_MOTORWAY") || m.contains("ENTER_HIGHWAY") -> ManeuverDirection.MERGE
