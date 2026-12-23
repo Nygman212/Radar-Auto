@@ -2,7 +2,12 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 111 (`111.11.21.1` — Phase 11.21.1 — Tag `v111.11.21.1`)
+## Current Baseline: Build 112 (`112.11.21.2` — Phase 11.21.2 — Tag `v112.11.21.2`)
+* **Build 112 (`112.11.21.2` — Phase 11.21.2 Road-Test Stability & Road Formatter Polish — Tag `v112.11.21.2`):**
+  * **Two-Tier Street & Shield Formatting:** Interstates stay shield-first (`I-287 E`), while US Highways, State Routes, and County Routes render street-first (`Boston Post Rd • [US-1 N]`, `Westchester Ave • [NY-119]`, `Bryant Ave • [CH-153]`); City Mode preserves the persistent current-street bar across shield extraction, route numbers are protected from house-number stripping, and `NEXT` / `THEN` pills ellipsize long names instead of dropping street text.
+  * **Prompt Indoor Garage Mode & Street Latch:** Sustained detector or satellite GPS loss inside saved garage zones (`<= 15 mph`) arms Garage Mode promptly even when cached car/Wi-Fi location fixes continue, displays the Garage Mode badge in Free Drive, defaults saved garages to mute all bands (selectable in Settings, while unplanned road GPS loss leaves `Ka`/`Laser`/`POP` unmuted), holds the 2-second outdoor solid-lock release, latches saved garage addresses against perimeter street jumps across larger garage decks, and holds Home/Work driveway pins steady at `<= 5 mph`.
+  * **OSM Overpass Sync, Stop Signs & MRCD Traffic Lights:** Compliant `RadarHUD` User-Agent and `Accept` headers with sequential `429`/`406` endpoint backoff, raised `>= 20 mph` directional stop-sign rolling-pass threshold so neighborhood rolling stops do not hide valid stop signs, and co-located traffic-light suppression restricted to actively rendered Red-Light Camera icons on the map.
+  * **Intersection Turn Guard & Session Hygiene:** Pre-vertex incoming approach-bearing gate preventing premature `>= 35°` directional turn advances before completing the corner, idempotent vehicle-profile and map-theme transitions, and preserved session parsed-alert counts after clean BLE disconnect.
 * **Build 111 (`111.11.21.1` — Phase 11.21.1 — Tag `v111.11.21.1`):**
   * **Diagnostic Export, Road Formatting & Navigation Reliability:** One-button Play-compliant SAF diagnostic `.zip` export (`ACTION_CREATE_DOCUMENT`, zero legacy storage permissions) with remembered **Sanitized** (default) vs. **Full / Raw** modes and automatic secret redaction; Universal Road Formatter, US/Canada route shields (capped at 2 concurrent shields, Interstate-first with duplicate trailing cardinal stripping, non-Interstate street-first `[shield] N` on AA/Phone and plain normalized fallback on native clusters), deterministic whole-word abbreviations, and silhouette-first Tunnel/Bridge crossing glyphs (including Tappan Zee Bridge / `TZB`); Session Band Pills zero-count dash (`-` with locked tabular minimum widths across AA and Phone); and work-garage-safe 2-second per-source solid-lock Garage Mute release (Phone GNSS, vehicle `CAR_LOC`, or detector GPS independently at any speed), moving-speed (`> 5 mph`) city parallel-street blip rejection, directional turn-advance & watchdog protection, ETA remaining-time clamp, and `<= 150 ft` arrival-badge gating.
 * **Build 110 (`110.11.20.8` — Tag `v110.11.20.8`):**
@@ -47,9 +52,10 @@ This document outlines the current baseline, upcoming release phases, future fea
 
 ---
 
-## Phase 11.21 (`112.11.21.2` – `113.11.21.3` — Queued)
-* **Build 112 (`112.11.21.2`):** Unified Intersection Precedence, Traffic Light + Confirmed MRCD → RLC promotion, and Share Intel privacy hardening.
-* **Build 113 (`113.11.21.3`):** Compact Trip Pill ("Thin Nav"), Quick Reroute Delta Badge, and Driving Voice Commands.
+## Upcoming Queue
+* **Next (Phase 11.21.3 / Build 113):** Intersection Signal-Precedence Filter (`RLC > Traffic Light > Cross-Street Stop Sign`), confirmed MRCD + Traffic Light RLC corroboration, and Share Intel privacy hardening, followed by Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` time-delta badge, and expanded push-to-talk Driving Voice Commands + in-app Voice Cheat Sheet.
+* **Phase 12:** OBD-II & Vehicle Telemetry (BLE/SPP on-demand adapter, VIN auto-ID, 4-corner TPMS, EV PIDs, 99.9 MPG decimal gas gauges, parked DTC scan/clear).
+* **Phase 13:** Google Play Store Release (`NavigationTemplate` compliance & Closed Testing).
 
 ---
 

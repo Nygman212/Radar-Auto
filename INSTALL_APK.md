@@ -1,6 +1,6 @@
 # Installing RadarHUD APK for Android Auto
 
-Download the latest signed APK (`RadarAuto-v108.11.20.6.apk`) from the [GitHub Releases page](https://github.com/Nygman212/Radar-Auto/releases/latest).
+Download the latest signed APK (`RadarAuto-v112.11.21.2.apk`) from the [GitHub Releases page](https://github.com/Nygman212/Radar-Auto/releases/latest).
 
 Because Android Auto checks the installer source before showing third-party apps on a car display, install the APK using one of the options below.
 
@@ -9,7 +9,7 @@ Because Android Auto checks the installer source before showing third-party apps
 ## Option 1: KingInstaller (Recommended)
 
 1. Install **KingInstaller** on your phone and grant it permission to install unknown apps.
-2. Open KingInstaller and select the downloaded `RadarAuto-v108.11.20.6.apk`.
+2. Open KingInstaller and select the downloaded `RadarAuto-v112.11.21.2.apk`.
 3. Choose **Classic** mode and tap install.
 4. If **Android 14 / 15+** rejects Classic mode, switch to **Shizuku** mode in KingInstaller and install again.
 
@@ -22,7 +22,7 @@ Because Android Auto checks the installer source before showing third-party apps
 With USB debugging enabled and the phone connected to a computer with Android Platform Tools:
 
 ```bash
-adb install -i com.android.vending RadarAuto-v108.11.20.6.apk
+adb install -i com.android.vending RadarAuto-v112.11.21.2.apk
 ```
 
 ---
@@ -30,7 +30,7 @@ adb install -i com.android.vending RadarAuto-v108.11.20.6.apk
 ## Option 3: UnknownAuto
 
 1. Open **UnknownAuto** on your phone.
-2. Select the downloaded `RadarAuto-v108.11.20.6.apk` and follow the prompts to install.
+2. Select the downloaded `RadarAuto-v112.11.21.2.apk` and follow the prompts to install.
 
 ---
 

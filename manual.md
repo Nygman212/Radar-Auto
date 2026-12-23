@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 111.11.21.1 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 112.11.21.2 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---
@@ -246,9 +246,10 @@ When **Play-Compliant AA Layout** is enabled (default on the Play Store build, o
 3. **Active Turn-by-Turn Guidance:**
    - Displays primary turn arrow, distance countdown, street name, and lane/maneuver instructions, plus cascading **NEXT** and **THEN** preview pills.
    - Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain (`<= 150 ft` arrival-badge gating), split-junction maneuver progression checks turn alignment with directional turn-advance & watchdog protection, moving-speed (`> 5 mph`) city parallel-street blip rejection keeps guidance steady, ETA remaining-time stays clamped accurately, and reroutes preserve traversed route tails cleanly.
-   - **Universal Road Formatter, Shields & Crossings:** Uses Interstate-first ordering with duplicate trailing cardinal stripping, non-Interstate street-first `[shield] N` badges on Android Auto and Phone (with a clean plain normalized fallback on native instrument clusters), deterministic whole-word abbreviations, US/Canada shield packs (capped at 2 concurrent shields), and silhouette-first Tunnel/Bridge crossing glyphs (including Tappan Zee Bridge / `TZB`).
+   - **Two-Tier Street & Shield Formatting:** Interstates stay shield-first (`I-287 E`), while US Highways, State Routes, and County Routes render street-first (`Boston Post Rd • [US-1 N]`, `Westchester Ave • [NY-119]`, `Bryant Ave • [CH-153]`); City Mode preserves the persistent current-street bar across shield extraction, route numbers are protected from house-number stripping, and `NEXT` / `THEN` pills ellipsize long names instead of dropping street text.
+   - **Intersection Turn Guard & Session Hygiene:** Pre-vertex incoming approach-bearing gate prevents premature `>= 35°` directional turn advances before completing the corner; vehicle-profile and map-theme transitions are idempotent, and session parsed-alert counts are preserved after a clean BLE disconnect.
    - **Session Band Pills:** Empty `Ka`/`K`/`L`/`X`/`M`/`W` pills display `-` instead of `0` with locked tabular minimum widths across Android Auto and Phone.
-   - Active-route traffic light icons cluster at **~50 m** (stop signs at **~22 m**) for display clarity, with road-control inner artwork centered cleanly (~70% of the halo) across head-unit densities.
+   - Active-route traffic light icons cluster at **~50 m** (stop signs at **~22 m**) for display clarity, with road-control inner artwork centered cleanly (~70% of the halo) across head-unit densities. Co-located traffic-light suppression applies only to actively rendered Red-Light Camera icons on the map, and directional stop-sign rolling-pass filtering uses a raised `>= 20 mph` threshold so neighborhood rolling stops do not hide valid stop signs.
    - **Speed Auto-Zoom** smoothly adjusts map zoom based on your speed and upcoming turns; panning or tapping Zoom manually pauses Auto-Zoom (`ZOOM PAUSED` shown in the footer ticker) until you tap **Recenter** or auto-recenter triggers (**20 s** moving / **150 s** stationary).
    - **Average Speed Zone Bar:** Inside average-speed enforcement zones, shows your live average speed, zone limit, and recommended exit speed (`AVG ZONE X mph (Lim Y) • Exit <= Z mph`).
    - **Silent Faster Route Offer:** When TomTom routing finds an alternative saving **3 minutes or more**, a non-intrusive prompt appears for 30 seconds. Tap to accept or ignore to stay on your current route.
@@ -500,7 +501,7 @@ Modern vehicles with radar-based Blind Spot Monitoring (BSM) frequently emit K-b
 - **Low-Speed Quiet Ride:** Automatically mutes lower-priority radar audio below your chosen speed threshold (`Off`, `20`, `25`, `35`, or `45 mph`) so parking lots and drive-thrus stay peaceful.
 - **Mute All Under Speed Limit:** Optionally suppresses alert audio whenever your GPS speed is at or below the posted speed limit.
 - **Auto-Mute:** Automatically lowers alert volume after the initial alert chime (Standard defaults: `4s` for X/K, `10s` for Ka/MRCD).
-- **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate **only** when indoor GPS signal is degraded or lost (keeping indoor **15/17 mph** exit thresholds and **2.5 s** spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release via a work-garage-safe **2-second per-source solid-lock** check (Phone GNSS, vehicle `CAR_LOC`, or detector GPS independently at any speed). When you park inside a covered garage or underground lot where GPS repeatedly drops out, RadarHUD offers a one-tap banner inside the Driving Session panel to save that spot as a **Garage Dead Zone**.
+- **Prompt Indoor Garage Mode & Street Latch:** Sustained detector or satellite GPS loss inside saved garage zones (`<= 15 mph`) arms Garage Mode promptly even when cached car/Wi-Fi location fixes continue, displays the **Garage Mode** badge in Free Drive, defaults saved garages to mute all bands (selectable in Settings, while unplanned road GPS loss leaves `Ka`/`Laser`/`POP` unmuted), holds the work-garage-safe **2-second** per-source outdoor solid-lock release (Phone GNSS, vehicle `CAR_LOC`, or detector GPS independently at any speed), latches saved garage addresses against perimeter street jumps across larger garage decks, and holds Home/Work driveway pins steady at `<= 5 mph`. When you park inside a covered garage or underground lot where GPS repeatedly drops out, RadarHUD offers a one-tap banner inside the Driving Session panel to save that spot as a **Garage Dead Zone**.
 
 ### 5.5 Non-Negotiable Safety Guarantees (Ka & Laser)
 
