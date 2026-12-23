@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 110.11.20.8 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 111.11.21.1 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---
@@ -245,7 +245,9 @@ When **Play-Compliant AA Layout** is enabled (default on the Play Store build, o
    - Tap **Cancel** to return to Free-Drive.
 3. **Active Turn-by-Turn Guidance:**
    - Displays primary turn arrow, distance countdown, street name, and lane/maneuver instructions, plus cascading **NEXT** and **THEN** preview pills.
-   - Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain, split-junction maneuver progression checks turn alignment, and reroutes preserve traversed route tails cleanly.
+   - Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain (`<= 150 ft` arrival-badge gating), split-junction maneuver progression checks turn alignment with directional turn-advance & watchdog protection, moving-speed (`> 5 mph`) city parallel-street blip rejection keeps guidance steady, ETA remaining-time stays clamped accurately, and reroutes preserve traversed route tails cleanly.
+   - **Universal Road Formatter, Shields & Crossings:** Uses Interstate-first ordering with duplicate trailing cardinal stripping, non-Interstate street-first `[shield] N` badges on Android Auto and Phone (with a clean plain normalized fallback on native instrument clusters), deterministic whole-word abbreviations, US/Canada shield packs (capped at 2 concurrent shields), and silhouette-first Tunnel/Bridge crossing glyphs (including Tappan Zee Bridge / `TZB`).
+   - **Session Band Pills:** Empty `Ka`/`K`/`L`/`X`/`M`/`W` pills display `-` instead of `0` with locked tabular minimum widths across Android Auto and Phone.
    - Active-route traffic light icons cluster at **~50 m** (stop signs at **~22 m**) for display clarity, with road-control inner artwork centered cleanly (~70% of the halo) across head-unit densities.
    - **Speed Auto-Zoom** smoothly adjusts map zoom based on your speed and upcoming turns; panning or tapping Zoom manually pauses Auto-Zoom (`ZOOM PAUSED` shown in the footer ticker) until you tap **Recenter** or auto-recenter triggers (**20 s** moving / **150 s** stationary).
    - **Average Speed Zone Bar:** Inside average-speed enforcement zones, shows your live average speed, zone limit, and recommended exit speed (`AVG ZONE X mph (Lim Y) • Exit <= Z mph`).
@@ -498,7 +500,7 @@ Modern vehicles with radar-based Blind Spot Monitoring (BSM) frequently emit K-b
 - **Low-Speed Quiet Ride:** Automatically mutes lower-priority radar audio below your chosen speed threshold (`Off`, `20`, `25`, `35`, or `45 mph`) so parking lots and drive-thrus stay peaceful.
 - **Mute All Under Speed Limit:** Optionally suppresses alert audio whenever your GPS speed is at or below the posted speed limit.
 - **Auto-Mute:** Automatically lowers alert volume after the initial alert chime (Standard defaults: `4s` for X/K, `10s` for Ka/MRCD).
-- **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate **only** when indoor GPS signal is degraded or lost (keeping indoor **15/17 mph** exit thresholds and **2.5 s** spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release after consecutive crisp outdoor fixes. When you park inside a covered garage or underground lot where GPS repeatedly drops out, RadarHUD offers a one-tap banner inside the Driving Session panel to save that spot as a **Garage Dead Zone**.
+- **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate **only** when indoor GPS signal is degraded or lost (keeping indoor **15/17 mph** exit thresholds and **2.5 s** spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release via a work-garage-safe **2-second per-source solid-lock** check (Phone GNSS, vehicle `CAR_LOC`, or detector GPS independently at any speed). When you park inside a covered garage or underground lot where GPS repeatedly drops out, RadarHUD offers a one-tap banner inside the Driving Session panel to save that spot as a **Garage Dead Zone**.
 
 ### 5.5 Non-Negotiable Safety Guarantees (Ka & Laser)
 
@@ -590,6 +592,7 @@ RadarHUD enforces strict bounded FIFO (First-In, First-Out) storage limits so lo
 | Data Store | Retention / Size Cap | Format & Export Location |
 | :--- | :--- | :--- |
 | **Downsampled Telemetry Log** | **25 MB** FIFO cap | Exportable via **Settings → System Health** or **Diagnostics** |
+| **One-Button Diagnostic `.zip` Export** | User-triggered (SAF `ACTION_CREATE_DOCUMENT`, zero legacy storage permissions) | Remembered **Sanitized** (default) vs. **Full / Raw** modes with automatic secret redaction |
 | **Offline Map Tile Cache** | **21-day** rolling TTL (**250–750 MB** limit) | Manage/clear in **Settings → Navigation & Map → Offline Map Tile Cache** |
 | **Session Geospatial Exports** | **20 MB** FIFO cap | **GPX 1.1** & **GeoJSON** via **Diagnostics** |
 | **BLE Diagnostic Ring Buffer** | **5 MB** FIFO cap | Shareable text/hex log via **Diagnostics → BLE Console** |

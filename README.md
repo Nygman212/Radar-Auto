@@ -10,8 +10,13 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Current Release: Build 110 (`110.11.20.8`)
+## Current Release: Build 111 (`111.11.21.1`)
 
+- **111.11.21.1 Release (Build 111 — Phase 11.21.1 — Tag `v111.11.21.1`):**
+  - **One-Button Diagnostic `.zip` Export:** Play-compliant SAF export (`ACTION_CREATE_DOCUMENT`, zero legacy storage permissions) with remembered **Sanitized** (default) vs. **Full / Raw** modes and automatic secret redaction.
+  - **Universal Road Formatter, Route Shields & Crossing Glyphs:** Interstate-first ordering with duplicate trailing cardinal stripping, non-Interstate street-first `[shield] N` badges on Android Auto and Phone (clean plain normalized fallback on native instrument clusters), deterministic whole-word abbreviations, US/Canada shield packs (capped at 2 concurrent shields), and silhouette-first Tunnel/Bridge crossing glyphs (including Tappan Zee Bridge / `TZB`).
+  - **Session Band Pills Zero-Count Dash:** Displays `-` instead of `0` on empty `Ka`/`K`/`L`/`X`/`M`/`W` pills with locked tabular minimum widths across Android Auto and Phone.
+  - **Garage Exit & Navigation Reliability:** Work-garage-safe 2-second per-source solid-lock Garage Mute release (Phone GNSS, vehicle `CAR_LOC`, or detector GPS independently at any speed), moving-speed (`> 5 mph`) city parallel-street blip rejection, directional turn-advance & watchdog protection, ETA remaining-time clamp, and `<= 150 ft` arrival-badge gating.
 - **110.11.20.8 Release (Build 110 Hotfix — Tag `v110.11.20.8`):**
   - **Separate Parking Pin vs. Entrance Pin:** Keeps the indoor parked-spot pin and altitude separate from the street-side navigation Entrance Pin so returning to your car preserves the exact parked location.
   - **Pin Zone Street Override:** Optional street-name override in the Entrance Pin editor; leaving it blank defaults to `"Unknown"` inside no-GPS garages with instant real-road handoff on the first outdoor fix.

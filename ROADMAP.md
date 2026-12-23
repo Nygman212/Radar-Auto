@@ -2,7 +2,9 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 110 (`110.11.20.8` — Tag `v110.11.20.8`)
+## Current Baseline: Build 111 (`111.11.21.1` — Phase 11.21.1 — Tag `v111.11.21.1`)
+* **Build 111 (`111.11.21.1` — Phase 11.21.1 — Tag `v111.11.21.1`):**
+  * **Diagnostic Export, Road Formatting & Navigation Reliability:** One-button Play-compliant SAF diagnostic `.zip` export (`ACTION_CREATE_DOCUMENT`, zero legacy storage permissions) with remembered **Sanitized** (default) vs. **Full / Raw** modes and automatic secret redaction; Universal Road Formatter, US/Canada route shields (capped at 2 concurrent shields, Interstate-first with duplicate trailing cardinal stripping, non-Interstate street-first `[shield] N` on AA/Phone and plain normalized fallback on native clusters), deterministic whole-word abbreviations, and silhouette-first Tunnel/Bridge crossing glyphs (including Tappan Zee Bridge / `TZB`); Session Band Pills zero-count dash (`-` with locked tabular minimum widths across AA and Phone); and work-garage-safe 2-second per-source solid-lock Garage Mute release (Phone GNSS, vehicle `CAR_LOC`, or detector GPS independently at any speed), moving-speed (`> 5 mph`) city parallel-street blip rejection, directional turn-advance & watchdog protection, ETA remaining-time clamp, and `<= 150 ft` arrival-badge gating.
 * **Build 110 (`110.11.20.8` — Tag `v110.11.20.8`):**
   * **Parking, Garage & Telemetry Hotfixes:** Separates **Parking Pin** from **Entrance Pin** (preserving indoor parked spot & altitude), adds an optional **Pin Zone Street Override** (blank defaults to `"Unknown"` in no-GPS garages with instant Tick-1 real-road handoff), adds No-GPS Garage Exit Cold-Start DR with barometer altitude seeding & bounded indoor breadcrumbs, introduces a congested motorway guard (preventing residential street/speed-limit bleed in slow highway traffic), and preserves Free-Drive EV economy after trip completion.
 * **Build 109 (`109.11.20.7` — Tag `v109.11.20.7`):**
@@ -45,8 +47,7 @@ This document outlines the current baseline, upcoming release phases, future fea
 
 ---
 
-## Phase 11.21 (`111.11.21.1` – `113.11.21.3` — Queued)
-* **Build 111 (`111.11.21.1`):** Universal Road Formatter / Shields / Crossings, and Session Band Pills zero-count dash.
+## Phase 11.21 (`112.11.21.2` – `113.11.21.3` — Queued)
 * **Build 112 (`112.11.21.2`):** Unified Intersection Precedence, Traffic Light + Confirmed MRCD → RLC promotion, and Share Intel privacy hardening.
 * **Build 113 (`113.11.21.3`):** Compact Trip Pill ("Thin Nav"), Quick Reroute Delta Badge, and Driving Voice Commands.
 
