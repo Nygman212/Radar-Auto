@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Cohesive delegate owning Places autocomplete search, favorite & recent destinations,
@@ -39,6 +41,7 @@ internal class NavigationSearchDelegate(
     private val placesRepository: PlacesAutocompleteRepository
 ) {
     private var searchDebounceJob: Job? = null
+    private val favoritePinUpdateMutex = Mutex()
 
     val recentDestinations: StateFlow<List<RouteDestination>> =
         recentDestinationsStore.recentDestinationsFlow
@@ -251,26 +254,80 @@ internal class NavigationSearchDelegate(
     fun updateFavoriteEntrancePin(
         id: String,
         entranceLat: Double?,
-        entranceLon: Double?
+        entranceLon: Double?,
+        pinZoneStreetOverride: String? = null,
+        updateStreetOverride: Boolean = false
     ) {
         scope.launch {
-            val updated = favoriteDestinationsStore.updateEntrancePin(
-                id = id,
-                entranceLat = entranceLat,
-                entranceLon = entranceLon
-            )
-            val target = updated.firstOrNull { it.id == id }
-            if (target != null) {
-                if (target.hasEntrancePin) {
-                    RadarAppState.appendLog(
-                        "FAVORITES",
-                        "Set Entrance Pin for ${target.label}: ${String.format(java.util.Locale.US, "%.5f, %.5f", target.entranceLat, target.entranceLon)}"
+            favoritePinUpdateMutex.withLock {
+                val updated = if (updateStreetOverride) {
+                    favoriteDestinationsStore.updateEntrancePinAndStreetOverride(
+                        id = id,
+                        entranceLat = entranceLat,
+                        entranceLon = entranceLon,
+                        pinZoneStreetOverride = pinZoneStreetOverride
                     )
                 } else {
-                    RadarAppState.appendLog("FAVORITES", "Cleared Entrance Pin for ${target.label}")
+                    favoriteDestinationsStore.updateEntrancePin(
+                        id = id,
+                        entranceLat = entranceLat,
+                        entranceLon = entranceLon,
+                        pinZoneStreetOverride = null,
+                        preserveExistingStreetOverride = true
+                    )
+                }
+                val target = updated.firstOrNull { it.id == id }
+                if (target != null) {
+                    val streetSuffix = target.cleanPinZoneStreetOverride?.let { " | street='$it'" }.orEmpty()
+                    if (target.hasEntrancePin) {
+                        RadarAppState.appendLog(
+                            "FAVORITES",
+                            "Set Entrance Pin for ${target.label}: ${String.format(java.util.Locale.US, "%.5f, %.5f", target.entranceLat, target.entranceLon)}$streetSuffix"
+                        )
+                    } else if (updateStreetOverride && target.cleanPinZoneStreetOverride != null) {
+                        RadarAppState.appendLog(
+                            "FAVORITES",
+                            "Updated Pin Zone Street Override for ${target.label}: '${target.cleanPinZoneStreetOverride}'"
+                        )
+                    } else {
+                        RadarAppState.appendLog("FAVORITES", "Cleared Entrance Pin for ${target.label}$streetSuffix")
+                    }
                 }
             }
             refreshFavoriteEtas(force = true)
+        }
+    }
+
+    fun updateFavoritePinZoneStreetOverride(
+        id: String,
+        streetOverride: String?
+    ) {
+        scope.launch {
+            favoritePinUpdateMutex.withLock {
+                val current = RadarAppState.favoriteDestinations.value.firstOrNull { it.id == id }
+                    ?: favoriteDestinations.value.firstOrNull { it.id == id }
+                val updated = favoriteDestinationsStore.updateEntrancePinAndStreetOverride(
+                    id = id,
+                    entranceLat = current?.entranceLat,
+                    entranceLon = current?.entranceLon,
+                    pinZoneStreetOverride = streetOverride
+                )
+                val target = updated.firstOrNull { it.id == id }
+                if (target != null) {
+                    val clean = target.cleanPinZoneStreetOverride
+                    if (clean != null) {
+                        RadarAppState.appendLog(
+                            "FAVORITES",
+                            "Set Pin Zone Street Override for ${target.label}: '$clean'"
+                        )
+                    } else {
+                        RadarAppState.appendLog(
+                            "FAVORITES",
+                            "Cleared Pin Zone Street Override for ${target.label}"
+                        )
+                    }
+                }
+            }
         }
     }
 

@@ -270,7 +270,9 @@ data class ParkedVehiclePin(
     val lon: Double,
     val entryBearingDeg: Float?,
     val savedAtMs: Long,
-    val isAtHomeGarage: Boolean
+    val isAtHomeGarage: Boolean,
+    val altitudeMeters: Double? = null,
+    val isNoGpsParkingSpot: Boolean = false
 ) {
     fun isValid(): Boolean =
         vehicleId.isNotBlank() &&
@@ -286,7 +288,9 @@ data class ParkedVehiclePin(
         return copy(
             vehicleId = vehicleId.trim(),
             entryBearingDeg = cleanBearing,
-            savedAtMs = savedAtMs.coerceAtLeast(0L)
+            savedAtMs = savedAtMs.coerceAtLeast(0L),
+            altitudeMeters = altitudeMeters?.takeIf { it.isFinite() && it in -500.0..6000.0 },
+            isNoGpsParkingSpot = isNoGpsParkingSpot
         )
     }
 }
@@ -307,6 +311,8 @@ object ParkedVehiclePinJsonCodec {
             pin.entryBearingDeg?.let { obj.put("entryBearingDeg", it.toDouble()) }
             obj.put("savedAtMs", pin.savedAtMs)
             obj.put("isAtHomeGarage", pin.isAtHomeGarage)
+            pin.altitudeMeters?.let { obj.put("altitudeMeters", it) }
+            obj.put("isNoGpsParkingSpot", pin.isNoGpsParkingSpot)
             arr.put(obj)
         }
         return arr.toString()
@@ -330,13 +336,21 @@ object ParkedVehiclePinJsonCodec {
                 }
                 val savedAtMs = obj.optLong("savedAtMs", 0L).coerceAtLeast(0L)
                 val isAtHomeGarage = obj.optBoolean("isAtHomeGarage", false)
+                val altitudeMeters = if (obj.has("altitudeMeters") && !obj.isNull("altitudeMeters")) {
+                    obj.optDouble("altitudeMeters", Double.NaN).takeIf { it.isFinite() }
+                } else {
+                    null
+                }
+                val isNoGpsParkingSpot = obj.optBoolean("isNoGpsParkingSpot", false)
                 val pin = ParkedVehiclePin(
                     vehicleId = vehicleId,
                     lat = lat,
                     lon = lon,
                     entryBearingDeg = bearing,
                     savedAtMs = savedAtMs,
-                    isAtHomeGarage = isAtHomeGarage
+                    isAtHomeGarage = isAtHomeGarage,
+                    altitudeMeters = altitudeMeters,
+                    isNoGpsParkingSpot = isNoGpsParkingSpot
                 ).normalized()
                 if (pin.isValid()) {
                     result[pin.vehicleId] = pin

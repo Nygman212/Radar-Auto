@@ -4987,10 +4987,8 @@ object RadarAppState {
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
         val willMarkTripCompleted = markTripEnded && hadRoute
-        if (!willMarkTripCompleted) {
+        if (!willMarkTripCompleted || _tripCompleted.value) {
             preserveOrResetEvBaselineForRouteTransition(reanchorIfNotPreserved = false)
-        } else if (_tripCompleted.value) {
-            resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
         }
         clearDismissedSabreTracking()
         _performanceSummary.update { perf ->
@@ -5128,7 +5126,7 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
-        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
+        preserveOrResetEvBaselineForRouteTransition(reanchorIfNotPreserved = false)
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
         clearRoutingFallbackNotice()

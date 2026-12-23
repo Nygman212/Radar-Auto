@@ -2640,13 +2640,19 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             favorites = favorites,
             savedGpsLossZones = RadarAppState.gpsLossZones.value
         )
+        val gpsLossState = RadarAppState.gpsLossMuteState.value
+        val isNoGpsParkingSpot = gpsLossState.isGpsLost ||
+            gpsLossState.isMutedForGpsLoss ||
+            gpsLossState.matchedZoneId != null ||
+            !RadarForegroundService.isSolidGpsFixForParkedPin(liveLoc)
         val pin = ParkedVehiclePin(
             vehicleId = vehicleId,
             lat = targetPoint.lat,
             lon = targetPoint.lng,
             entryBearingDeg = entryBearingDeg,
             savedAtMs = System.currentTimeMillis(),
-            isAtHomeGarage = isAtHomeGarage
+            isAtHomeGarage = isAtHomeGarage,
+            isNoGpsParkingSpot = isNoGpsParkingSpot
         ).normalized()
         if (!pin.isValid()) return null
 
@@ -2655,9 +2661,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             runCatching { settingsStore.saveParkedVehiclePin(pin) }
         }
         val homeSuffix = if (pin.isAtHomeGarage) " (Home Garage)" else ""
+        val noGpsSuffix = if (pin.isNoGpsParkingSpot) " [No-GPS Spot]" else ""
         RadarAppState.appendLog(
             "PARKED PIN",
-            "Manually pinned ${activeProfile.displayName}$homeSuffix"
+            "Manually pinned ${activeProfile.displayName}$homeSuffix$noGpsSuffix"
         )
         return pin
     }
@@ -3114,8 +3121,21 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         navSearchDelegate.savePredictionAsFavorite(item, slotType, customLabel)
     fun saveCurrentLocationAsFavorite(slotType: FavoriteSlotType, customLabel: String = ""): Boolean =
         navSearchDelegate.saveCurrentLocationAsFavorite(slotType, customLabel)
-    fun updateFavoriteEntrancePin(id: String, entranceLat: Double?, entranceLon: Double?) =
-        navSearchDelegate.updateFavoriteEntrancePin(id, entranceLat, entranceLon)
+    fun updateFavoriteEntrancePin(
+        id: String,
+        entranceLat: Double?,
+        entranceLon: Double?,
+        pinZoneStreetOverride: String? = null,
+        updateStreetOverride: Boolean = false
+    ) = navSearchDelegate.updateFavoriteEntrancePin(
+        id = id,
+        entranceLat = entranceLat,
+        entranceLon = entranceLon,
+        pinZoneStreetOverride = pinZoneStreetOverride,
+        updateStreetOverride = updateStreetOverride
+    )
+    fun updateFavoritePinZoneStreetOverride(id: String, streetOverride: String?) =
+        navSearchDelegate.updateFavoritePinZoneStreetOverride(id, streetOverride)
     fun resolvePinHereCoordinates(): com.example.state.LatLngPoint? =
         navSearchDelegate.resolvePinHereCoordinates()
     fun removeFavoriteDestination(id: String) = navSearchDelegate.removeFavoriteDestination(id)

@@ -61,6 +61,9 @@ object AddressDisplayFormatter {
     /** Expiry duration (ms) for an armed Active Nav step-advance bypass latch before it auto-clears. */
     const val STEP_ADVANCE_BYPASS_EXPIRY_MS: Long = 15_000L
 
+    /** Uncommitted placeholder road label displayed inside no-GPS garages/driveways prior to first real road commit. */
+    const val UNKNOWN_ROAD_PLACEHOLDER: String = "Unknown"
+
     private const val EARTH_RADIUS_METERS: Double = 6_371_000.0
 
     private val LEADING_HOUSE_NUMBER_REGEX =
@@ -85,6 +88,13 @@ object AddressDisplayFormatter {
         return ROUTE_OR_HIGHWAY_PREFIX_REGEX.matches(cleaned) ||
             ROUTE_OR_HIGHWAY_TRAILING_KEYWORD_REGEX.containsMatchIn(cleaned)
     }
+
+    /**
+     * Returns true when [street] is null/blank or matches [UNKNOWN_ROAD_PLACEHOLDER] (`"Unknown"`,
+     * case-insensitive), signaling an uncommitted indoor/driveway placeholder rather than a real road.
+     */
+    fun isUncommittedPlaceholderStreet(street: String?): Boolean =
+        street.isNullOrBlank() || street.trim().equals(UNKNOWN_ROAD_PLACEHOLDER, ignoreCase = true)
 
     private val US_STATE_AND_DC_NAMES: List<String> = listOf(
         "Alabama",
@@ -1184,22 +1194,34 @@ object AddressDisplayFormatter {
 
             if (cleanedCandidate.isEmpty()) return cleanedCurrent
 
-            val candidateKey = normalizeStreetNameForComparison(cleanedCandidate)
-            val currentKey = normalizeStreetNameForComparison(cleanedCurrent)
+            val currentIsPlaceholder = isUncommittedPlaceholderStreet(cleanedCurrent)
+            val candidateIsPlaceholder = isUncommittedPlaceholderStreet(cleanedCandidate)
+
+            // Reject uncommitted placeholders ("Unknown") across all branches whenever a real street
+            // is already committed so indoor/fallback noise can never overwrite a committed road.
+            if (candidateIsPlaceholder && !currentIsPlaceholder) {
+                clearLowSpeedPending()
+                clearCrossStreetPending()
+                return cleanedCurrent
+            }
+
+            val candidateKey = if (candidateIsPlaceholder) "" else normalizeStreetNameForComparison(cleanedCandidate)
+            val currentKey = if (currentIsPlaceholder) "" else normalizeStreetNameForComparison(cleanedCurrent)
             if (currentKey.isNotEmpty() && currentKey != internalCommittedStreetKey) {
                 internalCommittedStreetKey = currentKey
                 internalCommittedBearingDeg = normalizeBearingDeg(committedStreetBearingDeg)
             }
 
-            // Bypass (c): blank currentStreet or same normalized street (e.g., house-number enrichment)
-            // Keep above stationary freeze and do NOT clear pendingStepAdvanceBypass here.
-            if (cleanedCurrent.isEmpty() || doStreetNamesMatch(cleanedCurrent, cleanedCandidate)) {
+            // Bypass (c): uncommitted placeholder ("", "Unknown") or same normalized street
+            // (e.g., house-number enrichment). Keep above stationary freeze and do NOT clear
+            // pendingStepAdvanceBypass here.
+            if (currentIsPlaceholder || doStreetNamesMatch(cleanedCurrent, cleanedCandidate)) {
                 clearLowSpeedPending()
                 clearCrossStreetPending()
-                if (candidateKey.isNotEmpty()) {
+                if (!candidateIsPlaceholder && candidateKey.isNotEmpty()) {
                     internalCommittedStreetKey = candidateKey
                 }
-                if (validBearing != null) {
+                if (!candidateIsPlaceholder && validBearing != null) {
                     internalCommittedBearingDeg = validBearing
                 }
                 return cleanedCandidate

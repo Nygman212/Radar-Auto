@@ -349,9 +349,11 @@ class RouteBreadcrumbRepository(
             distanceMeters: Double,
             horizontalAccuracyMeters: Float? = null,
             previousHeadingDeg: Double? = null,
-            currentHeadingDeg: Double? = null
+            currentHeadingDeg: Double? = null,
+            allowDeadReckoningPose: Boolean = false
         ): Boolean {
-            if (horizontalAccuracyMeters != null &&
+            if (!allowDeadReckoningPose &&
+                horizontalAccuracyMeters != null &&
                 (!horizontalAccuracyMeters.isFinite() || horizontalAccuracyMeters > MAX_VALID_ACCURACY_METERS)
             ) {
                 return false
@@ -413,7 +415,8 @@ class RouteBreadcrumbRepository(
             horizontalAccuracyMeters: Float? = null,
             previousHeadingDeg: Double? = null,
             currentHeadingDeg: Double? = null,
-            chordBearingDeg: Double? = null
+            chordBearingDeg: Double? = null,
+            allowDeadReckoningPose: Boolean = false
         ): Boolean {
             if (!shouldConnectGap(
                     previousTripSessionId = previousTripSessionId,
@@ -422,7 +425,8 @@ class RouteBreadcrumbRepository(
                     distanceMeters = distanceMeters,
                     horizontalAccuracyMeters = horizontalAccuracyMeters,
                     previousHeadingDeg = previousHeadingDeg,
-                    currentHeadingDeg = currentHeadingDeg
+                    currentHeadingDeg = currentHeadingDeg,
+                    allowDeadReckoningPose = allowDeadReckoningPose
                 )
             ) {
                 return true
@@ -861,7 +865,8 @@ class RouteBreadcrumbRepository(
         isDeadReckoned: Boolean = false,
         activeRoutePoints: List<LatLngPoint> = emptyList(),
         enableFreeDriveRoadSnap: Boolean = true,
-        freeDriveSnapFn: ((List<TomTomRoadSnapper.RawGpsFix>) -> List<LatLngPoint>?)? = null
+        freeDriveSnapFn: ((List<TomTomRoadSnapper.RawGpsFix>) -> List<LatLngPoint>?)? = null,
+        allowDeadReckoningPose: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         // Never persist simulated loop or synthetic replay coordinates to the 7-day Room store.
         if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
@@ -870,10 +875,11 @@ class RouteBreadcrumbRepository(
             markTripExplicitlyEnded()
             return@withContext false
         }
-        // Keep tunnel dead-reckoning strictly ephemeral: never persist dead-reckoned coordinates
-        // to the 7-day Room store, without resetting the anchor so brief <120s / <=250m dropouts
-        // do not split active <trkseg> continuity on GNSS recovery.
-        if (isDeadReckoned || location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+        // Keep mid-drive tunnel dead-reckoning strictly ephemeral unless the caller explicitly
+        // opts in a bounded NO_GPS_GARAGE_EXIT_DR pose via [allowDeadReckoningPose].
+        if (!allowDeadReckoningPose &&
+            (isDeadReckoned || location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING)
+        ) {
             return@withContext false
         }
         // Evaluate post-arrival stationary cutoff before speed-gating so rolling into a driveway
@@ -882,7 +888,10 @@ class RouteBreadcrumbRepository(
             return@withContext false
         }
         val accuracyMeters = if (location.hasAccuracy()) location.accuracy else null
-        if (accuracyMeters != null && (!accuracyMeters.isFinite() || accuracyMeters > MAX_VALID_ACCURACY_METERS)) {
+        if (!allowDeadReckoningPose &&
+            accuracyMeters != null &&
+            (!accuracyMeters.isFinite() || accuracyMeters > MAX_VALID_ACCURACY_METERS)
+        ) {
             // Skip momentary noisy fixes (> 35m) without resetting anchor so brief GPS blips <120s do not split <trkseg>
             return@withContext false
         }
@@ -894,8 +903,12 @@ class RouteBreadcrumbRepository(
         val distFromPrev = prev?.let { AheadFilter.haversineMeters(it, rawCurrent) }
 
         // Stationary Red-Light Drift Gate (< 1.5 mph): never flush/commit 0 mph GPS wander
-        // (and keep anchor intact so stops < 120s remain one continuous <trkseg>).
-        if (!shouldAllowSlowOrStationaryRecord(speedMph, accuracyMeters, distFromPrev)) {
+        // (and for bounded indoor DR poses, strictly require moving speed > 1.5 mph).
+        if (allowDeadReckoningPose) {
+            if (!speedMph.isFinite() || speedMph <= STATIONARY_DRIFT_SPEED_MPH) {
+                return@withContext false
+            }
+        } else if (!shouldAllowSlowOrStationaryRecord(speedMph, accuracyMeters, distFromPrev)) {
             return@withContext false
         }
 
@@ -938,7 +951,8 @@ class RouteBreadcrumbRepository(
                 horizontalAccuracyMeters = accuracyMeters,
                 previousHeadingDeg = prevHeading,
                 currentHeadingDeg = effectiveHeading,
-                chordBearingDeg = chordBearing
+                chordBearingDeg = chordBearing,
+                allowDeadReckoningPose = allowDeadReckoningPose
             )
         ) {
             lastAnchor = rawCurrent
@@ -956,6 +970,7 @@ class RouteBreadcrumbRepository(
         // Adaptive turn-aware curve & crawl spacing:
         // - Sharp turns (heading shift >= 25°): emit vertex at 6m
         // - Curves / turns (heading shift >= 12°): emit vertex at 8m
+        // - Bounded indoor garage-exit DR poses: cap spacing to 6-8m so short decks capture cleanly
         // - Slow crawl (2.5–5.0 mph): gate by >= 10m displacement to eliminate crawl gaps without parked jitter
         // - Straightaways (>= 5.0 mph, heading shift < 12°): keep 25m spacing
         val headingShiftDeg = if (prevHeading != null && prevHeading.isFinite() &&
@@ -965,11 +980,16 @@ class RouteBreadcrumbRepository(
         } else {
             0.0
         }
-        val requiredSpacingMeters = computeRequiredSegmentSpacingMeters(
+        val baseRequiredSpacingMeters = computeRequiredSegmentSpacingMeters(
             speedMph = speedMph,
             previousHeadingDeg = prevHeading,
             currentHeadingDeg = effectiveHeading
         )
+        val requiredSpacingMeters = if (allowDeadReckoningPose) {
+            minOf(baseRequiredSpacingMeters, TURN_CORNER_MIN_SEGMENT_METERS)
+        } else {
+            baseRequiredSpacingMeters
+        }
         if (distMeters < requiredSpacingMeters) return@withContext false
 
         // Tier 1: Active Navigation — locally snap segment onto TomTom active route curve (zero API cost)
@@ -994,12 +1014,12 @@ class RouteBreadcrumbRepository(
 
         // Tier 2: Free-Driving — opportunistic road-snap via TomTom Snap to Roads v1.
         // The 5s throttle only rate-limits external snap API queries and NEVER blocks point commits:
-        // when throttled, offline, or rejected by spike filtering, we immediately commit the
-        // smoothed live GNSS point (accuracy <= 45m) and advance the snap window tail.
+        // when throttled, offline, rejected by spike filtering, or recording bounded indoor DR poses,
+        // we immediately commit the trajectory point and advance the snap window tail.
         val snappedPath: List<LatLngPoint>? = if (routeSnappedPath != null) {
             freeDriveSnapWindow.clear()
             routeSnappedPath
-        } else if (enableFreeDriveRoadSnap) {
+        } else if (enableFreeDriveRoadSnap && !allowDeadReckoningPose) {
             freeDriveSnapWindow.addLast(TomTomRoadSnapper.RawGpsFix(rawCurrent.lat, rawCurrent.lng, effectiveHeading, nowMs))
             while (freeDriveSnapWindow.size > TomTomRoadSnapper.MAX_FREE_DRIVE_BATCH_POINTS) {
                 freeDriveSnapWindow.removeFirst()

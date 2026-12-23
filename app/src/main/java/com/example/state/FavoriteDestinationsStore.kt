@@ -72,6 +72,9 @@ class FavoriteDestinationsStore(private val context: Context) {
                             put("entranceLat", fav.entranceLat)
                             put("entranceLon", fav.entranceLon)
                         }
+                        fav.cleanPinZoneStreetOverride?.let { streetOverride ->
+                            put("pinZoneStreetOverride", streetOverride)
+                        }
                     }
                 )
             }
@@ -115,6 +118,13 @@ class FavoriteDestinationsStore(private val context: Context) {
                             null
                         }
                         val validPin = isValidEntrancePin(rawEntranceLat, rawEntranceLon)
+                        val pinZoneStreetOverride = if (
+                            obj.has("pinZoneStreetOverride") && !obj.isNull("pinZoneStreetOverride")
+                        ) {
+                            obj.optString("pinZoneStreetOverride").trim().takeIf { it.isNotEmpty() }
+                        } else {
+                            null
+                        }
                         add(
                             FavoriteDestination(
                                 id = id,
@@ -129,7 +139,8 @@ class FavoriteDestinationsStore(private val context: Context) {
                                 ),
                                 updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
                                 entranceLat = if (validPin) rawEntranceLat else null,
-                                entranceLon = if (validPin) rawEntranceLon else null
+                                entranceLon = if (validPin) rawEntranceLon else null,
+                                pinZoneStreetOverride = pinZoneStreetOverride
                             )
                         )
                     }
@@ -150,7 +161,8 @@ class FavoriteDestinationsStore(private val context: Context) {
         destination: RouteDestination,
         nowMs: Long = System.currentTimeMillis(),
         entranceLat: Double? = null,
-        entranceLon: Double? = null
+        entranceLon: Double? = null,
+        pinZoneStreetOverride: String? = null
     ): List<FavoriteDestination> {
         var result: List<FavoriteDestination> = emptyList()
         context.favoriteDestinationsDataStore.edit { prefs ->
@@ -161,6 +173,7 @@ class FavoriteDestinationsStore(private val context: Context) {
                 FavoriteSlotType.CUSTOM -> label.trim().ifBlank { destination.name }
             }
             val validPin = isValidEntrancePin(entranceLat, entranceLon)
+            val cleanStreetOverride = pinZoneStreetOverride?.trim()?.takeIf { it.isNotEmpty() }
             val entry = FavoriteDestination(
                 id = when (slotType) {
                     FavoriteSlotType.HOME -> HOME_ID
@@ -172,7 +185,8 @@ class FavoriteDestinationsStore(private val context: Context) {
                 destination = destination,
                 updatedAtMs = nowMs,
                 entranceLat = if (validPin) entranceLat else null,
-                entranceLon = if (validPin) entranceLon else null
+                entranceLon = if (validPin) entranceLon else null,
+                pinZoneStreetOverride = cleanStreetOverride
             )
 
             val filtered = when (slotType) {
@@ -206,23 +220,39 @@ class FavoriteDestinationsStore(private val context: Context) {
     /**
      * Updates or clears (`entranceLat = null`, `entranceLon = null`) the Entrance Pin coordinate
      * override for the saved Favorite identified by [id] without modifying its street address.
+     *
+     * By default (`preserveExistingStreetOverride = true`), legacy callers that only pass
+     * `(id, entranceLat, entranceLon)` preserve any saved [FavoriteDestination.pinZoneStreetOverride].
+     * Pass a non-null [pinZoneStreetOverride] to set/clear it (blank clears to `null`), or set
+     * `preserveExistingStreetOverride = false` / call [updateEntrancePinAndStreetOverride] to
+     * explicitly clear it with `null`.
      */
     suspend fun updateEntrancePin(
         id: String,
         entranceLat: Double?,
         entranceLon: Double?,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        pinZoneStreetOverride: String? = null,
+        preserveExistingStreetOverride: Boolean = true
     ): List<FavoriteDestination> {
         var result: List<FavoriteDestination> = emptyList()
         val validPin = isValidEntrancePin(entranceLat, entranceLon)
+        val cleanStreetOverride = pinZoneStreetOverride?.trim()?.takeIf { it.isNotEmpty() }
         context.favoriteDestinationsDataStore.edit { prefs ->
             val current = deserialize(prefs[Keys.FAVORITES_JSON])
             val updated = current.map { fav ->
                 if (fav.id == id) {
+                    val resolvedStreetOverride =
+                        if (preserveExistingStreetOverride && pinZoneStreetOverride == null) {
+                            fav.cleanPinZoneStreetOverride
+                        } else {
+                            cleanStreetOverride
+                        }
                     fav.copy(
                         updatedAtMs = nowMs,
                         entranceLat = if (validPin) entranceLat else null,
-                        entranceLon = if (validPin) entranceLon else null
+                        entranceLon = if (validPin) entranceLon else null,
+                        pinZoneStreetOverride = resolvedStreetOverride
                     )
                 } else {
                     fav
@@ -234,6 +264,25 @@ class FavoriteDestinationsStore(private val context: Context) {
         }
         return result
     }
+
+    /**
+     * Atomically updates or clears both the Entrance Pin coordinate override and the optional
+     * two-pin zone street override for the saved Favorite identified by [id].
+     */
+    suspend fun updateEntrancePinAndStreetOverride(
+        id: String,
+        entranceLat: Double?,
+        entranceLon: Double?,
+        pinZoneStreetOverride: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<FavoriteDestination> = updateEntrancePin(
+        id = id,
+        entranceLat = entranceLat,
+        entranceLon = entranceLon,
+        nowMs = nowMs,
+        pinZoneStreetOverride = pinZoneStreetOverride,
+        preserveExistingStreetOverride = false
+    )
 
     suspend fun removeFavorite(id: String): List<FavoriteDestination> {
         var result: List<FavoriteDestination> = emptyList()

@@ -272,6 +272,7 @@ class TelemetryGaugeTracker(
     private var climbAnchorAltitudeMeters: Double? = null
     private var lastBaroIsaAltitudeMeters: Double? = null
     private var lastBaroTimestampMs: Long = 0L
+    private var pendingBaroSeedAnchor: Boolean = false
     private var lastValidatedGpsAltMeters: Double? = null
     private var lastValidatedGpsTimestampMs: Long = 0L
     private var pendingSpikeCandidateMeters: Double? = null
@@ -991,7 +992,22 @@ class TelemetryGaugeTracker(
         lastBaroIsaAltitudeMeters = isaAltMeters
         lastBaroTimestampMs = nowMs
 
-        // Hold off plotting until GPS horizontal accuracy settles strictly < 15m
+        // First barometer sample after a pre-barometer parked-pin altitude seed latches the
+        // pressure baseline cleanly to the seeded altitude without emitting a jump step.
+        if (pendingBaroSeedAnchor) {
+            pendingBaroSeedAnchor = false
+            val next = state.copy(
+                hasBarometerHardware = true,
+                isBarometricAltitude = isAltitudeLocked
+            )
+            if (next != state) {
+                state = next
+                notifyListener(next)
+            }
+            return state
+        }
+
+        // Hold off plotting until GPS horizontal accuracy settles strictly < 15m (or parked-pin seed locks)
         if (!isAltitudeLocked || fusedAltitudeMeters == null || prevIsa == null) {
             return state
         }
@@ -1016,6 +1032,65 @@ class TelemetryGaugeTracker(
             isBarometric = true,
             nowMs = nowMs
         )
+    }
+
+    /**
+     * Seeds the barometric altimeter baseline from a saved [com.example.state.ParkedVehiclePin]
+     * altitude so zero-GPS concrete garage departures report valid floor-by-floor elevation from
+     * second 0 instead of holding `ALT --` / `NaN` until outdoor `< 15 m` GNSS acquisition.
+     *
+     * - Returns `false` if [altitudeMeters] is non-finite or outside `-500.0..6000.0` m, or if
+     *   altitude is already locked with a finite reading (protecting active GNSS/barometer locks).
+     * - If a fresh barometric pressure reading is already present, anchors to it immediately;
+     *   otherwise arms a one-shot pending pressure anchor so the very first barometer sample
+     *   latches seamlessly to [altitudeMeters].
+     * - Leaves `lastValidatedGpsAltMeters` unset so the first real outdoor `< 15 m` GNSS fix
+     *   reconciles smoothly through the complementary filter without false spike rejection.
+     */
+    @Synchronized
+    fun seedBarometerAltitudeFromParkedPin(
+        altitudeMeters: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!altitudeMeters.isFinite() ||
+            altitudeMeters !in PARKED_PIN_ALTITUDE_MIN_METERS..PARKED_PIN_ALTITUDE_MAX_METERS
+        ) {
+            return false
+        }
+        val alreadyLockedFinite = isAltitudeLocked &&
+            (fusedAltitudeMeters?.isFinite() == true || state.currentAltitudeMeters?.isFinite() == true)
+        if (alreadyLockedFinite) {
+            return false
+        }
+
+        val hasFreshBaro = lastBaroIsaAltitudeMeters != null &&
+            lastBaroTimestampMs > 0L &&
+            (nowMs - lastBaroTimestampMs) in 0L until BARO_FRESH_WINDOW_MS
+        if (hasFreshBaro) {
+            pendingBaroSeedAnchor = false
+        } else {
+            lastBaroIsaAltitudeMeters = null
+            pendingBaroSeedAnchor = true
+        }
+
+        pendingColdStartNegAltMeters = null
+        pendingColdStartNegAltTimeMs = 0L
+        pendingSpikeCandidateMeters = null
+        pendingSpikeCandidateTimeMs = 0L
+        isAltitudeLocked = true
+        fusedAltitudeMeters = altitudeMeters
+        climbAnchorAltitudeMeters = altitudeMeters
+        altJumpWindowAnchorMeters = altitudeMeters
+        altJumpWindowAnchorMs = nowMs
+        lastAltCommitMs = nowMs
+
+        commitFusedAltitudeMeters(
+            altitudeMeters = altitudeMeters,
+            isBarometric = hasFreshBaro || hasBarometerHardware,
+            nowMs = nowMs,
+            forcePlot = true
+        )
+        return true
     }
 
     /**
@@ -1091,6 +1166,7 @@ class TelemetryGaugeTracker(
             }
             pendingColdStartNegAltMeters = null
             pendingColdStartNegAltTimeMs = 0L
+            pendingBaroSeedAnchor = false
             isAltitudeLocked = true
             fusedAltitudeMeters = altitudeMeters
             climbAnchorAltitudeMeters = altitudeMeters
@@ -1156,6 +1232,7 @@ class TelemetryGaugeTracker(
         if (!isAltitudeLocked) {
             // Detector altitude can also establish initial lock only if plausible (above -150m)
             if (altitudeMeters < -150.0) return state
+            pendingBaroSeedAnchor = false
             isAltitudeLocked = true
             fusedAltitudeMeters = altitudeMeters
             climbAnchorAltitudeMeters = altitudeMeters
@@ -1804,6 +1881,8 @@ class TelemetryGaugeTracker(
         const val MAX_VALID_G: Double = 2.5
 
         // Altimeter fusion & spike gate constants
+        const val PARKED_PIN_ALTITUDE_MIN_METERS: Double = -500.0
+        const val PARKED_PIN_ALTITUDE_MAX_METERS: Double = 6_000.0
         const val GPS_ALTITUDE_LOCK_ACCURACY_METERS: Float = 15.0f
         const val GPS_DEGRADED_ACCURACY_METERS: Float = 25.0f
         const val URBAN_CANYON_DEGRADED_ACCURACY_METERS: Float = 8.0f

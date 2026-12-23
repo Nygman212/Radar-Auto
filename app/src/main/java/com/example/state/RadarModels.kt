@@ -388,8 +388,12 @@ data class FavoriteDestination(
     val destination: RouteDestination,
     val updatedAtMs: Long = System.currentTimeMillis(),
     val entranceLat: Double? = null,
-    val entranceLon: Double? = null
+    val entranceLon: Double? = null,
+    val pinZoneStreetOverride: String? = null
 ) {
+    val cleanPinZoneStreetOverride: String?
+        get() = pinZoneStreetOverride?.trim()?.takeIf { it.isNotEmpty() }
+
     val hasEntrancePin: Boolean
         get() = entranceLat != null &&
             entranceLon != null &&

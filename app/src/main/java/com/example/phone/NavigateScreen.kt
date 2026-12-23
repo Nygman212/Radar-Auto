@@ -737,6 +737,10 @@ fun NavigateScreen(
             onClearPin = {
                 viewModel.updateFavoriteEntrancePin(latestFav.id, null, null)
                 editingPinFavorite = null
+            },
+            onSaveStreetOverride = { streetOverride ->
+                viewModel.updateFavoritePinZoneStreetOverride(latestFav.id, streetOverride)
+                editingPinFavorite = null
             }
         )
     }

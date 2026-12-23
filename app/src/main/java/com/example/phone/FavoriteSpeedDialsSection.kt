@@ -699,7 +699,8 @@ internal fun EntrancePinEditorDialog(
     onClearPin: () -> Unit,
     onToggleGarageMuteZone: (Boolean) -> Unit = { enabled ->
         RadarAppState.requestToggleFavoriteGarageMuteZone(favorite, enabled)
-    }
+    },
+    onSaveStreetOverride: ((String?) -> Unit)? = null
 ) {
     val tc = RadarTheme.colors
     val gpsLossZones by RadarAppState.gpsLossZones.collectAsStateWithLifecycle()
@@ -757,6 +758,9 @@ internal fun EntrancePinEditorDialog(
             favorite.entranceLon?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
         )
     }
+    var streetOverrideInput by remember(favorite.id, favorite.pinZoneStreetOverride) {
+        mutableStateOf(favorite.cleanPinZoneStreetOverride.orEmpty())
+    }
     var readoutCoords by remember(favorite.id, initialMapCenter) {
         mutableStateOf(initialMapCenter)
     }
@@ -778,6 +782,11 @@ internal fun EntrancePinEditorDialog(
     val hasAnyInput = latInput.isNotBlank() || lonInput.isNotBlank()
     val isLatError = latInput.isNotBlank() && (parsedLat == null || !parsedLat.isFinite() || parsedLat !in -90.0..90.0)
     val isLonError = lonInput.isNotBlank() && (parsedLon == null || !parsedLon.isFinite() || parsedLon !in -180.0..180.0)
+    val trimmedStreetOverride = streetOverrideInput.trim().takeIf { it.isNotEmpty() }
+    val streetOverrideChanged = trimmedStreetOverride != favorite.cleanPinZoneStreetOverride
+    val canSaveCoordinates = isValid && parsedLat != null && parsedLon != null
+    val canSaveStreetOverrideOnly = !hasAnyInput && streetOverrideChanged
+    val canSave = !isMotionLocked && (canSaveCoordinates || canSaveStreetOverrideOnly)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1031,9 +1040,74 @@ internal fun EntrancePinEditorDialog(
                     )
                 }
 
+                OutlinedTextField(
+                    value = streetOverrideInput,
+                    onValueChange = { raw ->
+                        if (!isMotionLocked) {
+                            streetOverrideInput = raw
+                        }
+                    },
+                    enabled = !isMotionLocked,
+                    singleLine = true,
+                    label = {
+                        Text(
+                            text = "Pin Zone Street Override (Optional)",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            text = "Blank = Unknown in garage/driveway",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    supportingText = {
+                        Text(
+                            text = "Holds this street (e.g. Vermont Ave) until you reach a real road.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isMotionLocked) RadarAmber else TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    trailingIcon = if (streetOverrideInput.isNotBlank()) {
+                        {
+                            IconButton(
+                                onClick = {
+                                    if (!isMotionLocked) {
+                                        streetOverrideInput = ""
+                                    }
+                                },
+                                enabled = !isMotionLocked,
+                                modifier = Modifier.testTag("entrance_pin_street_override_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Clear street override",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("entrance_pin_street_override_input")
+                )
+
                 if (favorite.hasEntrancePin) {
                     TextButton(
-                        onClick = onClearPin,
+                        onClick = {
+                            if (!isMotionLocked) {
+                                onClearPin()
+                            }
+                        },
+                        enabled = !isMotionLocked,
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("entrance_pin_clear_button")
@@ -1049,16 +1123,25 @@ internal fun EntrancePinEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (parsedLat != null && parsedLon != null && isValid) {
-                        onSavePin(parsedLat, parsedLon)
+                    val latToSave = parsedLat
+                    val lonToSave = parsedLon
+                    if (!isMotionLocked) {
+                        if (isValid && latToSave != null && lonToSave != null) {
+                            onSavePin(latToSave, lonToSave)
+                            if (streetOverrideChanged) {
+                                onSaveStreetOverride?.invoke(trimmedStreetOverride)
+                            }
+                        } else if (canSaveStreetOverrideOnly) {
+                            onSaveStreetOverride?.invoke(trimmedStreetOverride)
+                        }
                     }
                 },
-                enabled = isValid,
+                enabled = canSave,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("entrance_pin_save_button")
             ) {
-                Text("Save Pin")
+                Text(if (canSaveCoordinates) "Save Pin" else "Save")
             }
         },
         dismissButton = {
