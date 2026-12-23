@@ -39,6 +39,7 @@ import com.example.state.EvRangeEstimator
 import com.example.state.HeatMapCluster
 import com.example.state.LaserJammerState
 import com.example.state.LatLngPoint
+import com.example.state.MapViewTheme
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
@@ -682,16 +683,20 @@ internal class RadarNavHudBinder(
             layoutParams = buildTopMergedRowLayoutParams()
         }
         screen.topMergedRowView = topMergedRow
+        val initialSatelliteHalo = RadarAppState.settings.value.mapViewTheme == MapViewTheme.SATELLITE
         val turnCard = TurnManeuverHudView(carContext).apply {
             setCompactTopBarMode(true)
+            setSatelliteHaloEnabled(initialSatelliteHalo)
             refreshTheme(initialIsDark)
             visibility = View.VISIBLE
         }
         val secondaryPill = SecondaryTurnPreviewHudView(carContext).apply {
+            setSatelliteHaloEnabled(initialSatelliteHalo)
             refreshTheme(initialIsDark)
             visibility = View.GONE
         }
         val thenPill = SecondaryTurnPreviewHudView(carContext).apply {
+            setSatelliteHaloEnabled(initialSatelliteHalo)
             refreshTheme(initialIsDark)
             visibility = View.GONE
         }
@@ -709,6 +714,7 @@ internal class RadarNavHudBinder(
             hazardAlertView = wazeHazardCard,
             thenPillView = thenPill
         ).apply {
+            setSatelliteHaloEnabled(initialSatelliteHalo)
             applyViewportConstraints(
                 metrics = screen.viewportMetrics,
                 expandForEvTelemetry = expandLeftForEv,
@@ -747,6 +753,7 @@ internal class RadarNavHudBinder(
         val sessionPanel = DrivingSessionPanelView(carContext).apply {
             setCompactTopBarMode(true)
             setUltraCompactSingleRowMode(screen.viewportMetrics.isCompactHeightViewport)
+            setSatelliteHaloEnabled(initialSatelliteHalo)
             visibility = View.VISIBLE
         }
         screen.drivingSessionPanelView = sessionPanel
@@ -2880,7 +2887,7 @@ internal class RadarNavHudBinder(
                 plan = RadarAppState.activeRoutePlan.value,
                 stepIndex = RadarAppState.activeRouteStepIndex.value,
                 preview = step,
-                currentRoad = AddressDisplayFormatter.normalizeTriStateRoadName(rawCurrentRoad).ifBlank { rawCurrentRoad }
+                currentRoad = rawCurrentRoad
             )
         }
         return stateFromFlow
@@ -2916,6 +2923,7 @@ internal class RadarNavHudBinder(
 
         val currentSettings = RadarAppState.settings.value
         val isNight = resolveOverlayIsNight()
+        val isSatelliteHalo = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
         val loc = RadarAppState.currentLocation.value
         val bearingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: loc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
@@ -2982,6 +2990,7 @@ internal class RadarNavHudBinder(
                 expandForEvTelemetry = expandLeftForEv,
                 playCompliantClamp = playCompliantClamp
             )
+            stack.setSatelliteHaloEnabled(isSatelliteHalo)
             stack.bindActiveNavigationState(
                 navState = effectiveNavState,
                 isNight = isNight,
@@ -2997,7 +3006,8 @@ internal class RadarNavHudBinder(
                 drivingEnvironmentMode = screen.drivingEnvironmentMode,
                 driverMode = screen.driverMode,
                 settings = currentSettings,
-                evTelemetry = evTelemetry
+                evTelemetry = evTelemetry,
+                isSatelliteHalo = isSatelliteHalo
             )
             updateStartupDestinationChipsInStack(
                 stack = stack,
@@ -3009,6 +3019,9 @@ internal class RadarNavHudBinder(
                 location = loc
             )
         } else {
+            card.setSatelliteHaloEnabled(isSatelliteHalo)
+            screen.secondaryTurnPreviewView?.setSatelliteHaloEnabled(isSatelliteHalo)
+            screen.thenTurnPreviewView?.setSatelliteHaloEnabled(isSatelliteHalo)
             card.bindActiveNavigationState(
                 navState = effectiveNavState,
                 isNight = isNight,
@@ -3022,7 +3035,8 @@ internal class RadarNavHudBinder(
                 highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
                 surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet,
                 evTelemetry = evTelemetry,
-                use24HourTime = currentSettings.use24HourTime
+                use24HourTime = currentSettings.use24HourTime,
+                isSatelliteHalo = isSatelliteHalo
             )
             card.visibility = View.VISIBLE
             if (effectiveNavState.nextStep == null || screen.secondaryTurnPreviewView?.visibility != View.VISIBLE) {
@@ -3107,10 +3121,8 @@ internal class RadarNavHudBinder(
             }
             return
         }
+        panel.setSatelliteHaloEnabled(currentSettings.mapViewTheme == MapViewTheme.SATELLITE)
         val rawRoad = screen.currentRoadName ?: screen.navStepPreview?.roadName
-        val normalizedRoad = rawRoad?.let {
-            AddressDisplayFormatter.normalizeTriStateRoadName(it).ifBlank { it }
-        }
         val hasLiveWazeThreat = screen.activeThreatUiState.rankedThreats.any {
             !it.isRadar && !it.isHotspot && it.category != ActiveThreatCategory.HOTSPOT
         } || (screen.activeTopRightBanner?.let { !it.isRadar && it.isSabreAlert } == true)
@@ -3122,7 +3134,7 @@ internal class RadarNavHudBinder(
             freeDriveLocation = screen.freeDriveLocationInfo,
             showAltitudeInStatusPill = currentSettings.showAltitudeInStatusPill,
             bearingDeg = screen.smoothedHeadingDeg?.toDouble(),
-            currentRoadName = normalizedRoad,
+            currentRoadName = rawRoad,
             gpsLossMuteState = screen.gpsLossMuteState,
             activeRadarBand = screen.activeRadar?.let { active ->
                 resolveBandForFrequencyMhz(
@@ -4594,6 +4606,12 @@ internal class RadarNavHudBinder(
             viewTheme = currentSettings.mapViewTheme,
             appThemeMode = currentSettings.appThemeMode
         ).isDark
+        val isSatelliteHalo = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
+        screen.topLeftTurnStackView?.setSatelliteHaloEnabled(isSatelliteHalo)
+        screen.turnManeuverView?.setSatelliteHaloEnabled(isSatelliteHalo)
+        screen.secondaryTurnPreviewView?.setSatelliteHaloEnabled(isSatelliteHalo)
+        screen.thenTurnPreviewView?.setSatelliteHaloEnabled(isSatelliteHalo)
+        screen.drivingSessionPanelView?.setSatelliteHaloEnabled(isSatelliteHalo)
 
         val isBandit = RadarAppState.banditModeEnabled.value
         val banditGold = Color.rgb(212, 175, 55)         // #D4AF37

@@ -1,0 +1,1378 @@
+package com.example.service
+
+import java.util.Locale
+
+enum class RouteBadgeKind {
+    INTERSTATE,
+    US_HIGHWAY,
+    STATE_ROUTE,
+    COUNTY_ROUTE,
+    PARKWAY_ALIAS,
+    TOLL_ROAD,
+    CANADA_PROVINCIAL,
+    CANADA_TRANS_CANADA,
+    TUNNEL_CROSSING,
+    BRIDGE_CROSSING
+}
+
+data class RouteBadgeToken(
+    val badgeId: String,
+    val kind: RouteBadgeKind,
+    val jurisdictionCode: String?,
+    val routeNumber: String?,
+    val direction: String?,
+    val plainPrefix: String
+)
+
+sealed class RoadRenderToken {
+    data class Text(val text: String) : RoadRenderToken()
+    data class Badge(val badge: RouteBadgeToken) : RoadRenderToken()
+}
+
+data class FormattedRoadDisplay(
+    val plainText: String,
+    val tokens: List<RoadRenderToken>,
+    val badges: List<RouteBadgeToken>
+)
+
+/**
+ * Pure-JVM road display formatter supporting US & Canadian route shield tokenization,
+ * 13 Tri-State crossing aliases (`[TNL]` / `[BRG]`), permanent Cuomo/MCB -> Tappan Zee Bridge
+ * normalization, deterministic whole-word abbreviations, and Two-Tier ordering (`BUG-05`).
+ *
+ * Numbers are NEVER embedded inside [RouteBadgeToken] bitmaps — they are always emitted in the
+ * immediately following [RoadRenderToken.Text] token (e.g., `[CH] 153`, `[I] 287 E`).
+ */
+object UniversalRoadFormatter {
+
+    const val MAX_CONCURRENT_SHIELDS: Int = 2
+
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val SEGMENT_SPLIT_REGEX = Regex("""\s*[•|]\s*|\s+/\s+""")
+
+    // Permanent Cuomo / MCB -> Tappan Zee Bridge rewrite patterns
+    private val CUOMO_BRIDGE_REGEX = Regex(
+        """\b(?:(?:Gov\.?|Governor)\s+)?(?:Mario\s+(?:M\.?\s+)?)?Cuomo\s+(?:Bridge|Br\.?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val STANDALONE_MCB_REGEX = Regex("""\bMCB\b""", RegexOption.IGNORE_CASE)
+
+    // Leading / trailing house-number helpers
+    private val LEADING_HOUSE_NUMBER_REGEX =
+        Regex("""^(\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?)\s+(.+)$""")
+    private val TRAILING_HOUSE_NUMBER_REGEX =
+        Regex("""^(.+?)\s+(\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?)$""")
+
+    private val TRAILING_CARDINAL_WORD_REGEX = Regex(
+        """^(.*?)\s+(North|South|East|West|Northeast|Northwest|Southeast|Southwest|NE|NW|SE|SW|N|S|E|W)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val OPTIONAL_TRAILING_DIR_GROUP =
+        """(?:\s+(North|South|East|West|Northeast|Northwest|Southeast|Southwest|NE|NW|SE|SW|N|S|E|W))?"""
+
+    private data class NamedAliasSpec(
+        val badgeId: String,
+        val kind: RouteBadgeKind,
+        val jurisdictionCode: String?,
+        val plainPrefix: String,
+        val shieldLabel: String,
+        val plainLabel: String,
+        val pattern: Regex
+    )
+
+    // 13 Tri-State Crossings (Alias Dictionary First — matched BEFORE highway shields)
+    private val CROSSING_ALIASES: List<NamedAliasSpec> = listOf(
+        // 4 Tunnels ([TNL])
+        NamedAliasSpec(
+            badgeId = "CROSSING_TNL",
+            kind = RouteBadgeKind.TUNNEL_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "TNL",
+            shieldLabel = "QMT",
+            plainLabel = "Queens-Midtown Tnl",
+            pattern = Regex(
+                """^(?:(?:Queens[\s-]+)?Midtown\s+(?:Tunnel|Tnl\.?)|QMT)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_TNL",
+            kind = RouteBadgeKind.TUNNEL_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "TNL",
+            shieldLabel = "LINCOLN TNL",
+            plainLabel = "Lincoln Tnl",
+            pattern = Regex(
+                """^Lincoln\s+(?:Tunnel|Tnl\.?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_TNL",
+            kind = RouteBadgeKind.TUNNEL_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "TNL",
+            shieldLabel = "BBT",
+            plainLabel = "Brooklyn-Battery Tnl",
+            pattern = Regex(
+                """^(?:(?:Hugh\s+(?:L\.?\s+)?)?Carey\s+(?:Tunnel|Tnl\.?)|Brooklyn[\s-]+Battery\s+(?:Tunnel|Tnl\.?)|BBT)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_TNL",
+            kind = RouteBadgeKind.TUNNEL_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "TNL",
+            shieldLabel = "HOLLAND",
+            plainLabel = "Holland Tnl",
+            pattern = Regex(
+                """^Holland\s+(?:Tunnel|Tnl\.?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        // 9 Bridges ([BRG])
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "TZB",
+            plainLabel = "Tappan Zee Bridge",
+            pattern = Regex(
+                """^(?:Tappan\s+Zee\s+(?:Bridge|Br\.?)|TZB)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "OUTERBRIDGE",
+            plainLabel = "Outerbridge Crossing",
+            pattern = Regex(
+                """^Outerbridge(?:\s+(?:Crossing|Xing\.?|Bridge|Br\.?))?$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "MANHATTAN BR",
+            plainLabel = "Manhattan Br",
+            pattern = Regex(
+                """^Manhattan\s+(?:Bridge|Br\.?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "BROOKLYN BR",
+            plainLabel = "Brooklyn Br",
+            pattern = Regex(
+                """^Brooklyn\s+(?:Bridge|Br\.?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "WBURG BR",
+            plainLabel = "Williamsburg Br",
+            pattern = Regex(
+                """^(?:Williamsburg|Wburg)\s+(?:Bridge|Br\.?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "59TH ST BR",
+            plainLabel = "59th St Br",
+            pattern = Regex(
+                """^(?:(?:Ed\s+Koch\s+)?Queensboro\s+(?:Bridge|Br\.?)|Ed\s+Koch\s+(?:Bridge|Br\.?)|59th\s+(?:Street|St\.?)\s+(?:Bridge|Br\.?))$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "GWB",
+            plainLabel = "George Washington Br",
+            pattern = Regex(
+                """^(?:George\s+Washington\s+(?:Bridge|Br\.?)|GWB)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "RFK",
+            plainLabel = "RFK Br",
+            pattern = Regex(
+                """^(?:(?:Robert\s+F\.?\s+Kennedy|RFK|Triborough|Triboro)\s+(?:Bridge|Br\.?)|RFK)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        ),
+        NamedAliasSpec(
+            badgeId = "CROSSING_BRG",
+            kind = RouteBadgeKind.BRIDGE_CROSSING,
+            jurisdictionCode = "NY",
+            plainPrefix = "BRG",
+            shieldLabel = "VNB",
+            plainLabel = "Verrazzano-Narrows Br",
+            pattern = Regex(
+                """^(?:Verrazz?ano(?:[\s-]+Narrows)?\s+(?:Bridge|Br\.?)|VNB)$OPTIONAL_TRAILING_DIR_GROUP$""",
+                RegexOption.IGNORE_CASE
+            )
+        )
+    )
+
+    // Selective Regional US Parkway & Toll Road Packs (Tri-State + CA / TX / FL / PNW / Midwest / Mountain West)
+    private val REGIONAL_PARKWAY_AND_TOLL_ALIASES: List<NamedAliasSpec> = listOf(
+        // Tri-State Parkways & Toll Roads
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NY",
+            plainPrefix = "PKWY",
+            shieldLabel = "NSP",
+            plainLabel = "Northern State Pkwy",
+            pattern = Regex("""^(?:Northern\s+State\s+(?:Parkway|Pkwy\.?)|NSP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NY",
+            plainPrefix = "PKWY",
+            shieldLabel = "BRP",
+            plainLabel = "Bronx River Pkwy",
+            pattern = Regex("""^(?:Bronx\s+River\s+(?:Parkway|Pkwy\.?)|BRP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NY",
+            plainPrefix = "PKWY",
+            shieldLabel = "SSP",
+            plainLabel = "Southern State Pkwy",
+            pattern = Regex("""^(?:Southern\s+State\s+(?:Parkway|Pkwy\.?)|SSP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NY",
+            plainPrefix = "PKWY",
+            shieldLabel = "SMP",
+            plainLabel = "Saw Mill River Pkwy",
+            pattern = Regex("""^(?:Saw\s+Mill(?:\s+River)?\s+(?:Parkway|Pkwy\.?)|SMP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NY",
+            plainPrefix = "PKWY",
+            shieldLabel = "HUTCH",
+            plainLabel = "Hutchinson River Pkwy",
+            pattern = Regex("""^(?:Hutchinson\s+River\s+(?:Parkway|Pkwy\.?)|HUTCH)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NY",
+            plainPrefix = "PKWY",
+            shieldLabel = "SBP",
+            plainLabel = "Sprain Brook Pkwy",
+            pattern = Regex("""^(?:Sprain\s+Brook\s+(?:Parkway|Pkwy\.?)|SBP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NY",
+            plainPrefix = "PKWY",
+            shieldLabel = "CCP",
+            plainLabel = "Cross County Pkwy",
+            pattern = Regex("""^(?:Cross\s+County\s+(?:Parkway|Pkwy\.?)|CCP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "CT",
+            plainPrefix = "PKWY",
+            shieldLabel = "MERRITT",
+            plainLabel = "Merritt Pkwy",
+            pattern = Regex("""^(?:Merritt\s+(?:Parkway|Pkwy\.?)|MERRITT)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "CT",
+            plainPrefix = "PKWY",
+            shieldLabel = "WCP",
+            plainLabel = "Wilbur Cross Pkwy",
+            pattern = Regex("""^(?:Wilbur\s+Cross\s+(?:Parkway|Pkwy\.?)|WCP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "NJ",
+            plainPrefix = "PKWY",
+            shieldLabel = "GSP",
+            plainLabel = "Garden State Pkwy",
+            pattern = Regex("""^(?:Garden\s+State\s+(?:Parkway|Pkwy\.?)|GSP)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "NJ",
+            plainPrefix = "TPKE",
+            shieldLabel = "NJTPK",
+            plainLabel = "New Jersey Tpke",
+            pattern = Regex("""^(?:(?:New\s+Jersey|NJ)\s+(?:Turnpike|Tpke\.?)|NJTPK)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "PA",
+            plainPrefix = "TPKE",
+            shieldLabel = "PATPK",
+            plainLabel = "Pennsylvania Tpke",
+            pattern = Regex("""^(?:(?:Pennsylvania|PA)\s+(?:Turnpike|Tpke\.?)|PATPK)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "MA",
+            plainPrefix = "TPKE",
+            shieldLabel = "MASS PIKE",
+            plainLabel = "Massachusetts Tpke",
+            pattern = Regex("""^(?:Massachusetts\s+(?:Turnpike|Tpke\.?)|Mass\s+Pike)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        // California (CA)
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "CA",
+            plainPrefix = "PKWY",
+            shieldLabel = "PCH",
+            plainLabel = "Pacific Coast Hwy",
+            pattern = Regex("""^(?:Pacific\s+Coast\s+(?:Highway|Hwy\.?)|PCH)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "CA",
+            plainPrefix = "TOLL",
+            shieldLabel = "FOOTHILL TOLL",
+            plainLabel = "Foothill Toll Rd",
+            pattern = Regex("""^Foothill\s+Toll\s+(?:Road|Rd\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        // Texas (TX)
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "TX",
+            plainPrefix = "TOLL",
+            shieldLabel = "DNT",
+            plainLabel = "Dallas North Tollway",
+            pattern = Regex("""^(?:Dallas\s+North\s+Tollway|DNT)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "TX",
+            plainPrefix = "TOLL",
+            shieldLabel = "PGBT",
+            plainLabel = "President George Bush Tpke",
+            pattern = Regex("""^(?:(?:President\s+)?George\s+Bush\s+(?:Turnpike|Tpke\.?)|PGBT)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "TX",
+            plainPrefix = "TOLL",
+            shieldLabel = "SAM HOUSTON",
+            plainLabel = "Sam Houston Tollway",
+            pattern = Regex("""^Sam\s+Houston\s+Tollway$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "TX",
+            plainPrefix = "TOLL",
+            shieldLabel = "HARDY TOLL",
+            plainLabel = "Hardy Toll Rd",
+            pattern = Regex("""^Hardy\s+Toll\s+(?:Road|Rd\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        // Florida (FL)
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "FL",
+            plainPrefix = "TPKE",
+            shieldLabel = "FL TPK",
+            plainLabel = "Florida's Tpke",
+            pattern = Regex("""^(?:Florida'?s?\s+(?:Turnpike|Tpke\.?)|FL\s+TPK)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "FL",
+            plainPrefix = "TOLL",
+            shieldLabel = "SAWGRASS",
+            plainLabel = "Sawgrass Expy",
+            pattern = Regex("""^Sawgrass\s+(?:Expressway|Expy\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "FL",
+            plainPrefix = "TOLL",
+            shieldLabel = "SUNCOAST",
+            plainLabel = "Suncoast Pkwy",
+            pattern = Regex("""^Suncoast\s+(?:Parkway|Pkwy\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        // Pacific Northwest (PNW)
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "OR",
+            plainPrefix = "PKWY",
+            shieldLabel = "SUNSET HWY",
+            plainLabel = "Sunset Hwy",
+            pattern = Regex("""^Sunset\s+(?:Highway|Hwy\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        // Midwest (IL / OH / IN / KS / OK)
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "OH",
+            plainPrefix = "TPKE",
+            shieldLabel = "OH TPK",
+            plainLabel = "Ohio Tpke",
+            pattern = Regex("""^(?:Ohio\s+(?:Turnpike|Tpke\.?)|OH\s+TPK)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "IN",
+            plainPrefix = "TOLL",
+            shieldLabel = "IN TOLL",
+            plainLabel = "Indiana Toll Rd",
+            pattern = Regex("""^Indiana\s+Toll\s+(?:Road|Rd\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "IL",
+            plainPrefix = "TOLL",
+            shieldLabel = "SKYWAY",
+            plainLabel = "Chicago Skyway",
+            pattern = Regex("""^Chicago\s+Skyway$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "IL",
+            plainPrefix = "TOLL",
+            shieldLabel = "TRI-STATE TOLL",
+            plainLabel = "Tri-State Tollway",
+            pattern = Regex("""^Tri[\s-]+State\s+Tollway$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "KS",
+            plainPrefix = "TPKE",
+            shieldLabel = "KS TPK",
+            plainLabel = "Kansas Tpke",
+            pattern = Regex("""^(?:Kansas\s+(?:Turnpike|Tpke\.?)|KS\s+TPK)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "IL",
+            plainPrefix = "PKWY",
+            shieldLabel = "LAKE SHORE DR",
+            plainLabel = "Lake Shore Dr",
+            pattern = Regex("""^(?:DuSable\s+)?Lake\s+Shore\s+(?:Drive|Dr\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        // Mountain West (CO / UT / AZ / NV)
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "CO",
+            plainPrefix = "TOLL",
+            shieldLabel = "E-470",
+            plainLabel = "E-470",
+            pattern = Regex("""^E[\s-]?470$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "TOLL_ROAD",
+            kind = RouteBadgeKind.TOLL_ROAD,
+            jurisdictionCode = "CO",
+            plainPrefix = "TOLL",
+            shieldLabel = "NW PKWY",
+            plainLabel = "Northwest Pkwy",
+            pattern = Regex("""^Northwest\s+(?:Parkway|Pkwy\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        ),
+        NamedAliasSpec(
+            badgeId = "PARKWAY_ALIAS",
+            kind = RouteBadgeKind.PARKWAY_ALIAS,
+            jurisdictionCode = "UT",
+            plainPrefix = "PKWY",
+            shieldLabel = "LEGACY PKWY",
+            plainLabel = "Legacy Pkwy",
+            pattern = Regex("""^Legacy\s+(?:Parkway|Pkwy\.?)$OPTIONAL_TRAILING_DIR_GROUP$""", RegexOption.IGNORE_CASE)
+        )
+    )
+
+    // US & Canada Highway Shield Regexes
+    private val INTERSTATE_REGEX = Regex(
+        """^(?:I[\s-]+|Interstate(?:\s+(?:Highway|Hwy\.?|Route|Rte\.?))?\s+)(\d{1,3}(?:[A-Za-z])?)(?:\s+([A-Za-z]))?$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val US_HIGHWAY_REGEX = Regex(
+        """^(?:(?:U\.?S\.?|United\s+States)(?:[\s-]+|\s+(?:Highway|Hwy\.?|Route|Rte\.?)\s+))(\d{1,3}(?:[A-Za-z])?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val COUNTY_ROUTE_REGEX = Regex(
+        """^(?:(?:(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)\s+)?(?:C[RH][\s-]+|County\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+)|Clark\s+County\s+|CC[\s-]+)(\d{1,4}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val US_STATE_CODES_GROUP =
+        "AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY"
+
+    private val FULL_US_STATE_TO_CODE: Map<String, String> = mapOf(
+        "alabama" to "AL", "alaska" to "AK", "arizona" to "AZ", "arkansas" to "AR",
+        "california" to "CA", "colorado" to "CO", "connecticut" to "CT", "delaware" to "DE",
+        "district of columbia" to "DC", "florida" to "FL", "georgia" to "GA", "hawaii" to "HI",
+        "idaho" to "ID", "illinois" to "IL", "indiana" to "IN", "iowa" to "IA",
+        "kansas" to "KS", "kentucky" to "KY", "louisiana" to "LA", "maine" to "ME",
+        "maryland" to "MD", "massachusetts" to "MA", "michigan" to "MI", "minnesota" to "MN",
+        "mississippi" to "MS", "missouri" to "MO", "montana" to "MT", "nebraska" to "NE",
+        "nevada" to "NV", "new hampshire" to "NH", "new jersey" to "NJ", "new mexico" to "NM",
+        "new york" to "NY", "north carolina" to "NC", "north dakota" to "ND", "ohio" to "OH",
+        "oklahoma" to "OK", "oregon" to "OR", "pennsylvania" to "PA", "rhode island" to "RI",
+        "south carolina" to "SC", "south dakota" to "SD", "tennessee" to "TN", "texas" to "TX",
+        "utah" to "UT", "vermont" to "VT", "virginia" to "VA", "washington" to "WA",
+        "west virginia" to "WV", "wisconsin" to "WI", "wyoming" to "WY"
+    )
+
+    private val FULL_US_STATE_ROUTE_REGEX = Regex(
+        """^(${
+            FULL_US_STATE_TO_CODE.keys
+                .sortedByDescending { it.length }
+                .joinToString("|") { it.split(' ').joinToString("""\s+""") }
+        })(?:\s+(?:State\s+)?(?:Route|Rte\.?|Highway|Hwy\.?|Road|Rd\.?))?\s+(\d{1,4}[A-Za-z]?)(?:\s+([A-Za-z]))?$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CODE_US_STATE_ROUTE_REGEX = Regex(
+        """^($US_STATE_CODES_GROUP)(?:[\s-]+|\s+(?:State\s+)?(?:Route|Rte\.?|Highway|Hwy\.?|Road|Rd\.?)\s+)(\d{1,4}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val GENERIC_STATE_ROUTE_REGEX = Regex(
+        """^(?:SR[\s-]+|State\s+(?:Road|Rd\.?|Route|Rte\.?|Highway|Hwy\.?)\s+|(?:Route|Rte\.?)\s+|(?:FM|RM|Farm\s+to\s+Market(?:\s+Road)?|Ranch\s+to\s+Market(?:\s+Road)?)\s+|Loop\s+)(\d{1,4}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Canada Trans-Canada & Provincial Routes
+    private val CANADA_TRANS_CANADA_REGEX = Regex(
+        """^(?:Trans[\s-]+Canada(?:\s+(?:Highway|Hwy\.?|Route|Rte\.?))?|TCH)(?:[\s-]+(\d{1,3}[A-Za-z]?))?$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CANADA_PROVINCE_NAME_TO_CODE: Map<String, String> = mapOf(
+        "ontario" to "ON",
+        "king's" to "ON",
+        "kings" to "ON",
+        "quebec" to "QC",
+        "québec" to "QC",
+        "british columbia" to "BC",
+        "alberta" to "AB",
+        "manitoba" to "MB",
+        "saskatchewan" to "SK",
+        "nova scotia" to "NS",
+        "new brunswick" to "NB",
+        "newfoundland and labrador" to "NL",
+        "newfoundland" to "NL",
+        "prince edward island" to "PE",
+        "pei" to "PE"
+    )
+
+    private val CANADA_PROVINCE_CODES_GROUP = "ON|QC|BC|AB|MB|SK|NS|NB|NL|PE"
+
+    private val CANADA_FULL_PROVINCIAL_REGEX = Regex(
+        """^(${
+            CANADA_PROVINCE_NAME_TO_CODE.keys
+                .sortedByDescending { it.length }
+                .joinToString("|") { it.split(' ').joinToString("""\s+""") }
+        })(?:\s+(?:Provincial\s+)?(?:Highway|Hwy\.?|Route|Rte\.?|Autoroute))?\s+(\d{1,4}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CANADA_CODE_PROVINCIAL_REGEX = Regex(
+        """^($CANADA_PROVINCE_CODES_GROUP)(?:[\s-]+|\s+(?:Highway|Hwy\.?|Route|Rte\.?|Autoroute)\s+)(\d{1,4}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val QUEBEC_AUTOROUTE_REGEX = Regex(
+        """^(?:Autoroute\s+|A[\s-]+)(\d{1,3}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Whole-word deterministic abbreviations for street & expressway text
+    private val ABBREV_RULES: List<Pair<Regex, String>> = listOf(
+        Regex("""\bCounty\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\b""", RegexOption.IGNORE_CASE) to "CH",
+        Regex("""\bState\s+(?:Road|Rd\.?|Route|Rte\.?|Highway|Hwy\.?)\b""", RegexOption.IGNORE_CASE) to "SR",
+        Regex("""\bInterstate(?:\s+(?:Highway|Hwy\.?|Route|Rte\.?))?\s+(\d{1,3}[A-Za-z]?)\b""", RegexOption.IGNORE_CASE) to "I-$1",
+        Regex("""\b(?:U\.?S\.?|United\s+States)\s+(?:Highway|Hwy\.?|Route|Rte\.?)\s+(\d{1,3}[A-Za-z]?)\b""", RegexOption.IGNORE_CASE) to "US-$1",
+        Regex("""\bParkway\b""", RegexOption.IGNORE_CASE) to "Pkwy",
+        Regex("""\bTurnpike\b""", RegexOption.IGNORE_CASE) to "Tpke",
+        Regex("""\bExpressway\b""", RegexOption.IGNORE_CASE) to "Expy",
+        Regex("""\bFreeway\b""", RegexOption.IGNORE_CASE) to "Fwy",
+        Regex("""\bThruway\b""", RegexOption.IGNORE_CASE) to "Thwy",
+        Regex("""\bBypass\b""", RegexOption.IGNORE_CASE) to "Byp",
+        Regex("""\bTransverse\b""", RegexOption.IGNORE_CASE) to "Transv",
+        Regex("""\bAvenue\b""", RegexOption.IGNORE_CASE) to "Ave",
+        Regex("""\bStreet\b""", RegexOption.IGNORE_CASE) to "St",
+        Regex("""\bRoad\b""", RegexOption.IGNORE_CASE) to "Rd",
+        Regex("""\bBoulevard\b""", RegexOption.IGNORE_CASE) to "Blvd",
+        Regex("""\bDrive\b""", RegexOption.IGNORE_CASE) to "Dr",
+        Regex("""\bLane\b""", RegexOption.IGNORE_CASE) to "Ln",
+        Regex("""\bCourt\b""", RegexOption.IGNORE_CASE) to "Ct",
+        Regex("""\bPlace\b""", RegexOption.IGNORE_CASE) to "Pl",
+        Regex("""\bCircle\b""", RegexOption.IGNORE_CASE) to "Cir",
+        Regex("""\bTerrace\b""", RegexOption.IGNORE_CASE) to "Ter",
+        Regex("""\bTrail\b""", RegexOption.IGNORE_CASE) to "Trl",
+        Regex("""\bAlley\b""", RegexOption.IGNORE_CASE) to "Aly"
+    )
+
+    private val STREET_SUFFIX_SET: Set<String> = setOf(
+        "ave", "st", "rd", "blvd", "dr", "ln", "ct", "pl", "cir", "ter", "trl", "aly",
+        "pkwy", "tpke", "expy", "fwy", "thwy", "byp", "hwy", "way", "loop", "plaza", "sq"
+    )
+
+    private val CARDINAL_WORD_MAP: Map<String, String> = mapOf(
+        "north" to "N",
+        "south" to "S",
+        "east" to "E",
+        "west" to "W",
+        "northeast" to "NE",
+        "northwest" to "NW",
+        "southeast" to "SE",
+        "southwest" to "SW",
+        "n" to "N",
+        "s" to "S",
+        "e" to "E",
+        "w" to "W",
+        "ne" to "NE",
+        "nw" to "NW",
+        "se" to "SE",
+        "sw" to "SW"
+    )
+
+    private enum class SegmentTier {
+        CROSSING,
+        INTERSTATE,
+        NON_INTERSTATE_ROUTE,
+        COMMON_STREET
+    }
+
+    private data class ParsedSegment(
+        val tier: SegmentTier,
+        val badge: RouteBadgeToken?,
+        val shieldSuffix: String,
+        val plainDisplay: String,
+        val dedupeKey: String
+    )
+
+    private fun normalizeWhitespace(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw.trim().replace(WHITESPACE_REGEX, " ")
+    }
+
+    private fun abbreviateDirection(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return CARDINAL_WORD_MAP[raw.trim().lowercase(Locale.US)]
+    }
+
+    /**
+     * Permanently rewrites any case-insensitive variant of Governor Mario M. Cuomo Bridge,
+     * Mario M. Cuomo Bridge, Mario Cuomo Bridge, Cuomo Bridge, or standalone `MCB` to
+     * `"Tappan Zee Bridge"`.
+     */
+    fun rewriteTappanZeeAliases(raw: String): String {
+        if (raw.isBlank()) return raw
+        var updated = CUOMO_BRIDGE_REGEX.replace(raw, "Tappan Zee Bridge")
+        updated = STANDALONE_MCB_REGEX.replace(updated, "Tappan Zee Bridge")
+        return updated
+    }
+
+    /**
+     * Formats [raw] into structured road tokens and plain-text fallback.
+     *
+     * Rules enforced:
+     * 1. Blank or `"Unknown"` placeholder returns unchanged with zero badges.
+     * 2. Permanent Cuomo/MCB -> `Tappan Zee Bridge` rewrite + bare state-prefix strip first.
+     * 3. Alias Dictionary First — 13 Tri-State crossings (`[TNL]` / `[BRG]`) matched before shields.
+     * 4. Two-Tier Ordering (`BUG-05`):
+     *    - Interstates (`I-*`) ALWAYS first, followed by ` • <Local Expressway>` with redundant
+     *      trailing cardinal matching the Interstate direction stripped.
+     *    - Non-Interstate numbered routes (County / State / US / Canada / Parkways / Toll) place
+     *      common street name FIRST, followed by ` • [shield] N` (or ` • CH N`).
+     * 5. Total concurrent badges capped at [maxBadges] (default [MAX_CONCURRENT_SHIELDS] = 2).
+     */
+    fun formatRoad(
+        raw: String?,
+        supportsRouteShields: Boolean,
+        preserveHouseNumber: Boolean = false,
+        maxBadges: Int = MAX_CONCURRENT_SHIELDS
+    ): FormattedRoadDisplay {
+        val trimmed = normalizeWhitespace(raw)
+        if (trimmed.isEmpty()) {
+            return FormattedRoadDisplay(
+                plainText = "",
+                tokens = emptyList(),
+                badges = emptyList()
+            )
+        }
+
+        // Build 110 Guardrail: never strip/mangle "Unknown" placeholder
+        if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(trimmed)) {
+            return FormattedRoadDisplay(
+                plainText = trimmed,
+                tokens = listOf(RoadRenderToken.Text(trimmed)),
+                badges = emptyList()
+            )
+        }
+
+        val stateStripped = AddressDisplayFormatter.stripLeadingBareStatePrefix(trimmed)
+        if (stateStripped.isEmpty()) {
+            return FormattedRoadDisplay(
+                plainText = "",
+                tokens = emptyList(),
+                badges = emptyList()
+            )
+        }
+        if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(stateStripped)) {
+            return FormattedRoadDisplay(
+                plainText = stateStripped,
+                tokens = listOf(RoadRenderToken.Text(stateStripped)),
+                badges = emptyList()
+            )
+        }
+
+        val tzbRewritten = normalizeWhitespace(rewriteTappanZeeAliases(stateStripped))
+        val rawSegments = tzbRewritten.split(SEGMENT_SPLIT_REGEX)
+            .map { normalizeWhitespace(it) }
+            .filter { it.isNotEmpty() }
+
+        if (rawSegments.isEmpty()) {
+            return FormattedRoadDisplay(
+                plainText = "",
+                tokens = emptyList(),
+                badges = emptyList()
+            )
+        }
+
+        val parsed = ArrayList<ParsedSegment>(rawSegments.size)
+        for (seg in rawSegments) {
+            val candidate = parseSegment(seg, preserveHouseNumber) ?: continue
+            mergeOrAppendSegment(parsed, candidate)
+        }
+
+        if (parsed.isEmpty()) {
+            return FormattedRoadDisplay(
+                plainText = "",
+                tokens = emptyList(),
+                badges = emptyList()
+            )
+        }
+
+        val crossings = parsed.filter { it.tier == SegmentTier.CROSSING }
+        val interstates = parsed.filter { it.tier == SegmentTier.INTERSTATE }
+        val otherRoutes = parsed.filter { it.tier == SegmentTier.NON_INTERSTATE_ROUTE }
+        val rawStreets = parsed.filter { it.tier == SegmentTier.COMMON_STREET }
+
+        val interstateDirs = interstates
+            .mapNotNull { it.badge?.direction?.uppercase(Locale.US) }
+            .toSet()
+
+        val streets = if (interstateDirs.isNotEmpty()) {
+            rawStreets.map { streetSeg ->
+                val strippedPlain = stripRedundantTrailingCardinal(streetSeg.plainDisplay, interstateDirs)
+                streetSeg.copy(
+                    plainDisplay = strippedPlain,
+                    dedupeKey = "street:${strippedPlain.lowercase(Locale.US)}"
+                )
+            }
+        } else {
+            rawStreets
+        }
+
+        // Two-Tier Ordering + Alias Dictionary First:
+        // - Crossings first (accompanying highway shields follow as secondary badges)
+        // - Interstates ALWAYS before local expressways / streets
+        // - Non-Interstate numbered routes place common street FIRST, then route shield
+        val ordered: List<ParsedSegment> = when {
+            crossings.isNotEmpty() -> crossings + interstates + otherRoutes + streets
+            interstates.isNotEmpty() -> interstates + streets + otherRoutes
+            else -> streets + otherRoutes
+        }
+
+        val deduplicatedOrdered = ArrayList<ParsedSegment>(ordered.size)
+        val seenFinalKeys = HashSet<String>(ordered.size)
+        for (seg in ordered) {
+            if (seenFinalKeys.add(seg.plainDisplay.lowercase(Locale.US))) {
+                deduplicatedOrdered.add(seg)
+            }
+        }
+
+        val plainText = deduplicatedOrdered.joinToString(" • ") { it.plainDisplay }
+        val effectiveMaxBadges = if (supportsRouteShields) maxBadges.coerceAtLeast(0) else 0
+
+        if (effectiveMaxBadges == 0) {
+            return FormattedRoadDisplay(
+                plainText = plainText,
+                tokens = if (plainText.isEmpty()) emptyList() else listOf(RoadRenderToken.Text(plainText)),
+                badges = emptyList()
+            )
+        }
+
+        val rawTokens = ArrayList<RoadRenderToken>(deduplicatedOrdered.size * 3)
+        val emittedBadges = ArrayList<RouteBadgeToken>(effectiveMaxBadges)
+
+        deduplicatedOrdered.forEachIndexed { index, seg ->
+            if (index > 0) {
+                rawTokens.add(RoadRenderToken.Text(" • "))
+            }
+            val badge = seg.badge
+            if (badge != null && emittedBadges.size < effectiveMaxBadges) {
+                rawTokens.add(RoadRenderToken.Badge(badge))
+                emittedBadges.add(badge)
+                if (seg.shieldSuffix.isNotEmpty()) {
+                    rawTokens.add(RoadRenderToken.Text(" ${seg.shieldSuffix}"))
+                }
+            } else {
+                rawTokens.add(RoadRenderToken.Text(seg.plainDisplay))
+            }
+        }
+
+        val mergedTokens = mergeAdjacentTextTokens(rawTokens)
+        return FormattedRoadDisplay(
+            plainText = plainText,
+            tokens = mergedTokens,
+            badges = emittedBadges
+        )
+    }
+
+    private fun parseSegment(segmentRaw: String, preserveHouseNumber: Boolean): ParsedSegment? {
+        val cleaned = normalizeWhitespace(segmentRaw)
+        if (cleaned.isEmpty()) return null
+
+        // 1. Alias Dictionary First — 13 Tri-State Crossings ([TNL] / [BRG])
+        matchNamedAlias(cleaned, CROSSING_ALIASES, SegmentTier.CROSSING)?.let { return it }
+
+        // 2. Interstate (`I-*`)
+        INTERSTATE_REGEX.matchEntire(cleaned)?.let { m ->
+            val baseNum = m.groupValues[1].uppercase(Locale.US)
+            val middleLetter = m.groupValues[2].uppercase(Locale.US)
+            val rawDir = m.groupValues[3]
+            val (routeNum, dir) = resolveNumberAndDirection(baseNum, middleLetter, rawDir)
+            val dirSuffix = if (dir != null) " $dir" else ""
+            val badge = RouteBadgeToken(
+                badgeId = "US_INTERSTATE",
+                kind = RouteBadgeKind.INTERSTATE,
+                jurisdictionCode = "US",
+                routeNumber = routeNum,
+                direction = dir,
+                plainPrefix = "I"
+            )
+            return ParsedSegment(
+                tier = SegmentTier.INTERSTATE,
+                badge = badge,
+                shieldSuffix = "$routeNum$dirSuffix",
+                plainDisplay = "I-$routeNum$dirSuffix",
+                dedupeKey = "route:INTERSTATE:$routeNum"
+            )
+        }
+
+        // 3. Canada Trans-Canada (`TCH`)
+        CANADA_TRANS_CANADA_REGEX.matchEntire(cleaned)?.let { m ->
+            val routeNum = m.groupValues[1].takeIf { it.isNotBlank() }?.uppercase(Locale.US)
+            val dir = abbreviateDirection(m.groupValues[2])
+            val dirSuffix = if (dir != null) " $dir" else ""
+            val badge = RouteBadgeToken(
+                badgeId = "CANADA_TCH",
+                kind = RouteBadgeKind.CANADA_TRANS_CANADA,
+                jurisdictionCode = "CA",
+                routeNumber = routeNum,
+                direction = dir,
+                plainPrefix = "TCH"
+            )
+            val shieldSuffix = if (routeNum != null) "$routeNum$dirSuffix" else "TCH$dirSuffix"
+            val plain = if (routeNum != null) "TCH $routeNum$dirSuffix" else "Trans-Canada Hwy$dirSuffix"
+            return ParsedSegment(
+                tier = SegmentTier.NON_INTERSTATE_ROUTE,
+                badge = badge,
+                shieldSuffix = shieldSuffix,
+                plainDisplay = plain,
+                dedupeKey = "route:CANADA_TCH:${routeNum.orEmpty()}"
+            )
+        }
+
+        // 4. US Highway (`US-*`)
+        US_HIGHWAY_REGEX.matchEntire(cleaned)?.let { m ->
+            val routeNum = m.groupValues[1].uppercase(Locale.US)
+            val dir = abbreviateDirection(m.groupValues[2])
+            val dirSuffix = if (dir != null) " $dir" else ""
+            val badge = RouteBadgeToken(
+                badgeId = "US_HIGHWAY",
+                kind = RouteBadgeKind.US_HIGHWAY,
+                jurisdictionCode = "US",
+                routeNumber = routeNum,
+                direction = dir,
+                plainPrefix = "US"
+            )
+            return ParsedSegment(
+                tier = SegmentTier.NON_INTERSTATE_ROUTE,
+                badge = badge,
+                shieldSuffix = "$routeNum$dirSuffix",
+                plainDisplay = "US-$routeNum$dirSuffix",
+                dedupeKey = "route:US_HIGHWAY:$routeNum"
+            )
+        }
+
+        // 5. County Route (`CH` / `CR` / `County Hwy/Route/Rd`)
+        COUNTY_ROUTE_REGEX.matchEntire(cleaned)?.let { m ->
+            val stateCode = m.groupValues[1].takeIf { it.isNotBlank() }?.uppercase(Locale.US)
+            val routeNum = m.groupValues[2].uppercase(Locale.US)
+            val dir = abbreviateDirection(m.groupValues[3])
+            val dirSuffix = if (dir != null) " $dir" else ""
+            val badge = RouteBadgeToken(
+                badgeId = "US_COUNTY",
+                kind = RouteBadgeKind.COUNTY_ROUTE,
+                jurisdictionCode = stateCode,
+                routeNumber = routeNum,
+                direction = dir,
+                plainPrefix = "CH"
+            )
+            return ParsedSegment(
+                tier = SegmentTier.NON_INTERSTATE_ROUTE,
+                badge = badge,
+                shieldSuffix = "$routeNum$dirSuffix",
+                plainDisplay = "CH $routeNum$dirSuffix",
+                dedupeKey = "route:COUNTY:$routeNum"
+            )
+        }
+
+        // 6. Canada Provincial Routes (`ON`, `QC`, `BC`, `AB`, `MB`, `SK`, `NS`, `NB`, `NL`, `PE`)
+        CANADA_FULL_PROVINCIAL_REGEX.matchEntire(cleaned)?.let { m ->
+            val provName = normalizeWhitespace(m.groupValues[1]).lowercase(Locale.US)
+            val provCode = CANADA_PROVINCE_NAME_TO_CODE[provName]
+            if (provCode != null) {
+                val routeNum = m.groupValues[2].uppercase(Locale.US)
+                val dir = abbreviateDirection(m.groupValues[3])
+                return buildCanadaProvincialSegment(provCode, routeNum, dir)
+            }
+        }
+        CANADA_CODE_PROVINCIAL_REGEX.matchEntire(cleaned)?.let { m ->
+            val provCode = m.groupValues[1].uppercase(Locale.US)
+            val routeNum = m.groupValues[2].uppercase(Locale.US)
+            val dir = abbreviateDirection(m.groupValues[3])
+            return buildCanadaProvincialSegment(provCode, routeNum, dir)
+        }
+        QUEBEC_AUTOROUTE_REGEX.matchEntire(cleaned)?.let { m ->
+            val routeNum = m.groupValues[1].uppercase(Locale.US)
+            val dir = abbreviateDirection(m.groupValues[2])
+            return buildCanadaProvincialSegment("QC", routeNum, dir)
+        }
+
+        // 7. US State / DC Routes (explicit state name, state code, or generic SR/State Route/FM/Loop)
+        FULL_US_STATE_ROUTE_REGEX.matchEntire(cleaned)?.let { m ->
+            val stateName = normalizeWhitespace(m.groupValues[1]).lowercase(Locale.US)
+            val stateCode = FULL_US_STATE_TO_CODE[stateName]
+            if (stateCode != null) {
+                val baseNum = m.groupValues[2].uppercase(Locale.US)
+                val middleLetter = m.groupValues[3].uppercase(Locale.US)
+                val rawDir = m.groupValues[4]
+                val (routeNum, dir) = resolveNumberAndDirection(baseNum, middleLetter, rawDir)
+                return buildStateRouteSegment(stateCode, routeNum, dir)
+            }
+        }
+        CODE_US_STATE_ROUTE_REGEX.matchEntire(cleaned)?.let { m ->
+            val stateCode = m.groupValues[1].uppercase(Locale.US)
+            val routeNum = m.groupValues[2].uppercase(Locale.US)
+            val dir = abbreviateDirection(m.groupValues[3])
+            return buildStateRouteSegment(stateCode, routeNum, dir)
+        }
+        GENERIC_STATE_ROUTE_REGEX.matchEntire(cleaned)?.let { m ->
+            val routeNum = m.groupValues[1].uppercase(Locale.US)
+            val dir = abbreviateDirection(m.groupValues[2])
+            val stateCode = when {
+                cleaned.startsWith("FM ", ignoreCase = true) ||
+                    cleaned.startsWith("RM ", ignoreCase = true) ||
+                    cleaned.startsWith("Farm to Market", ignoreCase = true) ||
+                    cleaned.startsWith("Ranch to Market", ignoreCase = true) -> "TX"
+                else -> null
+            }
+            return buildStateRouteSegment(stateCode, routeNum, dir)
+        }
+
+        // 8. Selective Regional Parkways & Toll Roads
+        matchNamedAlias(cleaned, REGIONAL_PARKWAY_AND_TOLL_ALIASES, SegmentTier.NON_INTERSTATE_ROUTE)?.let {
+            return it
+        }
+
+        // 9. Common Street / Local Expressway
+        val streetFormatted = formatCommonStreetSegment(cleaned, preserveHouseNumber)
+        if (streetFormatted.isEmpty()) return null
+        return ParsedSegment(
+            tier = SegmentTier.COMMON_STREET,
+            badge = null,
+            shieldSuffix = "",
+            plainDisplay = streetFormatted,
+            dedupeKey = "street:${streetFormatted.lowercase(Locale.US)}"
+        )
+    }
+
+    private fun matchNamedAlias(
+        cleaned: String,
+        specs: List<NamedAliasSpec>,
+        tier: SegmentTier
+    ): ParsedSegment? {
+        for (spec in specs) {
+            val match = spec.pattern.matchEntire(cleaned) ?: continue
+            val dir = abbreviateDirection(match.groupValues.getOrNull(1))
+            val dirSuffix = if (dir != null) " $dir" else ""
+            val badge = RouteBadgeToken(
+                badgeId = spec.badgeId,
+                kind = spec.kind,
+                jurisdictionCode = spec.jurisdictionCode,
+                routeNumber = null,
+                direction = dir,
+                plainPrefix = spec.plainPrefix
+            )
+            return ParsedSegment(
+                tier = tier,
+                badge = badge,
+                shieldSuffix = "${spec.shieldLabel}$dirSuffix",
+                plainDisplay = "${spec.plainLabel}$dirSuffix",
+                dedupeKey = "alias:${spec.kind.name}:${spec.shieldLabel}"
+            )
+        }
+        return null
+    }
+
+    private fun buildStateRouteSegment(
+        stateCode: String?,
+        routeNum: String,
+        dir: String?
+    ): ParsedSegment {
+        val dirSuffix = if (dir != null) " $dir" else ""
+        val badgeId = if (stateCode != null) "US_STATE_$stateCode" else "US_STATE"
+        val plainPrefix = stateCode ?: "SR"
+        val plainDisplay = if (stateCode != null) "$stateCode-$routeNum$dirSuffix" else "SR $routeNum$dirSuffix"
+        val badge = RouteBadgeToken(
+            badgeId = badgeId,
+            kind = RouteBadgeKind.STATE_ROUTE,
+            jurisdictionCode = stateCode,
+            routeNumber = routeNum,
+            direction = dir,
+            plainPrefix = plainPrefix
+        )
+        return ParsedSegment(
+            tier = SegmentTier.NON_INTERSTATE_ROUTE,
+            badge = badge,
+            shieldSuffix = "$routeNum$dirSuffix",
+            plainDisplay = plainDisplay,
+            dedupeKey = "route:STATE:$routeNum"
+        )
+    }
+
+    private fun buildCanadaProvincialSegment(
+        provCode: String,
+        routeNum: String,
+        dir: String?
+    ): ParsedSegment {
+        val dirSuffix = if (dir != null) " $dir" else ""
+        val badge = RouteBadgeToken(
+            badgeId = "CANADA_PROV_$provCode",
+            kind = RouteBadgeKind.CANADA_PROVINCIAL,
+            jurisdictionCode = provCode,
+            routeNumber = routeNum,
+            direction = dir,
+            plainPrefix = provCode
+        )
+        return ParsedSegment(
+            tier = SegmentTier.NON_INTERSTATE_ROUTE,
+            badge = badge,
+            shieldSuffix = "$routeNum$dirSuffix",
+            plainDisplay = "$provCode-$routeNum$dirSuffix",
+            dedupeKey = "route:CANADA_$provCode:$routeNum"
+        )
+    }
+
+    private fun resolveNumberAndDirection(
+        baseNum: String,
+        middleLetter: String,
+        rawDir: String
+    ): Pair<String, String?> {
+        val explicitDir = abbreviateDirection(rawDir)
+        if (middleLetter.isEmpty()) {
+            return baseNum to explicitDir
+        }
+        val isSingleCardinal = middleLetter == "N" || middleLetter == "S" ||
+            middleLetter == "E" || middleLetter == "W"
+        return if (explicitDir == null && isSingleCardinal) {
+            baseNum to middleLetter
+        } else {
+            "$baseNum$middleLetter" to explicitDir
+        }
+    }
+
+    private fun mergeOrAppendSegment(list: MutableList<ParsedSegment>, candidate: ParsedSegment) {
+        val existingIdx = list.indexOfFirst { existing ->
+            isEquivalentSegment(existing, candidate)
+        }
+        if (existingIdx < 0) {
+            list.add(candidate)
+            return
+        }
+        val existing = list[existingIdx]
+        val existingBadge = existing.badge
+        val candidateBadge = candidate.badge
+        if (existingBadge == null || candidateBadge == null) {
+            return
+        }
+        // Merge jurisdiction & direction preferring the more specific shield
+        val preferredJurisdiction = existingBadge.jurisdictionCode ?: candidateBadge.jurisdictionCode
+        val preferredDir = existingBadge.direction ?: candidateBadge.direction
+        val candidateMoreSpecific =
+            (existingBadge.jurisdictionCode == null && candidateBadge.jurisdictionCode != null) ||
+                (existingBadge.direction == null && candidateBadge.direction != null)
+        val base = if (candidateMoreSpecific) candidate else existing
+        val mergedBadge = base.badge!!.copy(
+            jurisdictionCode = preferredJurisdiction,
+            direction = preferredDir,
+            badgeId = if (base.badge.kind == RouteBadgeKind.STATE_ROUTE && preferredJurisdiction != null) {
+                "US_STATE_$preferredJurisdiction"
+            } else {
+                base.badge.badgeId
+            },
+            plainPrefix = if (base.badge.kind == RouteBadgeKind.STATE_ROUTE && preferredJurisdiction != null) {
+                preferredJurisdiction
+            } else {
+                base.badge.plainPrefix
+            }
+        )
+        val rebuilt = rebuildSegmentFromBadge(base, mergedBadge)
+        list[existingIdx] = rebuilt
+    }
+
+    private fun isEquivalentSegment(a: ParsedSegment, b: ParsedSegment): Boolean {
+        if (a.dedupeKey != b.dedupeKey) return false
+        val ba = a.badge
+        val bb = b.badge
+        if (ba != null && bb != null) {
+            if (ba.kind == RouteBadgeKind.STATE_ROUTE &&
+                ba.jurisdictionCode != null &&
+                bb.jurisdictionCode != null &&
+                !ba.jurisdictionCode.equals(bb.jurisdictionCode, ignoreCase = true)
+            ) {
+                return false
+            }
+            if (ba.direction != null &&
+                bb.direction != null &&
+                !ba.direction.equals(bb.direction, ignoreCase = true)
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun rebuildSegmentFromBadge(base: ParsedSegment, merged: RouteBadgeToken): ParsedSegment {
+        val dirSuffix = if (merged.direction != null) " ${merged.direction}" else ""
+        val num = merged.routeNumber
+        return when (merged.kind) {
+            RouteBadgeKind.INTERSTATE -> base.copy(
+                badge = merged,
+                shieldSuffix = "${num.orEmpty()}$dirSuffix",
+                plainDisplay = "I-${num.orEmpty()}$dirSuffix"
+            )
+            RouteBadgeKind.US_HIGHWAY -> base.copy(
+                badge = merged,
+                shieldSuffix = "${num.orEmpty()}$dirSuffix",
+                plainDisplay = "US-${num.orEmpty()}$dirSuffix"
+            )
+            RouteBadgeKind.STATE_ROUTE -> {
+                val state = merged.jurisdictionCode
+                base.copy(
+                    badge = merged,
+                    shieldSuffix = "${num.orEmpty()}$dirSuffix",
+                    plainDisplay = if (state != null) "$state-${num.orEmpty()}$dirSuffix" else "SR ${num.orEmpty()}$dirSuffix"
+                )
+            }
+            RouteBadgeKind.COUNTY_ROUTE -> base.copy(
+                badge = merged,
+                shieldSuffix = "${num.orEmpty()}$dirSuffix",
+                plainDisplay = "CH ${num.orEmpty()}$dirSuffix"
+            )
+            RouteBadgeKind.CANADA_TRANS_CANADA -> base.copy(
+                badge = merged,
+                shieldSuffix = if (num != null) "$num$dirSuffix" else "TCH$dirSuffix",
+                plainDisplay = if (num != null) "TCH $num$dirSuffix" else "Trans-Canada Hwy$dirSuffix"
+            )
+            RouteBadgeKind.CANADA_PROVINCIAL -> {
+                val prov = merged.jurisdictionCode ?: merged.plainPrefix
+                base.copy(
+                    badge = merged,
+                    shieldSuffix = "${num.orEmpty()}$dirSuffix",
+                    plainDisplay = "$prov-${num.orEmpty()}$dirSuffix"
+                )
+            }
+            else -> {
+                val suffixNoDir = base.shieldSuffix.removeSuffix(" ${base.badge?.direction.orEmpty()}").trim()
+                val plainNoDir = base.plainDisplay.removeSuffix(" ${base.badge?.direction.orEmpty()}").trim()
+                base.copy(
+                    badge = merged,
+                    shieldSuffix = "$suffixNoDir$dirSuffix",
+                    plainDisplay = "$plainNoDir$dirSuffix"
+                )
+            }
+        }
+    }
+
+    private fun formatCommonStreetSegment(segmentRaw: String, preserveHouseNumber: Boolean): String {
+        val streetOnly = normalizeWhitespace(segmentRaw.substringBefore(","))
+        if (streetOnly.isEmpty()) return ""
+
+        val processedHouse = if (preserveHouseNumber) {
+            AddressDisplayFormatter.formatStreetAddressHouseNumberFirst(
+                streetNumber = null,
+                streetName = null,
+                streetNameAndNumber = streetOnly
+            ) ?: streetOnly
+        } else {
+            val withoutLeading = LEADING_HOUSE_NUMBER_REGEX.matchEntire(streetOnly)?.let { m ->
+                val rest = m.groupValues[2].trim()
+                if (rest.isNotEmpty()) rest else streetOnly
+            } ?: streetOnly
+            TRAILING_HOUSE_NUMBER_REGEX.matchEntire(withoutLeading)?.let { m ->
+                val prefix = m.groupValues[1].trim()
+                if (prefix.isNotEmpty() && !AddressDisplayFormatter.isHighwayOrRoutePrefix(prefix)) {
+                    prefix
+                } else {
+                    withoutLeading
+                }
+            } ?: withoutLeading
+        }
+
+        return abbreviateRoadWords(processedHouse)
+    }
+
+    /**
+     * Applies deterministic whole-word abbreviations for route prefixes, road types, street
+     * suffixes, and standalone cardinals while preserving Title/Mixed-Case on proper street words.
+     */
+    internal fun abbreviateRoadWords(raw: String): String {
+        var result = normalizeWhitespace(raw)
+        if (result.isEmpty()) return ""
+        for ((regex, replacement) in ABBREV_RULES) {
+            result = regex.replace(result, replacement)
+        }
+        return abbreviateStandaloneCardinals(result)
+    }
+
+    private fun abbreviateStandaloneCardinals(text: String): String {
+        val tokens = text.split(' ').filter { it.isNotEmpty() }
+        if (tokens.size <= 1) return text
+
+        val output = ArrayList<String>(tokens.size)
+        for (i in tokens.indices) {
+            val token = tokens[i]
+            val lower = token.lowercase(Locale.US)
+            val abbrev = CARDINAL_WORD_MAP[lower]
+            val isFullWordCardinal = abbrev != null && lower.length > 2
+            val isShortCardinal = abbrev != null && lower.length <= 2
+
+            if (isShortCardinal && i == tokens.lastIndex) {
+                output.add(abbrev!!)
+            } else if (isFullWordCardinal) {
+                val isTrailing = i == tokens.lastIndex
+                val nextLower = tokens.getOrNull(i + 1)?.lowercase(Locale.US)
+                val isSoleNameBeforeSuffix =
+                    i == 0 && tokens.size == 2 && nextLower != null && nextLower in STREET_SUFFIX_SET
+                val isHouseNumberBeforeSoleName =
+                    i == 1 && tokens.size == 3 &&
+                        tokens[0].firstOrNull()?.isDigit() == true &&
+                        nextLower != null && nextLower in STREET_SUFFIX_SET
+                if (isTrailing || (!isSoleNameBeforeSuffix && !isHouseNumberBeforeSoleName)) {
+                    output.add(abbrev!!)
+                } else {
+                    output.add(token)
+                }
+            } else {
+                output.add(token)
+            }
+        }
+        return output.joinToString(" ")
+    }
+
+    private fun stripRedundantTrailingCardinal(
+        streetName: String,
+        interstateDirs: Set<String>
+    ): String {
+        val match = TRAILING_CARDINAL_WORD_REGEX.matchEntire(streetName) ?: return streetName
+        val base = match.groupValues[1].trim()
+        val trailingDir = abbreviateDirection(match.groupValues[2]) ?: return streetName
+        return if (base.isNotEmpty() && trailingDir in interstateDirs) base else streetName
+    }
+
+    private fun mergeAdjacentTextTokens(tokens: List<RoadRenderToken>): List<RoadRenderToken> {
+        if (tokens.isEmpty()) return emptyList()
+        val merged = ArrayList<RoadRenderToken>(tokens.size)
+        val pendingText = StringBuilder()
+
+        fun flushText() {
+            if (pendingText.isNotEmpty()) {
+                merged.add(RoadRenderToken.Text(pendingText.toString()))
+                pendingText.setLength(0)
+            }
+        }
+
+        for (token in tokens) {
+            when (token) {
+                is RoadRenderToken.Text -> pendingText.append(token.text)
+                is RoadRenderToken.Badge -> {
+                    flushText()
+                    merged.add(token)
+                }
+            }
+        }
+        flushText()
+        return merged
+    }
+}

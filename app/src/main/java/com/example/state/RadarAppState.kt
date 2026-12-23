@@ -44,6 +44,7 @@ data class CarHardwareLocationSample(
 object RadarAppState {
 
     const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
+    const val DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES: Int = 500
 
     private val _serviceRunning = MutableStateFlow(false)
     val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
@@ -318,6 +319,9 @@ object RadarAppState {
     private val _activityLog = MutableStateFlow<List<ActivityLogEntry>>(emptyList())
     val activityLog: StateFlow<List<ActivityLogEntry>> = _activityLog.asStateFlow()
 
+    private val diagnosticActivityRingLock = Any()
+    private val diagnosticActivityRing = ArrayDeque<ActivityLogEntry>(DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES)
+
     private val _lastSabrePollMs = MutableStateFlow<Long?>(null)
     val lastSabrePollMs: StateFlow<Long?> = _lastSabrePollMs.asStateFlow()
 
@@ -439,6 +443,12 @@ object RadarAppState {
 
     private val _playCompliantAaLayoutEnabledLiveData = MutableLiveData(com.example.BuildConfig.IS_PLAY_STORE)
     val playCompliantAaLayoutEnabledLiveData: LiveData<Boolean> = _playCompliantAaLayoutEnabledLiveData
+
+    @Volatile
+    private var diagnosticExportSanitizedHydrated: Boolean = false
+    private val diagnosticExportSanitizedMutationVersion = AtomicLong(0L)
+    private val _diagnosticExportSanitized = MutableStateFlow(true)
+    val diagnosticExportSanitized: StateFlow<Boolean> = _diagnosticExportSanitized.asStateFlow()
 
     private val _recentDestinations = MutableStateFlow<List<RouteDestination>>(emptyList())
     val recentDestinations: StateFlow<List<RouteDestination>> = _recentDestinations.asStateFlow()
@@ -3551,6 +3561,33 @@ object RadarAppState {
         playCompliantAaLayoutEnabledHydrated = true
     }
 
+    fun isDiagnosticExportSanitizedHydrated(): Boolean = diagnosticExportSanitizedHydrated
+
+    internal fun currentDiagnosticExportSanitizedMutationVersion(): Long =
+        diagnosticExportSanitizedMutationVersion.get()
+
+    internal fun hydrateDiagnosticExportSanitizedIfUnchanged(
+        expectedVersion: Long,
+        sanitized: Boolean
+    ): Boolean {
+        if (diagnosticExportSanitizedMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            if (_diagnosticExportSanitized.value != sanitized) {
+                _diagnosticExportSanitized.value = sanitized
+            }
+            diagnosticExportSanitizedHydrated = true
+            return true
+        }
+        return false
+    }
+
+    fun updateDiagnosticExportSanitized(sanitized: Boolean) {
+        diagnosticExportSanitizedMutationVersion.incrementAndGet()
+        if (_diagnosticExportSanitized.value != sanitized) {
+            _diagnosticExportSanitized.value = sanitized
+        }
+        diagnosticExportSanitizedHydrated = true
+    }
+
     fun updatePairedDevices(devices: List<PairedBtDevice>) {
         _pairedDevices.value = devices
     }
@@ -4770,11 +4807,63 @@ object RadarAppState {
     }
 
     fun appendLog(tag: String, message: String, isWarning: Boolean = false) {
-        val safeMessage = com.example.service.ApiKeyVault.redactSecrets(message)
-        _activityLog.update { current ->
-            (listOf(ActivityLogEntry(tag = tag, message = safeMessage, isWarning = isWarning)) + current)
-                .take(40)
+        val safeMessage = runCatching {
+            com.example.service.ApiKeyVault.redactSecrets(message)
+        }.getOrDefault(message)
+        val entry = ActivityLogEntry(tag = tag, message = safeMessage, isWarning = isWarning)
+        synchronized(diagnosticActivityRingLock) {
+            if (diagnosticActivityRing.size >= DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES) {
+                diagnosticActivityRing.removeFirst()
+            }
+            diagnosticActivityRing.addLast(entry)
         }
+        _activityLog.update { current ->
+            (listOf(entry) + current).take(40)
+        }
+    }
+
+    /**
+     * Returns an immutable chronological (oldest-to-newest) snapshot of up to
+     * [DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES] (500) captured activity log entries for
+     * diagnostic bundle exports.
+     */
+    fun snapshotDiagnosticActivityLog(): List<ActivityLogEntry> =
+        synchronized(diagnosticActivityRingLock) {
+            diagnosticActivityRing.toList()
+        }
+
+    /**
+     * Clears the in-memory 500-entry diagnostic activity ring buffer (used by diagnostics/tests).
+     */
+    fun clearDiagnosticActivityLog() {
+        synchronized(diagnosticActivityRingLock) {
+            diagnosticActivityRing.clear()
+        }
+    }
+
+    /**
+     * Formats [entries] into a deterministic UTC plain-text diagnostic activity log report.
+     */
+    fun formatDiagnosticActivityLogText(
+        entries: List<ActivityLogEntry> = snapshotDiagnosticActivityLog()
+    ): String {
+        if (entries.isEmpty()) {
+            return "=== RadarHUD App Activity Log (0/$DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES) ===\nNo app activity log entries recorded."
+        }
+        val tsFormatter = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        return buildString {
+            appendLine("=== RadarHUD App Activity Log (${entries.size}/$DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES) ===")
+            entries.forEach { entry ->
+                val ts = tsFormatter.format(java.util.Date(entry.timestampMs))
+                val level = if (entry.isWarning) "WARN" else "INFO"
+                val safeMsg = runCatching {
+                    com.example.service.ApiKeyVault.redactSecrets(entry.message)
+                }.getOrDefault(entry.message)
+                appendLine("[$ts] [$level] [${entry.tag}] $safeMsg")
+            }
+        }.trimEnd()
     }
 
     fun syncHardwareMuteState(hardwareMuted: Boolean, nowMs: Long = System.currentTimeMillis()) =

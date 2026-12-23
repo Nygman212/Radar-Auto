@@ -142,6 +142,7 @@ class OutdoorMultiRouteUpgradeGate(
 object NavigatorHolder {
 
     private const val STEP_ADVANCE_RADIUS_METERS = 25.0 // ~82 ft deterministic step advance radius
+    internal const val DIRECTIONAL_TURN_BLIND_FALLBACK_RADIUS_METERS = 9.0
     internal const val SPLIT_JUNCTION_PAST_ANCHOR_METERS = 8.0
     internal const val SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG = 35.0
     internal const val SPLIT_JUNCTION_MIN_TURN_ANGLE_DEG = 20.0
@@ -5021,19 +5022,30 @@ object NavigatorHolder {
 
     /**
      * Clamps displayed remaining duration to at least `1 min` (`>= 60s`) until remaining time is
-     * `< 30 seconds` **and** the vehicle is within `<= 500 ft` (`152.4 m`) of the destination.
+     * `< 30 seconds` **and** the vehicle is within `<= 500 ft` (`152.4 m`) of the destination
+     * with zero remaining turn maneuvers, and never allows `0s` (`0m` / `Arrived`) while
+     * [remainingMeters] exceeds [arrivalRadiusMeters] (`150 ft` / `45.72 m`) or turns remain.
      */
     internal fun clampDisplayedRemainingSeconds(
         remainingSeconds: Int,
-        remainingMeters: Double
+        remainingMeters: Double,
+        remainingTurnManeuvers: Int = 0,
+        arrivalRadiusMeters: Double = ARRIVAL_RADIUS_METERS
     ): Int {
         val rawClamped = EtaStabilizer.clampRemainingSeconds(remainingSeconds, remainingMeters)
         val safeMeters = if (remainingMeters.isFinite() && remainingMeters >= 0.0) remainingMeters else Double.MAX_VALUE
-        return if (remainingSeconds in 0 until ZERO_MIN_ETA_MAX_REMAINING_SECONDS &&
+        val safeArrivalRadius = if (arrivalRadiusMeters.isFinite() && arrivalRadiusMeters >= 0.0) {
+            arrivalRadiusMeters
+        } else {
+            ARRIVAL_RADIUS_METERS
+        }
+        val minAllowedSeconds = if (safeMeters > safeArrivalRadius || remainingTurnManeuvers > 0) 1 else 0
+        return if (remainingTurnManeuvers <= 0 &&
+            remainingSeconds in 0 until ZERO_MIN_ETA_MAX_REMAINING_SECONDS &&
             rawClamped < ZERO_MIN_ETA_MAX_REMAINING_SECONDS &&
             safeMeters <= ZERO_MIN_ETA_MAX_REMAINING_METERS
         ) {
-            rawClamped.coerceAtLeast(0)
+            rawClamped.coerceAtLeast(minAllowedSeconds)
         } else {
             maxOf(60, rawClamped)
         }
@@ -5213,13 +5225,17 @@ object NavigatorHolder {
     }
 
     /**
-     * Pure-JVM split-junction maneuver progression guard (Morning Drive #3):
-     * Prevents approaching a split or multi-branch intersection from skipping or dropping an
-     * actionable turn maneuver prematurely while the vehicle is still approaching the maneuver
-     * anchor along the active route polyline. Requires either monotonic along-route progression
-     * past the maneuver anchor (`stepTargetOffsetMeters + SPLIT_JUNCTION_PAST_ANCHOR_METERS`) or
-     * proximity within `STEP_ADVANCE_RADIUS_METERS` combined with clear post-turn heading alignment
-     * onto [nextLegBearingDeg].
+     * Pure-JVM directional-turn & split-junction maneuver progression guard (Morning Drive #3 + Build 111):
+     * Prevents approaching a surface intersection or split junction (e.g., slowing `14 -> 6 mph`
+     * `75 ft` / `23 m` before `LEFT Vermont Ave`) from popping or clearing an actionable directional
+     * turn prematurely before the corner. For all directional turns (`LEFT`, `RIGHT`, `SLIGHT_*`,
+     * `SHARP_*`, `U_TURN`, `ROUNDABOUT`, `FORK_*`, `RAMP_*`, `MERGE*`), requires at least one of:
+     * 1. Monotonic along-route progression past the maneuver anchor (`stepTargetOffsetMeters + SPLIT_JUNCTION_PAST_ANCHOR_METERS`, `+8.0 m`);
+     * 2. Proximity within `STEP_ADVANCE_RADIUS_METERS` combined with confirmed post-turn heading
+     *    alignment onto [nextLegBearingDeg] (and strictly closer to [nextLegBearingDeg] than
+     *    [approachLegBearingDeg] on `>= 20°` turns); or
+     * 3. Tight intersection-center fallback (`<= [blindFallbackRadiusMeters]`, `9.0 m`) ONLY when
+     *    BOTH route projection AND heading telemetry are unavailable.
      */
     fun shouldAdvanceActiveManeuverStep(
         maneuverDirection: ManeuverDirection,
@@ -5231,7 +5247,8 @@ object NavigatorHolder {
         nextLegBearingDeg: Double?,
         stepAdvanceRadiusMeters: Double = STEP_ADVANCE_RADIUS_METERS,
         pastAnchorBufferMeters: Double = SPLIT_JUNCTION_PAST_ANCHOR_METERS,
-        postTurnHeadingMaxDeltaDeg: Double = SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG
+        postTurnHeadingMaxDeltaDeg: Double = SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG,
+        blindFallbackRadiusMeters: Double = DIRECTIONAL_TURN_BLIND_FALLBACK_RADIUS_METERS
     ): Boolean {
         val safeRadius = if (stepAdvanceRadiusMeters.isFinite()) {
             stepAdvanceRadiusMeters.coerceAtLeast(1.0)
@@ -5242,6 +5259,11 @@ object NavigatorHolder {
             pastAnchorBufferMeters.coerceAtLeast(0.0)
         } else {
             SPLIT_JUNCTION_PAST_ANCHOR_METERS
+        }
+        val safeBlindRadius = if (blindFallbackRadiusMeters.isFinite()) {
+            blindFallbackRadiusMeters.coerceIn(1.0, safeRadius)
+        } else {
+            DIRECTIONAL_TURN_BLIND_FALLBACK_RADIUS_METERS.coerceAtMost(safeRadius)
         }
         val hasProjection = projectedProgressMeters != null &&
             projectedProgressMeters.isFinite() &&
@@ -5255,51 +5277,59 @@ object NavigatorHolder {
                 passedCumulative
         }
 
-        // 1. Monotonic along-route progression clearly past the maneuver anchor
+        // 1. Monotonic along-route progression clearly past the maneuver anchor (+8.0 m)
         if (hasProjection && projectedProgressMeters!! >= (stepTargetOffsetMeters!! + safePastBuffer)) {
             return true
         }
 
-        val nearManeuverByDist = distanceToManeuverMeters.isFinite() && distanceToManeuverMeters < safeRadius
+        val nearManeuverByDist = distanceToManeuverMeters.isFinite() && distanceToManeuverMeters <= safeRadius
         val nearManeuverByOffset = hasProjection &&
             projectedProgressMeters!! >= (stepTargetOffsetMeters!! - safeRadius)
-        if (!nearManeuverByDist && !nearManeuverByOffset) {
-            return false
-        }
 
-        // 2. Post-turn heading alignment check before/at the maneuver anchor
+        // 2. Post-turn heading alignment onto nextLegBearingDeg near the maneuver anchor
         val hasVehicleBearing = vehicleBearingDeg != null && vehicleBearingDeg.isFinite()
         val hasNextLegBearing = nextLegBearingDeg != null && nextLegBearingDeg.isFinite()
         if (hasVehicleBearing && hasNextLegBearing) {
+            if (!nearManeuverByDist && !nearManeuverByOffset) {
+                return false
+            }
             val safeHeadingTolerance = if (postTurnHeadingMaxDeltaDeg.isFinite()) {
                 postTurnHeadingMaxDeltaDeg.coerceIn(10.0, 75.0)
             } else {
                 SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG
             }
             val diffToNext = AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg!!, nextLegBearingDeg!!)
+            if (diffToNext > safeHeadingTolerance) {
+                return false
+            }
             val hasApproachBearing = approachLegBearingDeg != null && approachLegBearingDeg.isFinite()
             if (hasApproachBearing) {
                 val turnAngleDeg = AheadFilter.shortestCircularAngleDiffDeg(approachLegBearingDeg!!, nextLegBearingDeg)
                 val diffToApproach = AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, approachLegBearingDeg)
                 if (turnAngleDeg >= SPLIT_JUNCTION_MIN_TURN_ANGLE_DEG) {
-                    return diffToNext <= safeHeadingTolerance && diffToNext + 8.0 < diffToApproach
+                    val withinCornerTurnWindow = !hasProjection ||
+                        projectedProgressMeters!! >= (stepTargetOffsetMeters!! - safeBlindRadius)
+                    return withinCornerTurnWindow && diffToNext + 8.0 < diffToApproach
                 }
                 if (hasProjection) {
                     return projectedProgressMeters!! >= stepTargetOffsetMeters!!
                 }
-                return nearManeuverByDist && diffToNext <= safeHeadingTolerance
+                return distanceToManeuverMeters.isFinite() && distanceToManeuverMeters <= safeBlindRadius
             }
             if (hasProjection) {
-                return projectedProgressMeters!! >= stepTargetOffsetMeters!! && diffToNext <= safeHeadingTolerance
+                return projectedProgressMeters!! >= stepTargetOffsetMeters!!
             }
-            return nearManeuverByDist && diffToNext <= safeHeadingTolerance
+            return distanceToManeuverMeters.isFinite() && distanceToManeuverMeters <= safeBlindRadius
         }
 
-        // 3. No heading telemetry available: require crossing maneuver anchor when projection exists
+        // 3. No heading telemetry available (e.g. slowing < 10 mph approaching a stop/turn):
+        //    When route projection exists, never advance before crossing +8.0 m past the anchor
+        //    (handled in Step 1 above). Only when BOTH projection AND bearings are unavailable,
+        //    fall back to a tight 9.0 m (~30 ft) intersection-center radius instead of 25.0 m.
         if (hasProjection) {
-            return projectedProgressMeters!! >= stepTargetOffsetMeters!!
+            return false
         }
-        return nearManeuverByDist
+        return distanceToManeuverMeters.isFinite() && distanceToManeuverMeters <= safeBlindRadius
     }
 
     /**
@@ -5648,7 +5678,8 @@ object NavigatorHolder {
             }
             val etaSec = clampDisplayedRemainingSeconds(
                 remainingSeconds = candidateEmptyEtaSec,
-                remainingMeters = distToDestMeters
+                remainingMeters = maxOf(distToDestMeters, alongRouteRemainingMeters ?: 0.0),
+                remainingTurnManeuvers = 0
             )
             val freeFlowSec = computeRemainingFreeFlowSeconds(plan, remainingRatio)
             val delaySec = computeRemainingTrafficDelaySeconds(
@@ -5813,7 +5844,8 @@ object NavigatorHolder {
                 currentLegBearingDeg = currentLegBearing,
                 nowMs = nowMs,
                 projectedProgressMeters = projectedProgressMeters,
-                stepCumulativeOffsetMeters = preWatchdogStepOffsetMeters
+                stepCumulativeOffsetMeters = preWatchdogStepOffsetMeters,
+                maneuverDirection = preWatchdogStep.maneuverDirection
             )) {
                 is TbtWatchdogAction.ForceAdvanceNextStep -> {
                     idx = action.targetStepIndex.coerceIn(0, steps.lastIndex)
@@ -5932,7 +5964,8 @@ object NavigatorHolder {
             }
             val etaSec = clampDisplayedRemainingSeconds(
                 remainingSeconds = candidateEtaSec,
-                remainingMeters = distToDestMeters
+                remainingMeters = maxOf(distToDestMeters, totalRemainingMeters.toDouble()),
+                remainingTurnManeuvers = countRemainingTurnManeuvers(steps, idx)
             )
             val freeFlowRemainingSec = computeRemainingFreeFlowSeconds(plan, remainingRatio)
             val remainingDelaySec = computeRemainingTrafficDelaySeconds(

@@ -76,12 +76,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auto.RouteShieldDrawableFactory
 import com.example.sabre.AheadFilter
+import com.example.service.UniversalRoadFormatter
 import com.example.state.EvRangeAlertTier
 import com.example.state.EvRangeEstimator
 import com.example.state.EvTelemetryState
@@ -1110,8 +1115,38 @@ private fun PhoneRouteOptionCard(
         deltaMinutes <= 0 -> stringResource(R.string.overview_route_fastest)
         else -> "+$deltaMinutes min"
     }
-    val viaText = plan.routeSummary.trim().takeIf { it.isNotEmpty() }?.let { "via $it" }
-        ?: stringResource(R.string.overview_route_option_label, index + 1)
+    val rawSummary = plan.routeSummary.trim()
+    val fallbackViaLabel = stringResource(R.string.overview_route_option_label, index + 1)
+    val formattedSummary = remember(rawSummary) {
+        if (rawSummary.isNotEmpty()) {
+            UniversalRoadFormatter.formatRoad(
+                raw = rawSummary,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            )
+        } else {
+            null
+        }
+    }
+    val (viaAnnotated, viaInlineContent) = remember(formattedSummary, fallbackViaLabel) {
+        if (formattedSummary != null && formattedSummary.plainText.isNotEmpty()) {
+            if (formattedSummary.badges.isNotEmpty()) {
+                val (summaryAnnotated, inlineMap) = RouteShieldDrawableFactory.buildComposeInlineText(
+                    display = formattedSummary,
+                    isSatelliteHalo = false,
+                    badgeSizeSp = 12.sp
+                )
+                buildAnnotatedString {
+                    append("via ")
+                    append(summaryAnnotated)
+                } to inlineMap
+            } else {
+                AnnotatedString("via ${formattedSummary.plainText}") to emptyMap()
+            }
+        } else {
+            AnnotatedString(fallbackViaLabel) to emptyMap()
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -1188,7 +1223,8 @@ private fun PhoneRouteOptionCard(
                 }
             }
             Text(
-                text = viaText,
+                text = viaAnnotated,
+                inlineContent = viaInlineContent,
                 style = MaterialTheme.typography.bodySmall,
                 color = tc.textSecondary,
                 maxLines = 1,

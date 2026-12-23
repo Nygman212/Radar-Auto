@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -15,17 +16,21 @@ import android.widget.TextView
 import com.example.service.AddressDisplayFormatter
 import com.example.service.DirectionProgressFormatter
 import com.example.service.DrivingEnvironmentMode
+import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveTripTelemetry
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
 import com.example.state.FreeDriveLocationInfo
 import com.example.state.GpsLossMuteState
+import com.example.state.MapViewTheme
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.StandaloneLockoutCue
 import com.example.theme.ResolvedRuntimeTheme
 import com.example.theme.RuntimeThemeResolver
 import java.text.NumberFormat
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -104,6 +109,28 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
         const val MAX_CARD_WIDTH_DP: Float = AutoViewportMetrics.UNIFORM_RIGHT_CARD_MAX_WIDTH_DP
         const val COMPACT_MAX_CARD_WIDTH_DP: Float = 204f
+        const val BAND_PILL_MAX_SAMPLE_TEXT: String = "Ka 99+"
+
+        fun formatSessionBandPillText(prefix: String, count: Int): String = when {
+            count <= 0 -> "$prefix -"
+            count <= 99 -> "$prefix $count"
+            else -> "$prefix 99+"
+        }
+
+        fun computeLockedBandPillMinWidthPx(
+            maxSampleTextWidthPx: Float,
+            horizontalPaddingPx: Int,
+            maxSlotWidthPx: Int
+        ): Int {
+            val safeSampleWidth = if (maxSampleTextWidthPx.isFinite()) {
+                ceil(maxSampleTextWidthPx.coerceAtLeast(0f)).toInt()
+            } else {
+                0
+            }
+            return (safeSampleWidth + horizontalPaddingPx)
+                .coerceAtMost(maxSlotWidthPx)
+                .coerceAtLeast(0)
+        }
 
         fun formatDistance(distanceMiles: Double): String {
             return String.format(Locale.US, "%.1f mi", distanceMiles.coerceAtLeast(0.0))
@@ -241,6 +268,11 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var ultraCompactSingleRowMode: Boolean = false
     private var isCompactLowDpiMode: Boolean = false
     private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
+    private var satelliteHaloOverride: Boolean? = null
+    private var lastFreeDriveStreetShieldKey: String = ""
+    private var lastNowTravelingShieldKey: String = ""
+    private val isSatelliteHalo: Boolean
+        get() = satelliteHaloOverride ?: (RadarAppState.settings.value.mapViewTheme == MapViewTheme.SATELLITE)
     val isCompactTopBarMode: Boolean get() = compactTopBarMode
     val isUltraCompactSingleRow: Boolean get() = ultraCompactSingleRowMode
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
@@ -284,6 +316,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             text = "Locating road..."
             textSize = 17.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isSingleLine = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -501,12 +534,12 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             )
         }
 
-        kaBadgeView = createBandBadge(context, "Ka 0", endMarginDp = 3f)
-        kBadgeView = createBandBadge(context, "K 0", endMarginDp = 3f)
-        laserBadgeView = createBandBadge(context, "L 0", endMarginDp = 3f)
-        xBadgeView = createBandBadge(context, "X 0", endMarginDp = 3f)
-        mrcdBadgeView = createBandBadge(context, "M 0", endMarginDp = 3f)
-        wazeBadgeView = createBandBadge(context, "W 0", endMarginDp = 0f)
+        kaBadgeView = createBandBadge(context, formatSessionBandPillText("Ka", 0), endMarginDp = 3f)
+        kBadgeView = createBandBadge(context, formatSessionBandPillText("K", 0), endMarginDp = 3f)
+        laserBadgeView = createBandBadge(context, formatSessionBandPillText("L", 0), endMarginDp = 3f)
+        xBadgeView = createBandBadge(context, formatSessionBandPillText("X", 0), endMarginDp = 3f)
+        mrcdBadgeView = createBandBadge(context, formatSessionBandPillText("M", 0), endMarginDp = 3f)
+        wazeBadgeView = createBandBadge(context, formatSessionBandPillText("W", 0), endMarginDp = 0f)
 
         bandsRow.addView(kaBadgeView)
         bandsRow.addView(kBadgeView)
@@ -560,6 +593,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             text = "Now traveling"
             textSize = 13.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isSingleLine = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             background = nowTravelingBarDrawable
@@ -638,6 +672,23 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     fun setCompactTopBarMode(compact: Boolean) {
         compactTopBarMode = compact
         applyDensityTypographyAndPadding()
+    }
+
+    fun setSatelliteHaloEnabled(enabled: Boolean) {
+        if (satelliteHaloOverride == enabled) return
+        satelliteHaloOverride = enabled
+        lastFreeDriveStreetShieldKey = ""
+        lastNowTravelingShieldKey = ""
+        bindFreeDriveStreetView(
+            freeDriveLocation = lastFreeDriveLocation,
+            currentRoadName = lastCurrentRoadName,
+            bearingDeg = lastBearingDeg
+        )
+        bindNowTravelingBarView(
+            freeDriveLocation = lastFreeDriveLocation,
+            currentRoadName = lastCurrentRoadName,
+            bearingDeg = lastBearingDeg
+        )
     }
 
     /**
@@ -825,6 +876,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 topMargin = dp(2.5f)
                 bottomMargin = dp(2.5f)
             }
+            val compactBadgeGapPx = dp(1.5f)
             allCounterBadges.forEachIndexed { idx, badge ->
                 AutoHudTextFit.applyScaledSingleLineText(
                     textView = badge,
@@ -836,10 +888,13 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 val hPadDp = if (lowDpi) 1.5f else 2f
                 badge.setPadding(dp(hPadDp), dp(1f), dp(hPadDp), dp(1f))
                 (badge.layoutParams as? LayoutParams)?.let { lp ->
+                    lp.width = 0
+                    lp.weight = 1f
                     lp.marginStart = 0
-                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) dp(1.5f) else 0
+                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) compactBadgeGapPx else 0
                 }
             }
+            applyLockedBandPillMinWidths(allCounterBadges, compactBadgeGapPx)
             AutoHudTextFit.applyScaledSingleLineText(gpsLossBannerView, 10f, lowDpi, topHudFontScale = fontScale)
             gpsLossBannerView.setPadding(
                 dp(if (lowDpi) 5f else 6f),
@@ -906,6 +961,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 topMargin = dp(if (lowDpi) 5f else 7f)
                 bottomMargin = dp(if (lowDpi) 5f else 7f)
             }
+            val normalBadgeGapPx = dp(2.5f)
             allCounterBadges.forEachIndexed { idx, badge ->
                 AutoHudTextFit.applyScaledSingleLineText(
                     textView = badge,
@@ -917,12 +973,45 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 val hPadDp = if (lowDpi) 3.5f else 4f
                 badge.setPadding(dp(hPadDp), dp(2.5f), dp(hPadDp), dp(2.5f))
                 (badge.layoutParams as? LayoutParams)?.let { lp ->
+                    lp.width = 0
+                    lp.weight = 1f
                     lp.marginStart = 0
-                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) dp(2.5f) else 0
+                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) normalBadgeGapPx else 0
                 }
             }
+            applyLockedBandPillMinWidths(allCounterBadges, normalBadgeGapPx)
         }
+        lastFreeDriveStreetShieldKey = ""
+        lastNowTravelingShieldKey = ""
+        bindFreeDriveStreetView(
+            freeDriveLocation = lastFreeDriveLocation,
+            currentRoadName = lastCurrentRoadName,
+            bearingDeg = lastBearingDeg
+        )
+        bindNowTravelingBarView(
+            freeDriveLocation = lastFreeDriveLocation,
+            currentRoadName = lastCurrentRoadName,
+            bearingDeg = lastBearingDeg
+        )
         requestLayout()
+    }
+
+    private fun applyLockedBandPillMinWidths(badges: List<TextView>, badgeGapPx: Int) {
+        val horizontalCardPadding = paddingLeft + paddingRight
+        val maxSlotWidthPx = ((maxCardWidthPx - horizontalCardPadding - 5 * badgeGapPx) / 6).coerceAtLeast(0)
+        badges.forEach { badge ->
+            badge.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            badge.fontFeatureSettings = "tnum"
+            badge.gravity = Gravity.CENTER
+            val sampleWidthPx = badge.paint.measureText(BAND_PILL_MAX_SAMPLE_TEXT)
+            val lockedMinWidthPx = computeLockedBandPillMinWidthPx(
+                maxSampleTextWidthPx = sampleWidthPx,
+                horizontalPaddingPx = badge.paddingLeft + badge.paddingRight,
+                maxSlotWidthPx = maxSlotWidthPx
+            )
+            badge.minWidth = lockedMinWidthPx
+            badge.minimumWidth = lockedMinWidthPx
+        }
     }
 
     private fun createStatLabel(context: Context, title: String): TextView {
@@ -949,10 +1038,26 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             text = initial
             textSize = 10f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            isSingleLine = true
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
             gravity = Gravity.CENTER
-            setPadding(dp(4f), dp(2.5f), dp(4f), dp(2.5f))
+            val hPadPx = dp(4f)
+            setPadding(hPadPx, dp(2.5f), hPadPx, dp(2.5f))
+            val horizontalCardPadding =
+                this@DrivingSessionPanelView.paddingLeft + this@DrivingSessionPanelView.paddingRight
+            val badgeGapPx = dp(3f)
+            val maxSlotWidthPx =
+                ((maxCardWidthPx - horizontalCardPadding - 5 * badgeGapPx) / 6).coerceAtLeast(0)
+            val lockedMinWidthPx = computeLockedBandPillMinWidthPx(
+                maxSampleTextWidthPx = paint.measureText(BAND_PILL_MAX_SAMPLE_TEXT),
+                horizontalPaddingPx = hPadPx * 2,
+                maxSlotWidthPx = maxSlotWidthPx
+            )
+            minWidth = lockedMinWidthPx
+            minimumWidth = lockedMinWidthPx
             layoutParams = LayoutParams(
                 0,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1312,19 +1417,17 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         // Populate Free-Drive text fields for internal inspection, but keep freeDriveLocationBox hidden
         // (View.GONE) so redundant street/city/altitude header lines never appear in the top-right SESSION card
         // (that location header lives exclusively in the top-left Free-Drive Status Card).
-        val streetDisplay = AddressDisplayFormatter.formatFreeDriveStreetDisplay(
-            streetRaw = freeDriveLocation.streetName.ifBlank {
-                currentRoadName?.takeIf { it.isNotBlank() }
-            },
+        bindFreeDriveStreetView(
+            freeDriveLocation = freeDriveLocation,
+            currentRoadName = currentRoadName,
             bearingDeg = bearingDeg
-        ).ifBlank { "Free Drive" }
+        )
         val cityStateDisplay = listOf(freeDriveLocation.city, freeDriveLocation.state)
             .filter { it.isNotBlank() }
             .joinToString(", ")
             .ifBlank { "Locating city & state..." }
         val altDisplay = "ALT ${formatAltitudeFeet(freeDriveLocation.altitudeFeet)}"
 
-        if (freeDriveStreetView.text != streetDisplay) freeDriveStreetView.text = streetDisplay
         if (freeDriveCityStateView.text != cityStateDisplay) freeDriveCityStateView.text = cityStateDisplay
         if (freeDriveAltitudeView.text != altDisplay) freeDriveAltitudeView.text = altDisplay
         if (freeDriveLocationBox.visibility != View.GONE) {
@@ -1399,7 +1502,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = kaBadgeView,
             drawable = kaBadgeDrawable,
-            text = "Ka $ka",
+            prefix = "Ka",
+            count = ka,
             active = ka > 0 || kaLive,
             activeBgColor = activeRedBg,
             activeBorderColor = activeRedBorder,
@@ -1409,7 +1513,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = kBadgeView,
             drawable = kBadgeDrawable,
-            text = "K $k",
+            prefix = "K",
+            count = k,
             active = k > 0 || kLive,
             activeBgColor = activeAmberBg,
             activeBorderColor = activeAmberBorder,
@@ -1419,7 +1524,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = laserBadgeView,
             drawable = laserBadgeDrawable,
-            text = "L $laser",
+            prefix = "L",
+            count = laser,
             active = laser > 0 || laserLive,
             activeBgColor = activeRedBg,
             activeBorderColor = activeRedBorder,
@@ -1429,7 +1535,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = xBadgeView,
             drawable = xBadgeDrawable,
-            text = "X $x",
+            prefix = "X",
+            count = x,
             active = x > 0 || xLive,
             activeBgColor = activeAmberBg,
             activeBorderColor = activeAmberBorder,
@@ -1441,7 +1548,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = mrcdBadgeView,
             drawable = mrcdBadgeDrawable,
-            text = "M $mrcd",
+            prefix = "M",
+            count = mrcd,
             active = mrcd > 0 || mrcdLive,
             activeBgColor = activeAmberBg,
             activeBorderColor = activeAmberBorder,
@@ -1453,7 +1561,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = wazeBadgeView,
             drawable = wazeBadgeDrawable,
-            text = "W $wazeCount",
+            prefix = "W",
+            count = wazeCount,
             active = wazeCount > 0 || isWazeAlertLive,
             activeBgColor = activeWazeBg,
             activeBorderColor = activeWazeBorder,
@@ -1520,27 +1629,117 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
 
         // Permanently positioned lower "Now Traveling" bar
+        bindNowTravelingBarView(
+            freeDriveLocation = freeDriveLocation,
+            currentRoadName = currentRoadName,
+            bearingDeg = bearingDeg
+        )
+    }
+
+    private fun bindFreeDriveStreetView(
+        freeDriveLocation: FreeDriveLocationInfo,
+        currentRoadName: String?,
+        bearingDeg: Double?
+    ) {
+        val rawStreet = freeDriveLocation.streetName.ifBlank {
+            currentRoadName?.takeIf { it.isNotBlank() }
+        }
+        val streetDisplay = AddressDisplayFormatter.formatFreeDriveStreetDisplay(
+            streetRaw = rawStreet,
+            bearingDeg = bearingDeg
+        ).ifBlank { "Free Drive" }
+        val formatted = UniversalRoadFormatter.formatRoad(
+            raw = streetDisplay,
+            supportsRouteShields = true,
+            preserveHouseNumber = true
+        )
+        freeDriveStreetView.isSingleLine = true
+        freeDriveStreetView.maxLines = 1
+        freeDriveStreetView.ellipsize = TextUtils.TruncateAt.END
+        val textSizePx = freeDriveStreetView.textSize.coerceAtLeast(12f)
+        val halo = isSatelliteHalo
+        val displayPlain = formatted.plainText.ifBlank { streetDisplay }
+        val renderKey = "$displayPlain|${formatted.badges.size}|$halo|${textSizePx.roundToInt()}"
+        if (renderKey != lastFreeDriveStreetShieldKey || freeDriveStreetView.text.isEmpty()) {
+            val rendered: CharSequence = if (formatted.badges.isNotEmpty()) {
+                RouteShieldDrawableFactory.buildAaSpannable(
+                    context = context,
+                    display = formatted,
+                    textSizePx = textSizePx,
+                    isSatelliteHalo = halo
+                )
+            } else {
+                displayPlain
+            }
+            freeDriveStreetView.text = rendered
+            lastFreeDriveStreetShieldKey = renderKey
+        }
+    }
+
+    private fun bindNowTravelingBarView(
+        freeDriveLocation: FreeDriveLocationInfo,
+        currentRoadName: String?,
+        bearingDeg: Double?
+    ) {
         val effectiveRoad = currentRoadName?.takeIf { it.isNotBlank() }
             ?: freeDriveLocation.streetName.takeIf { it.isNotBlank() }
-        val nextNowTraveling = DirectionProgressFormatter.formatNowTraveling(
+        val formattedRoad = effectiveRoad?.let {
+            UniversalRoadFormatter.formatRoad(
+                raw = it,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            )
+        }
+        val plainRoad = formattedRoad?.plainText?.takeIf { it.isNotBlank() } ?: effectiveRoad
+        val plainNowTraveling = DirectionProgressFormatter.formatNowTraveling(
             bearingDeg = bearingDeg,
-            roadName = effectiveRoad
+            roadName = plainRoad
         )
-        if (nowTravelingBarView.text != nextNowTraveling) {
-            nowTravelingBarView.text = nextNowTraveling
+        nowTravelingBarView.isSingleLine = true
+        nowTravelingBarView.maxLines = 1
+        nowTravelingBarView.ellipsize = TextUtils.TruncateAt.END
+        val textSizePx = nowTravelingBarView.textSize.coerceAtLeast(12f)
+        val halo = isSatelliteHalo
+        val badgeCount = formattedRoad?.badges?.size ?: 0
+        val renderKey = "$plainNowTraveling|$badgeCount|$halo|${textSizePx.roundToInt()}"
+        if (renderKey != lastNowTravelingShieldKey || nowTravelingBarView.text.isEmpty()) {
+            val rendered: CharSequence = if (
+                formattedRoad != null &&
+                formattedRoad.badges.isNotEmpty() &&
+                plainRoad != null &&
+                plainNowTraveling.endsWith(plainRoad)
+            ) {
+                val prefix = plainNowTraveling.removeSuffix(plainRoad)
+                val roadSpannable = RouteShieldDrawableFactory.buildAaSpannable(
+                    context = context,
+                    display = formattedRoad,
+                    textSizePx = textSizePx,
+                    isSatelliteHalo = halo
+                )
+                SpannableStringBuilder().apply {
+                    append(prefix)
+                    append(roadSpannable)
+                }
+            } else {
+                plainNowTraveling
+            }
+            nowTravelingBarView.text = rendered
+            lastNowTravelingShieldKey = renderKey
         }
     }
 
     private fun styleBandBadge(
         view: TextView,
         drawable: GradientDrawable,
-        text: String,
+        prefix: String,
+        count: Int,
         active: Boolean,
         activeBgColor: Int,
         activeBorderColor: Int,
         activeTextColor: Int,
         isNight: Boolean
     ) {
+        val text = formatSessionBandPillText(prefix, count)
         if (view.text != text) {
             view.text = text
         }

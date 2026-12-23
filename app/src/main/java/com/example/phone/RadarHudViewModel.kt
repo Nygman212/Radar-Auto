@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -93,13 +94,19 @@ import com.example.state.TwistyDetourCap
 import com.example.state.TwistyLevel
 import com.example.state.buildRoadControlSyncStateFromResult
 import com.example.state.sanitizeMapTileCacheMaxMb
+import com.example.service.DiagnosticBundleExporter
+import com.example.service.DiagnosticExportMode
 import com.example.voice.VoiceCommandCoordinator
 import com.example.voice.VoiceListeningState
 import java.io.File
+import java.io.IOException
+import java.util.LinkedHashSet
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -163,6 +170,12 @@ sealed interface CopilotUiState {
     data class Success(val text: String) : CopilotUiState
     data class Error(val message: String) : CopilotUiState
 }
+
+data class DiagnosticBundleExportUiState(
+    val isExporting: Boolean = false,
+    val statusMessage: String? = null,
+    val isError: Boolean = false
+)
 
 data class CopilotExchange(
     val id: Long = System.nanoTime(),
@@ -379,6 +392,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val carHardwareSnoopChannelStates: StateFlow<Map<CarHardwareChannel, CarHardwareChannelSnapshot>> =
         CarHardwareSnoopLogger.channelStates
     val apiKeyVaultState: StateFlow<com.example.service.ApiKeyVaultState> = com.example.service.ApiKeyVault.state
+    val diagnosticExportSanitized: StateFlow<Boolean> = RadarAppState.diagnosticExportSanitized
+
+    private val _diagnosticBundleExportState = MutableStateFlow(DiagnosticBundleExportUiState())
+    val diagnosticBundleExportState: StateFlow<DiagnosticBundleExportUiState> =
+        _diagnosticBundleExportState.asStateFlow()
 
     private val _pendingExpandApiKeysSection = MutableStateFlow(false)
     val pendingExpandApiKeysSection: StateFlow<Boolean> = _pendingExpandApiKeysSection.asStateFlow()
@@ -729,6 +747,22 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     )
                 } else {
                     RadarAppState.updatePlayCompliantAaLayoutEnabled(enabled)
+                }
+            }
+        }
+        val diagnosticExportSanitizedVersionBeforeLoad =
+            RadarAppState.currentDiagnosticExportSanitizedMutationVersion()
+        var isFirstDiagnosticExportSanitizedEmission = true
+        viewModelScope.launch {
+            settingsStore.diagnosticExportSanitizedFlow.collect { sanitized ->
+                if (isFirstDiagnosticExportSanitizedEmission) {
+                    isFirstDiagnosticExportSanitizedEmission = false
+                    RadarAppState.hydrateDiagnosticExportSanitizedIfUnchanged(
+                        diagnosticExportSanitizedVersionBeforeLoad,
+                        sanitized
+                    )
+                } else {
+                    RadarAppState.updateDiagnosticExportSanitized(sanitized)
                 }
             }
         }
@@ -2256,6 +2290,131 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun setDiagnosticsUnlocked(unlocked: Boolean) {
         saveSettings(settings.value.copy(diagnosticsUnlocked = unlocked))
+    }
+
+    fun setDiagnosticExportSanitized(sanitized: Boolean) {
+        RadarAppState.updateDiagnosticExportSanitized(sanitized)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.setDiagnosticExportSanitized(sanitized)
+        }
+    }
+
+    fun exportDiagnosticZipToSafUri(
+        uri: Uri,
+        mode: DiagnosticExportMode,
+        systemSnapshotText: String
+    ) {
+        if (_diagnosticBundleExportState.value.isExporting) return
+        _diagnosticBundleExportState.value = DiagnosticBundleExportUiState(
+            isExporting = true,
+            statusMessage = "Exporting ${mode.label} diagnostics (.zip)...",
+            isError = false
+        )
+        viewModelScope.launch {
+            try {
+                val appCtx = getApplication<Application>()
+                val summary = withContext(Dispatchers.IO) {
+                    val extraLiterals = if (mode == DiagnosticExportMode.SANITIZED) {
+                        collectExtraSensitiveLiteralsForDiagnosticExport()
+                    } else {
+                        emptyList()
+                    }
+                    val outStream = appCtx.contentResolver.openOutputStream(uri, "w")
+                        ?: appCtx.contentResolver.openOutputStream(uri)
+                        ?: throw IOException("Unable to open selected document for writing.")
+                    outStream.use { output ->
+                        DiagnosticBundleExporter.exportToOutputStream(
+                            context = appCtx,
+                            output = output,
+                            mode = mode,
+                            systemSnapshotText = systemSnapshotText,
+                            extraSensitiveLiterals = extraLiterals
+                        )
+                    }
+                }
+                val sizeLabel = formatDiagnosticBundleSize(summary.totalUncompressedBytes)
+                val msg = "Exported ${summary.entryCount} files ($sizeLabel • ${mode.label})"
+                RadarAppState.appendLog("EXPORT", msg)
+                _diagnosticBundleExportState.value = DiagnosticBundleExportUiState(
+                    isExporting = false,
+                    statusMessage = msg,
+                    isError = false
+                )
+            } catch (ce: CancellationException) {
+                _diagnosticBundleExportState.value = DiagnosticBundleExportUiState(
+                    isExporting = false,
+                    statusMessage = null,
+                    isError = false
+                )
+                throw ce
+            } catch (err: Throwable) {
+                val reason = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "unknown error"
+                val errMsg = "Export failed: $reason"
+                RadarAppState.appendLog("EXPORT", errMsg, isWarning = true)
+                _diagnosticBundleExportState.value = DiagnosticBundleExportUiState(
+                    isExporting = false,
+                    statusMessage = errMsg,
+                    isError = true
+                )
+            }
+        }
+    }
+
+    private suspend fun collectExtraSensitiveLiteralsForDiagnosticExport(): List<String> {
+        val literals = LinkedHashSet<String>()
+        fun addIfUseful(raw: String?) {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.length >= DiagnosticBundleExporter.MIN_SENSITIVE_LITERAL_LENGTH) {
+                literals.add(trimmed)
+            }
+        }
+
+        val favorites = favoriteDestinations.value.ifEmpty {
+            try {
+                favoriteDestinationsStore.favoriteDestinationsFlow.first()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+        favorites.forEach { fav ->
+            addIfUseful(fav.label)
+            addIfUseful(fav.destination.name)
+            addIfUseful(fav.destination.address)
+            addIfUseful(fav.cleanPinZoneStreetOverride)
+        }
+
+        val recents = recentDestinations.value.ifEmpty {
+            try {
+                recentDestinationsStore.recentDestinationsFlow.first()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+        recents.forEach { dest ->
+            addIfUseful(dest.name)
+            addIfUseful(dest.address)
+        }
+
+        autoMuteZones.value.forEach { zone ->
+            addIfUseful(zone.roadName)
+        }
+        gpsLossZones.value.forEach { zone ->
+            addIfUseful(zone.label)
+        }
+        return literals.toList()
+    }
+
+    private fun formatDiagnosticBundleSize(bytes: Long): String {
+        val safeBytes = bytes.coerceAtLeast(0L)
+        return when {
+            safeBytes < 1024L -> "$safeBytes B"
+            safeBytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safeBytes / 1024.0)
+            else -> String.format(Locale.US, "%.2f MB", safeBytes / (1024.0 * 1024.0))
+        }
     }
 
     fun setAiCopilotModelId(modelId: String) {

@@ -144,6 +144,7 @@ class SettingsStore(private val context: Context) {
         val MAP_CACHE_ESTIMATED_BYTES_SAVED = longPreferencesKey("map_cache_estimated_bytes_saved")
         val MAP_CACHE_AVG_TILE_BYTES = longPreferencesKey("map_cache_avg_tile_bytes")
         val DIAGNOSTICS_UNLOCKED = booleanPreferencesKey("diagnostics_unlocked")
+        val DIAGNOSTIC_EXPORT_SANITIZED = booleanPreferencesKey("diagnostic_export_sanitized")
         val ACTIVE_DRIVER_MODE = stringPreferencesKey("active_driver_mode")
         val ENTHUSIAST_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("enthusiast_profile_snapshot_json")
         val STANDARD_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("standard_profile_snapshot_json")
@@ -747,6 +748,11 @@ class SettingsStore(private val context: Context) {
     val use24HourTimeFlow: Flow<Boolean> =
         context.radarSettingsDataStore.data.map { prefs ->
             prefs[Keys.USE_24_HOUR_TIME] ?: false
+        }
+
+    val diagnosticExportSanitizedFlow: Flow<Boolean> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            prefs[Keys.DIAGNOSTIC_EXPORT_SANITIZED] ?: true
         }
 
     private fun hasOnlyMigrationKeys(prefs: Preferences): Boolean =
@@ -2517,6 +2523,21 @@ class SettingsStore(private val context: Context) {
         }
         RadarAppState.updatePlayCompliantAaLayoutEnabled(effective)
         return effective
+    }
+
+    suspend fun getDiagnosticExportSanitized(): Boolean {
+        val version = RadarAppState.currentDiagnosticExportSanitizedMutationVersion()
+        return diagnosticExportSanitizedFlow.first().also { sanitized ->
+            RadarAppState.hydrateDiagnosticExportSanitizedIfUnchanged(version, sanitized)
+        }
+    }
+
+    suspend fun setDiagnosticExportSanitized(sanitized: Boolean): Boolean {
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.DIAGNOSTIC_EXPORT_SANITIZED] = sanitized
+        }
+        RadarAppState.updateDiagnosticExportSanitized(sanitized)
+        return sanitized
     }
 
     // -------------------------------------------------------------------------

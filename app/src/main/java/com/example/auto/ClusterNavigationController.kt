@@ -27,6 +27,7 @@ import com.example.service.AddressDisplayFormatter
 import com.example.service.ClusterPacketMirrorBus
 import com.example.service.CrashRingBuffer
 import com.example.service.DrivingEnvironmentMode
+import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveNavigationState
 import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.LaneDirection
@@ -72,9 +73,26 @@ class ClusterNavigationController(
         private val laneGuidanceIconCache = LinkedHashMap<String, CarIcon>(32, 0.75f, true)
         private const val MAX_LANE_ICON_CACHE_ENTRIES = 24
 
+        /**
+         * Formats a road string for native instrument clusters and OEM plain-text sinks
+         * (`supportsRouteShields = false` — strictly normalized plain text with zero custom
+         * shield bitmaps, `\uFFFC` replacement chars, or `[shield]` markup).
+         *
+         * Returns `""` for blank inputs or uncommitted `"Unknown"` placeholders so native
+         * instrument clusters never display `"Unknown"` as a road name.
+         */
+        fun formatClusterPlainRoad(raw: String?): String {
+            if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(raw)) return ""
+            val plain = UniversalRoadFormatter.formatRoad(
+                raw = raw,
+                supportsRouteShields = false,
+                preserveHouseNumber = false
+            ).plainText.trim()
+            return if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(plain)) "" else plain
+        }
+
         internal fun buildManeuverKey(step: NavStepPreview): String {
-            val normRoad = AddressDisplayFormatter.normalizeTriStateRoadName(step.roadName)
-                .ifBlank { step.roadName.trim() }
+            val normRoad = formatClusterPlainRoad(step.roadName)
                 .lowercase()
             val normInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(step.instruction)
                 .ifBlank { step.instruction.trim() }
@@ -268,8 +286,9 @@ class ClusterNavigationController(
                         ?: totalMeters.coerceAtLeast(10)
                     val road = primaryRouteStep?.roadName?.trim().orEmpty()
                         .ifBlank { plan.routeSummary.trim() }
+                    val cleanRoad = formatClusterPlainRoad(road)
                     val cue = primaryRouteStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
-                        ?: if (road.isNotEmpty()) "Continue on $road" else "Continue to ${destination.name.ifBlank { "Destination" }}"
+                        ?: if (cleanRoad.isNotEmpty()) "Continue on $cleanRoad" else "Continue to ${destination.name.ifBlank { "Destination" }}"
                     val nextPreview = nextRouteStep?.let { ns ->
                         val fixedLeg = atomicNextLegMeters ?: ns.legDistanceMeters.coerceAtLeast(10)
                         NextNavStepPreview(
@@ -373,10 +392,11 @@ class ClusterNavigationController(
                     heldLastValidStep?.roadName?.trim().orEmpty()
                         .ifBlank { activeRoutePlan?.routeSummary?.trim().orEmpty() }
                 }
+            val cleanResolvedRoad = formatClusterPlainRoad(resolvedRoadName)
             val resolvedInstruction = atomicPrimaryStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
                 ?: step.instruction.trim().ifBlank {
                     heldLastValidStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
-                        ?: if (resolvedRoadName.isNotEmpty()) "Continue on $resolvedRoadName" else step.maneuverDirection.shortLabel
+                        ?: if (cleanResolvedRoad.isNotEmpty()) "Continue on $cleanResolvedRoad" else step.maneuverDirection.shortLabel
                 }
             val syncedNextStep = if (planSteps.isNotEmpty()) {
                 atomicNextStep?.let { ns ->
@@ -461,8 +481,7 @@ class ClusterNavigationController(
                 .build()
 
             val isLoading = effectiveStep.isRecalculating
-            val stepRoad = AddressDisplayFormatter.normalizeTriStateRoadName(effectiveStep.roadName)
-                .ifBlank { effectiveStep.roadName.trim() }
+            val stepRoad = formatClusterPlainRoad(effectiveStep.roadName)
             val stepInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(effectiveStep.instruction)
                 .ifBlank { effectiveStep.instruction.trim() }
             val tripBuilder = Trip.Builder()
@@ -523,8 +542,7 @@ class ClusterNavigationController(
                 val preview = effectiveStep.nextStep
                 if (preview != null && (preview.instruction.isNotBlank() || preview.roadName.isNotBlank())) {
                     val previewDistMeters = preview.distanceMeters.coerceAtLeast(0)
-                    val previewRoad = AddressDisplayFormatter.normalizeTriStateRoadName(preview.roadName)
-                        .ifBlank { preview.roadName.trim() }
+                    val previewRoad = formatClusterPlainRoad(preview.roadName)
                     val previewInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(preview.instruction)
                         .ifBlank { preview.instruction.trim() }
                     val previewCue = buildStepCueText(
@@ -566,16 +584,17 @@ class ClusterNavigationController(
                 }
             }
 
-            val activeRoad = ActiveNavigationState.normalizeRoadName(currentRoadName)
-                .ifBlank { ActiveNavigationState.normalizeRoadName(stepRoad) }
+            val activeRoad = formatClusterPlainRoad(currentRoadName)
+                .ifBlank { formatClusterPlainRoad(stepRoad) }
                 .ifBlank {
-                    ActiveNavigationState.normalizeRoadName(
-                        activeRoutePlan?.steps?.firstOrNull { it.roadName.isNotBlank() }?.roadName
-                    )
+                    activeRoutePlan?.steps
+                        ?.asSequence()
+                        ?.map { formatClusterPlainRoad(it.roadName) }
+                        ?.firstOrNull { it.isNotEmpty() }
+                        .orEmpty()
                 }
-                .ifBlank { ActiveNavigationState.normalizeRoadName(activeRoutePlan?.routeSummary) }
-                .ifBlank { ActiveNavigationState.normalizeRoadName(destination.name) }
-                .let { AddressDisplayFormatter.deduplicateHighwayShieldSegments(it) }
+                .ifBlank { formatClusterPlainRoad(activeRoutePlan?.routeSummary) }
+                .ifBlank { formatClusterPlainRoad(destination.name) }
                 .takeIf { it.isNotEmpty() }
             if (activeRoad != null) {
                 tripBuilder.setCurrentRoad(activeRoad)
@@ -624,9 +643,9 @@ class ClusterNavigationController(
                     .build()
                 tripBuilder.addDestination(destBuilder.build(), destEstimate)
             }
-            val normalizedRoad = ActiveNavigationState.normalizeRoadName(currentRoadName)
-                .ifBlank { ActiveNavigationState.normalizeRoadName(heldLastValidStep?.roadName) }
-                .ifBlank { ActiveNavigationState.normalizeRoadName(activeRoutePlan?.routeSummary) }
+            val normalizedRoad = formatClusterPlainRoad(currentRoadName)
+                .ifBlank { formatClusterPlainRoad(heldLastValidStep?.roadName) }
+                .ifBlank { formatClusterPlainRoad(activeRoutePlan?.routeSummary) }
                 .takeIf { it.isNotEmpty() }
             if (normalizedRoad != null) {
                 tripBuilder.setCurrentRoad(normalizedRoad)
@@ -689,9 +708,8 @@ class ClusterNavigationController(
                 )
             }
 
-            val rawStepRoad = effectiveStep.roadName.trim().ifBlank { currentRoadName?.trim().orEmpty() }
-            val stepRoad = AddressDisplayFormatter.normalizeTriStateRoadName(rawStepRoad)
-                .ifBlank { rawStepRoad }
+            val stepRoad = formatClusterPlainRoad(effectiveStep.roadName)
+                .ifBlank { formatClusterPlainRoad(currentRoadName) }
             val stepInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(effectiveStep.instruction)
                 .ifBlank { effectiveStep.instruction.trim() }
             val maneuverType = mapManeuverType(effectiveStep.maneuverDirection, effectiveStep.exitNumber)
@@ -729,8 +747,7 @@ class ClusterNavigationController(
 
             val preview = effectiveStep.nextStep
             if (preview != null && (preview.instruction.isNotBlank() || preview.roadName.isNotBlank())) {
-                val previewRoad = AddressDisplayFormatter.normalizeTriStateRoadName(preview.roadName)
-                    .ifBlank { preview.roadName.trim() }
+                val previewRoad = formatClusterPlainRoad(preview.roadName)
                 val previewInstruction = AddressDisplayFormatter.normalizeNavigationInstruction(preview.instruction)
                     .ifBlank { preview.instruction.trim() }
                 val previewCue = buildStepCueText(
@@ -1220,8 +1237,8 @@ class ClusterNavigationController(
                 return
             }
 
-            val normalizedRoad = ActiveNavigationState.normalizeRoadName(currentRoadName)
-                .ifBlank { resolvedCenterNavState.currentRoad }
+            val normalizedRoad = formatClusterPlainRoad(currentRoadName)
+                .ifBlank { formatClusterPlainRoad(resolvedCenterNavState.currentRoad) }
                 .takeIf { it.isNotEmpty() }
 
             lastCachedSyncParams = CachedClusterSyncParams(

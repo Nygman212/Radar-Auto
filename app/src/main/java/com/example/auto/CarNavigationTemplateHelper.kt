@@ -10,7 +10,9 @@ import androidx.car.app.model.Distance
 import androidx.car.app.navigation.model.Maneuver
 import androidx.car.app.navigation.model.Step
 import androidx.car.app.navigation.model.TravelEstimate
+import com.example.service.AddressDisplayFormatter
 import com.example.service.EtaStabilizer
+import com.example.service.UniversalRoadFormatter
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
 import java.util.TimeZone
@@ -93,11 +95,41 @@ object CarNavigationTemplateHelper {
     }
 
     /**
+     * Formats a road label for Play-compliant Android Auto `NavigationTemplate` steps using
+     * [UniversalRoadFormatter.formatRoad] with `supportsRouteShields = false` (strictly normalized
+     * plain text with zero custom shield bitmaps, `\uFFFC` replacement chars, or `[shield]` markup).
+     * Returns `""` for blank inputs or uncommitted `"Unknown"` placeholders.
+     */
+    fun formatTemplatePlainRoad(raw: String?): String {
+        if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(raw)) return ""
+        val plain = UniversalRoadFormatter.formatRoad(
+            raw = raw,
+            supportsRouteShields = false,
+            preserveHouseNumber = false
+        ).plainText.trim()
+        return if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(plain)) "" else plain
+    }
+
+    /**
+     * Normalizes maneuver cue text for Play-compliant Android Auto `NavigationTemplate` steps,
+     * permanently rewriting Cuomo/MCB aliases to `"Tappan Zee Bridge"` and normalizing route text
+     * with zero custom bitmaps.
+     */
+    fun formatTemplateCueText(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "Continue on route"
+        val rewritten = UniversalRoadFormatter.rewriteTappanZeeAliases(trimmed)
+        return AddressDisplayFormatter.normalizeNavigationInstruction(rewritten)
+            .ifBlank { rewritten.trim() }
+            .ifBlank { "Continue on route" }
+    }
+
+    /**
      * Formats the Android Auto navigation card cue with a bold target road/exit prefix directly
      * beneath the distance countdown so drivers can scan the upcoming street in <1 second.
      */
     fun buildFormattedStepCue(step: NavStepPreview): CharSequence {
-        val road = step.roadName.trim()
+        val road = formatTemplatePlainRoad(step.roadName)
         val exitPrefix = step.exitNumber?.trim()?.takeIf { it.isNotBlank() }?.let { "Exit $it" }
         val headline = when {
             exitPrefix != null && road.isNotBlank() -> "$exitPrefix • $road"
@@ -105,7 +137,7 @@ object CarNavigationTemplateHelper {
             road.isNotBlank() -> road
             else -> ""
         }
-        val instr = step.instruction.trim().ifBlank { "Continue on route" }
+        val instr = formatTemplateCueText(step.instruction)
         if (headline.isBlank()) return instr
         val sb = SpannableStringBuilder()
         sb.append(headline)
@@ -121,7 +153,7 @@ object CarNavigationTemplateHelper {
         val cue = buildFormattedStepCue(step)
         val builder = Step.Builder(cue)
             .setManeuver(maneuver)
-        val road = step.roadName.trim()
+        val road = formatTemplatePlainRoad(step.roadName)
         if (road.isNotBlank()) {
             builder.setRoad(road)
         }

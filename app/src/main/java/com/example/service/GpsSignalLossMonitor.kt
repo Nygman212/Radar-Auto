@@ -43,7 +43,23 @@ class GpsSignalLossMonitor {
         const val GARAGE_CRISP_LOCK_RELEASE_ACCURACY_METERS: Float = 25.0f
         /** Consecutive crisp outdoor GNSS fixes required to auto-release an active Saved Garage Mute. */
         const val GARAGE_CRISP_LOCK_RELEASE_CONSECUTIVE_FIXES: Int = 2
+        /** Minimum continuous solid-lock span (ms) for any single source to release Garage Mute immediately. */
+        const val GARAGE_SOLID_LOCK_RELEASE_HOLD_MS: Long = 2_000L
+        /** Maximum gap (ms) allowed between consecutive solid-lock ticks (rejects sporadic work-garage pings). */
+        const val GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS: Long = 1_500L
+        /** Minimum consecutive solid-lock ticks required before a source qualifies for 2s Garage Release. */
+        const val GARAGE_SOLID_LOCK_MIN_CONSECUTIVE_TICKS: Int = 3
+        /** Maximum raw horizontal accuracy (meters) qualifying a true satellite or CAR_LOC fix as solid. */
+        const val GARAGE_SOLID_LOCK_MAX_ACCURACY_METERS: Float = GARAGE_CRISP_LOCK_RELEASE_ACCURACY_METERS
+        const val SOLID_LOCK_RELEASE_HOLD_MS: Long = GARAGE_SOLID_LOCK_RELEASE_HOLD_MS
+        const val SOLID_LOCK_SOURCE_STALE_MS: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS
         private const val MPS_TO_MPH: Double = 2.23693629
+
+        enum class SolidLockSource {
+            PHONE_GNSS,
+            CAR_LOC,
+            R8W_GPS
+        }
 
         data class GeofenceGarageEvaluation(
             val isGeofenceGarageMuteActive: Boolean,
@@ -244,6 +260,135 @@ class GpsSignalLossMonitor {
         ): Boolean = isSavedGarageMuteActive(state) &&
             consecutiveCrispFixes >= requiredCrispFixes.coerceAtLeast(1)
 
+        internal fun updateSolidLockSourceStreak(
+            previous: SolidLockSourceStreak,
+            isSolidNow: Boolean,
+            nowMs: Long,
+            maxTickGapMs: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS
+        ): SolidLockSourceStreak {
+            if (!isSolidNow) return SolidLockSourceStreak()
+            val safeMaxGapMs = maxTickGapMs.coerceAtLeast(0L)
+            return if (
+                previous.consecutiveTicks <= 0 ||
+                previous.solidSinceMs <= 0L ||
+                nowMs < previous.lastSolidTickMs ||
+                (nowMs - previous.lastSolidTickMs) > safeMaxGapMs
+            ) {
+                SolidLockSourceStreak(
+                    solidSinceMs = nowMs,
+                    lastSolidTickMs = nowMs,
+                    consecutiveTicks = 1
+                )
+            } else {
+                previous.copy(
+                    lastSolidTickMs = nowMs,
+                    consecutiveTicks = previous.consecutiveTicks + 1
+                )
+            }
+        }
+
+        internal fun isSolidLockStreakQualified(
+            streak: SolidLockSourceStreak,
+            nowMs: Long,
+            holdMs: Long = GARAGE_SOLID_LOCK_RELEASE_HOLD_MS,
+            maxTickGapMs: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS,
+            minConsecutiveTicks: Int = GARAGE_SOLID_LOCK_MIN_CONSECUTIVE_TICKS
+        ): Boolean {
+            val safeHoldMs = holdMs.coerceAtLeast(0L)
+            val safeMaxGapMs = maxTickGapMs.coerceAtLeast(0L)
+            val safeMinTicks = minConsecutiveTicks.coerceAtLeast(1)
+            return streak.consecutiveTicks >= safeMinTicks &&
+                streak.solidSinceMs > 0L &&
+                streak.lastSolidTickMs >= streak.solidSinceMs &&
+                (streak.lastSolidTickMs - streak.solidSinceMs) >= safeHoldMs &&
+                nowMs >= streak.lastSolidTickMs &&
+                (nowMs - streak.lastSolidTickMs) <= safeMaxGapMs
+        }
+
+        internal fun shouldReleaseGarageMuteOnPerSourceSolidLock(
+            phoneGnss: SolidLockSourceStreak,
+            carLoc: SolidLockSourceStreak,
+            detectorGps: SolidLockSourceStreak,
+            nowMs: Long,
+            holdMs: Long = GARAGE_SOLID_LOCK_RELEASE_HOLD_MS,
+            maxTickGapMs: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS,
+            minConsecutiveTicks: Int = GARAGE_SOLID_LOCK_MIN_CONSECUTIVE_TICKS
+        ): Boolean = isSolidLockStreakQualified(
+            streak = phoneGnss,
+            nowMs = nowMs,
+            holdMs = holdMs,
+            maxTickGapMs = maxTickGapMs,
+            minConsecutiveTicks = minConsecutiveTicks
+        ) || isSolidLockStreakQualified(
+            streak = carLoc,
+            nowMs = nowMs,
+            holdMs = holdMs,
+            maxTickGapMs = maxTickGapMs,
+            minConsecutiveTicks = minConsecutiveTicks
+        ) || isSolidLockStreakQualified(
+            streak = detectorGps,
+            nowMs = nowMs,
+            holdMs = holdMs,
+            maxTickGapMs = maxTickGapMs,
+            minConsecutiveTicks = minConsecutiveTicks
+        )
+
+        /**
+         * Pure-JVM helper returning `true` when a single location source has maintained a
+         * continuous, non-stale solid lock across confirmed ticks for at least [holdMs] (`2,000 ms`).
+         */
+        fun isSourceSolidLockHeld(
+            lockSinceMs: Long?,
+            lastConfirmedAtMs: Long?,
+            nowMs: Long,
+            holdMs: Long = GARAGE_SOLID_LOCK_RELEASE_HOLD_MS,
+            staleMs: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS
+        ): Boolean {
+            val startMs = lockSinceMs ?: return false
+            val confirmedMs = lastConfirmedAtMs ?: return false
+            if (startMs <= 0L || confirmedMs <= 0L || nowMs < startMs || confirmedMs < startMs) {
+                return false
+            }
+            val safeStaleMs = staleMs.coerceAtLeast(0L)
+            val ageMs = nowMs - confirmedMs
+            if (ageMs < 0L || ageMs > safeStaleMs) return false
+            return (confirmedMs - startMs) >= holdMs.coerceAtLeast(0L)
+        }
+
+        fun shouldReleaseGarageMuteOnTwoSecondSolidLock(
+            isGarageMuteActive: Boolean,
+            nowMs: Long,
+            phoneGnssLockSinceMs: Long? = null,
+            phoneGnssLastFixAtMs: Long? = phoneGnssLockSinceMs,
+            carLocLockSinceMs: Long? = null,
+            carLocLastFixAtMs: Long? = carLocLockSinceMs,
+            r8wLockSinceMs: Long? = null,
+            r8wLastConfirmedAtMs: Long? = r8wLockSinceMs,
+            holdMs: Long = GARAGE_SOLID_LOCK_RELEASE_HOLD_MS,
+            staleMs: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS
+        ): Boolean {
+            if (!isGarageMuteActive) return false
+            return isSourceSolidLockHeld(
+                lockSinceMs = phoneGnssLockSinceMs,
+                lastConfirmedAtMs = phoneGnssLastFixAtMs,
+                nowMs = nowMs,
+                holdMs = holdMs,
+                staleMs = staleMs
+            ) || isSourceSolidLockHeld(
+                lockSinceMs = carLocLockSinceMs,
+                lastConfirmedAtMs = carLocLastFixAtMs,
+                nowMs = nowMs,
+                holdMs = holdMs,
+                staleMs = staleMs
+            ) || isSourceSolidLockHeld(
+                lockSinceMs = r8wLockSinceMs,
+                lastConfirmedAtMs = r8wLastConfirmedAtMs,
+                nowMs = nowMs,
+                holdMs = holdMs,
+                staleMs = staleMs
+            )
+        }
+
         /**
          * Legacy predicate for an active geofence-only Garage Mute state (`isGpsLost == false`).
          * Under GPS-loss-only Garage Mode, Saved Garage Mutes activate only when GPS is lost or
@@ -273,8 +418,12 @@ class GpsSignalLossMonitor {
             exitHysteresisMeters: Double = GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS,
             exitSpeedMph: Double = GARAGE_GEOFENCE_EXIT_SPEED_MPH,
             isGpsSignalDegradedOrLost: Boolean = false,
-            isDetectorGpsLost: Boolean = false
+            isDetectorGpsLost: Boolean = false,
+            hasPerSourceSolidLockRelease: Boolean = false
         ): GeofenceGarageEvaluation {
+            if (hasPerSourceSolidLockRelease) {
+                return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
+            }
             if (!isGpsSignalDegradedOrLost && !isDetectorGpsLost) {
                 return GeofenceGarageEvaluation(isGeofenceGarageMuteActive = false)
             }
@@ -369,8 +518,10 @@ class GpsSignalLossMonitor {
             nowMs: Long? = null,
             spikeDelayMs: Long = GARAGE_UNMUTE_SPIKE_DELAY_MS,
             isGpsSignalDegradedOrLost: Boolean = state.isGpsLost,
-            isDetectorGpsLost: Boolean = false
+            isDetectorGpsLost: Boolean = false,
+            hasPerSourceSolidLockRelease: Boolean = false
         ): Boolean {
+            if (hasPerSourceSolidLockRelease) return false
             if (!state.isMutedForGpsLoss || state.matchedZoneId.isNullOrBlank()) return false
             if (!isGpsSignalDegradedOrLost && !isDetectorGpsLost) return false
             val effectiveExitSpeedMph = maxOf(maxSpeedMph, exitSpeedMph)
@@ -447,8 +598,12 @@ class GpsSignalLossMonitor {
             spikeDelayMs: Long = GARAGE_UNMUTE_SPIKE_DELAY_MS,
             maxTickGapMs: Long = GARAGE_UNMUTE_SPIKE_MAX_TICK_GAP_MS,
             isGpsSignalDegradedOrLost: Boolean = state.isGpsLost,
-            isDetectorGpsLost: Boolean = false
+            isDetectorGpsLost: Boolean = false,
+            hasPerSourceSolidLockRelease: Boolean = false
         ): GpsLossMuteState {
+            if (hasPerSourceSolidLockRelease) {
+                return GpsLossMuteState()
+            }
             if (!state.isMutedForGpsLoss || state.matchedZoneId.isNullOrBlank()) {
                 return state
             }
@@ -583,6 +738,12 @@ class GpsSignalLossMonitor {
         }
     }
 
+    internal data class SolidLockSourceStreak(
+        val solidSinceMs: Long = 0L,
+        val lastSolidTickMs: Long = 0L,
+        val consecutiveTicks: Int = 0
+    )
+
     private var lastGoodLocation: Location? = null
     private var lastGoodLat: Double? = null
     private var lastGoodLng: Double? = null
@@ -592,12 +753,29 @@ class GpsSignalLossMonitor {
     private var consecutiveCrispOutdoorFixes: Int = 0
     private var state: GpsLossMuteState = GpsLossMuteState()
     private var dismissedPromptForCurrentOutage: Boolean = false
+    private var phoneGnssSolidLockStreak: SolidLockSourceStreak = SolidLockSourceStreak()
+    private var carLocSolidLockStreak: SolidLockSourceStreak = SolidLockSourceStreak()
+    private var detectorGpsSolidLockStreak: SolidLockSourceStreak = SolidLockSourceStreak()
+    private var lastReleasedByTwoSecondSolidLock: Boolean = false
 
     fun currentState(): GpsLossMuteState = state
 
     fun isGeofenceGarageMuteActive(): Boolean = isGeofenceGarageMuteState(state)
 
     fun consecutiveCrispOutdoorFixCount(): Int = consecutiveCrispOutdoorFixes
+
+    fun wasLastReleasedByTwoSecondSolidLock(): Boolean = lastReleasedByTwoSecondSolidLock
+
+    fun clearActiveMuteForPerSourceSolidLock(): GpsLossMuteState {
+        if (state.isMutedForGpsLoss || state.isGpsLost || state.shouldPromptSaveZone) {
+            activeGeofenceZoneId = null
+            consecutiveCrispOutdoorFixes = 0
+            dismissedPromptForCurrentOutage = false
+            lastReleasedByTwoSecondSolidLock = true
+            state = GpsLossMuteState()
+        }
+        return state
+    }
 
     fun onLocationUpdate(
         location: Location,
@@ -606,8 +784,28 @@ class GpsSignalLossMonitor {
         nowMs: Long = System.currentTimeMillis(),
         speedMph: Double? = null,
         carHardwareSpeedMph: Double? = null,
-        isDetectorGpsLost: Boolean = false
+        isDetectorGpsLost: Boolean = false,
+        hasPerSourceSolidLockRelease: Boolean = false
     ): Pair<GpsLossMuteState, GpsLossZone?> {
+        if (hasPerSourceSolidLockRelease) {
+            if (location.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+                val rawAcc = if (location.hasAccuracy() && location.accuracy.isFinite() && location.accuracy > 0f) {
+                    location.accuracy
+                } else {
+                    12f
+                }
+                if (rawAcc <= DEGRADED_ACCURACY_METERS) {
+                    lastGoodLocation = Location(location)
+                    if (location.latitude.isFinite() && location.longitude.isFinite()) {
+                        lastGoodLat = location.latitude
+                        lastGoodLng = location.longitude
+                        if (roadName.isNotBlank()) lastGoodRoadName = roadName
+                        lastGoodFixAtMs = nowMs
+                    }
+                }
+            }
+            return clearActiveMuteForPerSourceSolidLock() to null
+        }
         if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
             return state to null
         }
@@ -640,7 +838,8 @@ class GpsSignalLossMonitor {
             speedMph = effectiveGnssSpeed,
             carHardwareSpeedMph = carHardwareSpeedMph,
             isDeadReckoning = false,
-            isDetectorGpsLost = isDetectorGpsLost
+            isDetectorGpsLost = isDetectorGpsLost,
+            hasPerSourceSolidLockRelease = false
         )
     }
 
@@ -648,9 +847,9 @@ class GpsSignalLossMonitor {
      * Pure, JVM-testable location update evaluator enforcing GPS-loss-only Saved Garage Mode:
      * 1. Saved Garage Mute Zones NEVER activate on crisp outdoor GPS fixes (even inside the zone
      *    radius at `<= 15.0 mph`).
-     * 2. Consecutive crisp outdoor fixes (`<= 25.0 m` for `>= 2` consecutive non-DR fixes)
-     *    auto-release any active Saved Garage Mute immediately, even while spatially inside the
-     *    saved zone radius or stopped at a nearby street.
+     * 2. Consecutive crisp outdoor fixes (`<= 25.0 m` for `>= 2` consecutive non-DR fixes) or an
+     *    explicit [hasPerSourceSolidLockRelease] auto-release any active Saved Garage Mute
+     *    immediately, even while spatially inside the saved zone radius or stopped at `0 mph`.
      * 3. While GPS is actually lost or degraded (`> 85.0 m`, invalid accuracy, or watchdog timeout),
      *    activates/holds Saved Garage Mute with the existing `15.0` / `17.0 mph` + `2,500 ms`
      *    continuous speed-spike hold cushion.
@@ -665,13 +864,23 @@ class GpsSignalLossMonitor {
         speedMph: Double? = null,
         carHardwareSpeedMph: Double? = null,
         isDeadReckoning: Boolean = false,
-        isDetectorGpsLost: Boolean = false
+        isDetectorGpsLost: Boolean = false,
+        hasPerSourceSolidLockRelease: Boolean = false
     ): Pair<GpsLossMuteState, GpsLossZone?> {
+        val hasFiniteCoords = lat.isFinite() && lng.isFinite()
+        val isDegraded = isGpsAccuracyDegraded(accuracyMeters)
+        if (hasPerSourceSolidLockRelease) {
+            if (!isDeadReckoning && !isDegraded && hasFiniteCoords) {
+                lastGoodLat = lat
+                lastGoodLng = lng
+                if (roadName.isNotBlank()) lastGoodRoadName = roadName
+                lastGoodFixAtMs = nowMs
+            }
+            return clearActiveMuteForPerSourceSolidLock() to null
+        }
         if (isDeadReckoning) {
             return state to null
         }
-        val hasFiniteCoords = lat.isFinite() && lng.isFinite()
-        val isDegraded = isGpsAccuracyDegraded(accuracyMeters)
         val isCrispOutdoorFix = isCrispOutdoorGpsFix(accuracyMeters, isDeadReckoning = false)
         val resolvedGnssSpeedMph = if (!isDegraded && speedMph != null && speedMph.isFinite()) {
             speedMph
@@ -950,8 +1159,12 @@ class GpsSignalLossMonitor {
         inExplicitTunnel: Boolean = false,
         isDetectorGpsLost: Boolean = false,
         fallbackLat: Double? = null,
-        fallbackLng: Double? = null
+        fallbackLng: Double? = null,
+        hasPerSourceSolidLockRelease: Boolean = false
     ): Pair<GpsLossMuteState, GpsLossZone?> {
+        if (hasPerSourceSolidLockRelease) {
+            return clearActiveMuteForPerSourceSolidLock() to null
+        }
         val maxKnownSpeedMph = listOfNotNull(
             liveGnssSpeedMph?.takeIf { it.isFinite() },
             carHardwareSpeedMph?.takeIf { it.isFinite() }
@@ -1187,6 +1400,7 @@ class GpsSignalLossMonitor {
         val previouslyMutedForSameZone = state.isMutedForGpsLoss && matched != null && state.matchedZoneId == matched.id
         state = if (matched != null) {
             activeGeofenceZoneId = matched.id
+            lastReleasedByTwoSecondSolidLock = false
             GpsLossMuteState(
                 isGpsLost = true,
                 isMutedForGpsLoss = true,
@@ -1241,6 +1455,7 @@ class GpsSignalLossMonitor {
         )
         activeGeofenceZoneId = zone.id
         consecutiveCrispOutdoorFixes = 0
+        lastReleasedByTwoSecondSolidLock = false
         state = state.copy(
             isGpsLost = true,
             isMutedForGpsLoss = true,
@@ -1267,6 +1482,10 @@ class GpsSignalLossMonitor {
         activeGeofenceZoneId = null
         consecutiveCrispOutdoorFixes = 0
         dismissedPromptForCurrentOutage = false
+        phoneGnssSolidLockStreak = SolidLockSourceStreak()
+        carLocSolidLockStreak = SolidLockSourceStreak()
+        detectorGpsSolidLockStreak = SolidLockSourceStreak()
+        lastReleasedByTwoSecondSolidLock = false
         state = GpsLossMuteState()
     }
 

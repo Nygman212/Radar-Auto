@@ -341,15 +341,26 @@ class Step11207HotfixTest {
         assertEquals("S State St", tiedAtLowSpeed.roadName)
         assertEquals(30, tiedAtLowSpeed.limitMph)
 
-        // At >= 5.0 mph, tie-breaker does not force committed road over primary candidate
-        val normalAtSpeed = speedLimitProvider.parseTomTomReverseGeocodeJson(
+        // At >= 5.0 mph (Build 111 / Carbon 110.11.21.1e), committed-road continuity prefers the
+        // matching committed road over index-0 cross-streets unless expectedRouteRoadName overrides it.
+        val continuityAtSpeed = speedLimitProvider.parseTomTomReverseGeocodeJson(
             rawJson = reverseJson,
             currentSpeedMph = 5.0,
             isHighwayContext = false,
             currentCommittedRoadName = "S State St"
         )
-        assertEquals("Greenwich Ave", normalAtSpeed.roadName)
-        assertEquals(25, normalAtSpeed.limitMph)
+        assertEquals("S State St", continuityAtSpeed.roadName)
+        assertEquals(30, continuityAtSpeed.limitMph)
+
+        val expectedRouteOverride = speedLimitProvider.parseTomTomReverseGeocodeJson(
+            rawJson = reverseJson,
+            currentSpeedMph = 5.0,
+            isHighwayContext = false,
+            currentCommittedRoadName = "S State St",
+            expectedRouteRoadName = "Greenwich Ave"
+        )
+        assertEquals("Greenwich Ave", expectedRouteOverride.roadName)
+        assertEquals(25, expectedRouteOverride.limitMph)
     }
 
     @Test

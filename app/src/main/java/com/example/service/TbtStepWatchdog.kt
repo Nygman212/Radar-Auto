@@ -409,7 +409,8 @@ class TbtStepWatchdog {
         currentLegBearingDeg: Double?,
         nowMs: Long,
         projectedProgressMeters: Double? = null,
-        stepCumulativeOffsetMeters: Double? = null
+        stepCumulativeOffsetMeters: Double? = null,
+        maneuverDirection: ManeuverDirection? = null
     ): TbtWatchdogAction {
         if (totalSteps <= 0 || stepIndex < 0 || stepIndex >= totalSteps) {
             if (totalSteps > 0 && stepIndex != -1) {
@@ -434,20 +435,51 @@ class TbtStepWatchdog {
             resetStepProgress(stepIndex)
         }
 
-        val passedCumulativeOffset = projectedProgressMeters != null &&
+        val hasCumulativeProjection = projectedProgressMeters != null &&
             stepCumulativeOffsetMeters != null &&
             projectedProgressMeters.isFinite() &&
             stepCumulativeOffsetMeters.isFinite() &&
-            stepCumulativeOffsetMeters > 0.0 &&
-            projectedProgressMeters >= stepCumulativeOffsetMeters
+            stepCumulativeOffsetMeters > 0.0
+        val passedCumulativeOffset = hasCumulativeProjection &&
+            projectedProgressMeters!! >= stepCumulativeOffsetMeters!!
 
-        // 0. Immediate Passed-Intersection / < 25m (~82 ft) Deterministic Advance Check:
-        //    Advance immediately when remaining distance drops below 25 m (~82 ft) on an intermediate
-        //    maneuver or when projected polyline distance passes the step's cumulative route offset.
-        if (distanceToManeuverMeters <= PASSED_ZERO_DISTANCE_METERS ||
-            passedCumulativeOffset ||
-            (stepIndex < totalSteps - 1 && distanceToManeuverMeters < DETERMINISTIC_ADVANCE_RADIUS_METERS)
-        ) {
+        val isDirectionalTurn = when {
+            maneuverDirection != null ->
+                maneuverDirection != ManeuverDirection.DEPART &&
+                    maneuverDirection != ManeuverDirection.ARRIVE &&
+                    maneuverDirection != ManeuverDirection.STRAIGHT
+            currentLegBearingDeg != null && nextLegBearingDeg != null &&
+                currentLegBearingDeg.isFinite() && nextLegBearingDeg.isFinite() ->
+                AheadFilter.shortestCircularAngleDiffDeg(currentLegBearingDeg, nextLegBearingDeg) >=
+                    NavigatorHolder.SPLIT_JUNCTION_MIN_TURN_ANGLE_DEG
+            vehicleBearingDeg != null && nextLegBearingDeg != null &&
+                vehicleBearingDeg.isFinite() && nextLegBearingDeg.isFinite() ->
+                AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, nextLegBearingDeg) >
+                    NEXT_LEG_BEARING_TOLERANCE_DEG
+            else -> false
+        }
+
+        val shouldDeterministicAdvance = if (isDirectionalTurn && stepIndex < totalSteps - 1) {
+            NavigatorHolder.shouldAdvanceActiveManeuverStep(
+                maneuverDirection = maneuverDirection ?: ManeuverDirection.LEFT,
+                distanceToManeuverMeters = distanceToManeuverMeters,
+                projectedProgressMeters = if (hasCumulativeProjection) projectedProgressMeters else null,
+                stepTargetOffsetMeters = if (hasCumulativeProjection) stepCumulativeOffsetMeters else null,
+                vehicleBearingDeg = vehicleBearingDeg,
+                approachLegBearingDeg = currentLegBearingDeg,
+                nextLegBearingDeg = nextLegBearingDeg,
+                stepAdvanceRadiusMeters = DETERMINISTIC_ADVANCE_RADIUS_METERS
+            )
+        } else {
+            distanceToManeuverMeters <= PASSED_ZERO_DISTANCE_METERS ||
+                passedCumulativeOffset ||
+                (stepIndex < totalSteps - 1 && distanceToManeuverMeters < DETERMINISTIC_ADVANCE_RADIUS_METERS)
+        }
+
+        // 0. Immediate Passed-Intersection / Deterministic Advance Check:
+        //    For directional turns, honors NavigatorHolder.shouldAdvanceActiveManeuverStep (+8m past
+        //    anchor or post-turn heading alignment onto nextLegBearingDeg, never popping < 25m early).
+        if (shouldDeterministicAdvance) {
             return if (stepIndex < totalSteps - 1) {
                 val targetIdx = stepIndex + 1
                 resetStepProgress(targetIdx)
@@ -456,7 +488,7 @@ class TbtStepWatchdog {
                     reason = if (passedCumulativeOffset) {
                         "Projected polyline progress passed step cumulative offset — deterministic step advance"
                     } else {
-                        "Reached maneuver (< 25 m / ~82 ft) — deterministic step advance"
+                        "Reached maneuver — deterministic step advance"
                     }
                 )
             } else {

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -57,6 +58,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -78,12 +80,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auto.DrivingSessionPanelView
+import com.example.auto.RouteShieldDrawableFactory
+import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatUiState
 import com.example.state.ActiveTripTelemetry
 import com.example.state.CrowdVoteType
 import com.example.state.FilterMode
 import com.example.state.HeatMapCluster
+import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
 import com.example.state.RadarDirection
 import com.example.state.RoadAlert
@@ -112,7 +118,9 @@ internal fun RouteAndTripCombinedCard(
     val tc = RadarTheme.colors
     val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val carHardwareIsElectric by RadarAppState.carHardwareIsElectric.collectAsStateWithLifecycle()
+    val settings by RadarAppState.settings.collectAsStateWithLifecycle()
     val isActiveVehicleEv = activeVehicleProfile.isResolvedElectricVehicle(carHardwareIsElectric)
+    val isSatelliteHalo = settings.mapViewTheme == MapViewTheme.SATELLITE
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(tc.cardBorderWidth, MaterialTheme.colorScheme.outline),
@@ -210,13 +218,40 @@ internal fun RouteAndTripCombinedCard(
                         destinationName != null -> "Calculating turn-by-turn route..."
                         else -> "Monitoring ahead cone without active destination"
                     }
+                    val cleanRoadName = roadName?.trim().orEmpty()
+                    val formattedRoad = remember(cleanRoadName) {
+                        UniversalRoadFormatter.formatRoad(
+                            raw = cleanRoadName,
+                            supportsRouteShields = true,
+                            preserveHouseNumber = false
+                        )
+                    }
+                    val (roadAnnotated, roadInlineContent) = remember(formattedRoad, isSatelliteHalo) {
+                        RouteShieldDrawableFactory.buildComposeInlineText(
+                            display = formattedRoad,
+                            isSatelliteHalo = isSatelliteHalo,
+                            badgeSizeSp = 12.sp
+                        )
+                    }
                     Text(
-                        text = if (!roadName.isNullOrBlank()) "$subtitle ($roadName)" else subtitle,
+                        text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = tc.textSecondary,
-                        maxLines = 2,
+                        maxLines = if (formattedRoad.plainText.isNotEmpty()) 1 else 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (formattedRoad.plainText.isNotEmpty()) {
+                        Text(
+                            text = roadAnnotated,
+                            inlineContent = roadInlineContent,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = tc.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("cockpit_route_trip_road_name")
+                        )
+                    }
                 }
             }
 
@@ -379,7 +414,7 @@ internal fun SessionBandCounterPillsRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         SessionBandCounterPill(
-            label = "Ka ${trip.kaBandCount}",
+            label = DrivingSessionPanelView.formatSessionBandPillText("Ka", trip.kaBandCount),
             isActive = trip.kaBandCount > 0,
             activeFillColor = Color(0xFFDC2626),
             activeStrokeColor = Color(0xFFFCA5A5),
@@ -387,7 +422,7 @@ internal fun SessionBandCounterPillsRow(
             modifier = Modifier.weight(1f)
         )
         SessionBandCounterPill(
-            label = "K ${trip.kBandCount}",
+            label = DrivingSessionPanelView.formatSessionBandPillText("K", trip.kBandCount),
             isActive = trip.kBandCount > 0,
             activeFillColor = Color(0xFFD97706),
             activeStrokeColor = Color(0xFFFCD34D),
@@ -395,7 +430,7 @@ internal fun SessionBandCounterPillsRow(
             modifier = Modifier.weight(1f)
         )
         SessionBandCounterPill(
-            label = "L ${trip.laserBandCount}",
+            label = DrivingSessionPanelView.formatSessionBandPillText("L", trip.laserBandCount),
             isActive = trip.laserBandCount > 0,
             activeFillColor = Color(0xFF9333EA),
             activeStrokeColor = Color(0xFFD8B4FE),
@@ -403,7 +438,7 @@ internal fun SessionBandCounterPillsRow(
             modifier = Modifier.weight(1f)
         )
         SessionBandCounterPill(
-            label = "X ${trip.xBandCount}",
+            label = DrivingSessionPanelView.formatSessionBandPillText("X", trip.xBandCount),
             isActive = trip.xBandCount > 0,
             activeFillColor = Color(0xFF059669),
             activeStrokeColor = Color(0xFF6EE7B7),
@@ -411,7 +446,7 @@ internal fun SessionBandCounterPillsRow(
             modifier = Modifier.weight(1f)
         )
         SessionBandCounterPill(
-            label = "M ${trip.mrcdPopCount}",
+            label = DrivingSessionPanelView.formatSessionBandPillText("M", trip.mrcdPopCount),
             isActive = trip.mrcdPopCount > 0,
             activeFillColor = Color(0xFFB45309),
             activeStrokeColor = Color(0xFFFDE68A),
@@ -419,7 +454,7 @@ internal fun SessionBandCounterPillsRow(
             modifier = Modifier.weight(1f)
         )
         SessionBandCounterPill(
-            label = "W $wazeCount",
+            label = DrivingSessionPanelView.formatSessionBandPillText("W", wazeCount),
             isActive = wazeCount > 0 || isWazeAlertLive,
             activeFillColor = Color(0xFF0EA5E9),
             activeStrokeColor = Color(0xFF7DD3FC),
@@ -443,6 +478,7 @@ private fun SessionBandCounterPill(
     val textColor = if (isActive) Color.White else Color(0xFF94A3B8)
     Box(
         modifier = modifier
+            .defaultMinSize(minWidth = 42.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(bgColor)
             .border(1.dp, borderColor, RoundedCornerShape(6.dp))
@@ -455,6 +491,7 @@ private fun SessionBandCounterPill(
             fontFamily = MonoFontFamily,
             fontWeight = FontWeight.Bold,
             fontSize = 10.sp,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
             color = textColor,
             maxLines = 1,
             softWrap = false,

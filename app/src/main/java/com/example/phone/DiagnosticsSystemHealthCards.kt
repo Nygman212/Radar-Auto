@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileOpen
@@ -60,6 +61,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -975,6 +977,179 @@ fun DiagnosticsSnapshotActionRow(
                 color = SignalEmerald,
                 modifier = Modifier.testTag("diagnostics_full_snapshot_copied_notice")
             )
+        }
+    }
+}
+
+/**
+ * Narrow-screen-safe (`< 400 dp` friendly) One-Button Diagnostic `.zip` Export card pinned
+ * alongside [DiagnosticsSnapshotActionRow]. Persists the Sanitized vs. Full / Raw privacy mode
+ * globally without coupling to Driver Mode silos or Bandit CH 19 UI copy.
+ */
+@Composable
+fun DiagnosticsBundleExportCard(
+    exportSanitized: Boolean,
+    exportState: DiagnosticBundleExportUiState,
+    onSelectExportSanitized: (Boolean) -> Unit,
+    onExportZipClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(
+            colors.cardBorderWidth,
+            colors.accent.copy(alpha = 0.45f)
+        ),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("diag_export_zip_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = null,
+                    tint = if (exportSanitized) SignalEmerald else RadarAmber,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Diagnostic Bundle Export",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = exportSanitized,
+                    onClick = { onSelectExportSanitized(true) },
+                    enabled = !exportState.isExporting,
+                    label = {
+                        Text(
+                            text = "Sanitized (Default)",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = SignalEmerald.copy(alpha = 0.18f),
+                        selectedLabelColor = SignalEmerald
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diag_export_mode_sanitized")
+                )
+                FilterChip(
+                    selected = !exportSanitized,
+                    onClick = { onSelectExportSanitized(false) },
+                    enabled = !exportState.isExporting,
+                    label = {
+                        Text(
+                            text = "Full / Raw",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = RadarAmber.copy(alpha = 0.2f),
+                        selectedLabelColor = RadarAmber
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diag_export_mode_raw")
+                )
+            }
+
+            Text(
+                text = if (exportSanitized) {
+                    "Sanitized scrubs GPS coords, saved places, MACs, VINs & streets. Both modes always redact API keys."
+                } else {
+                    "Full / Raw keeps GPS coords, MACs, VINs & streets for private debugging. API keys are still redacted."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+
+            FilledTonalButton(
+                onClick = onExportZipClick,
+                enabled = !exportState.isExporting,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("diag_export_zip_button")
+            ) {
+                if (exportState.isExporting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Exporting Diagnostics (.zip)...",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Export Diagnostics (.zip)",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+
+            val statusText = exportState.statusMessage
+            if (!statusText.isNullOrBlank()) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        exportState.isError -> LaserCrimson
+                        exportState.isExporting -> colors.textSecondary
+                        else -> SignalEmerald
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diag_export_zip_status")
+                )
+            }
         }
     }
 }

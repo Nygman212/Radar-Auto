@@ -75,6 +75,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -82,7 +83,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auto.RouteShieldDrawableFactory
 import com.example.service.NavigatorHolder
+import com.example.service.UniversalRoadFormatter
 import com.example.state.EvEfficiencyUnit
 import com.example.state.EvRangeAlertTier
 import com.example.state.EvRangeEstimator
@@ -90,6 +93,7 @@ import com.example.state.EvTelemetryState
 import com.example.state.LaneDirection
 import com.example.state.LaneGuidanceOption
 import com.example.state.ManeuverDirection
+import com.example.state.MapViewTheme
 import com.example.state.NavSdkStatus
 import com.example.state.RadarAppState
 import com.example.ui.theme.MonoFontFamily
@@ -217,20 +221,76 @@ internal fun CockpitNextTurnPreviewCard(
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
+    val liveSettings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val isSatelliteHalo = liveSettings.mapViewTheme == MapViewTheme.SATELLITE
     val distanceText = remember(primaryDistanceMeters, useMetricUnits) {
         formatCockpitTurnDistance(primaryDistanceMeters, useMetricUnits)
     }
     val cleanRoadName = primaryRoadName.trim()
     val cleanInstruction = primaryInstruction.trim()
-    val primaryTargetText = when {
-        cleanRoadName.isNotEmpty() -> cleanRoadName
-        cleanInstruction.isNotEmpty() -> cleanInstruction
-        else -> primaryDirection.shortLabel
+    val formattedPrimaryTarget = remember(cleanRoadName, cleanInstruction) {
+        val raw = when {
+            cleanRoadName.isNotEmpty() -> cleanRoadName
+            cleanInstruction.isNotEmpty() -> cleanInstruction
+            else -> null
+        }
+        raw?.let {
+            UniversalRoadFormatter.formatRoad(
+                raw = it,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            )
+        }
     }
-    val secondaryActionText = when {
-        cleanRoadName.isNotEmpty() && cleanInstruction.isNotEmpty() &&
-            !cleanInstruction.equals(cleanRoadName, ignoreCase = true) -> cleanInstruction
-        else -> primaryDirection.shortLabel
+    val primaryTargetText = formattedPrimaryTarget?.plainText?.takeIf { it.isNotEmpty() }
+        ?: primaryDirection.shortLabel
+    val (primaryTargetAnnotated, primaryTargetInlineContent) = remember(
+        formattedPrimaryTarget,
+        primaryTargetText,
+        isSatelliteHalo
+    ) {
+        if (formattedPrimaryTarget != null && formattedPrimaryTarget.badges.isNotEmpty()) {
+            RouteShieldDrawableFactory.buildComposeInlineText(
+                display = formattedPrimaryTarget,
+                isSatelliteHalo = isSatelliteHalo,
+                badgeSizeSp = 14.sp
+            )
+        } else {
+            AnnotatedString(primaryTargetText) to emptyMap()
+        }
+    }
+    val formattedSecondaryAction = remember(cleanRoadName, cleanInstruction, primaryTargetText) {
+        if (
+            cleanRoadName.isNotEmpty() &&
+            cleanInstruction.isNotEmpty() &&
+            !cleanInstruction.equals(cleanRoadName, ignoreCase = true) &&
+            !cleanInstruction.equals(primaryTargetText, ignoreCase = true)
+        ) {
+            UniversalRoadFormatter.formatRoad(
+                raw = cleanInstruction,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            )
+        } else {
+            null
+        }
+    }
+    val secondaryActionText = formattedSecondaryAction?.plainText?.takeIf { it.isNotEmpty() }
+        ?: primaryDirection.shortLabel
+    val (secondaryActionAnnotated, secondaryActionInlineContent) = remember(
+        formattedSecondaryAction,
+        secondaryActionText,
+        isSatelliteHalo
+    ) {
+        if (formattedSecondaryAction != null && formattedSecondaryAction.badges.isNotEmpty()) {
+            RouteShieldDrawableFactory.buildComposeInlineText(
+                display = formattedSecondaryAction,
+                isSatelliteHalo = isSatelliteHalo,
+                badgeSizeSp = 12.sp
+            )
+        } else {
+            AnnotatedString(secondaryActionText) to emptyMap()
+        }
     }
     val cleanExit = primaryExitNumber?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
         if (raw.startsWith("exit", ignoreCase = true)) raw else "Exit $raw"
@@ -335,7 +395,8 @@ internal fun CockpitNextTurnPreviewCard(
                     }
 
                     Text(
-                        text = primaryTargetText,
+                        text = primaryTargetAnnotated,
+                        inlineContent = primaryTargetInlineContent,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = tc.textPrimary,
@@ -345,7 +406,8 @@ internal fun CockpitNextTurnPreviewCard(
                     )
 
                     Text(
-                        text = secondaryActionText,
+                        text = secondaryActionAnnotated,
+                        inlineContent = secondaryActionInlineContent,
                         style = MaterialTheme.typography.bodySmall,
                         color = tc.textSecondary,
                         maxLines = 1,
@@ -469,7 +531,8 @@ internal fun CockpitNextTurnPreviewCard(
                         CockpitUpcomingTurnStepRow(
                             index = idx,
                             item = stepItem,
-                            useMetricUnits = useMetricUnits
+                            useMetricUnits = useMetricUnits,
+                            isSatelliteHalo = isSatelliteHalo
                         )
                     }
                 }
@@ -482,7 +545,8 @@ internal fun CockpitNextTurnPreviewCard(
 private fun CockpitUpcomingTurnStepRow(
     index: Int,
     item: CockpitUpcomingTurnStepUiModel,
-    useMetricUnits: Boolean
+    useMetricUnits: Boolean,
+    isSatelliteHalo: Boolean = false
 ) {
     val tc = RadarTheme.colors
     val distanceText = remember(item.cumulativeDistanceMeters, useMetricUnits) {
@@ -490,10 +554,36 @@ private fun CockpitUpcomingTurnStepRow(
     }
     val cleanRoad = item.roadName.trim()
     val cleanInstr = item.instruction.trim()
-    val targetLabel = when {
-        cleanRoad.isNotEmpty() -> cleanRoad
-        cleanInstr.isNotEmpty() -> cleanInstr
-        else -> item.maneuverDirection.shortLabel
+    val formattedTarget = remember(cleanRoad, cleanInstr) {
+        val raw = when {
+            cleanRoad.isNotEmpty() -> cleanRoad
+            cleanInstr.isNotEmpty() -> cleanInstr
+            else -> null
+        }
+        raw?.let {
+            UniversalRoadFormatter.formatRoad(
+                raw = it,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            )
+        }
+    }
+    val targetLabel = formattedTarget?.plainText?.takeIf { it.isNotEmpty() }
+        ?: item.maneuverDirection.shortLabel
+    val (targetAnnotated, targetInlineContent) = remember(
+        formattedTarget,
+        targetLabel,
+        isSatelliteHalo
+    ) {
+        if (formattedTarget != null && formattedTarget.badges.isNotEmpty()) {
+            RouteShieldDrawableFactory.buildComposeInlineText(
+                display = formattedTarget,
+                isSatelliteHalo = isSatelliteHalo,
+                badgeSizeSp = 14.sp
+            )
+        } else {
+            AnnotatedString(targetLabel) to emptyMap()
+        }
     }
     val cleanExit = item.exitNumber?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
         if (raw.startsWith("exit", ignoreCase = true)) raw else "Exit $raw"
@@ -567,7 +657,8 @@ private fun CockpitUpcomingTurnStepRow(
             }
 
             Text(
-                text = targetLabel,
+                text = targetAnnotated,
+                inlineContent = targetInlineContent,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = tc.textPrimary,

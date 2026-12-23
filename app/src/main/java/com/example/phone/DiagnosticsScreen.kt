@@ -1,6 +1,10 @@
 package com.example.phone
 
+import android.app.Activity
+import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -99,6 +103,8 @@ import com.example.service.ClusterPacketMirrorBus
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
+import com.example.service.DiagnosticBundleExporter
+import com.example.service.DiagnosticExportMode
 import com.example.service.LoopDetectorProfile
 import com.example.service.LoopParseOutcome
 import com.example.service.MapTileCacheManager
@@ -204,6 +210,8 @@ fun DiagnosticsScreen(
     val carHardwareSnoopEnabled by viewModel.carHardwareSnoopEnabled.collectAsStateWithLifecycle()
     val carHardwareSnoopBufferUsedBytes by viewModel.carHardwareSnoopBufferUsedBytes.collectAsStateWithLifecycle()
     val carHardwareSnoopChannelStates by viewModel.carHardwareSnoopChannelStates.collectAsStateWithLifecycle()
+    val diagnosticExportSanitized by viewModel.diagnosticExportSanitized.collectAsStateWithLifecycle()
+    val diagnosticBundleExportState by viewModel.diagnosticBundleExportState.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -214,6 +222,9 @@ fun DiagnosticsScreen(
     var carHardwareSnoopFeedbackIsError by remember { mutableStateOf(false) }
     var isSharingCarHardwareSnoop by remember { mutableStateOf(false) }
     var manualRefreshTick by remember { mutableIntStateOf(0) }
+    var pendingDiagnosticExportMode by remember {
+        mutableStateOf(DiagnosticExportMode.fromSanitizedFlag(diagnosticExportSanitized))
+    }
 
     // One-shot refresh on screen entry (zero background polling loops)
     LaunchedEffect(Unit) {
@@ -281,6 +292,48 @@ fun DiagnosticsScreen(
             sabreIpc = sabreIpc,
             aiCopilotModelId = aiCopilotModelId,
             aiTaggingModelId = aiTaggingModelId
+        )
+    }
+
+    val diagnosticZipExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val uri = result.data?.data ?: return@rememberLauncherForActivityResult
+        val freshSnapshot = buildDiagnosticsSystemSnapshot(
+            context = context,
+            permissions = permissions,
+            carSessionActive = carSessionActive,
+            carWasConnectedInSession = carWasConnectedInSession,
+            activeVehicleProfile = activeVehicleProfile,
+            connectedVehicleIdentity = connectedVehicleIdentity,
+            settings = settings,
+            driverMode = driverMode,
+            activeDestination = activeDestination,
+            navStepPreview = navStepPreview,
+            activeTrip = activeTrip,
+            currentLocation = currentLocation,
+            telemetryGaugeState = telemetryGaugeState,
+            telemetryLogStorageStats = telemetryLogStorageStats,
+            tomTomApiHealth = tomTomApiHealth,
+            aiTriageHealth = aiTriageHealth,
+            mapTileCacheStats = mapTileCacheStats,
+            trafficCameraDbStatus = trafficCameraDbStatus,
+            unidenState = unidenState,
+            detectorCapabilities = detectorCapabilities,
+            telemetryStats = telemetryStats,
+            totalBlePacketsCaptured = totalCaptured,
+            unmappedBlePacketsCount = unmappedCount,
+            unidenAutomation = unidenAutomation,
+            pollingMode = pollingMode,
+            sabreIpc = sabreIpc,
+            aiCopilotModelId = aiCopilotModelId,
+            aiTaggingModelId = aiTaggingModelId
+        )
+        viewModel.exportDiagnosticZipToSafUri(
+            uri = uri,
+            mode = pendingDiagnosticExportMode,
+            systemSnapshotText = freshSnapshot.formatFullSystemSnapshotReport()
         )
     }
 
@@ -520,6 +573,23 @@ fun DiagnosticsScreen(
                     }
                 )
             }
+        },
+        diagnosticExportSanitized = diagnosticExportSanitized,
+        diagnosticBundleExportState = diagnosticBundleExportState,
+        onSelectDiagnosticExportSanitized = { sanitized ->
+            viewModel.setDiagnosticExportSanitized(sanitized)
+        },
+        onExportDiagnosticZip = {
+            if (!diagnosticBundleExportState.isExporting) {
+                val mode = DiagnosticExportMode.fromSanitizedFlag(diagnosticExportSanitized)
+                pendingDiagnosticExportMode = mode
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_TITLE, DiagnosticBundleExporter.buildExportFilename(mode))
+                }
+                diagnosticZipExportLauncher.launch(intent)
+            }
         }
     )
 }
@@ -639,7 +709,11 @@ fun DiagnosticsContent(
     isSharingCarHardwareSnoop: Boolean = false,
     onToggleCarHardwareSnoop: (Boolean) -> Unit = {},
     onShareCarHardwareSnoopLog: () -> Unit = {},
-    onClearCarHardwareSnoopLog: () -> Unit = {}
+    onClearCarHardwareSnoopLog: () -> Unit = {},
+    diagnosticExportSanitized: Boolean = true,
+    diagnosticBundleExportState: DiagnosticBundleExportUiState = DiagnosticBundleExportUiState(),
+    onSelectDiagnosticExportSanitized: (Boolean) -> Unit = {},
+    onExportDiagnosticZip: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -1047,6 +1121,16 @@ fun DiagnosticsContent(
                 },
                 banditModeEnabled = !isPlayStoreBuild && banditPreferences.banditModeEnabled,
                 showRefreshButton = false
+            )
+        }
+
+        // 3b. Pinned One-Button Diagnostic Bundle (.zip) SAF Export Card
+        item(key = "diag_bundle_export_card") {
+            DiagnosticsBundleExportCard(
+                exportSanitized = diagnosticExportSanitized,
+                exportState = diagnosticBundleExportState,
+                onSelectExportSanitized = onSelectDiagnosticExportSanitized,
+                onExportZipClick = onExportDiagnosticZip
             )
         }
 

@@ -408,6 +408,7 @@ object AddressDisplayFormatter {
     fun normalizeTriStateRoadName(raw: String?): String {
         var result = stripLeadingBareStatePrefix(raw)
         if (result.isEmpty()) return ""
+        result = UniversalRoadFormatter.rewriteTappanZeeAliases(result)
 
         result = NEW_YORK_ROUTE_REGEX.replace(result) { m ->
             val num = m.groupValues[1]
@@ -668,11 +669,32 @@ object AddressDisplayFormatter {
     }
 
     /**
-     * Normalizes turn-by-turn maneuver instructions and exit/shield labels using Tri-State rules
-     * and removes dangling trailing prepositions when a maneuver lacks a road name.
+     * Normalizes turn-by-turn maneuver instructions and exit/shield labels using Tri-State rules,
+     * permanent Cuomo/MCB -> Tappan Zee Bridge rewriting, and dangling trailing preposition removal.
      */
-    fun normalizeNavigationInstruction(raw: String?): String =
-        stripDanglingManeuverPreposition(normalizeTriStateRoadName(raw))
+    fun normalizeNavigationInstruction(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return stripDanglingManeuverPreposition(
+            normalizeTriStateRoadName(UniversalRoadFormatter.rewriteTappanZeeAliases(raw))
+        )
+    }
+
+    /**
+     * Non-breaking HUD display bridge delegating to [UniversalRoadFormatter.formatRoad] for
+     * structured route-shield tokenization, 13 crossing aliases, permanent TZB rewrites, and
+     * Two-Tier ordering (`BUG-05`).
+     */
+    fun formatRoadForHudDisplay(
+        raw: String?,
+        supportsRouteShields: Boolean,
+        preserveHouseNumber: Boolean = false,
+        maxBadges: Int = UniversalRoadFormatter.MAX_CONCURRENT_SHIELDS
+    ): FormattedRoadDisplay = UniversalRoadFormatter.formatRoad(
+        raw = raw,
+        supportsRouteShields = supportsRouteShields,
+        preserveHouseNumber = preserveHouseNumber,
+        maxBadges = maxBadges
+    )
 
     /**
      * Maximum remaining route distance (`~0.3 mi` / `1,584 ft`) for preserving live passing
@@ -896,57 +918,54 @@ object AddressDisplayFormatter {
 
     /**
      * Formats [streetRaw] for Free-Drive display with direction-aware `Number + Street Name`
-     * preservation:
+     * preservation, permanent Cuomo/MCB -> Tappan Zee Bridge rewriting, and `BUG-05` Two-Tier
+     * route ordering:
+     * - Preserves uncommitted placeholder `"Unknown"` untouched.
      * - Preserves leading `[Number] [Street Name]` (and normalizes trailing house numbers like
-     *   `"Vermont Avenue 18"` -> `"18 Vermont Ave"`) while keeping Tri-State abbreviations intact.
-     * - For compound `•`-separated labels on surface roads (e.g., `"County Hwy 153 • 306 Bryant Ave"`),
-     *   surfaces the clean `Number + Street Name` segment (`"306 Bryant Ave"`) so the single-line
-     *   Free-Drive HUD card never clips or grows.
-     * - For controlled-access highways/parkways (e.g., `"I-95 S • 1240 Mamaroneck Ave"` or
-     *   `"Bronx River Pkwy S"`), keeps the highway designation and corrects opposite-carriageway
-     *   directional suffixes (`N`/`S`/`E`/`W`) against live [bearingDeg].
+     *   `"Vermont Avenue 18"` -> `"18 Vermont Ave"`) while keeping route tokens intact.
+     * - For compound surface-road labels (e.g., `"County Hwy 153 • 306 Bryant Ave"` or
+     *   `"County Hwy 153 • Bryant Ave"`), keeps BOTH street and route in Two-Tier order
+     *   (`"306 Bryant Ave • CH 153"` / `"Bryant Ave • CH 153"`) instead of dropping route tokens.
+     * - For Interstate + local expressway labels (e.g., `"Cross Westchester Expy E • I-287 E"`),
+     *   places the Interstate FIRST (`"I-287 E • Cross Westchester Expy"`) and corrects
+     *   opposite-carriageway directional suffixes (`N`/`S`/`E`/`W`) against live [bearingDeg].
      */
     fun formatFreeDriveStreetDisplay(
         streetRaw: String?,
         bearingDeg: Double? = null
     ): String {
-        val cleaned = stripLeadingBareStatePrefix(streetRaw)
+        val trimmedRaw = normalizeWhitespace(streetRaw)
+        if (trimmedRaw.isEmpty()) return ""
+        if (isUncommittedPlaceholderStreet(trimmedRaw)) return trimmedRaw
+
+        val cleaned = UniversalRoadFormatter.rewriteTappanZeeAliases(
+            stripLeadingBareStatePrefix(trimmedRaw)
+        )
         if (cleaned.isEmpty()) return ""
+        if (isUncommittedPlaceholderStreet(cleaned)) return cleaned
+
         val segments = cleaned.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
         if (segments.isEmpty()) return ""
 
         val seenKeys = LinkedHashSet<String>(segments.size)
-        val formattedSegments = ArrayList<String>(segments.size)
+        val alignedSegments = ArrayList<String>(segments.size)
         for (seg in segments) {
             val formatted = formatStreetSegmentPreservingHouseNumber(seg)
             if (formatted.isEmpty()) continue
             val aligned = alignTrailingCardinalWithBearing(formatted, bearingDeg)
             val key = aligned.lowercase()
             if (seenKeys.add(key)) {
-                formattedSegments.add(aligned)
+                alignedSegments.add(aligned)
             }
         }
-        val dedupedJoined = deduplicateHighwayShieldSegments(formattedSegments.joinToString(" • "))
-        val dedupedSegments = dedupedJoined.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
-        if (dedupedSegments.isEmpty()) return ""
-        if (dedupedSegments.size == 1) return dedupedSegments[0]
+        val alignedJoined = deduplicateHighwayShieldSegments(alignedSegments.joinToString(" • "))
+        if (alignedJoined.isEmpty()) return ""
 
-        val highwaySegment = dedupedSegments.firstOrNull { seg ->
-            !LEADING_HOUSE_NUMBER_REGEX.matches(seg) &&
-                FREE_DRIVE_CONTROLLED_HIGHWAY_REGEX.containsMatchIn(seg)
-        }
-        if (highwaySegment != null) {
-            return highwaySegment
-        }
-
-        val numberedStreetSegment = dedupedSegments.firstOrNull { seg ->
-            LEADING_HOUSE_NUMBER_REGEX.matches(seg)
-        }
-        if (numberedStreetSegment != null) {
-            return numberedStreetSegment
-        }
-
-        return dedupedSegments.joinToString(" • ")
+        return UniversalRoadFormatter.formatRoad(
+            raw = alignedJoined,
+            supportsRouteShields = false,
+            preserveHouseNumber = true
+        ).plainText
     }
 
     /**

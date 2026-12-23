@@ -54,6 +54,96 @@ class SpeedLimitProvider(
         const val RESIDENTIAL_FALLBACK_MIN_INTERVAL_MS: Long = 6_000L
         const val RESIDENTIAL_FALLBACK_MIN_DISPLACEMENT_METERS: Float = 40.0f
         private const val RESIDENTIAL_FALLBACK_STREET_CHANGE_FLOOR_MS: Long = 1_500L
+        /** Minimum moving speed (mph) at which adjacent/parallel reverse-geocode street rejection engages. */
+        const val MOVING_PARALLEL_STREET_GUARD_MIN_SPEED_MPH: Double = 5.0
+        /** Maximum heading delta (degrees) considered aligned with vehicle heading or straight continuation. */
+        const val PARALLEL_STREET_HEADING_ALIGN_MAX_DEG: Double = 35.0
+        /** Minimum heading delta (degrees) treated as a sharp turn allowing immediate street refresh. */
+        const val PARALLEL_STREET_SHARP_TURN_MIN_DEG: Double = 45.0
+
+        internal fun angularHeadingDeltaDeg(firstDeg: Double, secondDeg: Double): Double {
+            val raw = kotlin.math.abs((((firstDeg - secondDeg) % 360.0) + 360.0) % 360.0)
+            return if (raw > 180.0) 360.0 - raw else raw
+        }
+
+        /**
+         * Pure-JVM helper for Build 111 (`110.11.21.1d-1`) moving-speed (`> 5.0 mph`) parallel /
+         * cross-street candidate filtering (e.g., preventing a `Soundview Ave` -> `Scott Circle` jump).
+         *
+         * Returns `true` when [candidateRoadName] should be accepted, or `false` when it should be
+         * rejected as an adjacent parallel or cross-street jump.
+         */
+        fun shouldAcceptMovingStreetCandidate(
+            candidateRoadName: String?,
+            currentCommittedRoadName: String?,
+            currentSpeedMph: Double,
+            vehicleHeadingDeg: Double? = null,
+            committedRoadHeadingDeg: Double? = null,
+            candidateRoadHeadingDeg: Double? = null,
+            activeNavStepRoadName: String? = null,
+            activeStepIndexAdvanced: Boolean = false,
+            minGuardSpeedMph: Double = MOVING_PARALLEL_STREET_GUARD_MIN_SPEED_MPH,
+            headingAlignMaxDeg: Double = PARALLEL_STREET_HEADING_ALIGN_MAX_DEG,
+            sharpTurnMinDeg: Double = PARALLEL_STREET_SHARP_TURN_MIN_DEG
+        ): Boolean {
+            val cleanCandidate = candidateRoadName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            val committedIsPlaceholder = AddressDisplayFormatter.isUncommittedPlaceholderStreet(
+                currentCommittedRoadName
+            )
+            if (!committedIsPlaceholder &&
+                AddressDisplayFormatter.doStreetNamesMatch(cleanCandidate, currentCommittedRoadName)
+            ) {
+                return true
+            }
+            if (!currentSpeedMph.isFinite() || currentSpeedMph <= minGuardSpeedMph) {
+                return true
+            }
+            if (activeStepIndexAdvanced) {
+                return true
+            }
+            val cleanActiveStep = activeNavStepRoadName?.trim()?.takeIf {
+                it.isNotEmpty() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
+            }
+            if (cleanActiveStep != null &&
+                AddressDisplayFormatter.doStreetNamesMatch(cleanCandidate, cleanActiveStep)
+            ) {
+                return true
+            }
+
+            val validVehicleHeading = vehicleHeadingDeg?.takeIf { it.isFinite() }
+            val validCommittedHeading = committedRoadHeadingDeg?.takeIf { it.isFinite() }
+            val validCandidateHeading = candidateRoadHeadingDeg?.takeIf { it.isFinite() }
+
+            val candidateAlignedWithVehicle = if (validVehicleHeading != null && validCandidateHeading != null) {
+                angularHeadingDeltaDeg(validVehicleHeading, validCandidateHeading) <= headingAlignMaxDeg
+            } else {
+                null
+            }
+            val sharpTurn = !committedIsPlaceholder &&
+                validVehicleHeading != null &&
+                validCommittedHeading != null &&
+                angularHeadingDeltaDeg(validVehicleHeading, validCommittedHeading) > sharpTurnMinDeg
+
+            if (sharpTurn) {
+                return candidateAlignedWithVehicle != false
+            }
+            if (candidateAlignedWithVehicle != null) {
+                return candidateAlignedWithVehicle
+            }
+            if (cleanActiveStep != null) {
+                return false
+            }
+            if (committedIsPlaceholder) {
+                return true
+            }
+            if (validVehicleHeading != null && validCommittedHeading != null) {
+                val straightDelta = angularHeadingDeltaDeg(validVehicleHeading, validCommittedHeading)
+                if (straightDelta <= headingAlignMaxDeg) {
+                    return false
+                }
+            }
+            return true
+        }
     }
 
     internal data class SpatialSpeedLimitKey(
@@ -99,6 +189,8 @@ class SpeedLimitProvider(
     private var lastConfirmedHighwayLimitMph: Int? = null
     private var lastConfirmedHighwayRoadName: String? = null
     private var lastConfirmedHighwayRoadUseTags: List<String> = emptyList()
+    private var lastCommittedRoadHeadingDeg: Double? = null
+    private var lastObservedActiveStepIndex: Int? = null
     private var consecutiveEmptyCount: Int = 0
 
     internal fun buildSpatialKeyFromNormalized(
@@ -245,6 +337,8 @@ class SpeedLimitProvider(
         lastQueryTimeMs = 0L
         lastResidentialFallbackLocation = null
         lastResidentialFallbackTimeMs = 0L
+        lastCommittedRoadHeadingDeg = null
+        lastObservedActiveStepIndex = null
     }
 
     fun shouldQuery(
@@ -275,7 +369,11 @@ class SpeedLimitProvider(
         nowMs: Long = System.currentTimeMillis(),
         apiKeyOverride: String? = null,
         minRefreshIntervalMs: Long = MIN_REFRESH_INTERVAL_MS,
-        currentSpeedMphOverride: Double? = null
+        currentSpeedMphOverride: Double? = null,
+        committedRoadHeadingDeg: Double? = null,
+        activeNavStepRoadName: String? = null,
+        activeStepIndexAdvanced: Boolean = false,
+        expectedRouteRoadName: String? = null
     ): Result<ResolvedRoadLimit> = withContext(Dispatchers.IO) {
         if (!shouldQuery(location, nowMs, minRefreshIntervalMs)) {
             val cachedLimit = lastResolvedLimitMph
@@ -348,11 +446,33 @@ class SpeedLimitProvider(
                     error("TomTom Reverse Geocode HTTP ${response.code}")
                 }
                 val body = response.body?.string().orEmpty()
+                val navState = RadarAppState.activeNavigationState.value
+                val resolvedExpectedRouteRoad = expectedRouteRoadName
+                    ?: activeNavStepRoadName
+                    ?: if (navState.isActive) {
+                        navState.currentRoad.takeIf {
+                            it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
+                        }
+                            ?: RadarAppState.navStepPreview.value?.roadName?.takeIf { it.isNotBlank() }
+                            ?: navState.activeStep?.roadName?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                val currentStepIdx = if (navState.isActive && navState.activeStepIndex >= 0) {
+                    navState.activeStepIndex
+                } else {
+                    null
+                }
+                val resolvedCommittedRoad = RadarAppState.currentRoadName.value
+                    ?.takeIf { it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it) }
+                    ?: lastResolvedRoadName
+                    ?: RadarAppState.currentRoadName.value?.takeIf { it.isNotBlank() }
                 val rawResolved = parseTomTomReverseGeocodeJson(
                     rawJson = body,
                     currentSpeedMph = effectiveSpeedMph,
                     isHighwayContext = isHighwayContext,
-                    currentCommittedRoadName = lastResolvedRoadName
+                    currentCommittedRoadName = resolvedCommittedRoad,
+                    expectedRouteRoadName = resolvedExpectedRouteRoad
                 )
                 val resolved = applyHighwayParallelRoadGuard(
                     candidate = rawResolved,
@@ -365,6 +485,9 @@ class SpeedLimitProvider(
                 if (resolved.roadName != null) {
                     lastResolvedRoadName = resolved.roadName
                     lastResolvedStreetNumber = resolved.streetNumber
+                    if (headingDeg != null) {
+                        lastCommittedRoadHeadingDeg = headingDeg
+                    }
                 } else if (resolved.streetNumber != null) {
                     lastResolvedStreetNumber = resolved.streetNumber
                 }
@@ -382,6 +505,7 @@ class SpeedLimitProvider(
                 if (resolved.roadUseTags.isNotEmpty()) {
                     lastResolvedRoadUseTags = resolved.roadUseTags
                 }
+                lastObservedActiveStepIndex = if (navState.isActive) currentStepIdx else null
 
                 applyLimitDebounceAndCache(
                     candidate = resolved,
@@ -433,7 +557,11 @@ class SpeedLimitProvider(
         currentSpeedMph: Double,
         nowMs: Long = System.currentTimeMillis(),
         forceOnStreetChange: Boolean = false,
-        apiKeyOverride: String? = null
+        apiKeyOverride: String? = null,
+        committedRoadHeadingDeg: Double? = null,
+        activeNavStepRoadName: String? = null,
+        activeStepIndexAdvanced: Boolean = false,
+        expectedRouteRoadName: String? = null
     ): ResolvedRoadLimit? = withContext(Dispatchers.IO) {
         if (lastFailureTimeMs > 0L && (nowMs - lastFailureTimeMs) < FAILURE_COOLDOWN_MS) {
             return@withContext null
@@ -489,11 +617,32 @@ class SpeedLimitProvider(
                     return@use null
                 }
                 val body = response.body?.string().orEmpty()
+                val navState = RadarAppState.activeNavigationState.value
+                val resolvedExpectedRouteRoad = expectedRouteRoadName
+                    ?: activeNavStepRoadName
+                    ?: if (navState.isActive) {
+                        navState.currentRoad.takeIf {
+                            it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
+                        }
+                            ?: RadarAppState.navStepPreview.value?.roadName?.takeIf { it.isNotBlank() }
+                            ?: navState.activeStep?.roadName?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                val resolvedCommittedRoad = if (forceOnStreetChange) {
+                    null
+                } else {
+                    RadarAppState.currentRoadName.value
+                        ?.takeIf { it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it) }
+                        ?: lastResolvedRoadName
+                        ?: RadarAppState.currentRoadName.value?.takeIf { it.isNotBlank() }
+                }
                 val parsed = parseTomTomReverseGeocodeJson(
                     rawJson = body,
                     currentSpeedMph = currentSpeedMph,
                     isHighwayContext = false,
-                    currentCommittedRoadName = lastResolvedRoadName
+                    currentCommittedRoadName = resolvedCommittedRoad,
+                    expectedRouteRoadName = resolvedExpectedRouteRoad
                 )
                 lastResidentialFallbackLocation = Location(location)
                 lastResidentialFallbackTimeMs = nowMs
@@ -617,11 +766,34 @@ class SpeedLimitProvider(
         }
     }
 
+    private data class ParsedReverseGeocodeCandidate(
+        val resolved: ResolvedRoadLimit,
+        val roadHeadingDeg: Double? = null
+    )
+
+    private fun extractOptionalCandidateHeadingDeg(item: JSONObject, addr: JSONObject): Double? {
+        val keys = arrayOf("heading", "roadHeading", "bearing")
+        for (key in keys) {
+            if (item.has(key) && !item.isNull(key)) {
+                val value = item.optDouble(key, Double.NaN)
+                if (value.isFinite()) return value
+            }
+        }
+        for (key in keys) {
+            if (addr.has(key) && !addr.isNull(key)) {
+                val value = addr.optDouble(key, Double.NaN)
+                if (value.isFinite()) return value
+            }
+        }
+        return null
+    }
+
     internal fun parseTomTomReverseGeocodeJson(
         rawJson: String,
         currentSpeedMph: Double = 0.0,
         isHighwayContext: Boolean = false,
-        currentCommittedRoadName: String? = null
+        currentCommittedRoadName: String? = null,
+        expectedRouteRoadName: String? = null
     ): ResolvedRoadLimit {
         if (rawJson.isBlank()) return ResolvedRoadLimit(null)
         val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ResolvedRoadLimit(null)
@@ -636,26 +808,37 @@ class SpeedLimitProvider(
         }
         if (candidates.isEmpty()) return ResolvedRoadLimit(null)
 
-        if (candidates.size > 1 && (currentSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH || isHighwayContext)) {
-            val highwayCandidate = candidates.firstOrNull { cand ->
-                LocationDrivingModeClassifier.isExplicitHighwayMetadata(cand.roadName, cand.roadUseTags) ||
-                    (cand.limitMph != null && cand.limitMph >= 45)
+        if (candidates.size > 1) {
+            if (currentSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH || isHighwayContext) {
+                val highwayCandidate = candidates.firstOrNull { cand ->
+                    LocationDrivingModeClassifier.isExplicitHighwayMetadata(cand.roadName, cand.roadUseTags) ||
+                        (cand.limitMph != null && cand.limitMph >= 45)
+                }
+                if (highwayCandidate != null) {
+                    return highwayCandidate
+                }
             }
-            if (highwayCandidate != null) {
-                return highwayCandidate
+            if (!expectedRouteRoadName.isNullOrBlank() &&
+                !AddressDisplayFormatter.isUncommittedPlaceholderStreet(expectedRouteRoadName)
+            ) {
+                val expectedCandidate = candidates.firstOrNull { cand ->
+                    AddressDisplayFormatter.doStreetNamesMatch(cand.roadName, expectedRouteRoadName) ||
+                        AddressDisplayFormatter.doStreetNamesMatch(cand.formattedAddress, expectedRouteRoadName)
+                }
+                if (expectedCandidate != null) {
+                    return expectedCandidate
+                }
             }
-        }
-        if (candidates.size > 1 &&
-            currentSpeedMph.isFinite() &&
-            currentSpeedMph < AddressDisplayFormatter.CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH &&
-            !currentCommittedRoadName.isNullOrBlank()
-        ) {
-            val committedCandidate = candidates.firstOrNull { cand ->
-                AddressDisplayFormatter.doStreetNamesMatch(cand.roadName, currentCommittedRoadName) ||
-                    AddressDisplayFormatter.doStreetNamesMatch(cand.formattedAddress, currentCommittedRoadName)
-            }
-            if (committedCandidate != null) {
-                return committedCandidate
+            if (!currentCommittedRoadName.isNullOrBlank() &&
+                !AddressDisplayFormatter.isUncommittedPlaceholderStreet(currentCommittedRoadName)
+            ) {
+                val committedCandidate = candidates.firstOrNull { cand ->
+                    AddressDisplayFormatter.doStreetNamesMatch(cand.roadName, currentCommittedRoadName) ||
+                        AddressDisplayFormatter.doStreetNamesMatch(cand.formattedAddress, currentCommittedRoadName)
+                }
+                if (committedCandidate != null) {
+                    return committedCandidate
+                }
             }
         }
         return candidates.first()

@@ -23,6 +23,8 @@ import com.example.service.AddressDisplayFormatter
 import com.example.service.DirectionProgressFormatter
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.EtaStabilizer
+import com.example.service.FormattedRoadDisplay
+import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DriverMode
@@ -190,10 +192,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 step.roadName.contains("you have arrived", ignoreCase = true) ||
                 step.instruction.trim().equals("Arrived", ignoreCase = true) ||
                 step.roadName.trim().equals("Arrived", ignoreCase = true)
-            if (explicitArrivedLabel) return true
-            if (step.maneuverDirection != ManeuverDirection.ARRIVE) return false
+            if (!explicitArrivedLabel && step.maneuverDirection != ManeuverDirection.ARRIVE) return false
             val effectiveMeters = if (step.remainingMeters > 0) {
-                minOf(step.distanceMeters.coerceAtLeast(0), step.remainingMeters)
+                maxOf(step.distanceMeters.coerceAtLeast(0), step.remainingMeters)
             } else {
                 step.distanceMeters.coerceAtLeast(0)
             }
@@ -593,13 +594,29 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     private var lastRenderedEtaRemainingKey: String = ""
     private var lastAppliedEtaArrivalColor: Int = 0
     private val evFitMeasurePaint = TextPaint()
+    private var isSatelliteHalo: Boolean = false
+    private var lastRoadShieldRenderKey: String = ""
+    private var lastCurrentRoadShieldRenderKey: String = ""
+    private var lastFreeDriveStreetShieldRenderKey: String = ""
+    private var lastRoadRawForShieldRebind: String = ""
+    private var lastCurrentRoadRawForShieldRebind: String = ""
+    private var lastCurrentRoadPreserveHouse: Boolean = false
+    private var lastFreeDriveRawForShieldRebind: String = ""
+    private var lastRoadPlainText: String = ""
+    private var lastCurrentRoadPlainText: String = ""
+    private var lastFreeDriveStreetPlainText: String = ""
 
+    val isSatelliteHaloEnabled: Boolean get() = isSatelliteHalo
     val distanceText: String get() = distanceView.text.toString()
     val exitBadgeText: String get() = exitBadgeView.text.toString()
     val isExitBadgeVisible: Boolean get() = exitBadgeView.visibility == View.VISIBLE
     val actionText: String get() = actionView.text.toString()
     val roadText: String get() = roadView.text.toString()
+    val roadRenderedText: CharSequence get() = roadView.text
+    val roadPlainText: String get() = lastRoadPlainText
     val currentRoadText: String get() = currentRoadNameView.text.toString()
+    val currentRoadRenderedText: CharSequence get() = currentRoadNameView.text
+    val currentRoadPlainText: String get() = lastCurrentRoadPlainText
     val isCurrentRoadVisible: Boolean get() = currentRoadNameView.visibility == View.VISIBLE
     val currentRoadTextSizeSp: Float
         get() {
@@ -615,6 +632,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             endTripButtonView.visibility == View.VISIBLE
 
     val freeDriveStreetText: String get() = freeDriveStreetView.text.toString()
+    val freeDriveStreetRenderedText: CharSequence get() = freeDriveStreetView.text
+    val freeDriveStreetPlainText: String get() = lastFreeDriveStreetPlainText
     val freeDriveHeadingText: String get() = freeDriveHeadingBadgeView.text.toString()
     val freeDriveCityStateText: String get() = freeDriveCityStateView.text.toString()
     val freeDriveAltitudeWeatherText: String get() = freeDriveAltitudeWeatherView.text.toString()
@@ -920,6 +939,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             text = ""
             textSize = 15f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isSingleLine = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LayoutParams(
@@ -995,6 +1015,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             text = ""
             textSize = 18.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isSingleLine = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
@@ -1068,6 +1089,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             text = "Acquiring Road..."
             textSize = 18.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isSingleLine = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
@@ -1215,6 +1237,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         isCompactLowDpiMode = enabled
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         applyEvHudTypography()
+        invalidateAndRebindRoadShields()
     }
 
     /**
@@ -1226,6 +1249,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         topHudFontScale = snapped
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         applyEvHudTypography()
+        invalidateAndRebindRoadShields()
     }
 
     /**
@@ -1237,6 +1261,85 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         compactTopBarMode = compact
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         applyEvHudTypography()
+        invalidateAndRebindRoadShields()
+    }
+
+    /**
+     * Enables or disables high-contrast dark halos around inline highway/crossing route shields
+     * when rendering over Satellite / aerial map tiles.
+     */
+    fun setSatelliteHaloEnabled(enabled: Boolean) {
+        if (isSatelliteHalo == enabled) return
+        isSatelliteHalo = enabled
+        invalidateAndRebindRoadShields()
+    }
+
+    private fun invalidateAndRebindRoadShields() {
+        lastRoadShieldRenderKey = ""
+        lastCurrentRoadShieldRenderKey = ""
+        lastFreeDriveStreetShieldRenderKey = ""
+        if (lastRoadRawForShieldRebind.isNotEmpty() && !lastRecalculating) {
+            val (formatted, key) = bindShieldedRoadTextView(
+                textView = roadView,
+                rawRoadText = lastRoadRawForShieldRebind,
+                preserveHouseNumber = false,
+                lastKey = lastRoadShieldRenderKey
+            )
+            lastRoadPlainText = formatted.plainText
+            lastRoadShieldRenderKey = key
+        }
+        if (lastCurrentRoadRawForShieldRebind.isNotEmpty() && currentRoadNameView.visibility == View.VISIBLE) {
+            val (formatted, key) = bindShieldedRoadTextView(
+                textView = currentRoadNameView,
+                rawRoadText = lastCurrentRoadRawForShieldRebind,
+                preserveHouseNumber = lastCurrentRoadPreserveHouse,
+                lastKey = lastCurrentRoadShieldRenderKey
+            )
+            lastCurrentRoadPlainText = formatted.plainText
+            lastCurrentRoadShieldRenderKey = key
+        }
+        if (lastFreeDriveRawForShieldRebind.isNotEmpty() && freeDriveModeActive) {
+            val (formatted, key) = bindShieldedRoadTextView(
+                textView = freeDriveStreetView,
+                rawRoadText = lastFreeDriveRawForShieldRebind,
+                preserveHouseNumber = true,
+                lastKey = lastFreeDriveStreetShieldRenderKey
+            )
+            lastFreeDriveStreetPlainText = formatted.plainText
+            lastFreeDriveStreetShieldRenderKey = key
+        }
+    }
+
+    private fun bindShieldedRoadTextView(
+        textView: TextView,
+        rawRoadText: String,
+        preserveHouseNumber: Boolean,
+        lastKey: String
+    ): Pair<FormattedRoadDisplay, String> {
+        val formatted = UniversalRoadFormatter.formatRoad(
+            raw = rawRoadText,
+            supportsRouteShields = true,
+            preserveHouseNumber = preserveHouseNumber
+        )
+        textView.isSingleLine = true
+        textView.maxLines = 1
+        textView.ellipsize = TextUtils.TruncateAt.END
+        val textSizePx = textView.textSize.coerceAtLeast(12f)
+        val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${textSizePx.roundToInt()}"
+        if (renderKey != lastKey || (textView.text.isEmpty() && formatted.plainText.isNotEmpty())) {
+            val rendered: CharSequence = if (formatted.badges.isNotEmpty()) {
+                RouteShieldDrawableFactory.buildAaSpannable(
+                    context = context,
+                    display = formatted,
+                    textSizePx = textSizePx,
+                    isSatelliteHalo = isSatelliteHalo
+                )
+            } else {
+                formatted.plainText
+            }
+            textView.text = rendered
+        }
+        return formatted to renderKey
     }
 
     private fun measureSingleLineCharSequenceWidthPx(
@@ -1450,8 +1553,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         highwayAdvanceMiles: Float = 1.5f,
         surfaceAdvanceFeet: Int = 750,
         evTelemetry: EvTelemetryState? = null,
-        use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime
+        use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime,
+        isSatelliteHalo: Boolean = this.isSatelliteHalo
     ) {
+        this.isSatelliteHalo = isSatelliteHalo
         if (!navState.isActive) {
             val street = navState.currentRoad.ifBlank { fallbackCurrentRoadName.orEmpty() }
             updateFreeDriveStatus(
@@ -1463,7 +1568,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 ambientWeather = ambientWeather,
                 useMetricUnits = useMetricUnits,
                 isNight = isNight,
-                evTelemetry = evTelemetry
+                evTelemetry = evTelemetry,
+                isSatelliteHalo = isSatelliteHalo
             )
             return
         }
@@ -1517,7 +1623,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             alwaysShowCurrentRoadBelowProgressBar = true,
             preserveCurrentRoadHouseNumber = isFinalApproachHouseRoad,
             evTelemetry = evTelemetry,
-            use24HourTime = use24HourTime
+            use24HourTime = use24HourTime,
+            isSatelliteHalo = isSatelliteHalo
         )
     }
 
@@ -1533,19 +1640,26 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         ambientWeather: AmbientWeatherSnapshot? = null,
         useMetricUnits: Boolean = false,
         isNight: Boolean = true,
-        evTelemetry: EvTelemetryState? = null
+        evTelemetry: EvTelemetryState? = null,
+        isSatelliteHalo: Boolean = this.isSatelliteHalo
     ) {
+        this.isSatelliteHalo = isSatelliteHalo
         setFreeDriveLayoutVisible(true)
 
-        val normalizedStreet = deduplicateRoadDisplay(
-            AddressDisplayFormatter.formatFreeDriveStreetDisplay(
-                streetRaw = streetName,
-                bearingDeg = bearingDeg
-            )
+        val formattedFreeDriveRaw = AddressDisplayFormatter.formatFreeDriveStreetDisplay(
+            streetRaw = streetName,
+            bearingDeg = bearingDeg
         ).ifBlank { "Free Drive" }
-        if (freeDriveStreetView.text != normalizedStreet) {
-            freeDriveStreetView.text = normalizedStreet
-        }
+        lastFreeDriveRawForShieldRebind = formattedFreeDriveRaw
+        val (freeDriveDisplay, freeDriveKey) = bindShieldedRoadTextView(
+            textView = freeDriveStreetView,
+            rawRoadText = formattedFreeDriveRaw,
+            preserveHouseNumber = true,
+            lastKey = lastFreeDriveStreetShieldRenderKey
+        )
+        lastFreeDriveStreetShieldRenderKey = freeDriveKey
+        val normalizedStreet = freeDriveDisplay.plainText.ifBlank { "Free Drive" }
+        lastFreeDriveStreetPlainText = normalizedStreet
 
         val cardinal = DirectionProgressFormatter.cardinalDirectionFromBearing(bearingDeg) ?: "--"
         if (freeDriveHeadingBadgeView.text != cardinal) {
@@ -1671,8 +1785,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         alwaysShowCurrentRoadBelowProgressBar: Boolean = false,
         preserveCurrentRoadHouseNumber: Boolean = false,
         evTelemetry: EvTelemetryState? = null,
-        use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime
+        use24HourTime: Boolean = RadarAppState.settings.value.use24HourTime,
+        isSatelliteHalo: Boolean = this.isSatelliteHalo
     ) {
+        this.isSatelliteHalo = isSatelliteHalo
         setFreeDriveLayoutVisible(false)
         lastFreeDriveEvTier = EvRangeAlertTier.NORMAL
         if (freeDriveEvTelemetryView.text.isNotEmpty()) freeDriveEvTelemetryView.text = ""
@@ -1729,15 +1845,32 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             nextDistance = "REROUTE"
             nextAction = "UPDATING"
             nextRoad = "Calculating new route..."
+            lastRoadRawForShieldRebind = ""
+            lastRoadShieldRenderKey = ""
+            lastRoadPlainText = nextRoad
+            roadView.isSingleLine = true
+            roadView.maxLines = 1
+            roadView.ellipsize = TextUtils.TruncateAt.END
+            if (roadView.text.toString() != nextRoad) roadView.text = nextRoad
         } else {
             nextDistance = formatCountdownDistance(step.distanceMeters, useMetricUnits)
             nextAction = normalizeConciseActionLabel(conciseActionBadgeLabel(step.maneuverDirection))
             val primaryText = step.roadName.ifBlank {
                 AddressDisplayFormatter.stripDanglingManeuverPreposition(step.instruction)
             }
-            nextRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+            val cleanedPrimaryRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
                 deduplicateRoadDisplay(primaryText)
             )
+            lastRoadRawForShieldRebind = cleanedPrimaryRoad
+            val (formattedPrimary, roadKey) = bindShieldedRoadTextView(
+                textView = roadView,
+                rawRoadText = cleanedPrimaryRoad,
+                preserveHouseNumber = false,
+                lastKey = lastRoadShieldRenderKey
+            )
+            lastRoadShieldRenderKey = roadKey
+            nextRoad = formattedPrimary.plainText
+            lastRoadPlainText = nextRoad
         }
         val suppressSecondaryPill = shouldSuppressSecondaryPillsForArrival(step)
         if (distanceView.text != nextDistance) distanceView.text = nextDistance
@@ -1750,7 +1883,6 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             actionView.ellipsize = null
             if (actionView.visibility != View.VISIBLE) actionView.visibility = View.VISIBLE
         }
-        if (roadView.text != nextRoad) roadView.text = nextRoad
 
         val isArrivedBadgeState = isArrivalBadgeState(step)
         val isImminentArrival = isImminentArrivalWindow(step)
@@ -1849,7 +1981,12 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             deduplicateRoadDisplay(AddressDisplayFormatter.stripHouseNumber(currentRoadName))
         }
-        val roadForNowTraveling = normalizedCurrentRoad.takeIf { it.isNotBlank() }
+        val currentRoadPlainPreview = UniversalRoadFormatter.formatRoad(
+            raw = normalizedCurrentRoad,
+            supportsRouteShields = false,
+            preserveHouseNumber = preserveCurrentRoadHouseNumber
+        ).plainText
+        val roadForNowTraveling = currentRoadPlainPreview.takeIf { it.isNotBlank() }
             ?: nextRoad.takeIf { it.isNotBlank() }
         val nextNowTraveling = DirectionProgressFormatter.formatNowTraveling(
             bearingDeg = bearingDeg,
@@ -1859,24 +1996,34 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             nowTravelingView.text = nextNowTraveling
         }
 
-        val bottomCurrentRoadToShow = if (alwaysShowCurrentRoadBelowProgressBar) {
-            normalizedCurrentRoad.ifBlank { nextRoad }.takeIf { it.isNotBlank() }
+        val bottomCurrentRoadRawToShow = if (alwaysShowCurrentRoadBelowProgressBar) {
+            normalizedCurrentRoad.ifBlank { lastRoadRawForShieldRebind }.takeIf { it.isNotBlank() }
         } else {
             normalizedCurrentRoad.takeIf {
                 it.isNotBlank() &&
-                    !isDuplicateRoadName(nextRoad, it) &&
-                    !isDuplicateRoadName(step.instruction, it)
+                    !isDuplicateRoadName(nextRoad, currentRoadPlainPreview) &&
+                    !isDuplicateRoadName(step.instruction, currentRoadPlainPreview)
             }
         }
 
-        if (bottomCurrentRoadToShow != null) {
-            if (currentRoadNameView.text != bottomCurrentRoadToShow) {
-                currentRoadNameView.text = bottomCurrentRoadToShow
-            }
+        if (bottomCurrentRoadRawToShow != null) {
+            lastCurrentRoadRawForShieldRebind = bottomCurrentRoadRawToShow
+            lastCurrentRoadPreserveHouse = preserveCurrentRoadHouseNumber
+            val (formattedCurrent, currentKey) = bindShieldedRoadTextView(
+                textView = currentRoadNameView,
+                rawRoadText = bottomCurrentRoadRawToShow,
+                preserveHouseNumber = preserveCurrentRoadHouseNumber,
+                lastKey = lastCurrentRoadShieldRenderKey
+            )
+            lastCurrentRoadShieldRenderKey = currentKey
+            lastCurrentRoadPlainText = formattedCurrent.plainText
             if (currentRoadNameView.visibility != View.VISIBLE) {
                 currentRoadNameView.visibility = View.VISIBLE
             }
         } else {
+            lastCurrentRoadRawForShieldRebind = ""
+            lastCurrentRoadShieldRenderKey = ""
+            lastCurrentRoadPlainText = ""
             if (currentRoadNameView.text.isNotEmpty()) currentRoadNameView.text = ""
             if (currentRoadNameView.visibility != View.GONE) {
                 currentRoadNameView.visibility = View.GONE

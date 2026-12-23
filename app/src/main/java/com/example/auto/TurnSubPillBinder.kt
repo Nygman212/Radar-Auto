@@ -13,6 +13,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.service.AddressDisplayFormatter
 import com.example.service.DrivingEnvironmentMode
+import com.example.service.FormattedRoadDisplay
+import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DriverMode
@@ -619,12 +621,13 @@ object CascadingTurnPreviewEvaluator {
         }
     }
 
-    fun formatSecondaryTargetText(
+    fun formatSecondaryTargetDisplay(
         roadName: String,
         instruction: String,
         exitNumber: String?,
-        maneuverDirection: ManeuverDirection
-    ): String {
+        maneuverDirection: ManeuverDirection,
+        supportsRouteShields: Boolean = true
+    ): FormattedRoadDisplay {
         val cleanExit = exitNumber?.trim()?.takeIf { it.isNotBlank() }
         val cleanRoadCandidate = AddressDisplayFormatter.stripTrailingDestinationClause(roadName.trim())
         val cleanInstructionCandidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(
@@ -635,10 +638,56 @@ object CascadingTurnPreviewEvaluator {
             AddressDisplayFormatter.normalizeTriStateRoadName(rawRoad)
         )
         val cleanRoad = TurnManeuverHudView.deduplicateRoadDisplay(normalizedRoad)
-        return when {
+        val targetText = when {
             cleanRoad.isNotBlank() -> cleanRoad
             cleanExit != null -> "Exit ${cleanExit.uppercase(Locale.US)}"
             else -> TurnManeuverHudView.conciseActionBadgeLabel(maneuverDirection)
+        }
+        return UniversalRoadFormatter.formatRoad(
+            raw = targetText,
+            supportsRouteShields = supportsRouteShields,
+            preserveHouseNumber = false
+        )
+    }
+
+    fun formatSecondaryTargetText(
+        roadName: String,
+        instruction: String,
+        exitNumber: String?,
+        maneuverDirection: ManeuverDirection
+    ): String = formatSecondaryTargetDisplay(
+        roadName = roadName,
+        instruction = instruction,
+        exitNumber = exitNumber,
+        maneuverDirection = maneuverDirection,
+        supportsRouteShields = true
+    ).plainText
+
+    fun formatSecondaryTargetSpannable(
+        context: Context,
+        roadName: String,
+        instruction: String,
+        exitNumber: String?,
+        maneuverDirection: ManeuverDirection,
+        textSizePx: Float,
+        isSatelliteHalo: Boolean = false
+    ): CharSequence {
+        val display = formatSecondaryTargetDisplay(
+            roadName = roadName,
+            instruction = instruction,
+            exitNumber = exitNumber,
+            maneuverDirection = maneuverDirection,
+            supportsRouteShields = true
+        )
+        return if (display.badges.isNotEmpty()) {
+            RouteShieldDrawableFactory.buildAaSpannable(
+                context = context,
+                display = display,
+                textSizePx = textSizePx,
+                isSatelliteHalo = isSatelliteHalo
+            )
+        } else {
+            display.plainText
         }
     }
 
@@ -974,6 +1023,10 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
     private var isCompactLowDpiMode: Boolean = false
     private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     private var lastIsNight: Boolean = true
+    private var isSatelliteHalo: Boolean = false
+    private var lastRoadRawText: String = ""
+    private var lastRenderedRoadPlainText: String = ""
+    private var lastRoadShieldRenderKey: String = ""
     private var appliedBackgroundColorArgb: Int = BACKGROUND_COLOR_ARGB
     private var appliedBorderColorArgb: Int = NEXT_BORDER_COLOR_ARGB
     private var appliedBorderStrokeWidthPx: Int = dp(BORDER_STROKE_DP).coerceAtLeast(1)
@@ -999,6 +1052,9 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
     val exitBadgeText: String get() = exitBadgeView.text.toString()
     val isExitBadgeVisible: Boolean get() = exitBadgeView.visibility == View.VISIBLE
     val roadText: String get() = roadView.text.toString()
+    val roadRenderedText: CharSequence get() = roadView.text
+    val roadPlainText: String get() = lastRenderedRoadPlainText
+    val isSatelliteHaloEnabled: Boolean get() = isSatelliteHalo
     val roadTextSizeSp: Float
         get() {
             val dm = context.resources.displayMetrics
@@ -1151,6 +1207,10 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             (exitBadgeView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
         }
         applyPillTypography()
+        if (lastRoadRawText.isNotEmpty()) {
+            lastRoadShieldRenderKey = ""
+            renderRoadWithShields(lastRoadRawText)
+        }
         applyPillChrome(mode = currentMode ?: SecondaryTurnPillMode.NEXT, isNight = lastIsNight)
         requestLayout()
     }
@@ -1159,7 +1219,20 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
         topHudFontScale = snapped
         applyPillTypography()
+        if (lastRoadRawText.isNotEmpty()) {
+            lastRoadShieldRenderKey = ""
+            renderRoadWithShields(lastRoadRawText)
+        }
         requestLayout()
+    }
+
+    fun setSatelliteHaloEnabled(enabled: Boolean) {
+        if (isSatelliteHalo == enabled) return
+        isSatelliteHalo = enabled
+        lastRoadShieldRenderKey = ""
+        if (lastRoadRawText.isNotEmpty()) {
+            renderRoadWithShields(lastRoadRawText)
+        }
     }
 
     private fun applyPillTypography() {
@@ -1202,7 +1275,12 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         applyPillChrome(mode = currentMode ?: SecondaryTurnPillMode.NEXT, isNight = isNight)
     }
 
-    fun updatePill(state: SecondaryTurnPillState, isNight: Boolean = true) {
+    fun updatePill(
+        state: SecondaryTurnPillState,
+        isNight: Boolean = true,
+        isSatelliteHalo: Boolean = this.isSatelliteHalo
+    ) {
+        this.isSatelliteHalo = isSatelliteHalo
         currentMode = state.mode
         currentDirection = state.maneuverDirection
         lastIsNight = isNight
@@ -1260,17 +1338,47 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             AddressDisplayFormatter.normalizeTriStateRoadName(state.roadOrExitText)
         ).ifBlank { AddressDisplayFormatter.stripDanglingManeuverPreposition(state.roadOrExitText) }
             .ifBlank { state.roadOrExitText }
-        if (roadView.text != normalizedRoadOrExit) {
-            roadView.text = normalizedRoadOrExit
-        }
         AutoHudTextFit.applyScaledSingleLineText(
             textView = roadView,
             baseSp = ROAD_TEXT_SIZE_SP,
             isCompactLowDpi = isCompactLowDpiMode,
             topHudFontScale = topHudFontScale
         )
+        renderRoadWithShields(normalizedRoadOrExit)
 
         applyPillChrome(mode = state.mode, isNight = isNight)
+    }
+
+    private fun renderRoadWithShields(normalizedRoadOrExit: String) {
+        lastRoadRawText = normalizedRoadOrExit
+        val formatted = UniversalRoadFormatter.formatRoad(
+            raw = normalizedRoadOrExit,
+            supportsRouteShields = true,
+            preserveHouseNumber = false
+        )
+        lastRenderedRoadPlainText = formatted.plainText
+        val textSizePx = roadView.textSize.coerceAtLeast(12f)
+        val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${textSizePx.roundToInt()}"
+        if (renderKey != lastRoadShieldRenderKey || (roadView.text.isEmpty() && formatted.plainText.isNotEmpty())) {
+            val rendered: CharSequence = if (formatted.badges.isNotEmpty()) {
+                RouteShieldDrawableFactory.buildAaSpannable(
+                    context = context,
+                    display = formatted,
+                    textSizePx = textSizePx,
+                    isSatelliteHalo = isSatelliteHalo
+                )
+            } else {
+                formatted.plainText
+            }
+            AutoHudTextFit.applyScaledSingleLineText(
+                textView = roadView,
+                text = rendered,
+                baseSp = ROAD_TEXT_SIZE_SP,
+                isCompactLowDpi = isCompactLowDpiMode,
+                topHudFontScale = topHudFontScale
+            )
+            lastRoadShieldRenderKey = renderKey
+        }
     }
 
     private fun applyPillChrome(mode: SecondaryTurnPillMode, isNight: Boolean) {
@@ -1450,7 +1558,9 @@ class TopLeftCascadingTurnStackView(
         private set
     private var isCompactLowDpiMode: Boolean = false
     private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
+    private var isSatelliteHalo: Boolean = false
     val currentTopHudFontScale: Float get() = topHudFontScale
+    val isSatelliteHaloEnabled: Boolean get() = isSatelliteHalo
 
     val maxAllowedSubPills: Int
         get() = if (isCompactLowDpiMode) 1 else 2
@@ -1538,6 +1648,14 @@ class TopLeftCascadingTurnStackView(
         requestLayout()
     }
 
+    fun setSatelliteHaloEnabled(enabled: Boolean) {
+        if (isSatelliteHalo == enabled) return
+        isSatelliteHalo = enabled
+        primaryTurnView.setSatelliteHaloEnabled(enabled)
+        nextPillView.setSatelliteHaloEnabled(enabled)
+        thenPillView.setSatelliteHaloEnabled(enabled)
+    }
+
     fun refreshTheme(isNight: Boolean) {
         primaryTurnView.refreshTheme(isNight)
         startupChipsView.refreshTheme(isNight)
@@ -1615,8 +1733,10 @@ class TopLeftCascadingTurnStackView(
         drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
         driverMode: DriverMode = DriverMode.STANDARD,
         settings: RadarHudSettings = RadarHudSettings(),
-        evTelemetry: EvTelemetryState? = null
+        evTelemetry: EvTelemetryState? = null,
+        isSatelliteHalo: Boolean = this.isSatelliteHalo
     ) {
+        this.isSatelliteHalo = isSatelliteHalo
         primaryTurnView.bindActiveNavigationState(
             navState = navState,
             isNight = isNight,
@@ -1629,7 +1749,8 @@ class TopLeftCascadingTurnStackView(
             useMetricUnits = useMetricUnits,
             highwayAdvanceMiles = highwayAdvanceMiles,
             surfaceAdvanceFeet = surfaceAdvanceFeet,
-            evTelemetry = evTelemetry
+            evTelemetry = evTelemetry,
+            isSatelliteHalo = isSatelliteHalo
         )
         if (primaryTurnView.visibility != View.VISIBLE) {
             primaryTurnView.visibility = View.VISIBLE
@@ -1643,14 +1764,19 @@ class TopLeftCascadingTurnStackView(
                 ?: navState.steps.getOrNull(navState.activeStepIndex)
             val destinationName = navState.destination?.name
             val primaryTargetText = if (primaryStep != null) {
-                CascadingTurnPreviewEvaluator.formatSecondaryTargetText(
+                CascadingTurnPreviewEvaluator.formatSecondaryTargetDisplay(
                     roadName = primaryStep.roadName,
                     instruction = primaryStep.instruction,
                     exitNumber = primaryStep.exitNumber?.trim()?.takeIf { it.isNotBlank() },
-                    maneuverDirection = primaryStep.maneuverDirection
-                )
+                    maneuverDirection = primaryStep.maneuverDirection,
+                    supportsRouteShields = true
+                ).plainText
             } else {
-                navState.currentRoad
+                UniversalRoadFormatter.formatRoad(
+                    raw = navState.currentRoad,
+                    supportsRouteShields = true,
+                    preserveHouseNumber = false
+                ).plainText
             }
             val primaryRoadKey = ActiveNavigationState.roadNameComparisonKey(primaryTargetText)
 
@@ -1671,8 +1797,15 @@ class TopLeftCascadingTurnStackView(
                 useMetricUnits = useMetricUnits,
                 fixedLegDistanceMetersOverride = nextLegMetersOverride
             )
+            val initialNextPlainText = nextState?.let {
+                UniversalRoadFormatter.formatRoad(
+                    raw = it.roadOrExitText,
+                    supportsRouteShields = true,
+                    preserveHouseNumber = false
+                ).plainText
+            }.orEmpty()
             if (nextState != null && resolvedNextStep != null &&
-                ActiveNavigationState.isSameRoadName(nextState.roadOrExitText, primaryTargetText)
+                ActiveNavigationState.isSameRoadName(initialNextPlainText, primaryTargetText)
             ) {
                 if (resolvedNextStep.maneuverDirection == ManeuverDirection.ARRIVE) {
                     val disambiguated = ActiveNavigationState.disambiguateArrivalRoadName(
@@ -1735,7 +1868,11 @@ class TopLeftCascadingTurnStackView(
                 )
 
             if (nextState != null && allowNextByTiming) {
-                nextPillView.updatePill(nextState, isNight = isNight)
+                nextPillView.updatePill(
+                    state = nextState,
+                    isNight = isNight,
+                    isSatelliteHalo = isSatelliteHalo
+                )
                 if (nextPillView.visibility != View.VISIBLE) {
                     nextPillView.visibility = View.VISIBLE
                 }
@@ -1745,7 +1882,13 @@ class TopLeftCascadingTurnStackView(
 
             // Hard visibility dependency: if nextStep == null or NEXT pill is not visible,
             // THEN pill MUST be View.GONE so THEN never renders orphaned directly beneath the primary card.
-            val nextTargetText = nextState?.roadOrExitText.orEmpty()
+            val nextTargetText = nextState?.let {
+                UniversalRoadFormatter.formatRoad(
+                    raw = it.roadOrExitText,
+                    supportsRouteShields = true,
+                    preserveHouseNumber = false
+                ).plainText
+            }.orEmpty()
             val nextRoadKey = ActiveNavigationState.roadNameComparisonKey(nextTargetText)
             val rawThenStep = if (resolvedNextStep != null && nextPillView.visibility == View.VISIBLE) {
                 val stateThen = navState.thenStep?.takeIf {
@@ -1798,8 +1941,15 @@ class TopLeftCascadingTurnStackView(
                 null
             }
 
+            val initialThenPlainText = thenState?.let {
+                UniversalRoadFormatter.formatRoad(
+                    raw = it.roadOrExitText,
+                    supportsRouteShields = true,
+                    preserveHouseNumber = false
+                ).plainText
+            }.orEmpty()
             if (thenState != null && rawThenStep != null &&
-                ActiveNavigationState.isSameRoadName(thenState.roadOrExitText, nextTargetText)
+                ActiveNavigationState.isSameRoadName(initialThenPlainText, nextTargetText)
             ) {
                 if (rawThenStep.maneuverDirection == ManeuverDirection.ARRIVE) {
                     val disambiguated = ActiveNavigationState.disambiguateArrivalRoadName(
@@ -1835,8 +1985,13 @@ class TopLeftCascadingTurnStackView(
                         mode = SecondaryTurnPillMode.THEN,
                         useMetricUnits = useMetricUnits,
                         fixedLegDistanceMetersOverride = advancedThen?.legDistanceMeters
-                    )?.takeUnless {
-                        ActiveNavigationState.isSameRoadName(it.roadOrExitText, nextTargetText)
+                    )?.takeUnless { candidate ->
+                        val candidatePlain = UniversalRoadFormatter.formatRoad(
+                            raw = candidate.roadOrExitText,
+                            supportsRouteShields = true,
+                            preserveHouseNumber = false
+                        ).plainText
+                        ActiveNavigationState.isSameRoadName(candidatePlain, nextTargetText)
                     }
                 }
             }
@@ -1851,7 +2006,11 @@ class TopLeftCascadingTurnStackView(
             )
 
             if (thenState != null && allowThenByTiming && nextPillView.visibility == View.VISIBLE) {
-                thenPillView.updatePill(thenState, isNight = isNight)
+                thenPillView.updatePill(
+                    state = thenState,
+                    isNight = isNight,
+                    isSatelliteHalo = isSatelliteHalo
+                )
                 if (thenPillView.visibility != View.VISIBLE) {
                     thenPillView.visibility = View.VISIBLE
                 }
@@ -1889,8 +2048,10 @@ class TopLeftCascadingTurnStackView(
         bearingDeg: Double? = null,
         currentRoadName: String? = null,
         highwayAdvanceMiles: Float = 1.5f,
-        surfaceAdvanceFeet: Int = 750
+        surfaceAdvanceFeet: Int = 750,
+        isSatelliteHalo: Boolean = this.isSatelliteHalo
     ) {
+        this.isSatelliteHalo = isSatelliteHalo
         currentStage = decision.stage
 
         if (decision.showPrimaryBanner && step != null) {
@@ -1900,7 +2061,8 @@ class TopLeftCascadingTurnStackView(
                 bearingDeg = bearingDeg,
                 currentRoadName = currentRoadName,
                 highwayAdvanceMiles = highwayAdvanceMiles,
-                surfaceAdvanceFeet = surfaceAdvanceFeet
+                surfaceAdvanceFeet = surfaceAdvanceFeet,
+                isSatelliteHalo = isSatelliteHalo
             )
             if (primaryTurnView.visibility != View.VISIBLE) {
                 primaryTurnView.visibility = View.VISIBLE
@@ -1912,12 +2074,13 @@ class TopLeftCascadingTurnStackView(
         }
 
         val primaryRoadText = if (decision.showPrimaryBanner && step != null) {
-            CascadingTurnPreviewEvaluator.formatSecondaryTargetText(
+            CascadingTurnPreviewEvaluator.formatSecondaryTargetDisplay(
                 roadName = step.roadName,
                 instruction = step.instruction,
                 exitNumber = step.exitNumber?.trim()?.takeIf { it.isNotBlank() },
-                maneuverDirection = step.maneuverDirection
-            )
+                maneuverDirection = step.maneuverDirection,
+                supportsRouteShields = true
+            ).plainText
         } else {
             ""
         }
@@ -1928,10 +2091,17 @@ class TopLeftCascadingTurnStackView(
         } else {
             decision.nextPill ?: decision.secondaryPill
         }
+        val rawFirstPillPlain = rawFirstPill?.let {
+            UniversalRoadFormatter.formatRoad(
+                raw = it.roadOrExitText,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            ).plainText
+        }.orEmpty()
         val firstPillState = if (
             rawFirstPill != null &&
             primaryRoadText.isNotBlank() &&
-            ActiveNavigationState.isSameRoadName(rawFirstPill.roadOrExitText, primaryRoadText)
+            ActiveNavigationState.isSameRoadName(rawFirstPillPlain, primaryRoadText)
         ) {
             if (rawFirstPill.maneuverDirection == ManeuverDirection.ARRIVE) {
                 val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
@@ -1951,7 +2121,11 @@ class TopLeftCascadingTurnStackView(
         }
 
         if (firstPillState != null) {
-            nextPillView.updatePill(firstPillState, isNight = isNight)
+            nextPillView.updatePill(
+                state = firstPillState,
+                isNight = isNight,
+                isSatelliteHalo = isSatelliteHalo
+            )
             if (nextPillView.visibility != View.VISIBLE) {
                 nextPillView.visibility = View.VISIBLE
             }
@@ -1967,13 +2141,27 @@ class TopLeftCascadingTurnStackView(
         } else {
             null
         }
+        val firstPillPlain = firstPillState?.let {
+            UniversalRoadFormatter.formatRoad(
+                raw = it.roadOrExitText,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            ).plainText
+        }.orEmpty()
+        val rawSecondPillPlain = rawSecondPill?.let {
+            UniversalRoadFormatter.formatRoad(
+                raw = it.roadOrExitText,
+                supportsRouteShields = true,
+                preserveHouseNumber = false
+            ).plainText
+        }.orEmpty()
         val secondPillState = if (
             rawSecondPill != null &&
             firstPillState != null &&
-            ActiveNavigationState.isSameRoadName(rawSecondPill.roadOrExitText, firstPillState.roadOrExitText)
+            ActiveNavigationState.isSameRoadName(rawSecondPillPlain, firstPillPlain)
         ) {
             if (rawSecondPill.maneuverDirection == ManeuverDirection.ARRIVE) {
-                val firstKey = ActiveNavigationState.roadNameComparisonKey(firstPillState.roadOrExitText)
+                val firstKey = ActiveNavigationState.roadNameComparisonKey(firstPillPlain)
                 val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
                 rawSecondPill.copy(
                     roadOrExitText = ActiveNavigationState.disambiguateArrivalRoadName(
@@ -1994,7 +2182,11 @@ class TopLeftCascadingTurnStackView(
         }
 
         if (secondPillState != null && nextPillView.visibility == View.VISIBLE) {
-            thenPillView.updatePill(secondPillState, isNight = isNight)
+            thenPillView.updatePill(
+                state = secondPillState,
+                isNight = isNight,
+                isSatelliteHalo = isSatelliteHalo
+            )
             if (thenPillView.visibility != View.VISIBLE) {
                 thenPillView.visibility = View.VISIBLE
             }
