@@ -44,7 +44,7 @@ data class CarHardwareLocationSample(
 object RadarAppState {
 
     const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
-    const val DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES: Int = 500
+    const val DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES: Int = 1500
 
     private val _serviceRunning = MutableStateFlow(false)
     val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
@@ -1586,9 +1586,29 @@ object RadarAppState {
     }
 
     fun updateUnidenConnectionState(state: UnidenConnectionState) {
+        val wasConnected = _unidenConnectionState.value is UnidenConnectionState.Connected
         _unidenConnectionState.value = state
         _unidenConnectionStateLiveData.setOrPost(state)
         if (state is UnidenConnectionState.Connected) {
+            if (!wasConnected) {
+                runCatching {
+                    com.example.uniden.BlePacketLogger.markNewSessionBoundary(
+                        reason = "GATT_CONNECTED (${state.deviceName})"
+                    )
+                }
+                val currentStats = _telemetryStats.value
+                if (currentStats.packetsReceived == 0L &&
+                    currentStats.alertsParsed == 0L &&
+                    (currentStats.lastSessionAlertsParsed > 0L || currentStats.lastSessionPacketsReceived > 0L)
+                ) {
+                    val freshSessionStats = currentStats.copy(
+                        lastSessionAlertsParsed = 0L,
+                        lastSessionPacketsReceived = 0L
+                    )
+                    _telemetryStats.value = freshSessionStats
+                    _telemetryStatsLiveData.setOrPost(freshSessionStats)
+                }
+            }
             _wasDetectorConnectedThisSession.value = true
             _detectorSessionMode.value = DetectorSessionMode.R8_ACTIVE
             updateActiveStandaloneLockoutCue(null)
@@ -1604,7 +1624,7 @@ object RadarAppState {
             resetLaserJammerStateForDisconnect()
             updateDetectorAdapterState(DetectorAdapterState.DISCONNECTED)
             resetBandDashboardState()
-            resetTelemetryStats()
+            preserveLastSessionAndResetLiveTelemetryStats()
             if (_detectorSessionMode.value != DetectorSessionMode.SCANNING) {
                 _detectorSessionMode.value = DetectorSessionMode.STANDALONE_GPS
             }
@@ -3624,6 +3644,33 @@ object RadarAppState {
         _telemetryStatsLiveData.setOrPost(reset)
     }
 
+    /**
+     * Zeroes live BLE telemetry counters (`packetsReceived`, `alertsParsed`, `rssiDbm`) on a
+     * clean BLE disconnect while preserving `lastSessionAlertsParsed` and
+     * `lastSessionPacketsReceived` for post-drive `system_snapshot.txt` diagnostics.
+     */
+    fun preserveLastSessionAndResetLiveTelemetryStats() {
+        val current = _telemetryStats.value
+        val preserved = TelemetryStats(
+            packetsReceived = 0L,
+            alertsParsed = 0L,
+            lastPacketMs = current.lastPacketMs,
+            rssiDbm = null,
+            lastSessionAlertsParsed = if (current.alertsParsed > 0L) {
+                current.alertsParsed
+            } else {
+                current.lastSessionAlertsParsed
+            },
+            lastSessionPacketsReceived = if (current.packetsReceived > 0L) {
+                current.packetsReceived
+            } else {
+                current.lastSessionPacketsReceived
+            }
+        )
+        _telemetryStats.value = preserved
+        _telemetryStatsLiveData.setOrPost(preserved)
+    }
+
     fun updateSabreStatus(status: SabreStatus, pluginPackage: String? = _sabrePluginPackage.value) {
         _sabreStatus.value = status
         _sabrePluginPackage.value = pluginPackage
@@ -4824,7 +4871,7 @@ object RadarAppState {
 
     /**
      * Returns an immutable chronological (oldest-to-newest) snapshot of up to
-     * [DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES] (500) captured activity log entries for
+     * [DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES] (1500) captured activity log entries for
      * diagnostic bundle exports.
      */
     fun snapshotDiagnosticActivityLog(): List<ActivityLogEntry> =
@@ -4833,7 +4880,7 @@ object RadarAppState {
         }
 
     /**
-     * Clears the in-memory 500-entry diagnostic activity ring buffer (used by diagnostics/tests).
+     * Clears the in-memory 1500-entry diagnostic activity ring buffer (used by diagnostics/tests).
      */
     fun clearDiagnosticActivityLog() {
         synchronized(diagnosticActivityRingLock) {

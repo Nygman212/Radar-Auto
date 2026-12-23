@@ -78,6 +78,10 @@ class TbtStepWatchdog {
 
         const val REGRESSION_INCREASE_FEET: Double = 50.0
         const val REGRESSION_INCREASE_METERS: Double = REGRESSION_INCREASE_FEET * FEET_TO_METERS // 15.24 m
+        const val DIRECTIONAL_TURN_MIN_ANGLE_DEG: Double = 35.0
+        const val DIRECTIONAL_TURN_RECEDING_METERS: Double = 29.0 // ~95 ft receding margin when heading has not rotated
+        const val DIRECTIONAL_TURN_POST_PASS_HEADING_CONE_DEG: Double = 35.0
+        const val DIRECTIONAL_TURN_CLEAR_PROGRESSION_MIN_TICKS: Int = 2
         const val REGRESSION_ARM_MAX_METERS: Double = 140.0
         const val RESNAP_COOLDOWN_MS: Long = 4_000L
 
@@ -529,16 +533,42 @@ class TbtStepWatchdog {
             currentLegBearingDeg != null &&
             AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, currentLegBearingDeg) <= NEXT_LEG_BEARING_TOLERANCE_DEG
 
+        val requiresDirectionalTurnGate = when {
+            maneuverDirection != null -> NavigatorHolder.requiresDirectionalTurnHeadingGate(
+                maneuverDirection = maneuverDirection,
+                approachLegBearingDeg = currentLegBearingDeg,
+                nextLegBearingDeg = nextLegBearingDeg,
+                minTurnAngleDeg = DIRECTIONAL_TURN_MIN_ANGLE_DEG
+            )
+            currentLegBearingDeg != null && nextLegBearingDeg != null &&
+                currentLegBearingDeg.isFinite() && nextLegBearingDeg.isFinite() ->
+                AheadFilter.shortestCircularAngleDiffDeg(currentLegBearingDeg, nextLegBearingDeg) >=
+                    DIRECTIONAL_TURN_MIN_ANGLE_DEG
+            else -> false
+        }
+
+        val headingRotatedTowardNextLeg = NavigatorHolder.isPostTurnHeadingAlignedWithNextLeg(
+            vehicleBearingDeg = vehicleBearingDeg,
+            approachLegBearingDeg = currentLegBearingDeg,
+            nextLegBearingDeg = nextLegBearingDeg,
+            maxDeltaDeg = DIRECTIONAL_TURN_POST_PASS_HEADING_CONE_DEG
+        )
+
         // 1. Forward-Progress Stall Check:
         //    distanceToManeuver stalls within 150–250 ft for > 3 seconds:
         //    - Allows city & highway advance at >= 8 mph when heading aligns within ±25° of next leg
-        //    - Also allows highway (> 35 mph) advance when distance to the next maneuver is shrinking
+        //    - Also allows highway (> 35 mph) advance on non-directional / shallow / ramp maneuvers
+        //      when distance to the next maneuver is shrinking
         val inStallWindow = safeDistMeters in STALL_MIN_DISTANCE_METERS..STALL_MAX_DISTANCE_METERS
         if (inStallWindow && speedMph >= CITY_STALL_MIN_SPEED_MPH) {
             val enteredAt = stallEnteredAtMs ?: nowMs.also { stallEnteredAtMs = it }
             val stalledForMs = (nowMs - enteredAt).coerceAtLeast(0L)
-            val qualifiedForwardProgress = bearingAlignedWithNextLeg ||
-                (speedMph > STALL_MIN_SPEED_MPH && isNextStepDecreasing)
+            val qualifiedForwardProgress = if (requiresDirectionalTurnGate) {
+                bearingAlignedWithNextLeg && headingRotatedTowardNextLeg
+            } else {
+                bearingAlignedWithNextLeg ||
+                    (speedMph > STALL_MIN_SPEED_MPH && isNextStepDecreasing)
+            }
             if (stalledForMs > STALL_DURATION_MS && qualifiedForwardProgress) {
                 val reason = when {
                     bearingAlignedWithNextLeg && isNextStepDecreasing ->
@@ -561,22 +591,46 @@ class TbtStepWatchdog {
             stallEnteredAtMs = null
         }
 
-        // 2. Receding Completed-Maneuver Check (+50 ft past recorded minimum):
-        //    When passing a surface turn (e.g. 85 ft Columbus Ave) or highway ramp/merge node
-        //    and distance increases by >= +50 ft (15.24 m) past its minimum while progressing onto
-        //    the next leg, immediately advance or clear so the cluster never freezes on a passed turn.
+        // 2. Receding Completed-Maneuver Check:
+        //    - Straight/continue/ramp/merge & shallow (< 35°) maneuvers advance at >= +50 ft (15.24 m)
+        //      receding past close approach with next-leg progression.
+        //    - >= 35° directional turns (`LEFT`, `RIGHT`, `SHARP_*`, `SLIGHT_* >= 35°`) require EITHER
+        //      confirmed post-turn heading rotation toward nextLegBearingDeg (at >= +50 ft receding) OR
+        //      a larger >= 29 m (~95 ft) receding margin with clear multi-tick next-leg progression,
+        //      preventing premature advances at 19–20 ft min (+55–58 ft receding) in turn lanes.
         val regressionMeters = safeDistMeters - minDistanceToStepMeters
         val passedCloseApproach = minDistanceToStepMeters <= 95.0
         if (passedCloseApproach && regressionMeters >= REGRESSION_INCREASE_METERS) {
             val minFt = (minDistanceToStepMeters * METERS_TO_FEET).toInt()
             val increaseFt = (regressionMeters * METERS_TO_FEET).toInt()
-            if (stepIndex < totalSteps - 1 && (bearingAlignedWithNextLeg || isNextStepDecreasing)) {
-                val targetIdx = stepIndex + 1
-                val reason = "Passed maneuver at ${minFt} ft min (+${increaseFt} ft receding) with next-leg progression"
-                resetStepProgress(targetIdx)
-                return TbtWatchdogAction.ForceAdvanceNextStep(targetStepIndex = targetIdx, reason = reason)
+            if (stepIndex < totalSteps - 1) {
+                val projectionConfirmsLargeReceding = !hasCumulativeProjection ||
+                    projectedProgressMeters!! >= (stepCumulativeOffsetMeters!! + DIRECTIONAL_TURN_RECEDING_METERS)
+                val clearUnalignedDirectionalProgression =
+                    regressionMeters >= DIRECTIONAL_TURN_RECEDING_METERS &&
+                        !bearingAlignedWithCurrentLeg &&
+                        isNextStepDecreasing &&
+                        consecutiveNextStepDecreases >= DIRECTIONAL_TURN_CLEAR_PROGRESSION_MIN_TICKS &&
+                        projectionConfirmsLargeReceding
+                val allowRecedingStepAdvance = if (requiresDirectionalTurnGate) {
+                    headingRotatedTowardNextLeg || clearUnalignedDirectionalProgression
+                } else {
+                    bearingAlignedWithNextLeg || isNextStepDecreasing
+                }
+                if (allowRecedingStepAdvance) {
+                    val targetIdx = stepIndex + 1
+                    val reason = "Passed maneuver at ${minFt} ft min (+${increaseFt} ft receding) with next-leg progression"
+                    resetStepProgress(targetIdx)
+                    return TbtWatchdogAction.ForceAdvanceNextStep(targetStepIndex = targetIdx, reason = reason)
+                }
             }
-            if (stepIndex == totalSteps - 1 && (bearingAlignedWithNextLeg || !bearingAlignedWithCurrentLeg)) {
+            val allowFinalRecedingClear = if (requiresDirectionalTurnGate) {
+                headingRotatedTowardNextLeg ||
+                    (regressionMeters >= DIRECTIONAL_TURN_RECEDING_METERS && !bearingAlignedWithCurrentLeg)
+            } else {
+                bearingAlignedWithNextLeg || !bearingAlignedWithCurrentLeg
+            }
+            if (stepIndex == totalSteps - 1 && allowFinalRecedingClear) {
                 val reason = "Passed final maneuver at ${minFt} ft min (+${increaseFt} ft receding) — clearing stale turn"
                 resetStepProgress(stepIndex)
                 return TbtWatchdogAction.ClearPassedManeuver(stepIndex = stepIndex, reason = reason)
@@ -587,8 +641,13 @@ class TbtStepWatchdog {
         //    Distance increases by >= +50 ft (15.24 m) from recorded minimum without a heading match.
         val armedForRegression = minDistanceToStepMeters <= REGRESSION_ARM_MAX_METERS
         val cooldownReady = (nowMs - lastResnapAtMs) >= RESNAP_COOLDOWN_MS
+        val lowSpeedTurnPocketCreep = requiresDirectionalTurnGate &&
+            vehicleBearingDeg == null &&
+            speedMph < CITY_STALL_MIN_SPEED_MPH &&
+            regressionMeters < DIRECTIONAL_TURN_RECEDING_METERS
         if (armedForRegression &&
             regressionMeters >= REGRESSION_INCREASE_METERS &&
+            !lowSpeedTurnPocketCreep &&
             !bearingAlignedWithNextLeg &&
             !bearingAlignedWithCurrentLeg &&
             cooldownReady

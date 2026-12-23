@@ -5,12 +5,12 @@ import com.example.BuildConfig
 import com.example.sabre.AheadFilter
 import com.example.state.CachedOsmRoadControl
 import com.example.state.LatLngPoint
+import com.example.state.RadarAppState
 import com.example.state.RoadControlType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.Locale
@@ -52,7 +52,8 @@ data class RoadControlFetchRequest(
     val radiusMiles: Int = DEFAULT_ROAD_CONTROL_RADIUS_MI,
     val customEndpointUrl: String? = null,
     val apiKey: String? = null,
-    val queryTimeoutSec: Int = OverpassRoadControlProvider.DEFAULT_QUERY_TIMEOUT_SEC
+    val queryTimeoutSec: Int = OverpassRoadControlProvider.DEFAULT_QUERY_TIMEOUT_SEC,
+    val isManualRetry: Boolean = false
 )
 
 /**
@@ -142,7 +143,7 @@ class OverpassRoadControlProvider(
         private const val TAG = "OverpassRoadControl"
         const val PROVIDER_ID: String = "osm_overpass"
         const val DISPLAY_NAME: String = "OpenStreetMap Overpass"
-        const val DEFAULT_QUERY_TIMEOUT_SEC: Int = 18
+        const val DEFAULT_QUERY_TIMEOUT_SEC: Int = 25
         const val DUPLICATE_NODE_TOLERANCE_METERS: Double = 8.0
         const val MAX_FETCH_ATTEMPTS: Int = 5
 
@@ -158,7 +159,7 @@ class OverpassRoadControlProvider(
         private const val MILES_TO_KM: Double = 1.609344
         private const val MILES_TO_METERS: Double = 1609.344
         private const val OVERPASS_CONNECT_TIMEOUT_SEC: Long = 10L
-        private const val OVERPASS_READ_TIMEOUT_SEC: Long = 28L
+        private const val OVERPASS_READ_TIMEOUT_SEC: Long = 35L
 
         val DEFAULT_MIRRORS: List<String> = listOf(
             OverpassCameraClient.PRIMARY_OVERPASS_URL,
@@ -166,9 +167,8 @@ class OverpassRoadControlProvider(
             OverpassCameraClient.FALLBACK_2_OVERPASS_URL
         )
 
-        private val BROWSER_COMPATIBLE_USER_AGENT: String =
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) " +
-                "Chrome/124.0.0.0 Mobile Safari/537.36 RadarHUD/${BuildConfig.VERSION_NAME}"
+        internal val APP_USER_AGENT: String
+            get() = OverpassEndpointCircuitBreaker.buildUserAgent()
 
         internal val defaultHttpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
             connectTimeoutSec = OVERPASS_CONNECT_TIMEOUT_SEC,
@@ -565,6 +565,10 @@ class OverpassRoadControlProvider(
                 )
             }
 
+            if (request.isManualRetry) {
+                OverpassEndpointCircuitBreaker.clearClientRejectionCooldownsForManualRetry()
+            }
+
             val safeRadiusMi = sanitizeRoadControlRadiusMi(request.radiusMiles)
             val query = buildOverpassRoadControlsQuery(
                 centerLat = request.centerLat,
@@ -581,11 +585,45 @@ class OverpassRoadControlProvider(
             var nextMirrorCursor = 0
             var lastErrorMessage = "Overpass road-control request failed"
 
+            // Pre-mark any endpoints currently in active 429/406 circuit-breaker cooldown so
+            // background driving syncs never hammer a rate-limited or 406-rejecting mirror.
+            val checkNowMs = System.currentTimeMillis()
+            for (idx in endpoints.indices) {
+                val url = endpoints[idx]
+                val cooldownReason = OverpassEndpointCircuitBreaker.activeCooldownReason(url, checkNowMs)
+                if (cooldownReason != null) {
+                    val cooldownCode = OverpassEndpointCircuitBreaker.activeCooldownStatusCode(url, checkNowMs)
+                    val lbl = if (isCustomEndpoint) {
+                        OverpassCameraClient.CUSTOM_LABEL
+                    } else {
+                        OverpassCameraClient.friendlyLabelForMirror(url, idx)
+                    }
+                    nonTransientFailedEndpoints.add(idx)
+                    lastErrorMessage = cooldownReason
+                    attempts.add(
+                        OverpassMirrorAttempt(
+                            label = lbl,
+                            url = url,
+                            succeeded = false,
+                            httpStatusCode = cooldownCode,
+                            failureReason = cooldownReason,
+                            latencyMs = 0L
+                        )
+                    )
+                }
+            }
+
+            var executedHttpRequests = 0
             for (attemptIndex in 0 until MAX_FETCH_ATTEMPTS) {
                 var endpointIndex = -1
                 for (offset in endpoints.indices) {
                     val candidateIdx = (nextMirrorCursor + offset) % endpoints.size
                     if (candidateIdx !in nonTransientFailedEndpoints) {
+                        val candidateUrl = endpoints[candidateIdx]
+                        if (OverpassEndpointCircuitBreaker.activeCooldownReason(candidateUrl) != null) {
+                            nonTransientFailedEndpoints.add(candidateIdx)
+                            continue
+                        }
                         endpointIndex = candidateIdx
                         nextMirrorCursor = (candidateIdx + 1) % endpoints.size
                         break
@@ -593,13 +631,14 @@ class OverpassRoadControlProvider(
                 }
                 if (endpointIndex < 0) break
 
-                if (attemptIndex >= 1) {
+                if (executedHttpRequests >= 1) {
                     val jitterMs = ThreadLocalRandom.current().nextLong(0L, MAX_RETRY_JITTER_MS + 1L)
-                    val retryDelayMs = computeRoadControlRetryDelayMs(attemptIndex, jitterMs)
+                    val retryDelayMs = computeRoadControlRetryDelayMs(executedHttpRequests, jitterMs)
                     if (retryDelayMs > 0L) {
                         delay(retryDelayMs)
                     }
                 }
+                executedHttpRequests++
 
                 val endpointUrl = endpoints[endpointIndex]
                 val label = if (isCustomEndpoint) {
@@ -612,30 +651,57 @@ class OverpassRoadControlProvider(
                 var succeededResult: Pair<Int, List<ExternalRoadControlNode>>? = null
                 var attemptError: Throwable? = null
                 try {
-                    val formBody = FormBody.Builder()
-                        .add("data", query)
-                        .build()
+                    val requestBody = OverpassEndpointCircuitBreaker.buildUrlEncodedQueryBody(query)
                     val reqBuilder = Request.Builder()
                         .url(endpointUrl)
-                        .header("User-Agent", BROWSER_COMPATIBLE_USER_AGENT)
-                        .header("Accept", "application/json")
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .post(formBody)
+                        .header("User-Agent", APP_USER_AGENT)
+                        .header("Accept", OverpassEndpointCircuitBreaker.OVERPASS_ACCEPT_HEADER)
+                        .header("Content-Type", OverpassEndpointCircuitBreaker.OVERPASS_FORM_CONTENT_TYPE)
+                        .post(requestBody)
                     if (cleanApiKey != null) {
                         reqBuilder.header("Authorization", "Bearer $cleanApiKey")
                     }
                     httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         val code = resp.code
+                        val contentType = resp.header("Content-Type")
+                        val respNowMs = System.currentTimeMillis()
                         if (!resp.isSuccessful) {
+                            if (code == 429) {
+                                OverpassEndpointCircuitBreaker.recordHttp429(
+                                    endpointUrl = endpointUrl,
+                                    retryAfterHeader = resp.header("Retry-After"),
+                                    nowMs = respNowMs
+                                )
+                                // Do not re-poll this rate-limited mirror again inside the same fetch pass.
+                                nonTransientFailedEndpoints.add(endpointIndex)
+                            } else if (code == 406) {
+                                OverpassEndpointCircuitBreaker.recordHttp406(
+                                    endpointUrl = endpointUrl,
+                                    nowMs = respNowMs
+                                )
+                                nonTransientFailedEndpoints.add(endpointIndex)
+                            }
                             val reason = when {
                                 code == 408 -> "HTTP 408 (request timeout)"
                                 code == 429 -> "HTTP 429 (rate limited)"
+                                code == 406 -> "HTTP 406 (client/header rejected)"
                                 code in 500..599 -> "HTTP $code (server error)"
                                 else -> "HTTP $code"
                             }
                             throw OverpassHttpException(code, "Overpass $reason")
                         }
                         val body = resp.body?.string().orEmpty()
+                        val trimmedBody = body.trimStart()
+                        if (trimmedBody.isEmpty() || !trimmedBody.startsWith("{")) {
+                            val diag = OverpassEndpointCircuitBreaker.formatNonJsonPayloadDiagnostic(
+                                httpStatusCode = code,
+                                contentType = contentType,
+                                rawBody = body
+                            )
+                            runCatching { Log.w(TAG, "$label mirror returned non-JSON: $diag") }
+                            RadarAppState.appendLog("ROAD CTRL", "$label: $diag", isWarning = true)
+                            error(diag)
+                        }
                         val parsedResponse = parseAndValidateOverpassResponse(
                             rawJson = body,
                             providerId = providerId
@@ -645,7 +711,13 @@ class OverpassRoadControlProvider(
                             if (errorRemark != null) {
                                 throw OverpassRemarkException(errorRemark)
                             }
-                            error(parsedResponse.errorMessage ?: "Invalid Overpass response")
+                            val diag = OverpassEndpointCircuitBreaker.formatNonJsonPayloadDiagnostic(
+                                httpStatusCode = code,
+                                contentType = contentType,
+                                rawBody = body
+                            )
+                            runCatching { Log.w(TAG, "$label mirror invalid JSON structure: $diag") }
+                            error(parsedResponse.errorMessage ?: diag)
                         }
                         val inRadiusNodes = parsedResponse.nodes.filter { node ->
                             AheadFilter.haversineMeters(
@@ -656,6 +728,7 @@ class OverpassRoadControlProvider(
                         if (inRadiusNodes.isEmpty()) {
                             error("Empty Overpass road-control result (0 nodes within radius)")
                         }
+                        OverpassEndpointCircuitBreaker.recordSuccess(endpointUrl)
                         succeededResult = code to inRadiusNodes
                     }
                 } catch (ce: CancellationException) {
@@ -700,8 +773,10 @@ class OverpassRoadControlProvider(
                     err is java.net.UnknownHostException -> "DNS Error"
                     err is java.net.ConnectException -> "Connect Failed"
                     err is javax.net.ssl.SSLException -> "TLS Error"
+                    safeErrMsg.startsWith("Non-JSON Overpass payload", ignoreCase = true) ->
+                        safeErrMsg.take(120)
                     safeErrMsg.startsWith("Overpass remark error:", ignoreCase = true) -> "Overpass Overload"
-                    else -> safeErrMsg.trim().takeIf { it.isNotBlank() }?.take(48) ?: "Request Failed"
+                    else -> safeErrMsg.trim().takeIf { it.isNotBlank() }?.take(80) ?: "Request Failed"
                 }
                 lastErrorMessage = safeErrMsg.takeIf { it.isNotBlank() } ?: reason
                 attempts.add(

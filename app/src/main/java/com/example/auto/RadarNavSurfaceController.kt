@@ -435,6 +435,15 @@ internal class RadarNavSurfaceController(
             !serviceRunning
 
         /**
+         * Issue #8: Emits `[MAP THEME]` diagnostic transitions only when the resolved auto map theme
+         * summary actually changes so already-Dark indoor garage polls never re-log every 60 seconds.
+         */
+        internal fun shouldLogMapThemeTransition(
+            previousLoggedMessage: String?,
+            nextMessage: String
+        ): Boolean = nextMessage.isNotBlank() && previousLoggedMessage != nextMessage
+
+        /**
          * Pass C `AUD-04`: Re-arms parked follow-camera auto-resume only after sustained
          * stationary dwell (`>= STATIONARY_PAN_REARM_TIMEOUT_MS`, 150 s), preventing long red
          * lights from prematurely re-arming follow-resume on a deliberately panned map.
@@ -876,6 +885,7 @@ internal class RadarNavSurfaceController(
     private var lastLiveTrailSamplePoint: LatLngPoint? = null
     private var lastLiveTrailSampleAtMs: Long = 0L
     private var lastObservedBreadcrumbSessionStartedAtMs: Long = 0L
+    private var lastLoggedAutoMapThemeMessage: String? = null
 
     private val poseFrameRunnable = object : Runnable {
         override fun run() {
@@ -2769,10 +2779,12 @@ internal class RadarNavSurfaceController(
             }
             renderBreadcrumbs7Day()
         }
-        RadarAppState.appendLog(
-            "MAP THEME",
+        val themeLogMessage =
             "Auto ${viewTheme.shortLabel} (TomTom) -> ${if (decision.isDark) "Dark" else "Light"} (${decision.reason})"
-        )
+        if (shouldLogMapThemeTransition(lastLoggedAutoMapThemeMessage, themeLogMessage)) {
+            lastLoggedAutoMapThemeMessage = themeLogMessage
+            RadarAppState.appendLog("MAP THEME", themeLogMessage)
+        }
     }
 
     internal fun releaseSurfaceResources() {
@@ -2782,6 +2794,7 @@ internal class RadarNavSurfaceController(
         lastOverlayRebuildAtMs = 0L
         lastOverlayRebuildPoint = null
         lastLocationOverlayDataSig = 0L
+        lastLoggedAutoMapThemeMessage = null
         wasInPinHoldOrGarageMute = false
         hasReceivedLiveMovingPose = false
         lastMapPanAtMs = 0L
@@ -3000,6 +3013,7 @@ internal class RadarNavSurfaceController(
             ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         val hazardScale = RadarAppState.activeVehicleProfile.value.effectiveHazardIconScale()
         val density = screen.carContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        val prevRenderedRlcSig = screen.overlayRenderer.computeActiveRenderedRlcSignature()
         val camerasChanged = screen.overlayRenderer.renderTrafficCameras(
             map = map,
             cameras = activeCameras,
@@ -3017,6 +3031,10 @@ internal class RadarNavSurfaceController(
                 createCircleDrawable(fillArgb, strokeArgb, sizePx)
             }
         )
+        val nextRenderedRlcSig = screen.overlayRenderer.computeActiveRenderedRlcSignature()
+        if (prevRenderedRlcSig != nextRenderedRlcSig) {
+            renderRoadControlMarkers()
+        }
         val userMarksChanged = screen.overlayRenderer.renderDetectorUserMarks(
             map = map,
             detectorGpsPois = activeDetectorPois,

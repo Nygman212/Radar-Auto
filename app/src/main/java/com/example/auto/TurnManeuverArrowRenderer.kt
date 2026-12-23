@@ -29,26 +29,40 @@ internal object TurnManeuverArrowRenderer {
     private val NON_ALNUM_REGEX = Regex("""[^a-z0-9]+""")
     private val DEFAULT_STRAIGHT_DIRECTIONS = listOf(LaneDirection.STRAIGHT)
 
-    // Pre-allocated object-level scratch drawing primitives for zero per-frame onDraw allocations
-    private val scratchBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val scratchDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val scratchArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+    // Pre-allocated lazy scratch drawing primitives for zero per-frame onDraw allocations and pure-JVM safety
+    private val scratchBgPaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     }
-    private val scratchHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val scratchTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val scratchFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val scratchStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+    private val scratchDividerPaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     }
-    private val scratchPath = Path()
-    private val scratchHeadPath = Path()
-    private val scratchRect = RectF()
-    private val scratchMatrix = Matrix()
+    private val scratchArrowPaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+    }
+    private val scratchHeadPaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    }
+    private val scratchTrackPaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    }
+    private val scratchFillPaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    }
+    private val scratchStrokePaint by lazy(LazyThreadSafetyMode.NONE) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+    }
+    private val scratchPath by lazy(LazyThreadSafetyMode.NONE) { Path() }
+    private val scratchHeadPath by lazy(LazyThreadSafetyMode.NONE) { Path() }
+    private val scratchRect by lazy(LazyThreadSafetyMode.NONE) { RectF() }
+    private val scratchMatrix by lazy(LazyThreadSafetyMode.NONE) { Matrix() }
 
     // Cached shader/urgency state so gradients are only rebuilt when dimensions or urgency state change
     private var cachedShaderWidthPx: Int = -1

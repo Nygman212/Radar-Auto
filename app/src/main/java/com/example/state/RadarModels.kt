@@ -1904,8 +1904,16 @@ data class TelemetryStats(
     val packetsReceived: Long = 0L,
     val alertsParsed: Long = 0L,
     val lastPacketMs: Long? = null,
-    val rssiDbm: Int? = null
-)
+    val rssiDbm: Int? = null,
+    val lastSessionAlertsParsed: Long = 0L,
+    val lastSessionPacketsReceived: Long = 0L
+) {
+    val effectiveSessionAlertsParsed: Long
+        get() = if (alertsParsed > 0L) alertsParsed else lastSessionAlertsParsed
+
+    val effectiveSessionPacketsReceived: Long
+        get() = if (packetsReceived > 0L) packetsReceived else lastSessionPacketsReceived
+}
 
 enum class TripEncounterKind {
     RADAR_HIT,

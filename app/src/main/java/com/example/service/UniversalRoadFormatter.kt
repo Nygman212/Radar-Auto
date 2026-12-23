@@ -48,7 +48,18 @@ object UniversalRoadFormatter {
     const val MAX_CONCURRENT_SHIELDS: Int = 2
 
     private val WHITESPACE_REGEX = Regex("""\s+""")
-    private val SEGMENT_SPLIT_REGEX = Regex("""\s*[•|]\s*|\s+/\s+""")
+    private val SEGMENT_SPLIT_REGEX =
+        Regex("""\s*[•|;]\s*|/\s*(?!\d)|(?<!\d)\s*/|\s+/\s+|\s+[–—-]\s+""")
+    private val PARENTHETICAL_SEGMENT_REGEX =
+        Regex("""^(.+?)\s*\(([^()]+)\)\s*$""")
+    private val CARDINAL_ONLY_REST_REGEX = Regex(
+        """^(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West|Northeast|Northwest|Southeast|Southwest)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BARE_ROUTE_NUMBER_SEGMENT_REGEX = Regex(
+        """^(\d{1,4}[A-Za-z]?)(?:\s+(North|South|East|West|Northeast|Northwest|Southeast|Southwest|NE|NW|SE|SW|N|S|E|W))?$""",
+        RegexOption.IGNORE_CASE
+    )
 
     // Permanent Cuomo / MCB -> Tappan Zee Bridge rewrite patterns
     private val CUOMO_BRIDGE_REGEX = Regex(
@@ -695,8 +706,68 @@ object UniversalRoadFormatter {
     private enum class SegmentTier {
         CROSSING,
         INTERSTATE,
+        US_HIGHWAY,
         NON_INTERSTATE_ROUTE,
         COMMON_STREET
+    }
+
+    private val EMBEDDED_LEADING_ROUTE_TOKEN_REGEX = Regex(
+        """^((?:(?:I|US|C[RH]|CC|SR|FM|RM|(?:$US_STATE_CODES_GROUP)|(?:$CANADA_PROVINCE_CODES_GROUP))-\d{1,4}[A-Za-z]?|(?:C[RH]|CC|SR)\s+\d{1,4}[A-Za-z]?|(?:County|State)\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+\d{1,4}[A-Za-z]?)(?:\s+(?:North|South|East|West|NE|NW|SE|SW|N|S|E|W))?)\s+([A-Za-z].+)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val EMBEDDED_TRAILING_ROUTE_TOKEN_REGEX = Regex(
+        """^([A-Za-z].+?)\s+((?:(?:I|US|C[RH]|CC|SR|FM|RM|(?:$US_STATE_CODES_GROUP)|(?:$CANADA_PROVINCE_CODES_GROUP))-\d{1,4}[A-Za-z]?|(?:C[RH]|CC|SR)\s+\d{1,4}[A-Za-z]?|(?:County|State)\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+\d{1,4}[A-Za-z]?)(?:\s+(?:North|South|East|West|NE|NW|SE|SW|N|S|E|W))?)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val NON_STREET_ROUTE_MODIFIER_SET: Set<String> = setOf(
+        "hwy", "highway", "rd", "road", "rte", "route", "ext", "extension",
+        "spur", "byp", "bypass", "bus", "business", "alt", "alternate", "truck"
+    )
+
+    /**
+     * Pure-JVM predicate returning `true` ONLY for Interstate route badges (`I-287 E`) that
+     * render shield-first ahead of local expressways/streets, and `false` for all non-Interstate
+     * routes (`US-1 N`, `NY-119`, `CH-153`, etc.) which order street-name-first when paired with
+     * a named street (`Boston Post Rd • [US-1 N]`).
+     */
+    fun isShieldFirstBadgeKind(kind: RouteBadgeKind): Boolean = when (kind) {
+        RouteBadgeKind.INTERSTATE -> true
+        RouteBadgeKind.US_HIGHWAY,
+        RouteBadgeKind.STATE_ROUTE,
+        RouteBadgeKind.COUNTY_ROUTE,
+        RouteBadgeKind.PARKWAY_ALIAS,
+        RouteBadgeKind.TOLL_ROAD,
+        RouteBadgeKind.CANADA_PROVINCIAL,
+        RouteBadgeKind.CANADA_TRANS_CANADA,
+        RouteBadgeKind.TUNNEL_CROSSING,
+        RouteBadgeKind.BRIDGE_CROSSING -> false
+    }
+
+    /**
+     * Pure-JVM helper returning `true` when [raw] contains at least one named common-street or
+     * named-expressway segment (as opposed to being blank or purely route-shield/route-number tokens
+     * such as `"NY-119"`, `"119"`, or `"CH-153"`).
+     */
+    fun hasNamedStreetSegment(raw: String?, preserveHouseNumber: Boolean = false): Boolean {
+        val trimmed = normalizeWhitespace(raw)
+        if (trimmed.isEmpty() || AddressDisplayFormatter.isUncommittedPlaceholderStreet(trimmed)) {
+            return false
+        }
+        val stateStripped = AddressDisplayFormatter.stripLeadingBareStatePrefix(trimmed)
+        if (stateStripped.isEmpty() || AddressDisplayFormatter.isUncommittedPlaceholderStreet(stateStripped)) {
+            return false
+        }
+        val tzbRewritten = normalizeWhitespace(rewriteTappanZeeAliases(stateStripped))
+        val segments = expandCompoundSegments(tzbRewritten)
+        return segments.any { seg ->
+            if (BARE_ROUTE_NUMBER_SEGMENT_REGEX.matches(seg)) {
+                false
+            } else {
+                parseSegment(seg, preserveHouseNumber)?.tier == SegmentTier.COMMON_STREET
+            }
+        }
     }
 
     private data class ParsedSegment(
@@ -784,44 +855,64 @@ object UniversalRoadFormatter {
         }
 
         val tzbRewritten = normalizeWhitespace(rewriteTappanZeeAliases(stateStripped))
-        val rawSegments = tzbRewritten.split(SEGMENT_SPLIT_REGEX)
-            .map { normalizeWhitespace(it) }
-            .filter { it.isNotEmpty() }
+        val rawSegments = expandCompoundSegments(tzbRewritten)
 
         if (rawSegments.isEmpty()) {
+            val fallbackText = stateStripped.ifBlank { trimmed }
             return FormattedRoadDisplay(
-                plainText = "",
-                tokens = emptyList(),
+                plainText = fallbackText,
+                tokens = listOf(RoadRenderToken.Text(fallbackText)),
                 badges = emptyList()
             )
         }
 
+        val hasRealNamedStreetSibling = !preserveHouseNumber && rawSegments.size > 1 && rawSegments.any { seg ->
+            !BARE_ROUTE_NUMBER_SEGMENT_REGEX.matches(seg) &&
+                parseSegment(seg, preserveHouseNumber = false)?.tier == SegmentTier.COMMON_STREET
+        }
+
         val parsed = ArrayList<ParsedSegment>(rawSegments.size)
         for (seg in rawSegments) {
-            val candidate = parseSegment(seg, preserveHouseNumber) ?: continue
+            val candidate = if (hasRealNamedStreetSibling) {
+                BARE_ROUTE_NUMBER_SEGMENT_REGEX.matchEntire(seg)?.let { m ->
+                    val routeNum = m.groupValues[1].uppercase(Locale.US)
+                    val dir = abbreviateDirection(m.groupValues[2])
+                    buildStateRouteSegment(stateCode = null, routeNum = routeNum, dir = dir)
+                } ?: parseSegment(seg, preserveHouseNumber)
+            } else {
+                parseSegment(seg, preserveHouseNumber)
+            } ?: continue
             mergeOrAppendSegment(parsed, candidate)
         }
 
         if (parsed.isEmpty()) {
+            val fallbackText = stateStripped.ifBlank { trimmed }
             return FormattedRoadDisplay(
-                plainText = "",
-                tokens = emptyList(),
+                plainText = fallbackText,
+                tokens = listOf(RoadRenderToken.Text(fallbackText)),
                 badges = emptyList()
             )
         }
 
         val crossings = parsed.filter { it.tier == SegmentTier.CROSSING }
-        val interstates = parsed.filter { it.tier == SegmentTier.INTERSTATE }
-        val otherRoutes = parsed.filter { it.tier == SegmentTier.NON_INTERSTATE_ROUTE }
+        val nonCrossingRoutes = parsed.filter {
+            it.tier != SegmentTier.CROSSING && it.tier != SegmentTier.COMMON_STREET
+        }
+        val (primaryHighways, streetAfterCandidates) = nonCrossingRoutes.partition { seg ->
+            seg.badge?.let { isShieldFirstBadgeKind(it.kind) } == true
+        }
+        val usHighways = streetAfterCandidates.filter { it.tier == SegmentTier.US_HIGHWAY }
+        val otherRoutes = streetAfterCandidates.filter { it.tier != SegmentTier.US_HIGHWAY }
+        val streetAfterRoutes = usHighways + otherRoutes
         val rawStreets = parsed.filter { it.tier == SegmentTier.COMMON_STREET }
 
-        val interstateDirs = interstates
+        val primaryHighwayDirs = primaryHighways
             .mapNotNull { it.badge?.direction?.uppercase(Locale.US) }
             .toSet()
 
-        val streets = if (interstateDirs.isNotEmpty()) {
+        val streets = if (primaryHighwayDirs.isNotEmpty()) {
             rawStreets.map { streetSeg ->
-                val strippedPlain = stripRedundantTrailingCardinal(streetSeg.plainDisplay, interstateDirs)
+                val strippedPlain = stripRedundantTrailingCardinal(streetSeg.plainDisplay, primaryHighwayDirs)
                 streetSeg.copy(
                     plainDisplay = strippedPlain,
                     dedupeKey = "street:${strippedPlain.lowercase(Locale.US)}"
@@ -833,12 +924,12 @@ object UniversalRoadFormatter {
 
         // Two-Tier Ordering + Alias Dictionary First:
         // - Crossings first (accompanying highway shields follow as secondary badges)
-        // - Interstates ALWAYS before local expressways / streets
-        // - Non-Interstate numbered routes place common street FIRST, then route shield
+        // - Interstates ONLY shield-first before local expressways / streets (via isShieldFirstBadgeKind)
+        // - US Highways, State / County / Regional routes (e.g., US-1 N, NY-119, CH-153) place street name FIRST + shield
         val ordered: List<ParsedSegment> = when {
-            crossings.isNotEmpty() -> crossings + interstates + otherRoutes + streets
-            interstates.isNotEmpty() -> interstates + streets + otherRoutes
-            else -> streets + otherRoutes
+            crossings.isNotEmpty() -> crossings + primaryHighways + streetAfterRoutes + streets
+            primaryHighways.isNotEmpty() -> primaryHighways + streets + streetAfterRoutes
+            else -> streets + streetAfterRoutes
         }
 
         val deduplicatedOrdered = ArrayList<ParsedSegment>(ordered.size)
@@ -849,10 +940,11 @@ object UniversalRoadFormatter {
             }
         }
 
-        val plainText = deduplicatedOrdered.joinToString(" • ") { it.plainDisplay }
+        val joinedPlainText = deduplicatedOrdered.joinToString(" • ") { it.plainDisplay }
+        val plainText = joinedPlainText.ifBlank { stateStripped.ifBlank { trimmed } }
         val effectiveMaxBadges = if (supportsRouteShields) maxBadges.coerceAtLeast(0) else 0
 
-        if (effectiveMaxBadges == 0) {
+        if (effectiveMaxBadges == 0 || joinedPlainText.isBlank()) {
             return FormattedRoadDisplay(
                 plainText = plainText,
                 tokens = if (plainText.isEmpty()) emptyList() else listOf(RoadRenderToken.Text(plainText)),
@@ -887,8 +979,93 @@ object UniversalRoadFormatter {
         )
     }
 
+    private fun expandCompoundSegments(text: String): List<String> {
+        val initial = text.split(SEGMENT_SPLIT_REGEX)
+            .map { normalizeWhitespace(it) }
+            .filter { it.isNotEmpty() }
+        if (initial.isEmpty()) return emptyList()
+
+        val parentheticalExpanded = ArrayList<String>(initial.size * 2)
+        for (seg in initial) {
+            val parenMatch = PARENTHETICAL_SEGMENT_REGEX.matchEntire(seg)
+            if (parenMatch != null) {
+                val outer = normalizeWhitespace(parenMatch.groupValues[1])
+                val inner = normalizeWhitespace(parenMatch.groupValues[2])
+                if (outer.isNotEmpty()) {
+                    parentheticalExpanded.addAll(
+                        outer.split(SEGMENT_SPLIT_REGEX).map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+                    )
+                }
+                if (inner.isNotEmpty()) {
+                    parentheticalExpanded.addAll(
+                        inner.split(SEGMENT_SPLIT_REGEX).map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+                    )
+                }
+            } else {
+                parentheticalExpanded.add(seg)
+            }
+        }
+
+        val result = ArrayList<String>(parentheticalExpanded.size * 2)
+        for (seg in parentheticalExpanded) {
+            result.addAll(splitEmbeddedRouteAndStreetSegment(seg))
+        }
+        return result
+    }
+
+    private fun splitEmbeddedRouteAndStreetSegment(seg: String): List<String> {
+        val cleaned = normalizeWhitespace(seg)
+        if (cleaned.isEmpty()) return emptyList()
+        if (parseNonStreetRouteOrAliasSegment(cleaned) != null) {
+            return listOf(cleaned)
+        }
+        EMBEDDED_LEADING_ROUTE_TOKEN_REGEX.matchEntire(cleaned)?.let { m ->
+            val routePart = normalizeWhitespace(m.groupValues[1])
+            val streetPart = normalizeWhitespace(m.groupValues[2])
+            if (isPlausibleSplitStreetRemainder(streetPart) &&
+                parseNonStreetRouteOrAliasSegment(routePart) != null
+            ) {
+                return listOf(routePart, streetPart)
+            }
+        }
+        EMBEDDED_TRAILING_ROUTE_TOKEN_REGEX.matchEntire(cleaned)?.let { m ->
+            val streetPart = normalizeWhitespace(m.groupValues[1])
+            val routePart = normalizeWhitespace(m.groupValues[2])
+            if (isPlausibleSplitStreetRemainder(streetPart) &&
+                parseNonStreetRouteOrAliasSegment(routePart) != null
+            ) {
+                return listOf(streetPart, routePart)
+            }
+        }
+        return listOf(cleaned)
+    }
+
+    private fun isPlausibleSplitStreetRemainder(candidate: String): Boolean {
+        if (candidate.isEmpty() || CARDINAL_ONLY_REST_REGEX.matches(candidate)) return false
+        val lower = candidate.lowercase(Locale.US).trimEnd('.')
+        if (lower in NON_STREET_ROUTE_MODIFIER_SET) return false
+        return candidate.any { it.isLetter() }
+    }
+
     private fun parseSegment(segmentRaw: String, preserveHouseNumber: Boolean): ParsedSegment? {
         val cleaned = normalizeWhitespace(segmentRaw)
+        if (cleaned.isEmpty()) return null
+
+        parseNonStreetRouteOrAliasSegment(cleaned)?.let { return it }
+
+        // 9. Common Street / Local Expressway
+        val streetFormatted = formatCommonStreetSegment(cleaned, preserveHouseNumber)
+        if (streetFormatted.isEmpty()) return null
+        return ParsedSegment(
+            tier = SegmentTier.COMMON_STREET,
+            badge = null,
+            shieldSuffix = "",
+            plainDisplay = streetFormatted,
+            dedupeKey = "street:${streetFormatted.lowercase(Locale.US)}"
+        )
+    }
+
+    private fun parseNonStreetRouteOrAliasSegment(cleaned: String): ParsedSegment? {
         if (cleaned.isEmpty()) return null
 
         // 1. Alias Dictionary First — 13 Tri-State Crossings ([TNL] / [BRG])
@@ -942,7 +1119,7 @@ object UniversalRoadFormatter {
             )
         }
 
-        // 4. US Highway (`US-*`)
+        // 4. US Highway (`US-*`) — Street-first tier (shield rendered after named street)
         US_HIGHWAY_REGEX.matchEntire(cleaned)?.let { m ->
             val routeNum = m.groupValues[1].uppercase(Locale.US)
             val dir = abbreviateDirection(m.groupValues[2])
@@ -956,7 +1133,7 @@ object UniversalRoadFormatter {
                 plainPrefix = "US"
             )
             return ParsedSegment(
-                tier = SegmentTier.NON_INTERSTATE_ROUTE,
+                tier = SegmentTier.US_HIGHWAY,
                 badge = badge,
                 shieldSuffix = "$routeNum$dirSuffix",
                 plainDisplay = "US-$routeNum$dirSuffix",
@@ -1045,16 +1222,7 @@ object UniversalRoadFormatter {
             return it
         }
 
-        // 9. Common Street / Local Expressway
-        val streetFormatted = formatCommonStreetSegment(cleaned, preserveHouseNumber)
-        if (streetFormatted.isEmpty()) return null
-        return ParsedSegment(
-            tier = SegmentTier.COMMON_STREET,
-            badge = null,
-            shieldSuffix = "",
-            plainDisplay = streetFormatted,
-            dedupeKey = "street:${streetFormatted.lowercase(Locale.US)}"
-        )
+        return null
     }
 
     private fun matchNamedAlias(
@@ -1278,7 +1446,11 @@ object UniversalRoadFormatter {
         } else {
             val withoutLeading = LEADING_HOUSE_NUMBER_REGEX.matchEntire(streetOnly)?.let { m ->
                 val rest = m.groupValues[2].trim()
-                if (rest.isNotEmpty()) rest else streetOnly
+                if (rest.isNotEmpty() && !CARDINAL_ONLY_REST_REGEX.matches(rest)) {
+                    rest
+                } else {
+                    streetOnly
+                }
             } ?: streetOnly
             TRAILING_HOUSE_NUMBER_REGEX.matchEntire(withoutLeading)?.let { m ->
                 val prefix = m.groupValues[1].trim()

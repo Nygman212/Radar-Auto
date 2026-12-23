@@ -42,6 +42,12 @@ class VehicleProfileMonitor(
 
     companion object {
         private const val TAG = "VehicleProfileMonitor"
+        private const val LAST_CONNECTED_PERSIST_INTERVAL_MS = 15L * 60_000L
+
+        internal fun hasMeaningfulProfileActivationChange(
+            previous: VehicleProfile,
+            resolved: VehicleProfile
+        ): Boolean = previous.copy(lastConnectedAtMs = 0L) != resolved.copy(lastConnectedAtMs = 0L)
 
         internal fun isIgnoredDetectorName(name: String?): Boolean {
             if (name.isNullOrBlank()) return false
@@ -370,13 +376,15 @@ class VehicleProfileMonitor(
         val previousProfile = RadarAppState.activeVehicleProfile.value
 
         if (effectiveConnectedIdentity != null) {
+            val nowMs = System.currentTimeMillis()
             val (resolvedProfile, shouldPersist) = VehicleProfileClassifier.resolveActiveProfileForConnection(
                 identity = effectiveConnectedIdentity,
                 profiles = currentProfiles,
-                nowMs = System.currentTimeMillis()
+                nowMs = nowMs
             )
             lastAutoActivatedProfileId = resolvedProfile.id
-            if (previousProfile != resolvedProfile) {
+            val meaningfulChange = hasMeaningfulProfileActivationChange(previousProfile, resolvedProfile)
+            if (meaningfulChange) {
                 RadarAppState.applyActiveVehicleProfile(resolvedProfile)
                 val rentalSuffix = if (resolvedProfile.isRentalGuest) ", Guest" else ""
                 RadarAppState.appendLog(
@@ -384,7 +392,9 @@ class VehicleProfileMonitor(
                     "Auto-activated whitelisted profile: ${resolvedProfile.displayName} (${resolvedProfile.avatarModel.shortName}, cluster=${resolvedProfile.clusterTelemetryMode.shortLabel}$rentalSuffix)"
                 )
             }
-            if (shouldPersist) {
+            val persistTimestampDue = meaningfulChange ||
+                (nowMs - previousProfile.lastConnectedAtMs) >= LAST_CONNECTED_PERSIST_INTERVAL_MS
+            if (shouldPersist && persistTimestampDue) {
                 scope.launch(Dispatchers.IO) {
                     runCatching { settingsStore.saveVehicleProfile(resolvedProfile) }
                 }

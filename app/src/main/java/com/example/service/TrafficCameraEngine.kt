@@ -26,18 +26,178 @@ import com.example.state.SabreAlertType
 import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraDbStatus
 import com.example.state.TrafficCameraType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.roundToInt
+
+/**
+ * Shared Overpass HTTP request policy & per-endpoint sequential circuit breaker used by both
+ * [OverpassCameraClient] and [OverpassRoadControlProvider]:
+ * - Uses a descriptive, non-spoofed app `User-Agent` (`RadarHUD/<versionName> (Android; contact=support@radarhud.app)`).
+ * - Sends `Accept` for JSON with wildcard fallback and explicit
+ *   `Content-Type: application/x-www-form-urlencoded; charset=UTF-8` with URL-encoded `data=<query>`.
+ * - Tracks per-endpoint cooldowns: `HTTP 429` honors `Retry-After` (minimum `30 s`), while
+ *   `HTTP 406` (client/UA rejection) cools that endpoint down for `6 hours` (cleared on manual retry
+ *   or app restart) so background syncs never re-poll a rejecting mirror every 30 seconds.
+ */
+object OverpassEndpointCircuitBreaker {
+    const val OVERPASS_ACCEPT_HEADER: String = "application/json, */*;q=0.8"
+    const val OVERPASS_FORM_CONTENT_TYPE: String = "application/x-www-form-urlencoded; charset=UTF-8"
+    const val RATE_LIMIT_MIN_BACKOFF_MS: Long = 30_000L
+    const val RATE_LIMIT_MAX_BACKOFF_MS: Long = 30L * 60L * 1_000L
+    const val CLIENT_REJECTION_406_COOLDOWN_MS: Long = 6L * 60L * 60L * 1_000L
+    const val NON_JSON_SNIPPET_MAX_CHARS: Int = 120
+
+    private val formMediaType = OVERPASS_FORM_CONTENT_TYPE.toMediaType()
+
+    private data class EndpointCooldownEntry(
+        val untilEpochMs: Long,
+        val statusCode: Int,
+        val reason: String
+    )
+
+    private val cooldownByEndpointKey = ConcurrentHashMap<String, EndpointCooldownEntry>()
+
+    fun buildUserAgent(versionName: String = BuildConfig.VERSION_NAME): String {
+        val cleanVersion = versionName.trim().ifEmpty { "1.0" }
+        return "RadarHUD/$cleanVersion (Android; contact=support@radarhud.app)"
+    }
+
+    fun buildUrlEncodedFormPayload(query: String): String {
+        val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8")
+        return "data=$encodedQuery"
+    }
+
+    fun buildUrlEncodedQueryBody(query: String): RequestBody {
+        return buildUrlEncodedFormPayload(query).toRequestBody(formMediaType)
+    }
+
+    fun parseRetryAfterDelayMs(
+        retryAfterHeader: String?,
+        minBackoffMs: Long = RATE_LIMIT_MIN_BACKOFF_MS
+    ): Long {
+        val safeMin = minBackoffMs.coerceAtLeast(1_000L)
+        val trimmed = retryAfterHeader?.trim().orEmpty()
+        val parsedSeconds = trimmed.toLongOrNull()
+        if (parsedSeconds != null && parsedSeconds > 0L) {
+            return (parsedSeconds * 1_000L).coerceIn(safeMin, RATE_LIMIT_MAX_BACKOFF_MS)
+        }
+        return safeMin
+    }
+
+    fun formatNonJsonPayloadDiagnostic(
+        httpStatusCode: Int,
+        contentType: String?,
+        rawBody: String,
+        maxSnippetChars: Int = NON_JSON_SNIPPET_MAX_CHARS
+    ): String {
+        val safeType = contentType?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown"
+        val safeLimit = maxSnippetChars.coerceIn(16, NON_JSON_SNIPPET_MAX_CHARS)
+        val flattened = rawBody
+            .trim()
+            .replace(Regex("\\s+"), " ")
+        val snippet = if (flattened.isEmpty()) {
+            "<empty>"
+        } else if (flattened.length <= safeLimit) {
+            flattened
+        } else {
+            flattened.take((safeLimit - 1).coerceAtLeast(1)) + "…"
+        }
+        return "Non-JSON Overpass payload (HTTP $httpStatusCode, Content-Type=$safeType): $snippet"
+    }
+
+    private fun normalizeEndpointKey(endpointUrl: String): String =
+        endpointUrl.trim().lowercase(Locale.US)
+
+    fun activeCooldownReason(
+        endpointUrl: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): String? {
+        val key = normalizeEndpointKey(endpointUrl)
+        val entry = cooldownByEndpointKey[key] ?: return null
+        val remainingMs = entry.untilEpochMs - nowMs
+        if (remainingMs <= 0L) {
+            cooldownByEndpointKey.remove(key, entry)
+            return null
+        }
+        val remainingSec = ((remainingMs + 999L) / 1_000L).coerceAtLeast(1L)
+        return "${entry.reason} (cooldown ${remainingSec}s)"
+    }
+
+    fun activeCooldownStatusCode(
+        endpointUrl: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int? {
+        val key = normalizeEndpointKey(endpointUrl)
+        val entry = cooldownByEndpointKey[key] ?: return null
+        if (entry.untilEpochMs <= nowMs) {
+            cooldownByEndpointKey.remove(key, entry)
+            return null
+        }
+        return entry.statusCode
+    }
+
+    fun recordHttp429(
+        endpointUrl: String,
+        retryAfterHeader: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val delayMs = parseRetryAfterDelayMs(retryAfterHeader, RATE_LIMIT_MIN_BACKOFF_MS)
+        val key = normalizeEndpointKey(endpointUrl)
+        cooldownByEndpointKey[key] = EndpointCooldownEntry(
+            untilEpochMs = nowMs + delayMs,
+            statusCode = 429,
+            reason = "HTTP 429"
+        )
+        return delayMs
+    }
+
+    fun recordHttp406(
+        endpointUrl: String,
+        nowMs: Long = System.currentTimeMillis(),
+        cooldownMs: Long = CLIENT_REJECTION_406_COOLDOWN_MS
+    ) {
+        val safeCooldown = cooldownMs.coerceAtLeast(RATE_LIMIT_MIN_BACKOFF_MS)
+        val key = normalizeEndpointKey(endpointUrl)
+        cooldownByEndpointKey[key] = EndpointCooldownEntry(
+            untilEpochMs = nowMs + safeCooldown,
+            statusCode = 406,
+            reason = "HTTP 406"
+        )
+    }
+
+    fun recordSuccess(endpointUrl: String) {
+        cooldownByEndpointKey.remove(normalizeEndpointKey(endpointUrl))
+    }
+
+    fun clearClientRejectionCooldownsForManualRetry() {
+        val iterator = cooldownByEndpointKey.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.value.statusCode == 406) {
+                iterator.remove()
+            }
+        }
+    }
+
+    internal fun clearAllForTesting() {
+        cooldownByEndpointKey.clear()
+    }
+}
 
 /**
  * Record of a single Overpass mirror attempt during a regional camera refresh.
@@ -285,9 +445,8 @@ object OverpassCameraClient {
     private const val MILES_TO_METERS = 1609.344
     private const val OVERPASS_QUERY_TIMEOUT_SEC = 25
     private const val OVERPASS_READ_TIMEOUT_SEC = 35L
-    private val BROWSER_COMPATIBLE_USER_AGENT: String =
-        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/124.0.0.0 Mobile Safari/537.36 RadarHUD/${BuildConfig.VERSION_NAME}"
+    internal val APP_USER_AGENT: String
+        get() = OverpassEndpointCircuitBreaker.buildUserAgent()
 
     internal val defaultHttpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
         connectTimeoutSec = 10L,
@@ -442,6 +601,7 @@ object OverpassCameraClient {
         apiKey: String? = null,
         isCustomEndpoint: Boolean = false,
         logContext: Context? = null,
+        isManualRetry: Boolean = false,
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): OverpassFetchOutcome = withContext(Dispatchers.IO) {
         if (mirrors.isEmpty()) {
@@ -450,6 +610,9 @@ object OverpassCameraClient {
                 cameras = emptyList(),
                 errorMessage = "No Overpass mirrors configured"
             )
+        }
+        if (isManualRetry) {
+            OverpassEndpointCircuitBreaker.clearClientRejectionCooldownsForManualRetry()
         }
         val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
         val query = buildOverpassQuery(lat, lng, safeRadiusMi)
@@ -466,6 +629,29 @@ object OverpassCameraClient {
         for ((index, mirrorUrl) in mirrors.withIndex()) {
             val label = if (isCustomEndpoint) CUSTOM_LABEL else friendlyLabelForMirror(mirrorUrl, index)
             val isFallback = !isCustomEndpoint && index > 0
+            val activeCooldownReason = OverpassEndpointCircuitBreaker.activeCooldownReason(mirrorUrl, nowMs)
+            if (activeCooldownReason != null) {
+                val cooldownCode = OverpassEndpointCircuitBreaker.activeCooldownStatusCode(mirrorUrl, nowMs)
+                lastErrorMessage = activeCooldownReason
+                attempts.add(
+                    OverpassMirrorAttempt(
+                        label = label,
+                        url = mirrorUrl,
+                        succeeded = false,
+                        httpStatusCode = cooldownCode,
+                        failureReason = activeCooldownReason,
+                        latencyMs = 0L
+                    )
+                )
+                runCatching {
+                    Log.i(
+                        TAG,
+                        "Skipping Overpass $label mirror during circuit-breaker cooldown " +
+                            "(${extractEndpointHost(mirrorUrl) ?: "unknown"}): $activeCooldownReason"
+                    )
+                }
+                continue
+            }
             if (isFallback && effectiveLogContext != null && attempts.isNotEmpty()) {
                 val previous = attempts.last()
                 OsmCameraSyncLogger.logFailover(
@@ -478,37 +664,80 @@ object OverpassCameraClient {
             onMirrorAttempt?.invoke(label, isFallback)
 
             val startedNanos = System.nanoTime()
-            val attempt = runCatching {
-                val formBody = FormBody.Builder()
-                    .add("data", query)
-                    .build()
+            val attempt = try {
+                val requestBody = OverpassEndpointCircuitBreaker.buildUrlEncodedQueryBody(query)
                 val requestBuilder = Request.Builder()
                     .url(mirrorUrl)
-                    .header("User-Agent", BROWSER_COMPATIBLE_USER_AGENT)
-                    .header("Accept", "application/json")
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .post(formBody)
+                    .header("User-Agent", APP_USER_AGENT)
+                    .header("Accept", OverpassEndpointCircuitBreaker.OVERPASS_ACCEPT_HEADER)
+                    .header("Content-Type", OverpassEndpointCircuitBreaker.OVERPASS_FORM_CONTENT_TYPE)
+                    .post(requestBody)
                 if (cleanApiKey != null) {
                     requestBuilder.header("Authorization", "Bearer $cleanApiKey")
                 }
                 val request = requestBuilder.build()
                 client.newCall(request).execute().use { resp ->
                     val code = resp.code
+                    val contentType = resp.header("Content-Type")
                     if (!resp.isSuccessful) {
+                        if (code == 429) {
+                            OverpassEndpointCircuitBreaker.recordHttp429(
+                                endpointUrl = mirrorUrl,
+                                retryAfterHeader = resp.header("Retry-After"),
+                                nowMs = nowMs
+                            )
+                        } else if (code == 406) {
+                            OverpassEndpointCircuitBreaker.recordHttp406(
+                                endpointUrl = mirrorUrl,
+                                nowMs = nowMs
+                            )
+                        }
                         val reason = when {
                             code == 429 -> "HTTP 429 (rate limited)"
+                            code == 406 -> "HTTP 406 (client/header rejected)"
                             code in 500..599 -> "HTTP $code (server error)"
                             else -> "HTTP $code"
                         }
                         throw OverpassHttpException(code, "Overpass $reason")
                     }
                     val body = resp.body?.string().orEmpty()
-                    val parsed = parseValidatedOverpassPayload(body, nowMs)
+                    val trimmedBody = body.trimStart()
+                    if (trimmedBody.isEmpty() || !trimmedBody.startsWith("{")) {
+                        val diag = OverpassEndpointCircuitBreaker.formatNonJsonPayloadDiagnostic(
+                            httpStatusCode = code,
+                            contentType = contentType,
+                            rawBody = body
+                        )
+                        runCatching { Log.w(TAG, "$label mirror returned non-JSON: $diag") }
+                        RadarAppState.appendLog("CAMERA SYNC", "$label: $diag", isWarning = true)
+                        error(diag)
+                    }
+                    val parsed = try {
+                        parseValidatedOverpassPayload(body, nowMs)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        if (t !is OverpassRemarkException &&
+                            !(t.message?.contains("Overpass remark", ignoreCase = true) == true)
+                        ) {
+                            val diag = OverpassEndpointCircuitBreaker.formatNonJsonPayloadDiagnostic(
+                                httpStatusCode = code,
+                                contentType = contentType,
+                                rawBody = body
+                            )
+                            runCatching { Log.w(TAG, "$label mirror payload parse failed: $diag") }
+                        }
+                        throw t
+                    }
                     val filtered = parsed.filter { cam ->
                         AheadFilter.haversineMeters(centerPt, LatLngPoint(cam.lat, cam.lng)) <= maxDistanceMeters
                     }
-                    code to filtered
+                    OverpassEndpointCircuitBreaker.recordSuccess(mirrorUrl)
+                    Result.success(code to filtered)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
             val latencyMs = ((System.nanoTime() - startedNanos) / 1_000_000L).coerceAtLeast(0L)
             if (attempt.isSuccess) {
@@ -556,8 +785,10 @@ object OverpassCameraClient {
                 err is java.net.UnknownHostException -> "DNS Error"
                 err is java.net.ConnectException -> "Connect Failed"
                 err is javax.net.ssl.SSLException -> "TLS Error"
+                safeErrMsg.startsWith("Non-JSON Overpass payload", ignoreCase = true) ->
+                    safeErrMsg.take(120)
                 safeErrMsg.startsWith("Overpass remark error:", ignoreCase = true) -> "Overpass Overload"
-                else -> safeErrMsg.trim().takeIf { it.isNotBlank() }?.take(48) ?: "Request Failed"
+                else -> safeErrMsg.trim().takeIf { it.isNotBlank() }?.take(80) ?: "Request Failed"
             }
             lastErrorMessage = safeErrMsg.takeIf { it.isNotBlank() } ?: reason
             attempts.add(
@@ -583,10 +814,12 @@ object OverpassCameraClient {
                     succeeded = false
                 )
             }
-            Log.w(
-                TAG,
-                "Overpass $label mirror failed (${extractEndpointHost(mirrorUrl) ?: "unknown"}, ${latencyMs}ms): $reason"
-            )
+            runCatching {
+                Log.w(
+                    TAG,
+                    "Overpass $label mirror failed (${extractEndpointHost(mirrorUrl) ?: "unknown"}, ${latencyMs}ms): $reason"
+                )
+            }
         }
 
         val combinedError = attempts
@@ -1452,6 +1685,7 @@ class TrafficCameraRepository(
             apiKey = apiKeyProvider(),
             isCustomEndpoint = customUrl != null,
             logContext = activeLogContext,
+            isManualRetry = !isWeeklyAutoRefresh,
             onMirrorAttempt = onMirrorAttempt
         )
         if (outcome.success) {

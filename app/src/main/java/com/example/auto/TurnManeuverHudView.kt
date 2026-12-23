@@ -24,6 +24,7 @@ import com.example.service.DirectionProgressFormatter
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.EtaStabilizer
 import com.example.service.FormattedRoadDisplay
+import com.example.service.RoadRenderToken
 import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
@@ -506,6 +507,70 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
 
         fun isDuplicateRoadName(primaryRoad: String?, secondaryRoad: String?): Boolean =
             TurnManeuverArrowRenderer.isDuplicateRoadName(primaryRoad, secondaryRoad)
+
+        internal fun normalizePersistentCurrentRoadCandidate(
+            candidate: String?,
+            preserveHouseNumber: Boolean
+        ): String {
+            val rawTrimmed = candidate?.trim().orEmpty()
+            if (rawTrimmed.isEmpty()) return ""
+            if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(rawTrimmed)) {
+                return rawTrimmed
+            }
+            val base = if (preserveHouseNumber) {
+                AddressDisplayFormatter.normalizeTriStateRoadName(rawTrimmed)
+            } else {
+                AddressDisplayFormatter.stripHouseNumber(rawTrimmed)
+            }
+            val deduped = deduplicateRoadDisplay(base)
+            return deduped
+                .ifBlank { base.trim() }
+                .ifBlank { AddressDisplayFormatter.normalizeTriStateRoadName(rawTrimmed).trim() }
+                .ifBlank { rawTrimmed }
+        }
+
+        /**
+         * Pure-JVM persistent current-street resolver for the bottom bar of [TurnManeuverHudView]:
+         * - Never drops or hides a non-blank [currentRoadName] when it shares route/street tokens
+         *   with or matches the primary maneuver (`NY-119 • Westchester Ave`, `CH-153 • Bryant Ave`, `I-287 E`).
+         * - Preserves street-first ordering for local/state/county roads (`Westchester Ave • [NY] 119`,
+         *   `Bryant Ave • [CH] 153`) while keeping Interstates/US Highways shield-first (`[I] 287 E`, `[US] 1`).
+         * - Never returns a blank [FormattedRoadDisplay.plainText] when a current or fallback road exists.
+         */
+        fun resolvePersistentCurrentRoadDisplay(
+            currentRoadName: String?,
+            fallbackRoadName: String? = null,
+            alwaysShowBelowProgressBar: Boolean = true,
+            preserveHouseNumber: Boolean = false,
+            supportsRouteShields: Boolean = true
+        ): FormattedRoadDisplay? {
+            val normalizedCurrent = normalizePersistentCurrentRoadCandidate(
+                candidate = currentRoadName,
+                preserveHouseNumber = preserveHouseNumber
+            )
+            val resolvedRaw = when {
+                normalizedCurrent.isNotBlank() -> normalizedCurrent
+                alwaysShowBelowProgressBar -> normalizePersistentCurrentRoadCandidate(
+                    candidate = fallbackRoadName,
+                    preserveHouseNumber = preserveHouseNumber
+                )
+                else -> ""
+            }
+            if (resolvedRaw.isBlank()) return null
+            val formatted = UniversalRoadFormatter.formatRoad(
+                raw = resolvedRaw,
+                supportsRouteShields = supportsRouteShields,
+                preserveHouseNumber = preserveHouseNumber
+            )
+            if (formatted.plainText.isNotBlank()) {
+                return formatted
+            }
+            return FormattedRoadDisplay(
+                plainText = resolvedRaw,
+                tokens = listOf(RoadRenderToken.Text(resolvedRaw)),
+                badges = emptyList()
+            )
+        }
     }
 
     internal val density = context.resources.displayMetrics.density
@@ -1316,11 +1381,21 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         preserveHouseNumber: Boolean,
         lastKey: String
     ): Pair<FormattedRoadDisplay, String> {
-        val formatted = UniversalRoadFormatter.formatRoad(
+        val rawFormatted = UniversalRoadFormatter.formatRoad(
             raw = rawRoadText,
             supportsRouteShields = true,
             preserveHouseNumber = preserveHouseNumber
         )
+        val formatted = if (rawFormatted.plainText.isBlank() && rawRoadText.isNotBlank()) {
+            val fallback = rawRoadText.trim()
+            FormattedRoadDisplay(
+                plainText = fallback,
+                tokens = listOf(RoadRenderToken.Text(fallback)),
+                badges = emptyList()
+            )
+        } else {
+            rawFormatted
+        }
         textView.isSingleLine = true
         textView.maxLines = 1
         textView.ellipsize = TextUtils.TruncateAt.END
@@ -1337,7 +1412,11 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             } else {
                 formatted.plainText
             }
-            textView.text = rendered
+            textView.text = if (rendered.isEmpty() && formatted.plainText.isNotEmpty()) {
+                formatted.plainText
+            } else {
+                rendered
+            }
         }
         return formatted to renderKey
     }
@@ -1855,12 +1934,13 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             nextDistance = formatCountdownDistance(step.distanceMeters, useMetricUnits)
             nextAction = normalizeConciseActionLabel(conciseActionBadgeLabel(step.maneuverDirection))
-            val primaryText = step.roadName.ifBlank {
-                AddressDisplayFormatter.stripDanglingManeuverPreposition(step.instruction)
-            }
+            val primaryText = CascadingTurnPreviewEvaluator.resolveCombinedStepRoadText(
+                roadName = step.roadName,
+                instruction = step.instruction
+            )
             val cleanedPrimaryRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
                 deduplicateRoadDisplay(primaryText)
-            )
+            ).ifBlank { primaryText.trim() }
             lastRoadRawForShieldRebind = cleanedPrimaryRoad
             val (formattedPrimary, roadKey) = bindShieldedRoadTextView(
                 textView = roadView,
@@ -1976,16 +2056,19 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             if (etaDividerView.visibility != View.GONE) etaDividerView.visibility = View.GONE
         }
 
-        val normalizedCurrentRoad = if (preserveCurrentRoadHouseNumber) {
-            deduplicateRoadDisplay(AddressDisplayFormatter.normalizeTriStateRoadName(currentRoadName))
-        } else {
-            deduplicateRoadDisplay(AddressDisplayFormatter.stripHouseNumber(currentRoadName))
-        }
-        val currentRoadPlainPreview = UniversalRoadFormatter.formatRoad(
-            raw = normalizedCurrentRoad,
-            supportsRouteShields = false,
+        val normalizedCurrentRoad = normalizePersistentCurrentRoadCandidate(
+            candidate = currentRoadName,
             preserveHouseNumber = preserveCurrentRoadHouseNumber
-        ).plainText
+        )
+        val fallbackCurrentRoad = lastCurrentRoadRawForShieldRebind.ifBlank { lastRoadRawForShieldRebind }
+        val persistentCurrentDisplay = resolvePersistentCurrentRoadDisplay(
+            currentRoadName = currentRoadName,
+            fallbackRoadName = fallbackCurrentRoad,
+            alwaysShowBelowProgressBar = alwaysShowCurrentRoadBelowProgressBar,
+            preserveHouseNumber = preserveCurrentRoadHouseNumber,
+            supportsRouteShields = true
+        )
+        val currentRoadPlainPreview = persistentCurrentDisplay?.plainText.orEmpty()
         val roadForNowTraveling = currentRoadPlainPreview.takeIf { it.isNotBlank() }
             ?: nextRoad.takeIf { it.isNotBlank() }
         val nextNowTraveling = DirectionProgressFormatter.formatNowTraveling(
@@ -1996,14 +2079,11 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             nowTravelingView.text = nextNowTraveling
         }
 
-        val bottomCurrentRoadRawToShow = if (alwaysShowCurrentRoadBelowProgressBar) {
-            normalizedCurrentRoad.ifBlank { lastRoadRawForShieldRebind }.takeIf { it.isNotBlank() }
-        } else {
-            normalizedCurrentRoad.takeIf {
-                it.isNotBlank() &&
-                    !isDuplicateRoadName(nextRoad, currentRoadPlainPreview) &&
-                    !isDuplicateRoadName(step.instruction, currentRoadPlainPreview)
-            }
+        val bottomCurrentRoadRawToShow = when {
+            normalizedCurrentRoad.isNotBlank() -> normalizedCurrentRoad
+            persistentCurrentDisplay != null -> fallbackCurrentRoad.ifBlank { persistentCurrentDisplay.plainText }
+                .takeIf { it.isNotBlank() }
+            else -> null
         }
 
         if (bottomCurrentRoadRawToShow != null) {

@@ -71,15 +71,20 @@ object BlePacketLogger {
     private const val TAG = "BlePacketLogger"
     const val MAX_ENTRIES: Int = 3_000
     const val MAX_BUFFER_BYTES: Long = 5L * 1_048_576L // 5 MB FIFO cap
+    const val CURRENT_SESSION_MAX_BUFFER_BYTES: Long = 8L * 1_048_576L // 8 MB single-session safety ceiling
     private const val ROLLING_TRIM_TARGET_BYTES: Long = (MAX_BUFFER_BYTES * 4L) / 5L // Keep newest 4 MB on trim
+    private const val CURRENT_SESSION_TRIM_TARGET_BYTES: Long = (CURRENT_SESSION_MAX_BUFFER_BYTES * 4L) / 5L
     private const val ROLLING_DIR_NAME = "ble_logs"
     private const val ROLLING_FILE_NAME = "radarhud_ble_rolling.log"
+    private const val CURRENT_SESSION_FILE_NAME = "radarhud_ble_current_session.log"
     private const val EXPORTS_SUBDIR = "exports"
     private const val LOG_MIME_TYPE = "text/plain"
     private const val PERIODIC_FLUSH_LINE_THRESHOLD = 32
     private const val PERIODIC_FLUSH_INTERVAL_MS = 10_000L
 
     const val POI_STATUS_DEDUP_INTERVAL_MS: Long = 30_000L
+    const val CURRENT_SESSION_POI_DEDUP_INTERVAL_MS: Long = 60_000L
+    private const val SESSION_IDLE_GAP_BOUNDARY_MS: Long = 20L * 60_000L
     const val TELEMETRY_HEARTBEAT_THROTTLE_MS: Long = 10_000L
     const val TELEMETRY_SPEED_SHIFT_THRESHOLD_MPH: Double = 10.0
     const val V1_IDLE_DISPLAY_DEDUP_INTERVAL_MS: Long = 10_000L
@@ -140,6 +145,15 @@ object BlePacketLogger {
     private var rollingLogFile: File? = null
 
     @Volatile
+    private var currentSessionLogFile: File? = null
+
+    @Volatile
+    private var pendingSessionResetOnNextBind: Boolean = false
+
+    @Volatile
+    private var currentSessionMinEntryId: Long = 0L
+
+    @Volatile
     private var lastDiskFlushAtMs: Long = 0L
 
     @Volatile
@@ -161,19 +175,30 @@ object BlePacketLogger {
     val verboseRawBleDebugLogging: StateFlow<Boolean> = _verboseRawBleDebugLogging.asStateFlow()
 
     /**
-     * Binds the rolling disk log file in `filesDir/ble_logs/` and reloads any persisted
-     * post-drive entries into memory when the in-memory ring buffer is empty.
+     * Binds the rolling and current-session disk log files in `filesDir/ble_logs/` and reloads any
+     * persisted post-drive entries into memory when the in-memory ring buffer is empty.
      */
     fun init(context: Context) {
         val ctx = context.applicationContext ?: context
         appContext = ctx
-        val expectedFile = File(File(ctx.filesDir, ROLLING_DIR_NAME), ROLLING_FILE_NAME)
+        val dir = File(ctx.filesDir, ROLLING_DIR_NAME)
+        val expectedFile = File(dir, ROLLING_FILE_NAME)
+        val expectedSessionFile = File(dir, CURRENT_SESSION_FILE_NAME)
         val file = synchronized(diskLock) {
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
             if (rollingLogFile?.absolutePath != expectedFile.absolutePath) {
                 rollingLogFile = expectedFile
             }
-            expectedFile.parentFile?.let { parent ->
-                if (!parent.exists()) parent.mkdirs()
+            if (currentSessionLogFile?.absolutePath != expectedSessionFile.absolutePath) {
+                currentSessionLogFile = expectedSessionFile
+            }
+            if (pendingSessionResetOnNextBind) {
+                pendingSessionResetOnNextBind = false
+                runCatching {
+                    FileOutputStream(expectedSessionFile, false).use { it.flush() }
+                }
             }
             expectedFile
         }
@@ -196,7 +221,61 @@ object BlePacketLogger {
         }
         val file = File(dir, ROLLING_FILE_NAME)
         rollingLogFile = file
+        if (currentSessionLogFile == null) {
+            currentSessionLogFile = File(dir, CURRENT_SESSION_FILE_NAME)
+        }
         return file
+    }
+
+    private fun ensureCurrentSessionFileLocked(context: Context? = appContext): File? {
+        currentSessionLogFile?.let { existing ->
+            existing.parentFile?.let { parent ->
+                if (!parent.exists()) parent.mkdirs()
+            }
+            return existing
+        }
+        val rolling = ensureRollingFileLocked(context) ?: return null
+        val sessionFile = File(rolling.parentFile, CURRENT_SESSION_FILE_NAME)
+        currentSessionLogFile = sessionFile
+        return sessionFile
+    }
+
+    /**
+     * Rotates/resets the dedicated `radarhud_ble_current_session.log` buffer when a fresh BLE
+     * detector session connects, while keeping `radarhud_ble_rolling.log` untouched so multi-day
+     * history remains in `ble_packet_rolling.log` and 100% of the active/most-recent session
+     * stays intact in `ble_current_session.log` without oldest-first truncation from prior days.
+     */
+    fun markNewSessionBoundary(
+        reason: String = "BLE_CONNECTED",
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        flushPendingLinesToDiskInternal()
+        currentSessionMinEntryId = idGenerator.get() + 1L
+        synchronized(pruningLock) {
+            heartbeatPruningState.reset()
+        }
+        val ts = LINE_TS_FORMATTER.format(Instant.ofEpochMilli(nowMs))
+        val sessionBannerLine =
+            "[$ts] EVT SESSION (0B) | SESSION_START |  | New BLE session boundary: ${reason.replace('\n', ' ').trim()}"
+        synchronized(diskLock) {
+            val sessionFile = ensureCurrentSessionFileLocked()
+            if (sessionFile != null) {
+                pendingSessionResetOnNextBind = false
+                runCatching {
+                    sessionFile.parentFile?.let { parent ->
+                        if (!parent.exists()) parent.mkdirs()
+                    }
+                    FileOutputStream(sessionFile, false).bufferedWriter(Charsets.UTF_8).use { writer ->
+                        writer.write(sessionBannerLine)
+                        writer.newLine()
+                        writer.flush()
+                    }
+                }
+            } else {
+                pendingSessionResetOnNextBind = true
+            }
+        }
     }
 
     fun getRollingLogFile(context: Context? = null): File? {
@@ -204,6 +283,13 @@ object BlePacketLogger {
             init(context)
         }
         return synchronized(diskLock) { ensureRollingFileLocked(context ?: appContext) }
+    }
+
+    fun getCurrentSessionLogFile(context: Context? = null): File? {
+        if (context != null) {
+            init(context)
+        }
+        return synchronized(diskLock) { ensureCurrentSessionFileLocked(context ?: appContext) }
     }
 
     fun isVerboseRawBleDebugEnabled(): Boolean = _verboseRawBleDebugLogging.value
@@ -538,9 +624,11 @@ object BlePacketLogger {
     private fun flushPendingLinesToDiskInternal() {
         val linesToWrite: List<String>
         val targetFile: File?
+        val targetSessionFile: File?
         synchronized(diskLock) {
             flushScheduled = false
             targetFile = ensureRollingFileLocked()
+            targetSessionFile = ensureCurrentSessionFileLocked()
             if (targetFile == null) {
                 // Keep a bounded pending backlog until init(context) binds filesDir
                 while (pendingDiskLines.size > MAX_ENTRIES) {
@@ -574,21 +662,54 @@ object BlePacketLogger {
             }.onFailure { err ->
                 Log.w(TAG, "Failed flushing BLE log to disk: ${err.message}")
             }
+            targetSessionFile?.let { sessionFile ->
+                runCatching {
+                    sessionFile.parentFile?.let { parent ->
+                        if (!parent.exists()) parent.mkdirs()
+                    }
+                    FileOutputStream(sessionFile, true).bufferedWriter(Charsets.UTF_8).use { writer ->
+                        for (line in linesToWrite) {
+                            writer.write(line)
+                            writer.newLine()
+                        }
+                        writer.flush()
+                    }
+                    enforceFileFifoCapLocked(
+                        file = sessionFile,
+                        maxBytes = CURRENT_SESSION_MAX_BUFFER_BYTES,
+                        trimTargetBytes = CURRENT_SESSION_TRIM_TARGET_BYTES
+                    )
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed flushing current-session BLE log to disk: ${err.message}")
+                }
+            }
         }
     }
 
     private fun enforceRollingFileFifoCapLocked(file: File) {
+        enforceFileFifoCapLocked(
+            file = file,
+            maxBytes = MAX_BUFFER_BYTES,
+            trimTargetBytes = ROLLING_TRIM_TARGET_BYTES
+        )
+    }
+
+    private fun enforceFileFifoCapLocked(
+        file: File,
+        maxBytes: Long,
+        trimTargetBytes: Long
+    ) {
         val len = file.length()
-        if (len <= MAX_BUFFER_BYTES) return
+        if (len <= maxBytes) return
         runCatching {
-            val bytesToKeep = ROLLING_TRIM_TARGET_BYTES.coerceAtMost(MAX_BUFFER_BYTES).toInt()
+            val bytesToKeep = trimTargetBytes.coerceAtMost(maxBytes).toInt()
             val startOffset = (len - bytesToKeep).coerceAtLeast(0L)
             val tailBytes = ByteArray((len - startOffset).toInt())
             RandomAccessFile(file, "r").use { raf ->
                 raf.seek(startOffset)
                 raf.readFully(tailBytes)
             }
-            // Advance past the first partial line so the rolling file always starts on a clean line
+            // Advance past the first partial line so the log file always starts on a clean line
             var cleanStart = 0
             if (startOffset > 0L) {
                 val nlIdx = tailBytes.indexOf('\n'.code.toByte())
@@ -596,7 +717,7 @@ object BlePacketLogger {
                     cleanStart = nlIdx + 1
                 }
             }
-            val tmp = File(file.parentFile, "$ROLLING_FILE_NAME.tmp")
+            val tmp = File(file.parentFile, "${file.name}.tmp")
             FileOutputStream(tmp, false).use { out ->
                 out.write(tailBytes, cleanStart, tailBytes.size - cleanStart)
                 out.flush()
@@ -609,7 +730,7 @@ object BlePacketLogger {
                 tmp.delete()
             }
         }.onFailure { err ->
-            Log.w(TAG, "Failed trimming rolling BLE log: ${err.message}")
+            Log.w(TAG, "Failed trimming BLE log ${file.name}: ${err.message}")
         }
     }
 
@@ -789,6 +910,8 @@ object BlePacketLogger {
         _entries.value = emptyList()
         _bufferUsedBytes.value = 0L
         _totalPacketsCaptured.value = 0L
+        currentSessionMinEntryId = 0L
+        pendingSessionResetOnNextBind = false
         synchronized(pruningLock) {
             heartbeatPruningState.reset()
         }
@@ -797,6 +920,11 @@ object BlePacketLogger {
             rollingLogFile?.let { file ->
                 runCatching {
                     if (file.exists()) file.delete()
+                }
+            }
+            currentSessionLogFile?.let { sessionFile ->
+                runCatching {
+                    if (sessionFile.exists()) sessionFile.delete()
                 }
             }
         }
@@ -818,6 +946,202 @@ object BlePacketLogger {
             }
         }
         return if (diskLineCount > 0) diskLineCount else _entries.value.size
+    }
+
+    private fun parseFormattedLineEpochMs(line: String): Long? {
+        if (!line.startsWith("[")) return null
+        val closeBracket = line.indexOf(']')
+        if (closeBracket <= 1) return null
+        val tsRaw = line.substring(1, closeBracket).trim()
+        return runCatching {
+            java.time.LocalDateTime.parse(
+                tsRaw,
+                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+            ).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        }.getOrNull()
+    }
+
+    /**
+     * Pure-JVM helper that locates the start of the most recent BLE drive session inside a
+     * multi-day rolling log (splitting on explicit `SESSION_START` banners, GATT connect events
+     * following a prior disconnect, or idle timestamp gaps >= 20 minutes).
+     */
+    fun extractMostRecentSessionLines(chronologicalLines: List<String>): List<String> {
+        if (chronologicalLines.isEmpty()) return emptyList()
+        var nextEpochMs: Long? = parseFormattedLineEpochMs(chronologicalLines.last())
+        for (idx in (chronologicalLines.lastIndex - 1) downTo 0) {
+            val currLine = chronologicalLines[idx]
+            val nextLine = chronologicalLines[idx + 1]
+            if (nextLine.contains("| SESSION_START |")) {
+                return chronologicalLines.subList(idx + 1, chronologicalLines.size)
+            }
+            val currEpochMs = parseFormattedLineEpochMs(currLine)
+            if (currEpochMs != null && nextEpochMs != null &&
+                (nextEpochMs - currEpochMs) >= SESSION_IDLE_GAP_BOUNDARY_MS
+            ) {
+                return chronologicalLines.subList(idx + 1, chronologicalLines.size)
+            }
+            val nextIsConnectBoundary = (nextLine.contains("] EVT ") || nextLine.contains("] DIAG ")) && (
+                nextLine.contains("GATT connected", ignoreCase = true) ||
+                    nextLine.contains("GATT_CONNECTED", ignoreCase = true)
+                )
+            if (nextIsConnectBoundary && idx > 0) {
+                val priorWindowStart = (idx - 8).coerceAtLeast(0)
+                val hadPriorDisconnect = (priorWindowStart..idx).any { pIdx ->
+                    val pLine = chronologicalLines[pIdx]
+                    pLine.contains("Disconnected", ignoreCase = true) ||
+                        pLine.contains("GATT drop", ignoreCase = true)
+                }
+                if (hadPriorDisconnect) {
+                    return chronologicalLines.subList(idx + 1, chronologicalLines.size)
+                }
+            }
+            if (currEpochMs != null) {
+                nextEpochMs = currEpochMs
+            }
+        }
+        return chronologicalLines
+    }
+
+    /**
+     * Pure-JVM deduplicator/throttler for repetitive identical 70B `15005991` POI status heartbeats
+     * inside `ble_current_session.log`:
+     * - Emits the first `15005991` frame, every payload change immediately, and at most 1 keepalive
+     *   every [poiDedupIntervalMs] (`60s`), annotating collapsed duplicate counts.
+     * - Preserves 100% of `6EB675AB` alerts, `2C86686A` TX commands, `5987B4EF` ACKs, `6C290D2E`
+     *   GPS/speed frames, V1 frames, and `EVT`/`DIAG` lifecycle lines untouched.
+     */
+    fun compactSessionPoiHeartbeats(
+        chronologicalLines: List<String>,
+        poiDedupIntervalMs: Long = CURRENT_SESSION_POI_DEDUP_INTERVAL_MS
+    ): Pair<List<String>, Int> {
+        if (chronologicalLines.isEmpty()) return emptyList<String>() to 0
+        val out = ArrayList<String>(chronologicalLines.size)
+        var lastPoiHex: String? = null
+        var lastPoiEmittedEpochMs: Long? = null
+        var suppressedSinceLastEmit = 0
+        var totalSuppressed = 0
+
+        for (line in chronologicalLines) {
+            val closeBracket = if (line.startsWith("[")) line.indexOf(']') else -1
+            if (closeBracket <= 1 || closeBracket + 2 >= line.length) {
+                out.add(line)
+                continue
+            }
+            val rest = line.substring(closeBracket + 2)
+            val parts = rest.split(" | ")
+            val headerTokens = parts.getOrNull(0)?.trim()?.split(' ')?.filter { it.isNotBlank() }.orEmpty()
+            val dirBadge = headerTokens.getOrNull(0).orEmpty()
+            val shortChar = normalizeShortCharLabel(headerTokens.getOrNull(1).orEmpty())
+
+            if (shortChar != UUID_POI_STATUS || (dirBadge != "RX" && dirBadge != "READ")) {
+                out.add(line)
+                continue
+            }
+
+            val hexPayload = parts.getOrNull(1)?.trim().orEmpty()
+            val lineEpochMs = parseFormattedLineEpochMs(line)
+            val payloadChanged = lastPoiHex == null || lastPoiHex != hexPayload
+            val intervalElapsed = when {
+                poiDedupIntervalMs <= 0L -> true
+                lineEpochMs != null && lastPoiEmittedEpochMs != null ->
+                    lineEpochMs < lastPoiEmittedEpochMs || (lineEpochMs - lastPoiEmittedEpochMs) >= poiDedupIntervalMs
+                else -> suppressedSinceLastEmit >= 60
+            }
+
+            if (payloadChanged || intervalElapsed) {
+                val annotated = if (suppressedSinceLastEmit > 0) {
+                    "$line [+$suppressedSinceLastEmit identical 15005991 heartbeats suppressed]"
+                } else {
+                    line
+                }
+                out.add(annotated)
+                lastPoiHex = hexPayload
+                if (lineEpochMs != null) {
+                    lastPoiEmittedEpochMs = lineEpochMs
+                }
+                suppressedSinceLastEmit = 0
+            } else {
+                suppressedSinceLastEmit++
+                totalSuppressed++
+            }
+        }
+        return out to totalSuppressed
+    }
+
+    /**
+     * Builds the dedicated `ble_current_session.log` report containing 100% of the active or most
+     * recent BLE session's packets (isolated from prior-day FIFO logs and compacted against
+     * repetitive identical 70B `15005991` POI heartbeats).
+     */
+    fun exportCurrentSessionTextReport(context: Context? = null): String {
+        if (context != null) {
+            init(context)
+        }
+        flushToDiskNow()
+
+        val dedicatedSessionLines: List<String>
+        val rollingLinesFallback: List<String>
+        synchronized(diskLock) {
+            val sessionFile = ensureCurrentSessionFileLocked(context ?: appContext)
+            dedicatedSessionLines = if (sessionFile != null && sessionFile.exists() && sessionFile.length() > 0L) {
+                runCatching {
+                    sessionFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+                }.getOrElse { emptyList() }
+            } else {
+                emptyList()
+            }
+            rollingLinesFallback = if (dedicatedSessionLines.isEmpty()) {
+                val rollingFile = ensureRollingFileLocked(context ?: appContext)
+                if (rollingFile != null && rollingFile.exists() && rollingFile.length() > 0L) {
+                    runCatching {
+                        rollingFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+                    }.getOrElse { emptyList() }
+                } else {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+        }
+
+        val rawSessionLines: List<String>
+        val sourceLabel: String
+        when {
+            dedicatedSessionLines.isNotEmpty() -> {
+                rawSessionLines = dedicatedSessionLines
+                sourceLabel = "Dedicated Current-Session Disk Buffer"
+            }
+            rollingLinesFallback.isNotEmpty() -> {
+                rawSessionLines = extractMostRecentSessionLines(rollingLinesFallback)
+                sourceLabel = "Most-Recent Session Slice from Rolling Disk Buffer"
+            }
+            else -> {
+                val minId = currentSessionMinEntryId
+                val snapshot = _entries.value
+                val sessionEntries = if (minId > 0L) {
+                    snapshot.filter { it.id >= minId }.ifEmpty { snapshot }
+                } else {
+                    snapshot
+                }
+                rawSessionLines = extractMostRecentSessionLines(
+                    sessionEntries.asReversed().map { formatEntryLine(it) }
+                )
+                sourceLabel = "Live Memory Session Buffer"
+            }
+        }
+
+        if (rawSessionLines.isEmpty()) {
+            return "No current-session BLE packets captured."
+        }
+
+        val (compactedLines, suppressedPoiCount) = compactSessionPoiHeartbeats(rawSessionLines)
+        val header = buildString {
+            append("# RadarHUD Current-Session Raw BLE Hex & Diagnostics Log\n")
+            append("# Source: $sourceLabel • Session Lines: ${compactedLines.size} (Raw Session Lines: ${rawSessionLines.size}, Suppressed Identical 15005991 Heartbeats: $suppressedPoiCount)\n")
+            append("# Full Alert/TX/ACK/GPS Fidelity: 100% of 6EB675AB, 2C86686A, 5987B4EF, 6C290D2E & GATT Events Preserved • Verbose Raw: ${if (_verboseRawBleDebugLogging.value) "ON" else "OFF"}\n")
+        }
+        return header + compactedLines.joinToString("\n")
     }
 
     fun exportTextReport(context: Context? = null): String {

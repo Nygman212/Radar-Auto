@@ -53,6 +53,12 @@ class GpsSignalLossMonitor {
         const val GARAGE_SOLID_LOCK_MAX_ACCURACY_METERS: Float = GARAGE_CRISP_LOCK_RELEASE_ACCURACY_METERS
         const val SOLID_LOCK_RELEASE_HOLD_MS: Long = GARAGE_SOLID_LOCK_RELEASE_HOLD_MS
         const val SOLID_LOCK_SOURCE_STALE_MS: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS
+        /** Minimum sustained R8w `GPS:LOST` duration (ms) inside a saved garage zone (`<= 15 mph`) to arm Garage Mode. */
+        const val DETECTOR_GPS_LOST_GARAGE_ARM_MIN_DURATION_MS: Long = 2_000L
+        /** Minimum phone GNSS satellites `usedInFix` qualifying a real outdoor sky-view satellite lock. */
+        const val GNSS_MIN_SATELLITES_FOR_OUTDOOR_LOCK: Int = 4
+        /** Maximum staleness (ms) of a `GnssStatus` callback sample when corroborating satellite sky lock. */
+        const val GNSS_STATUS_FRESHNESS_MS: Long = 4_000L
         private const val MPS_TO_MPH: Double = 2.23693629
 
         enum class SolidLockSource {
@@ -305,6 +311,48 @@ class GpsSignalLossMonitor {
                 (nowMs - streak.lastSolidTickMs) <= safeMaxGapMs
         }
 
+        /**
+         * Pure-JVM helper determining whether connected detector `GPS:LOST` has persisted for at
+         * least [minLostDurationMs] (`2,000 ms`) to arm Garage Mode inside a saved garage zone
+         * (or is already latched in an active saved garage mute).
+         */
+        fun isDetectorGpsLostSustainedForGarageArm(
+            isDetectorGpsLostRaw: Boolean,
+            detectorGpsLostSinceMs: Long,
+            nowMs: Long,
+            isAlreadyLatched: Boolean = false,
+            minLostDurationMs: Long = DETECTOR_GPS_LOST_GARAGE_ARM_MIN_DURATION_MS
+        ): Boolean {
+            if (!isDetectorGpsLostRaw) return false
+            if (isAlreadyLatched) return true
+            if (detectorGpsLostSinceMs <= 0L || nowMs < detectorGpsLostSinceMs) return false
+            return (nowMs - detectorGpsLostSinceMs) >= minLostDurationMs.coerceAtLeast(0L)
+        }
+
+        /**
+         * Pure-JVM helper determining whether a `CAR_LOC` or `PHONE_GNSS` sample qualifies as a
+         * real outdoor solid-lock tick rather than an indoor garage cached head-unit INS / Wi-Fi ping.
+         */
+        fun canQualifyOutdoorSolidLockTick(
+            source: SolidLockSource,
+            rawIsSolid: Boolean,
+            isDetectorGpsLostInSavedGarageZone: Boolean,
+            isIndoorPhoneGnssSatelliteLossInSavedGarageZone: Boolean = false,
+            hasRealPhoneSatelliteSkyLock: Boolean = true
+        ): Boolean {
+            if (!rawIsSolid) return false
+            return when (source) {
+                SolidLockSource.R8W_GPS -> !isDetectorGpsLostInSavedGarageZone
+                SolidLockSource.CAR_LOC ->
+                    !isDetectorGpsLostInSavedGarageZone &&
+                        !isIndoorPhoneGnssSatelliteLossInSavedGarageZone
+                SolidLockSource.PHONE_GNSS ->
+                    !isDetectorGpsLostInSavedGarageZone &&
+                        !isIndoorPhoneGnssSatelliteLossInSavedGarageZone &&
+                        hasRealPhoneSatelliteSkyLock
+            }
+        }
+
         internal fun shouldReleaseGarageMuteOnPerSourceSolidLock(
             phoneGnss: SolidLockSourceStreak,
             carLoc: SolidLockSourceStreak,
@@ -312,26 +360,30 @@ class GpsSignalLossMonitor {
             nowMs: Long,
             holdMs: Long = GARAGE_SOLID_LOCK_RELEASE_HOLD_MS,
             maxTickGapMs: Long = GARAGE_SOLID_LOCK_MAX_TICK_GAP_MS,
-            minConsecutiveTicks: Int = GARAGE_SOLID_LOCK_MIN_CONSECUTIVE_TICKS
-        ): Boolean = isSolidLockStreakQualified(
-            streak = phoneGnss,
-            nowMs = nowMs,
-            holdMs = holdMs,
-            maxTickGapMs = maxTickGapMs,
-            minConsecutiveTicks = minConsecutiveTicks
-        ) || isSolidLockStreakQualified(
-            streak = carLoc,
-            nowMs = nowMs,
-            holdMs = holdMs,
-            maxTickGapMs = maxTickGapMs,
-            minConsecutiveTicks = minConsecutiveTicks
-        ) || isSolidLockStreakQualified(
-            streak = detectorGps,
-            nowMs = nowMs,
-            holdMs = holdMs,
-            maxTickGapMs = maxTickGapMs,
-            minConsecutiveTicks = minConsecutiveTicks
-        )
+            minConsecutiveTicks: Int = GARAGE_SOLID_LOCK_MIN_CONSECUTIVE_TICKS,
+            isDetectorGpsLostInSavedGarageZone: Boolean = false
+        ): Boolean {
+            if (isDetectorGpsLostInSavedGarageZone) return false
+            return isSolidLockStreakQualified(
+                streak = phoneGnss,
+                nowMs = nowMs,
+                holdMs = holdMs,
+                maxTickGapMs = maxTickGapMs,
+                minConsecutiveTicks = minConsecutiveTicks
+            ) || isSolidLockStreakQualified(
+                streak = carLoc,
+                nowMs = nowMs,
+                holdMs = holdMs,
+                maxTickGapMs = maxTickGapMs,
+                minConsecutiveTicks = minConsecutiveTicks
+            ) || isSolidLockStreakQualified(
+                streak = detectorGps,
+                nowMs = nowMs,
+                holdMs = holdMs,
+                maxTickGapMs = maxTickGapMs,
+                minConsecutiveTicks = minConsecutiveTicks
+            )
+        }
 
         /**
          * Pure-JVM helper returning `true` when a single location source has maintained a

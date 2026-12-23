@@ -2289,6 +2289,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setDiagnosticsUnlocked(unlocked: Boolean) {
+        CarHardwareSnoopLogger.syncDiagnosticsUnlocked(
+            context = getApplication<Application>(),
+            diagnosticsUnlocked = unlocked
+        )
         saveSettings(settings.value.copy(diagnosticsUnlocked = unlocked))
     }
 
@@ -4124,17 +4128,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun setCarHardwareSnoopEnabled(enabled: Boolean) {
         val appCtx = getApplication<Application>()
-        if (enabled) {
-            CarHardwareSnoopLogger.setEnabled(true)
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching { CarHardwareSnoopLogger.init(appCtx) }
-            }
-        } else {
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching {
-                    CarHardwareSnoopLogger.init(appCtx)
-                    CarHardwareSnoopLogger.setEnabled(false)
-                }
+        CarHardwareSnoopLogger.setUserEnabled(appCtx, enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                CarHardwareSnoopLogger.init(appCtx)
+                settingsStore.saveCarHardwareSnoopUserChoice(enabled)
             }
         }
     }

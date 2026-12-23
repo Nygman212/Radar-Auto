@@ -219,10 +219,15 @@ class RoadControlLearningEngine(
         const val OSM_REFRESH_FAILURE_BACKOFF_MS: Long = 30_000L
 
         const val AUTO_IGNORE_MATCH_RADIUS_METERS: Double = 15.0
-        const val AUTO_IGNORE_MIN_SPEED_MPH: Double = 10.0
+        const val AUTO_IGNORE_MIN_SPEED_MPH: Double = 20.0
+        const val AUTO_IGNORE_MIN_APPROACH_SPEED_MPH: Double = 15.0
+        const val AUTO_IGNORE_APPROACH_WINDOW_METERS: Double = 60.0
+        const val AUTO_IGNORE_APPROACH_TTL_MS: Long = 20_000L
         const val AUTO_IGNORE_HEADING_TOLERANCE_DEG: Double = 35.0
         const val AUTO_IGNORE_MIN_PASSES: Int = 2
         const val AUTO_IGNORE_MIN_PASS_INTERVAL_MS: Long = 5L * 60L * 1_000L
+        const val STOP_SIGN_MIN_AHEAD_METERS: Double = 8.0
+        const val TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS: Double = -15.0
 
         private const val DISK_CACHE_SCHEMA_VERSION: Int = 1
         private const val IGNORED_STOP_SIGNS_SCHEMA_VERSION: Int = 1
@@ -661,7 +666,8 @@ class RoadControlLearningEngine(
         /**
          * Pure-JVM directional rolling-pass evaluator for on-route external OSM `STOP_SIGN` nodes:
          * - Requires an active route (`routePoints.size >= 2`), valid vehicle heading, and speed
-         *   strictly `> minSpeedMph` (`10.0 mph`).
+         *   `>= minSpeedMph` (`20.0 mph`), with no approach braking below `minApproachSpeedMph`
+         *   (`15.0 mph`) inside the `60 m` approach window when tracked.
          * - Evaluates strictly [RoadControlType.STOP_SIGN] external nodes within `±15 m` of the
          *   vehicle and `±15 m` of the active route whose travel heading aligns within `±35°`.
          * - Never touches [RoadControlType.TRAFFIC_LIGHT] nodes or any location covered by a
@@ -683,7 +689,9 @@ class RoadControlLearningEngine(
             headingToleranceDeg: Double = AUTO_IGNORE_HEADING_TOLERANCE_DEG,
             minPasses: Int = AUTO_IGNORE_MIN_PASSES,
             minPassIntervalMs: Long = AUTO_IGNORE_MIN_PASS_INTERVAL_MS,
-            overrideProtectionRadiusMeters: Double = MANUAL_OVERRIDE_MATCH_RADIUS_METERS
+            overrideProtectionRadiusMeters: Double = MANUAL_OVERRIDE_MATCH_RADIUS_METERS,
+            approachMinSpeedByNodeId: Map<String, Double> = emptyMap(),
+            minApproachSpeedMph: Double = AUTO_IGNORE_MIN_APPROACH_SPEED_MPH
         ): StopSignPassEvaluationResult {
             if (routePoints.size < 2 || externalNodes.isEmpty()) {
                 return StopSignPassEvaluationResult(existingEntries, changed = false)
@@ -694,8 +702,13 @@ class RoadControlLearningEngine(
                 return StopSignPassEvaluationResult(existingEntries, changed = false)
             }
             val safeMinSpeed = if (minSpeedMph.isFinite()) minSpeedMph else AUTO_IGNORE_MIN_SPEED_MPH
-            if (!speedMph.isFinite() || speedMph <= safeMinSpeed) {
+            if (!speedMph.isFinite() || speedMph < safeMinSpeed) {
                 return StopSignPassEvaluationResult(existingEntries, changed = false)
+            }
+            val safeMinApproachSpeed = if (minApproachSpeedMph.isFinite()) {
+                minApproachSpeedMph.coerceAtLeast(0.0)
+            } else {
+                AUTO_IGNORE_MIN_APPROACH_SPEED_MPH
             }
             val safeRadius = if (matchRadiusMeters.isFinite()) {
                 matchRadiusMeters.coerceAtLeast(1.0)
@@ -727,6 +740,14 @@ class RoadControlLearningEngine(
                 val node = externalNodes[i]
                 if (node.controlType != RoadControlType.STOP_SIGN) continue
                 if (node.id.isBlank() || !node.latitude.isFinite() || !node.longitude.isFinite()) continue
+
+                val observedMinApproachMph = approachMinSpeedByNodeId[node.id]
+                if (observedMinApproachMph != null &&
+                    observedMinApproachMph.isFinite() &&
+                    observedMinApproachMph < safeMinApproachSpeed
+                ) {
+                    continue
+                }
 
                 val nodePt = LatLngPoint(node.latitude, node.longitude)
                 val distFromCar = AheadFilter.haversineMeters(carPt, nodePt)
@@ -1499,11 +1520,15 @@ class RoadControlLearningEngine(
             val (aheadMeters, crossTrackMeters) = signed
             if (!aheadMeters.isFinite() || !crossTrackMeters.isFinite()) return false
             val safeLookahead = if (maxLookaheadMeters.isFinite()) {
-                maxLookaheadMeters.coerceAtLeast(8.0)
+                maxLookaheadMeters.coerceAtLeast(STOP_SIGN_MIN_AHEAD_METERS)
             } else {
                 LOOKAHEAD_METERS
             }
-            if (aheadMeters !in 8.0..safeLookahead) return false
+            val minAheadMeters = when (controlType) {
+                RoadControlType.TRAFFIC_LIGHT -> TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS
+                RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
+            }
+            if (aheadMeters !in minAheadMeters..safeLookahead) return false
 
             val maxLateralMeters = resolveRouteCorridorMaxLateralMeters(
                 controlType = controlType,
@@ -1703,19 +1728,28 @@ class RoadControlLearningEngine(
         return hydrated
     }
 
+    private data class StopSignApproachSpeedObservation(
+        val minSpeedMph: Double,
+        val lastUpdatedAtMs: Long
+    )
+
+    private val stopSignApproachSpeedByNodeId = HashMap<String, StopSignApproachSpeedObservation>()
+
     fun clearIgnoredStopSignsInMemory() {
         synchronized(externalCacheLock) {
             ignoredStopSigns = emptyList()
             lastPublishedFilterHeadingDeg = null
+            stopSignApproachSpeedByNodeId.clear()
         }
         publishVisibleOsmRoadControls(lastCruiseHeadingDeg)
     }
 
     /**
      * Evaluates a live vehicle tick against cached external OSM `STOP_SIGN` nodes along the active
-     * route and updates in-memory directional auto-ignore entries when a rolling pass (`> 10 mph`,
-     * `±15 m`, `±35°`) is recorded or promoted. Returns the evaluation result so the caller can
-     * persist [StopSignPassEvaluationResult.updatedEntries] atomically on `Dispatchers.IO`.
+     * route and updates in-memory directional auto-ignore entries when a sustained high-speed pass
+     * (`>= 20.0 mph`, no braking `< 15.0 mph` inside `60 m`, `±15 m`, `±35°`) is recorded or promoted.
+     * Returns the evaluation result so the caller can persist [StopSignPassEvaluationResult.updatedEntries]
+     * atomically on `Dispatchers.IO`.
      */
     fun evaluateLiveStopSignPass(
         location: Location,
@@ -1731,16 +1765,52 @@ class RoadControlLearningEngine(
         } else {
             lastCruiseHeadingDeg
         }
+        val carPt = LatLngPoint(location.latitude, location.longitude)
         val result = synchronized(externalCacheLock) {
+            if (stopSignApproachSpeedByNodeId.isNotEmpty()) {
+                val iter = stopSignApproachSpeedByNodeId.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (nowMs - entry.value.lastUpdatedAtMs > AUTO_IGNORE_APPROACH_TTL_MS) {
+                        iter.remove()
+                    }
+                }
+            }
+            if (speedMph.isFinite() && routePoints.size >= 2) {
+                for (i in cachedExternalNodes.indices) {
+                    val node = cachedExternalNodes[i]
+                    if (node.controlType != RoadControlType.STOP_SIGN || node.id.isBlank()) continue
+                    if (!node.latitude.isFinite() || !node.longitude.isFinite()) continue
+                    val dist = AheadFilter.haversineMeters(carPt, LatLngPoint(node.latitude, node.longitude))
+                    if (dist.isFinite() && dist <= AUTO_IGNORE_APPROACH_WINDOW_METERS) {
+                        val prior = stopSignApproachSpeedByNodeId[node.id]
+                        val nextMin = if (prior != null && prior.minSpeedMph.isFinite()) {
+                            minOf(prior.minSpeedMph, speedMph)
+                        } else {
+                            speedMph
+                        }
+                        stopSignApproachSpeedByNodeId[node.id] = StopSignApproachSpeedObservation(
+                            minSpeedMph = nextMin,
+                            lastUpdatedAtMs = nowMs
+                        )
+                    }
+                }
+            }
+            val approachSnapshot = if (stopSignApproachSpeedByNodeId.isEmpty()) {
+                emptyMap()
+            } else {
+                stopSignApproachSpeedByNodeId.mapValues { it.value.minSpeedMph }
+            }
             val evaluated = recordStopSignPassAndEvaluateAutoIgnore(
                 existingEntries = ignoredStopSigns,
                 externalNodes = cachedExternalNodes,
                 localOverrides = cachedLearnedEntities,
-                carPt = LatLngPoint(location.latitude, location.longitude),
+                carPt = carPt,
                 carHeadingDeg = headingDeg,
                 speedMph = speedMph,
                 routePoints = routePoints,
-                nowMs = nowMs
+                nowMs = nowMs,
+                approachMinSpeedByNodeId = approachSnapshot
             )
             if (evaluated.changed) {
                 ignoredStopSigns = evaluated.updatedEntries
@@ -1874,7 +1944,8 @@ class RoadControlLearningEngine(
         customEndpointUrl: String? = null,
         apiKey: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-        replaceExisting: Boolean = false
+        replaceExisting: Boolean = false,
+        isManualRetry: Boolean = false
     ): RoadControlFetchResult {
         val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
         val result = try {
@@ -1884,7 +1955,8 @@ class RoadControlLearningEngine(
                     centerLon = centerLon,
                     radiusMiles = safeRadiusMi,
                     customEndpointUrl = customEndpointUrl,
-                    apiKey = apiKey
+                    apiKey = apiKey,
+                    isManualRetry = isManualRetry
                 )
             )
         } catch (ce: CancellationException) {
@@ -1981,7 +2053,8 @@ class RoadControlLearningEngine(
             customEndpointUrl = settings.overpassEndpointUrl.takeIf { it.isNotBlank() },
             apiKey = resolvedApiKey,
             nowMs = nowMs,
-            replaceExisting = false
+            replaceExisting = false,
+            isManualRetry = force
         )
     }
 
@@ -2025,7 +2098,11 @@ class RoadControlLearningEngine(
         for (item in resolved) {
             val nodePt = LatLngPoint(item.latitude, item.longitude)
             val dist = AheadFilter.haversineMeters(carPt, nodePt)
-            if (!dist.isFinite() || dist > LOOKAHEAD_METERS || dist < 8.0) continue
+            val minDistanceMeters = when (item.controlType) {
+                RoadControlType.TRAFFIC_LIGHT -> 0.0
+                RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
+            }
+            if (!dist.isFinite() || dist > LOOKAHEAD_METERS || dist < minDistanceMeters) continue
             val isUserLocked = item.userLocked || item.source == RoadControlSource.USER_LOCKED
             val isExternalOsm = item.source == RoadControlSource.OSM && !isUserLocked
             if (!isAheadInCorridorOrCone(
@@ -2097,10 +2174,20 @@ class RoadControlLearningEngine(
         }
         if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return true
         val forwardMeters = AheadFilter.forwardDotProductMeters(carPt, carHeadingDeg, targetPt)
-        if (forwardMeters < 8.0) return false
-        val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
-        if (angularDifferenceDeg(carHeadingDeg, bearingToTarget) > CRUISE_CONE_HALF_ANGLE_DEG) {
-            return false
+        val minForwardMeters = when (controlType) {
+            RoadControlType.TRAFFIC_LIGHT -> TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS
+            RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
+        }
+        if (forwardMeters < minForwardMeters) return false
+        val distMeters = AheadFilter.haversineMeters(carPt, targetPt)
+        val isAtTrafficLightStopLine = controlType == RoadControlType.TRAFFIC_LIGHT &&
+            distMeters.isFinite() &&
+            distMeters <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
+        if (!isAtTrafficLightStopLine) {
+            val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
+            if (angularDifferenceDeg(carHeadingDeg, bearingToTarget) > CRUISE_CONE_HALF_ANGLE_DEG) {
+                return false
+            }
         }
         if (!userLocked &&
             controlType == RoadControlType.STOP_SIGN &&

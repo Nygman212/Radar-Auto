@@ -73,6 +73,7 @@ object DiagnosticBundleExporter {
     const val ENTRY_SETTINGS_SNAPSHOT = "settings_snapshot.json"
     const val ENTRY_APP_ACTIVITY_LOG = "app_activity_log.txt"
     const val ENTRY_BLE_PACKET_LOG = "ble_packet_rolling.log"
+    const val ENTRY_BLE_CURRENT_SESSION_LOG = "ble_current_session.log"
     const val ENTRY_CAR_HARDWARE_SNOOP_LOG = "car_hardware_snoop.log"
     const val ENTRY_OSM_CAMERA_SYNC_LOG = "osm_camera_sync.log"
     const val ENTRY_CRASH_RING_BUFFER = "crash_ring_buffer.txt"
@@ -327,6 +328,7 @@ object DiagnosticBundleExporter {
             appendLine("  \"phoneAlertCardSize\": ${jsonString(settings.phoneAlertCardSize.name)},")
             appendLine("  \"playCompliantAaLayoutEnabled\": ${settings.playCompliantAaLayoutEnabled},")
             appendLine("  \"diagnosticsUnlocked\": ${settings.diagnosticsUnlocked},")
+            appendLine("  \"carHardwareSnoopEnabled\": ${CarHardwareSnoopLogger.isEnabled()},")
             appendLine("  \"adapterType\": ${jsonString(settings.adapterType.name)},")
             appendLine("  \"unidenDetectorModel\": ${jsonString(settings.unidenDetectorModel.name)},")
             appendLine("  \"autoR8ModeEnabled\": ${settings.autoR8ModeEnabled},")
@@ -421,7 +423,8 @@ object DiagnosticBundleExporter {
         extraSensitiveLiterals: Collection<String> = emptyList(),
         nowMs: Long = System.currentTimeMillis(),
         versionName: String = "",
-        versionCode: Int = 0
+        versionCode: Int = 0,
+        bleCurrentSessionLogText: String? = null
     ): DiagnosticExportSummary {
         val preparedLiterals = if (mode == DiagnosticExportMode.SANITIZED) {
             prepareSensitiveLiterals(extraSensitiveLiterals)
@@ -446,6 +449,9 @@ object DiagnosticBundleExporter {
             writeTextEntry(ENTRY_SETTINGS_SNAPSHOT, settingsSnapshotJson)
             writeTextEntry(ENTRY_APP_ACTIVITY_LOG, appActivityLogText)
             writeTextEntry(ENTRY_BLE_PACKET_LOG, bleLogText)
+            if (bleCurrentSessionLogText != null) {
+                writeTextEntry(ENTRY_BLE_CURRENT_SESSION_LOG, bleCurrentSessionLogText)
+            }
 
             // Stream CarHardware log line-by-line into the zip entry without closing ZipOutputStream
             zos.putNextEntry(ZipEntry(ENTRY_CAR_HARDWARE_SNOOP_LOG).apply { time = nowMs })
@@ -545,6 +551,9 @@ object DiagnosticBundleExporter {
         val bleLogText = safeReadOrDefault("No BLE packets captured.") {
             BlePacketLogger.exportTextReport(appContext)
         }.ifBlank { "No BLE packets captured." }
+        val bleCurrentSessionLogText = safeReadOrDefault("No current-session BLE packets captured.") {
+            BlePacketLogger.exportCurrentSessionTextReport(appContext)
+        }.ifBlank { "No current-session BLE packets captured." }
         val osmCameraSyncLogText = safeReadOrDefault("No OSM camera sync log entries recorded.") {
             OsmCameraSyncLogger.readLogContent(appContext)
         }.ifBlank { "No OSM camera sync log entries recorded." }
@@ -582,7 +591,8 @@ object DiagnosticBundleExporter {
             extraSensitiveLiterals = combinedLiterals,
             nowMs = nowMs,
             versionName = BuildConfig.VERSION_NAME,
-            versionCode = BuildConfig.VERSION_CODE
+            versionCode = BuildConfig.VERSION_CODE,
+            bleCurrentSessionLogText = bleCurrentSessionLogText
         )
     }
 

@@ -128,6 +128,11 @@ object CarHardwareSnoopLogger {
     private const val PERIODIC_FLUSH_INTERVAL_MS: Long = 2_000L
     private const val MAX_PENDING_UNBOUND_LINES: Int = 512
 
+    internal const val SNOOP_PREFS_NAME: String = "radarhud_car_hardware_snoop_prefs"
+    internal const val PREF_KEY_HAS_EXPLICIT_CHOICE: String = "car_hardware_snoop_has_explicit_choice"
+    internal const val PREF_KEY_EXPLICIT_ENABLED: String = "car_hardware_snoop_explicit_enabled"
+    internal const val PREF_KEY_DIAGNOSTICS_UNLOCKED: String = "car_hardware_snoop_diagnostics_unlocked"
+
     const val PERMISSION_CAR_SPEED: String = "com.google.android.gms.permission.CAR_SPEED"
     const val PERMISSION_CAR_FUEL: String = "com.google.android.gms.permission.CAR_FUEL"
     const val PERMISSION_CAR_MILEAGE: String = "com.google.android.gms.permission.CAR_MILEAGE"
@@ -203,14 +208,50 @@ object CarHardwareSnoopLogger {
         }
 
     /**
-     * Binds `context.filesDir/car_hardware_logs/`, enforces the 10 MB segment ceiling on any
-     * existing files from prior runs, and refreshes live [bufferUsedBytes] and [permissionStates].
+     * Pure-JVM resolver for effective CarHardware snoop state:
+     * - Honors an explicit user toggle ([explicitUserChoice] != null) across restarts/updates.
+     * - Otherwise defaults to `true` whenever [diagnosticsUnlocked] is `true`.
+     */
+    fun resolveEffectiveSnoopEnabled(
+        explicitUserChoice: Boolean?,
+        diagnosticsUnlocked: Boolean
+    ): Boolean = explicitUserChoice ?: diagnosticsUnlocked
+
+    private fun readPersistedExplicitChoice(ctx: Context): Boolean? {
+        val prefs = ctx.getSharedPreferences(SNOOP_PREFS_NAME, Context.MODE_PRIVATE)
+        return if (prefs.getBoolean(PREF_KEY_HAS_EXPLICIT_CHOICE, false)) {
+            prefs.getBoolean(PREF_KEY_EXPLICIT_ENABLED, false)
+        } else {
+            null
+        }
+    }
+
+    private fun readEffectiveDiagnosticsUnlocked(ctx: Context): Boolean {
+        val prefs = ctx.getSharedPreferences(SNOOP_PREFS_NAME, Context.MODE_PRIVATE)
+        val persistedUnlocked = prefs.getBoolean(PREF_KEY_DIAGNOSTICS_UNLOCKED, false)
+        val liveUnlocked = runCatching {
+            com.example.state.RadarAppState.settings.value.diagnosticsUnlocked
+        }.getOrDefault(false)
+        return persistedUnlocked || liveUnlocked
+    }
+
+    /**
+     * Binds `context.filesDir/car_hardware_logs/`, restores persisted snoop enablement (defaulting
+     * to `true` when Diagnostics is unlocked unless explicitly toggled OFF), enforces the 10 MB
+     * segment ceiling on existing files, and refreshes live [bufferUsedBytes] and [permissionStates].
      */
     fun init(context: Context, initialEnabled: Boolean? = null) {
         val ctx = context.applicationContext ?: context
         appContext = ctx
         if (initialEnabled != null) {
             _enabled.value = initialEnabled
+        } else {
+            val explicitChoice = runCatching { readPersistedExplicitChoice(ctx) }.getOrNull()
+            val diagnosticsUnlocked = runCatching { readEffectiveDiagnosticsUnlocked(ctx) }.getOrDefault(false)
+            _enabled.value = resolveEffectiveSnoopEnabled(
+                explicitUserChoice = explicitChoice,
+                diagnosticsUnlocked = diagnosticsUnlocked
+            )
         }
         val expectedDir = File(ctx.filesDir, LOG_DIR_NAME)
         synchronized(diskLock) {
@@ -234,13 +275,72 @@ object CarHardwareSnoopLogger {
     fun setEnabled(enabled: Boolean) {
         _enabled.value = enabled
         if (!enabled) {
-            flushToDiskNow()
+            scheduleFlushAsync()
+        }
+    }
+
+    /**
+     * Persists an explicit user ON/OFF toggle from Diagnostics so it survives process restarts
+     * and app updates while immediately updating live capture state.
+     */
+    fun setUserEnabled(context: Context? = appContext, enabled: Boolean) {
+        val ctx = (context ?: appContext)?.let { it.applicationContext ?: it }
+        if (ctx != null) {
+            appContext = ctx
+            runCatching {
+                ctx.getSharedPreferences(SNOOP_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_KEY_HAS_EXPLICIT_CHOICE, true)
+                    .putBoolean(PREF_KEY_EXPLICIT_ENABLED, enabled)
+                    .apply()
+            }
+        }
+        setEnabled(enabled)
+    }
+
+    /**
+     * Synchronizes `diagnosticsUnlocked` (and any DataStore-migrated explicit user choice) into
+     * fast synchronous preferences and enables snoop logging by default when Diagnostics is
+     * unlocked and no explicit OFF override was set by the user.
+     */
+    fun syncDiagnosticsUnlocked(
+        context: Context? = appContext,
+        diagnosticsUnlocked: Boolean,
+        explicitUserChoiceFromStore: Boolean? = null
+    ) {
+        val ctx = (context ?: appContext)?.let { it.applicationContext ?: it }
+        var explicitChoice: Boolean? = explicitUserChoiceFromStore
+        if (ctx != null) {
+            appContext = ctx
+            runCatching {
+                val prefs = ctx.getSharedPreferences(SNOOP_PREFS_NAME, Context.MODE_PRIVATE)
+                val hasLocalExplicit = prefs.getBoolean(PREF_KEY_HAS_EXPLICIT_CHOICE, false)
+                val editor = prefs.edit()
+                    .putBoolean(PREF_KEY_DIAGNOSTICS_UNLOCKED, diagnosticsUnlocked)
+                if (!hasLocalExplicit && explicitUserChoiceFromStore != null) {
+                    editor.putBoolean(PREF_KEY_HAS_EXPLICIT_CHOICE, true)
+                    editor.putBoolean(PREF_KEY_EXPLICIT_ENABLED, explicitUserChoiceFromStore)
+                }
+                editor.apply()
+                explicitChoice = if (hasLocalExplicit) {
+                    prefs.getBoolean(PREF_KEY_EXPLICIT_ENABLED, false)
+                } else {
+                    explicitUserChoiceFromStore
+                }
+            }
+        }
+        val effective = resolveEffectiveSnoopEnabled(
+            explicitUserChoice = explicitChoice,
+            diagnosticsUnlocked = diagnosticsUnlocked
+        )
+        if (_enabled.value != effective) {
+            setEnabled(effective)
         }
     }
 
     fun toggleEnabled(): Boolean {
         val next = !_enabled.value
-        setEnabled(next)
+        setUserEnabled(appContext, next)
         return next
     }
 
@@ -883,6 +983,17 @@ object CarHardwareSnoopLogger {
             }.onFailure {
                 synchronized(diskLock) { flushScheduled = false }
             }
+        }
+    }
+
+    /**
+     * Asynchronously drains buffered records onto [diskExecutor] without blocking or acquiring
+     * [diskLock] on the caller thread (safe to call from `Dispatchers.Main` when toggling snoop
+     * OFF or locking Diagnostics).
+     */
+    fun scheduleFlushAsync() {
+        runCatching {
+            diskExecutor.execute { flushToDiskNow() }
         }
     }
 

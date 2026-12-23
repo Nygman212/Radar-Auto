@@ -145,6 +145,8 @@ class SettingsStore(private val context: Context) {
         val MAP_CACHE_AVG_TILE_BYTES = longPreferencesKey("map_cache_avg_tile_bytes")
         val DIAGNOSTICS_UNLOCKED = booleanPreferencesKey("diagnostics_unlocked")
         val DIAGNOSTIC_EXPORT_SANITIZED = booleanPreferencesKey("diagnostic_export_sanitized")
+        val CAR_HARDWARE_SNOOP_ENABLED = booleanPreferencesKey("car_hardware_snoop_enabled")
+        val CAR_HARDWARE_SNOOP_EXPLICIT_SET = booleanPreferencesKey("car_hardware_snoop_explicit_set")
         val ACTIVE_DRIVER_MODE = stringPreferencesKey("active_driver_mode")
         val ENTHUSIAST_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("enthusiast_profile_snapshot_json")
         val STANDARD_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("standard_profile_snapshot_json")
@@ -515,7 +517,19 @@ class SettingsStore(private val context: Context) {
             mapTileCacheMaxMb = sanitizeMapTileCacheMaxMb(
                 prefs[Keys.MAP_TILE_CACHE_MAX_MB] ?: DEFAULT_MAP_TILE_CACHE_MAX_MB
             )
-        ).also {
+        ).also { parsed ->
+            val explicitSnoopChoice = if (prefs[Keys.CAR_HARDWARE_SNOOP_EXPLICIT_SET] == true) {
+                prefs[Keys.CAR_HARDWARE_SNOOP_ENABLED]
+            } else {
+                null
+            }
+            runCatching {
+                com.example.auto.CarHardwareSnoopLogger.syncDiagnosticsUnlocked(
+                    context = context,
+                    diagnosticsUnlocked = parsed.diagnosticsUnlocked,
+                    explicitUserChoiceFromStore = explicitSnoopChoice
+                )
+            }
             val persistedLastSync = (prefs[Keys.ROAD_CONTROL_LAST_SYNC_MS] ?: 0L).coerceAtLeast(0L)
             if (persistedLastSync > 0L && _roadControlCacheSyncState.value.lastSyncEpochMs == 0L) {
                 updateRoadControlCacheSyncState { current ->
@@ -526,6 +540,14 @@ class SettingsStore(private val context: Context) {
                     }
                 }
             }
+        }
+    }
+
+    suspend fun saveCarHardwareSnoopUserChoice(enabled: Boolean) {
+        com.example.auto.CarHardwareSnoopLogger.setUserEnabled(context, enabled)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.CAR_HARDWARE_SNOOP_EXPLICIT_SET] = true
+            prefs[Keys.CAR_HARDWARE_SNOOP_ENABLED] = enabled
         }
     }
 
@@ -1250,6 +1272,12 @@ class SettingsStore(private val context: Context) {
             RadarHudSettings.MAX_TRIP_DURATION_MINUTES
         )
         prefs[Keys.DIAGNOSTICS_UNLOCKED] = settings.diagnosticsUnlocked
+        runCatching {
+            com.example.auto.CarHardwareSnoopLogger.syncDiagnosticsUnlocked(
+                context = context,
+                diagnosticsUnlocked = settings.diagnosticsUnlocked
+            )
+        }
         prefs[Keys.COCKPIT_UPCOMING_STEPS_COUNT] = settings.cockpitUpcomingStepsCount.coerceIn(
             RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT,
             RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT

@@ -1230,7 +1230,15 @@ class CarMapOverlayRenderer {
                 TrafficCameraType.COMBINED -> speedCamEnabled || redLightCamEnabled
             }
             if (!enabledForType) continue
-            if (isDetectorGpsCameraSource(cam.source) && isNearSabreCameraAlert(cam, sabreAlerts)) {
+            if (isDetectorGpsCameraSource(cam.source) &&
+                isNearSabreCameraAlert(
+                    cam = cam,
+                    sabreAlerts = sabreAlerts,
+                    carPoint = carPoint,
+                    carHeadingDeg = carHeadingDeg,
+                    activeRoutePoints = activeRoutePoints
+                )
+            ) {
                 continue
             }
             if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
@@ -1276,18 +1284,6 @@ class CarMapOverlayRenderer {
             fadeHash = 31 * fadeHash + (fadeAlpha * 20f).roundToInt()
         }
         lastRenderedRedLightCamEnabled = redLightCamEnabled
-        activeRenderedRlcCameras.clear()
-        if (redLightCamEnabled) {
-            for (i in 0 until visibleCamerasScratch.size) {
-                if (visibleCameraAlphasScratch[i] <= 0.01f) continue
-                val cam = visibleCamerasScratch[i]
-                if (cam.type == TrafficCameraType.RED_LIGHT_CAMERA ||
-                    cam.type == TrafficCameraType.COMBINED
-                ) {
-                    activeRenderedRlcCameras.add(cam)
-                }
-            }
-        }
         val orientationBucket = quantizeDirectionBucket(cleanOrientationDeg)
         val nextSig = computeCameraSignature(
             speedCamEnabled = speedCamEnabled,
@@ -1296,7 +1292,10 @@ class CarMapOverlayRenderer {
             hazardIconScale = normalizedScale,
             fadeSignature = fadeHash * 31 + orientationBucket
         )
-        if (lastCameraSig == nextSig) return false
+        if (lastCameraSig == nextSig) {
+            rebuildActiveRenderedRlcCamerasFromVisible(map, redLightCamEnabled)
+            return false
+        }
         lastCameraSig = nextSig
 
         if (lastCameraMapRef?.get() !== map) {
@@ -1414,7 +1413,49 @@ class CarMapOverlayRenderer {
                 }
             }
         }
+        rebuildActiveRenderedRlcCamerasFromVisible(map, redLightCamEnabled)
         return true
+    }
+
+    /**
+     * Populates [activeRenderedRlcCameras] strictly from [TrafficCameraType.RED_LIGHT_CAMERA] and
+     * [TrafficCameraType.COMBINED] entries whose [Marker] is actively attached to `map.overlays`
+     * with visible opacity (`alpha > 0.01f`), guaranteeing a `TRAFFIC_LIGHT` marker is never
+     * suppressed unless a real RLC/Combined camera icon is visibly drawn on the map.
+     */
+    private fun rebuildActiveRenderedRlcCamerasFromVisible(
+        map: MapView,
+        redLightCamEnabled: Boolean
+    ) {
+        activeRenderedRlcCameras.clear()
+        if (!redLightCamEnabled) return
+        for (i in 0 until visibleCamerasScratch.size) {
+            if (visibleCameraAlphasScratch[i] <= 0.01f) continue
+            val cam = visibleCamerasScratch[i]
+            if (cam.id.isBlank()) continue
+            if (cam.type != TrafficCameraType.RED_LIGHT_CAMERA &&
+                cam.type != TrafficCameraType.COMBINED
+            ) {
+                continue
+            }
+            val marker = cameraMarkerPool[cam.id]
+            if (marker != null && marker.alpha > 0.01f && map.overlays.contains(marker)) {
+                activeRenderedRlcCameras.add(cam)
+            }
+        }
+    }
+
+    internal fun computeActiveRenderedRlcSignature(): Int {
+        var sig = if (lastRenderedRedLightCamEnabled) 1 else 0
+        sig = 31 * sig + activeRenderedRlcCameras.size
+        for (i in 0 until activeRenderedRlcCameras.size) {
+            val cam = activeRenderedRlcCameras[i]
+            sig = 31 * sig + cam.id.hashCode()
+            sig = 31 * sig + cam.type.ordinal
+            sig = 31 * sig + (cam.lat * 100_000.0).roundToInt()
+            sig = 31 * sig + (cam.lng * 100_000.0).roundToInt()
+        }
+        return sig
     }
 
     /**
@@ -1822,16 +1863,22 @@ class CarMapOverlayRenderer {
                     marker.snippet = "${rc.source.label}$roadSuffix"
                     marker.relatedObject = styleTag
                 }
-                // Enforce Z-order strictly above the active route polyline and below hazard/vehicle markers
-                val afterRouteIdx = routePolylines.lastOrNull()
-                    ?.let { lastRoute -> map.overlays.indexOf(lastRoute).takeIf { it >= 0 }?.plus(1) }
+                // Enforce Z-order strictly above heatmaps, geofence polygons, and route/traffic polylines,
+                // and below Tier 8 camera/hazard markers and Tier 10 vehicle avatar.
+                var afterFloorIdx = 0
+                for (ovIdx in 0 until map.overlays.size) {
+                    val ov = map.overlays[ovIdx]
+                    if (ov is HeatmapOsmdroidOverlay || ov is Polygon || ov is Polyline) {
+                        afterFloorIdx = ovIdx + 1
+                    }
+                }
                 val beforeHazardIdx = map.overlays.indexOfFirst { ov ->
                     ov is Marker &&
                         ov.subDescription != ROAD_CONTROL_MARKER_TAG &&
                         ov.subDescription != USER_MARK_MARKER_TAG
-                }.takeIf { it >= (afterRouteIdx ?: 0) }
-                val insertIdx = (beforeHazardIdx ?: afterRouteIdx ?: map.overlays.size)
-                    .coerceIn(afterRouteIdx ?: 0, map.overlays.size)
+                }.takeIf { it >= afterFloorIdx }
+                val insertIdx = (beforeHazardIdx ?: map.overlays.size)
+                    .coerceIn(afterFloorIdx, map.overlays.size)
                 roadControlMarkers.add(marker)
                 map.overlays.add(insertIdx, marker)
             }
@@ -2336,6 +2383,7 @@ class CarMapOverlayRenderer {
             }
             for (i in 0 until renderedCameras.size) {
                 val cam = renderedCameras[i]
+                if (cam.id.isBlank()) continue
                 if (cam.type != TrafficCameraType.RED_LIGHT_CAMERA &&
                     cam.type != TrafficCameraType.COMBINED
                 ) {
@@ -3900,6 +3948,9 @@ class CarMapOverlayRenderer {
         private fun isNearSabreCameraAlert(
             cam: TrafficCamera,
             sabreAlerts: List<RoadAlert>,
+            carPoint: LatLngPoint? = null,
+            carHeadingDeg: Double? = null,
+            activeRoutePoints: List<LatLngPoint> = emptyList(),
             radiusMeters: Double = TrafficCameraRepository.DETECTOR_GPS_DEDUP_RADIUS_METERS
         ): Boolean {
             if (sabreAlerts.isEmpty()) return false
@@ -3910,6 +3961,26 @@ class CarMapOverlayRenderer {
                     alert.rawSubtype.contains("CAMERA", ignoreCase = true) ||
                     alert.label.contains("Camera", ignoreCase = true)
                 if (!isCameraAlert) continue
+                if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                        eventLat = alert.lat,
+                        eventLng = alert.lng,
+                        carPoint = carPoint,
+                        carHeadingDeg = carHeadingDeg,
+                        routePoints = activeRoutePoints
+                    )
+                ) {
+                    continue
+                }
+                if (WzSabreMarkerDrawables.computePassedEventOpacity(
+                        eventLat = alert.lat,
+                        eventLng = alert.lng,
+                        carPoint = carPoint,
+                        carHeadingDeg = carHeadingDeg,
+                        routePoints = activeRoutePoints
+                    ) <= 0.01f
+                ) {
+                    continue
+                }
                 val d = haversineMeters(cam.lat, cam.lng, alert.lat, alert.lng)
                 if (d.isFinite() && d <= radiusMeters) return true
             }

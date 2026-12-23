@@ -14,6 +14,7 @@ import android.widget.TextView
 import com.example.service.AddressDisplayFormatter
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.FormattedRoadDisplay
+import com.example.service.RoadRenderToken
 import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
@@ -621,6 +622,65 @@ object CascadingTurnPreviewEvaluator {
         }
     }
 
+    private val INSTRUCTION_TARGET_PREPOSITION_REGEX = Regex(
+        """^(?:at\s+the\s+roundabout[,\s]+take\s+the\s+\d+[A-Za-z]{0,2}\s+exit\s+(?:onto|toward|towards|to)|take\s+exit\s+\S+\s+(?:onto|toward|towards|to)|(?:turn|bear|keep|merge|continue|proceed|head|stay|go|drive|follow|enter|make|take)\b.*?\b(?:onto|on|toward|towards|via|into)|(?:slight|sharp)\s+(?:left|right)\s+(?:onto|on|toward|towards|via|into))\s+(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val GENERIC_NON_ROAD_INSTRUCTION_TARGET_REGEX = Regex(
+        """^(?:the\s+)?(?:ramp|slip\s+road|roundabout|traffic\s+circle|highway|freeway|motorway|route|exit|ferry|(?:your\s+)?destination)\b.*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Pure-JVM helper extracting the target street/route phrase from a full maneuver instruction
+     * (e.g., `"Turn right onto Westchester Ave"` -> `"Westchester Ave"`,
+     * `"Keep left onto NY-119 / Westchester Ave"` -> `"NY-119 / Westchester Ave"`), returning `""`
+     * when the instruction has no specific target road (e.g., `"Turn right"`).
+     */
+    fun extractTargetRoadFromInstruction(instruction: String?): String {
+        val withoutDest = AddressDisplayFormatter.stripTrailingDestinationClause(instruction?.trim().orEmpty())
+        val cleaned = AddressDisplayFormatter.stripDanglingManeuverPreposition(withoutDest)
+        if (cleaned.isEmpty()) return ""
+        val match = INSTRUCTION_TARGET_PREPOSITION_REGEX.matchEntire(cleaned) ?: return ""
+        val extracted = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+            match.groupValues[1].trim().trimEnd('.', ',', ';', ':')
+        )
+        if (extracted.isEmpty() || GENERIC_NON_ROAD_INSTRUCTION_TARGET_REGEX.matches(extracted)) {
+            return ""
+        }
+        return extracted
+    }
+
+    /**
+     * Pure-JVM helper combining [roadName] and [instruction] so a shield-only [roadName]
+     * (e.g., `"NY-119"`, `"119"`, `"CH-153"`) never drops the named street present in [instruction]
+     * (e.g., `"Turn right onto Westchester Ave"` -> `"NY-119 • Westchester Ave"` -> formatted as
+     * `"Westchester Ave • [NY] 119"`).
+     */
+    fun resolveCombinedStepRoadText(
+        roadName: String?,
+        instruction: String?
+    ): String {
+        val cleanRoadCandidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+            AddressDisplayFormatter.stripTrailingDestinationClause(roadName?.trim().orEmpty())
+        )
+        val cleanInstructionCandidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+            AddressDisplayFormatter.stripTrailingDestinationClause(instruction?.trim().orEmpty())
+        )
+        val extractedInstructionRoad = extractTargetRoadFromInstruction(instruction)
+        if (cleanRoadCandidate.isBlank()) {
+            return extractedInstructionRoad.ifBlank { cleanInstructionCandidate }
+        }
+        if (!UniversalRoadFormatter.hasNamedStreetSegment(cleanRoadCandidate) &&
+            extractedInstructionRoad.isNotBlank() &&
+            UniversalRoadFormatter.hasNamedStreetSegment(extractedInstructionRoad)
+        ) {
+            return "$cleanRoadCandidate • $extractedInstructionRoad"
+        }
+        return cleanRoadCandidate
+    }
+
     fun formatSecondaryTargetDisplay(
         roadName: String,
         instruction: String,
@@ -629,24 +689,32 @@ object CascadingTurnPreviewEvaluator {
         supportsRouteShields: Boolean = true
     ): FormattedRoadDisplay {
         val cleanExit = exitNumber?.trim()?.takeIf { it.isNotBlank() }
-        val cleanRoadCandidate = AddressDisplayFormatter.stripTrailingDestinationClause(roadName.trim())
-        val cleanInstructionCandidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(
-            AddressDisplayFormatter.stripTrailingDestinationClause(instruction.trim())
+        val rawRoad = resolveCombinedStepRoadText(
+            roadName = roadName,
+            instruction = instruction
         )
-        val rawRoad = cleanRoadCandidate.ifBlank { cleanInstructionCandidate }
         val normalizedRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
             AddressDisplayFormatter.normalizeTriStateRoadName(rawRoad)
         )
         val cleanRoad = TurnManeuverHudView.deduplicateRoadDisplay(normalizedRoad)
-        val targetText = when {
-            cleanRoad.isNotBlank() -> cleanRoad
-            cleanExit != null -> "Exit ${cleanExit.uppercase(Locale.US)}"
-            else -> TurnManeuverHudView.conciseActionBadgeLabel(maneuverDirection)
-        }
-        return UniversalRoadFormatter.formatRoad(
+            .ifBlank { normalizedRoad.trim() }
+            .ifBlank { rawRoad.trim() }
+        val fallbackLabel = cleanExit?.let { "Exit ${it.uppercase(Locale.US)}" }
+            ?: TurnManeuverHudView.conciseActionBadgeLabel(maneuverDirection)
+        val targetText = cleanRoad.ifBlank { fallbackLabel }
+        val formatted = UniversalRoadFormatter.formatRoad(
             raw = targetText,
             supportsRouteShields = supportsRouteShields,
             preserveHouseNumber = false
+        )
+        if (formatted.plainText.isNotBlank()) {
+            return formatted
+        }
+        val guaranteedNonBlank = targetText.ifBlank { fallbackLabel }
+        return FormattedRoadDisplay(
+            plainText = guaranteedNonBlank,
+            tokens = listOf(RoadRenderToken.Text(guaranteedNonBlank)),
+            badges = emptyList()
         )
     }
 
@@ -1351,11 +1419,21 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
 
     private fun renderRoadWithShields(normalizedRoadOrExit: String) {
         lastRoadRawText = normalizedRoadOrExit
-        val formatted = UniversalRoadFormatter.formatRoad(
+        val rawFormatted = UniversalRoadFormatter.formatRoad(
             raw = normalizedRoadOrExit,
             supportsRouteShields = true,
             preserveHouseNumber = false
         )
+        val formatted = if (rawFormatted.plainText.isBlank() && normalizedRoadOrExit.isNotBlank()) {
+            val fallback = normalizedRoadOrExit.trim()
+            FormattedRoadDisplay(
+                plainText = fallback,
+                tokens = listOf(RoadRenderToken.Text(fallback)),
+                badges = emptyList()
+            )
+        } else {
+            rawFormatted
+        }
         lastRenderedRoadPlainText = formatted.plainText
         val textSizePx = roadView.textSize.coerceAtLeast(12f)
         val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${textSizePx.roundToInt()}"
@@ -1370,15 +1448,97 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             } else {
                 formatted.plainText
             }
+            val nonBlankRendered = if (rendered.isEmpty() && formatted.plainText.isNotEmpty()) {
+                formatted.plainText
+            } else {
+                rendered
+            }
             AutoHudTextFit.applyScaledSingleLineText(
                 textView = roadView,
-                text = rendered,
+                text = nonBlankRendered,
                 baseSp = ROAD_TEXT_SIZE_SP,
                 isCompactLowDpi = isCompactLowDpiMode,
                 topHudFontScale = topHudFontScale
             )
             lastRoadShieldRenderKey = renderKey
         }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val widthMode = MeasureSpec.getMode(widthMeasureSpec)
+        val widthSize = MeasureSpec.getSize(widthMeasureSpec)
+        val hasRoadText = roadView.visibility == View.VISIBLE && roadView.text.isNotEmpty()
+        val unspec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+
+        var fixedBeforeExitPx = paddingLeft + paddingRight
+        fun measureFixedChildWidth(child: View): Int {
+            if (child.visibility == View.GONE) return 0
+            val lp = child.layoutParams as? MarginLayoutParams
+            val hMargins = (lp?.leftMargin ?: 0) + (lp?.rightMargin ?: 0)
+            val childWSpec = if (lp != null && lp.width > 0) {
+                MeasureSpec.makeMeasureSpec(lp.width, MeasureSpec.EXACTLY)
+            } else {
+                unspec
+            }
+            child.measure(childWSpec, unspec)
+            return child.measuredWidth + hMargins
+        }
+
+        if (hasRoadText) {
+            fixedBeforeExitPx += measureFixedChildWidth(badgeView)
+            fixedBeforeExitPx += measureFixedChildWidth(arrowView)
+            fixedBeforeExitPx += measureFixedChildWidth(distanceView)
+
+            if (exitBadgeView.visibility == View.VISIBLE) {
+                if (widthMode != MeasureSpec.UNSPECIFIED && widthSize > 0) {
+                    val exitLp = exitBadgeView.layoutParams as? MarginLayoutParams
+                    val exitMargins = (exitLp?.leftMargin ?: 0) + (exitLp?.rightMargin ?: 0)
+                    val minRoadFloorPx = minOf(
+                        dp(if (isCompactLowDpiMode) 68f else 80f),
+                        (widthSize * 0.36f).roundToInt().coerceAtLeast(dp(44f))
+                    )
+                    val maxAllowedExitPx =
+                        (widthSize - fixedBeforeExitPx - exitMargins - minRoadFloorPx).coerceAtLeast(dp(38f))
+                    if (exitBadgeView.minWidth > maxAllowedExitPx) {
+                        exitBadgeView.minWidth = maxAllowedExitPx
+                        exitBadgeView.minimumWidth = maxAllowedExitPx
+                    }
+                    exitBadgeView.maxWidth = maxAllowedExitPx
+                    exitBadgeView.ellipsize = TextUtils.TruncateAt.END
+                } else {
+                    exitBadgeView.maxWidth = Int.MAX_VALUE
+                    exitBadgeView.ellipsize = null
+                }
+            }
+        }
+
+        if (widthMode != MeasureSpec.EXACTLY && hasRoadText) {
+            val exitTotalPx = if (exitBadgeView.visibility == View.VISIBLE) {
+                measureFixedChildWidth(exitBadgeView)
+            } else {
+                0
+            }
+            val roadLp = roadView.layoutParams as? MarginLayoutParams
+            val roadMargins = (roadLp?.leftMargin ?: 0) + (roadLp?.rightMargin ?: 0)
+            val spanWidthPx = kotlin.math.ceil(
+                AutoHudTextFit.measureSpanAwareTextWidthPx(roadView.paint, roadView.text).toDouble()
+            ).toInt()
+            val desiredRoadPx = (spanWidthPx + roadView.compoundPaddingLeft + roadView.compoundPaddingRight + dp(4f))
+                .coerceAtLeast(dp(if (isCompactLowDpiMode) 68f else 80f)) + roadMargins
+            val desiredTotalPx = fixedBeforeExitPx + exitTotalPx + desiredRoadPx
+            val resolvedWidthPx = if (widthMode == MeasureSpec.AT_MOST && widthSize > 0) {
+                minOf(widthSize, desiredTotalPx)
+            } else {
+                desiredTotalPx
+            }
+            super.onMeasure(
+                MeasureSpec.makeMeasureSpec(resolvedWidthPx.coerceAtLeast(1), MeasureSpec.EXACTLY),
+                heightMeasureSpec
+            )
+            return
+        }
+
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
     private fun applyPillChrome(mode: SecondaryTurnPillMode, isNight: Boolean) {
@@ -2062,6 +2222,7 @@ class TopLeftCascadingTurnStackView(
                 currentRoadName = currentRoadName,
                 highwayAdvanceMiles = highwayAdvanceMiles,
                 surfaceAdvanceFeet = surfaceAdvanceFeet,
+                alwaysShowCurrentRoadBelowProgressBar = true,
                 isSatelliteHalo = isSatelliteHalo
             )
             if (primaryTurnView.visibility != View.VISIBLE) {

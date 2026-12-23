@@ -36,6 +36,7 @@ import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
 import com.example.state.EvRangeAlertTier
 import com.example.state.EvRangeEstimator
+import com.example.state.GpsLossMuteState
 import com.example.state.HeatMapCluster
 import com.example.state.LaserJammerState
 import com.example.state.LatLngPoint
@@ -249,7 +250,8 @@ internal class RadarNavHudBinder(
             driverMode: DriverMode = DriverMode.ENTHUSIAST,
             standaloneLockoutCue: StandaloneLockoutCue? = null,
             activeTopLeftWazeKeys: Set<String> = emptySet(),
-            primaryThreatCoordinate: LatLngPoint? = null
+            primaryThreatCoordinate: LatLngPoint? = null,
+            gpsLossMuteState: GpsLossMuteState = GpsLossMuteState()
         ): String {
             val panTag = when {
                 isMapPanned || isInPanMode -> " • PANNED"
@@ -308,6 +310,17 @@ internal class RadarNavHudBinder(
                 return "${DriverModeSilo.formatStandaloneLockoutPillText(driverMode, standaloneLockoutCue)}$panTag"
             }
 
+            if (gpsLossMuteState.isMutedForGpsLoss) {
+                val garageTag = if (!gpsLossMuteState.matchedZoneId.isNullOrBlank() ||
+                    !gpsLossMuteState.matchedZoneLabel.isNullOrBlank()
+                ) {
+                    "GARAGE MUTE"
+                } else {
+                    "GPS-LOSS MUTE"
+                }
+                return "$themeShort$panTag • $garageTag"
+            }
+
             val resolvedLevel = resolveCorridorStatusLevel(
                 riskScore = riskScore,
                 riskScoreEnabled = riskScoreEnabled,
@@ -326,6 +339,10 @@ internal class RadarNavHudBinder(
             }
             return "$themeShort$panTag • $statusText"
         }
+
+        internal fun shouldForceGarageModeBannerInFreeDrive(
+            gpsLossMuteState: GpsLossMuteState
+        ): Boolean = gpsLossMuteState.isMutedForGpsLoss || gpsLossMuteState.shouldPromptSaveZone
 
         internal fun computeFlushRightMarginPx(
             surfaceWidth: Int,
@@ -3113,13 +3130,19 @@ internal class RadarNavHudBinder(
         val panel = screen.drivingSessionPanelView ?: return
         val currentSettings = RadarAppState.settings.value
         val enabled = currentSettings.showDrivingSessionPanel
-        if (screen.completedTripSummary != null || screen.isRouteOverviewMode || !enabled) {
+        val forceGarageBanner = shouldForceGarageModeBannerInFreeDrive(screen.gpsLossMuteState)
+        if (screen.isRouteOverviewMode || (!forceGarageBanner && (screen.completedTripSummary != null || !enabled))) {
             panel.visibility = View.GONE
             screen.topRightContainer?.post {
                 syncDynamicTopClearance()
                 syncHudSafeZones()
             }
             return
+        }
+        val useBannerOnlyCompactSwap = screen.viewportMetrics.isCompactHeightViewport ||
+            (forceGarageBanner && (!enabled || screen.completedTripSummary != null || isSessionSuppressedByAlertCushion()))
+        if (panel.isUltraCompactSingleRow != useBannerOnlyCompactSwap) {
+            panel.setUltraCompactSingleRowMode(useBannerOnlyCompactSwap)
         }
         panel.setSatelliteHaloEnabled(currentSettings.mapViewTheme == MapViewTheme.SATELLITE)
         val rawRoad = screen.currentRoadName ?: screen.navStepPreview?.roadName
@@ -3146,7 +3169,11 @@ internal class RadarNavHudBinder(
             standaloneLockoutCue = screen.activeStandaloneLockoutCue,
             isWazeAlertLive = hasLiveWazeThreat
         )
-        val targetSessionVis = if (isSessionSuppressedByAlertCushion()) View.GONE else View.VISIBLE
+        val targetSessionVis = if (isSessionSuppressedByAlertCushion() && !forceGarageBanner) {
+            View.GONE
+        } else {
+            View.VISIBLE
+        }
         if (panel.visibility != targetSessionVis) {
             panel.visibility = targetSessionVis
         }
@@ -3188,12 +3215,16 @@ internal class RadarNavHudBinder(
 
     internal fun syncSessionVisibilityForActiveAlert(isRadarOrLaserAlertVisible: Boolean) {
         val metrics = screen.viewportMetrics
+        val forceGarageBanner = shouldForceGarageModeBannerInFreeDrive(screen.gpsLossMuteState)
         if (!metrics.isCompactHeightViewport) {
             if (screen.isSessionHiddenForAlert || screen.sessionAlertRestoreJob != null) {
                 cancelSessionAlertRestoreCushion(resetHiddenFlag = true)
-                val shouldShowSession = screen.completedTripSummary == null &&
-                    !screen.isRouteOverviewMode &&
-                    RadarAppState.settings.value.showDrivingSessionPanel
+                val shouldShowSession = !screen.isRouteOverviewMode && (
+                    forceGarageBanner || (
+                        screen.completedTripSummary == null &&
+                            RadarAppState.settings.value.showDrivingSessionPanel
+                        )
+                    )
                 screen.drivingSessionPanelView?.let { panel ->
                     val nextVis = if (shouldShowSession) View.VISIBLE else View.GONE
                     if (panel.visibility != nextVis) {
@@ -3208,23 +3239,30 @@ internal class RadarNavHudBinder(
         if (isRadarOrLaserAlertVisible) {
             cancelSessionAlertRestoreCushion(resetHiddenFlag = false)
             screen.isSessionHiddenForAlert = true
-            if (sessionPanel != null && sessionPanel.visibility != View.GONE) {
+            if (forceGarageBanner && !screen.isRouteOverviewMode) {
+                updateDrivingSessionOverlay()
+            } else if (sessionPanel != null && sessionPanel.visibility != View.GONE) {
                 sessionPanel.visibility = View.GONE
             }
             return
         }
 
         if (screen.isSessionHiddenForAlert && screen.sessionAlertRestoreJob == null) {
-            if (sessionPanel != null && sessionPanel.visibility != View.GONE) {
+            if (forceGarageBanner && !screen.isRouteOverviewMode) {
+                updateDrivingSessionOverlay()
+            } else if (sessionPanel != null && sessionPanel.visibility != View.GONE) {
                 sessionPanel.visibility = View.GONE
             }
             screen.sessionAlertRestoreJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
                 delay(SESSION_ALERT_HIDE_CUSHION_MS)
                 screen.sessionAlertRestoreJob = null
                 screen.isSessionHiddenForAlert = false
-                if (screen.completedTripSummary == null &&
-                    !screen.isRouteOverviewMode &&
-                    RadarAppState.settings.value.showDrivingSessionPanel
+                if (!screen.isRouteOverviewMode && (
+                        shouldForceGarageModeBannerInFreeDrive(screen.gpsLossMuteState) || (
+                            screen.completedTripSummary == null &&
+                                RadarAppState.settings.value.showDrivingSessionPanel
+                            )
+                        )
                 ) {
                     updateDrivingSessionOverlay()
                 }
@@ -4050,7 +4088,11 @@ internal class RadarNavHudBinder(
             screen.turnManeuverView?.visibility = View.GONE
             screen.secondaryTurnPreviewView?.visibility = View.GONE
             screen.thenTurnPreviewView?.visibility = View.GONE
-            screen.drivingSessionPanelView?.visibility = View.GONE
+            if (shouldForceGarageModeBannerInFreeDrive(screen.gpsLossMuteState)) {
+                updateDrivingSessionOverlay()
+            } else {
+                screen.drivingSessionPanelView?.visibility = View.GONE
+            }
             screen.hotspotCountdownAlertView?.visibility = View.GONE
             screen.topRightAlertView?.visibility = View.GONE
             screen.playCompliantWazeAlertView?.visibility = View.GONE
@@ -4073,6 +4115,7 @@ internal class RadarNavHudBinder(
                 updateTopRightAlertOverlay()
                 updateRightActionRail()
                 updateFasterRoutePromptOverlay()
+                updateHudOverlay()
                 syncCompactBottomTickerVisibility()
             }
         }
@@ -4773,9 +4816,14 @@ internal class RadarNavHudBinder(
             driverMode = screen.driverMode,
             standaloneLockoutCue = screen.activeStandaloneLockoutCue,
             activeTopLeftWazeKeys = screen.activeTopLeftWazeKeys,
-            primaryThreatCoordinate = matchedThreatCoord
+            primaryThreatCoordinate = matchedThreatCoord,
+            gpsLossMuteState = screen.gpsLossMuteState
         )
+        val isGarageFooterTag = screen.gpsLossMuteState.isMutedForGpsLoss &&
+            (nextSabreText.contains("GARAGE MUTE") || nextSabreText.contains("GPS-LOSS MUTE"))
         val nextSabreColor = when {
+            isGarageFooterTag ->
+                Color.rgb(52, 211, 153)
             nextSabreText.startsWith(themeShort) &&
                 corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.CLEAR ->
                 Color.rgb(226, 232, 240)

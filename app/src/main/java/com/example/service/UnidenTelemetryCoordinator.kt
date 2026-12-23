@@ -1515,6 +1515,13 @@ class UnidenTelemetryCoordinator(
                 speedMph = speedMph
             )
         )
+        val startMuteTag = if (alertForLabel.isMuted) " [MUTED]" else ""
+        RadarAppState.appendLog(
+            "R8 ALERT",
+            "START ${formatBandAndFrequency(alertForLabel)} • ${alertForLabel.direction.displayName} • " +
+                "S${alertForLabel.signalBars}/${alertForLabel.maxBars} • " +
+                "${String.format(java.util.Locale.US, "%.0f", speedMph.coerceAtLeast(0.0))} mph$startMuteTag"
+        )
         synchronized(sessionHitLock) {
             sessionHitTripStartedAtMs = RadarAppState.activeTrip.value.startedAtMs
         }
@@ -1616,6 +1623,14 @@ class UnidenTelemetryCoordinator(
         onCompletedEncounter: (AlertEncounter) -> Unit,
         autoMuteZones: List<AutoMuteZoneEntity> = lastCachedAutoMuteZones
     ) {
+        if (!encounter.isJunked) {
+            val durSec = ((encounter.endedAtMs - encounter.startedAtMs).coerceAtLeast(0L) + 500L) / 1000L
+            val bsmTag = if (encounter.isBsmFlagged) " [BSM]" else ""
+            RadarAppState.appendLog(
+                "R8 ALERT",
+                "PEAK ${formatEncounterBandAndFrequency(encounter)} • S${encounter.peakBars}/8 • dur=${durSec}s$bsmTag"
+            )
+        }
         reconcileCompletedEncounterWithTripSession(encounter, autoMuteZones)
         onCompletedEncounter(encounter)
     }
@@ -2307,7 +2322,9 @@ class UnidenTelemetryCoordinator(
                 !isAutoBleMuteCooldownActive(nowMs)
             ) {
                 val shouldTxGpsLossMute = synchronized(coordinatorStateLock) {
-                    if (shouldRetryAudibleField7 || (nowMs - lastGpsLossMuteTxAtMs) > 10_000L) {
+                    if (shouldRetryAudibleField7 ||
+                        (nowMs - lastGpsLossMuteTxAtMs) >= RadarForegroundService.GARAGE_MUTE_BLE_TX_COOLDOWN_MS
+                    ) {
                         lastGpsLossMuteTxAtMs = nowMs
                         true
                     } else {

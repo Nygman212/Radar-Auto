@@ -72,21 +72,30 @@ object AddressDisplayFormatter {
     private val TRAILING_HOUSE_NUMBER_REGEX =
         Regex("""^(.+?)\s+(\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?)$""")
 
+    private val CARDINAL_ONLY_TOKEN_REGEX = Regex(
+        """^(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West|Northeast|Northwest|Southeast|Southwest)$""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val ROUTE_OR_HIGHWAY_PREFIX_REGEX = Regex(
-        """^(?:I|I-|US|US-|U\.S\.|SR|SR-|CR|CR-|FM|RM|PR|RT|RTE|ROUTE|HWY|HIGHWAY|INTERSTATE|STATE\s+ROUTE|STATE\s+HWY|COUNTY\s+ROAD|COUNTY\s+RD|COUNTY\s+ROUTE|COUNTY\s+HWY|LOOP|EXIT|MILE|PARKWAY|PKWY|TURNPIKE|TPKE|BLVD\s+RTE|NY|NY-|NJ|NJ-|PA|PA-|CA|CA-|TX|TX-|FL|FL-|OH|OH-|MI|MI-|MA|MA-|CT|CT-|VT|VT-|NH|NH-|ME|ME-|VA|VA-|NC|NC-|SC|SC-|GA|GA-|IL|IL-|IN|IN-|WI|WI-|MN|MN-|MO|MO-|CO|CO-|AZ|AZ-|WA|WA-|OR|OR-|MD|MD-|DE|DE-)$""",
+        """^(?:I|I-|US|US-|U\.S\.|SR|SR-|CR|CR-|CH|CH-|CC|CC-|TCH|TCH-|FM|RM|PR|RT|RTE|ROUTE|HWY|HIGHWAY|INTERSTATE|STATE\s+ROUTE|STATE\s+HWY|STATE\s+HIGHWAY|STATE\s+RD|STATE\s+ROAD|COUNTY\s+ROAD|COUNTY\s+RD|COUNTY\s+ROUTE|COUNTY\s+RTE|COUNTY\s+HWY|COUNTY\s+HIGHWAY|LOOP|EXIT|MILE|PARKWAY|PKWY|TURNPIKE|TPKE|BLVD\s+RTE|AUTOROUTE|(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|ON|QC|BC|AB|MB|SK|NS|NB|NL|PE)-?)$""",
         RegexOption.IGNORE_CASE
     )
 
     private val ROUTE_OR_HIGHWAY_TRAILING_KEYWORD_REGEX = Regex(
-        """(?:^|\s)(?:route|rte|hwy|highway|interstate|state\s+route|county\s+road|county\s+rd|county\s+route|exit|milepost|mile|loop|spur|bypass|bus|business|alt|alternate)$""",
+        """(?:^|\s)(?:route|rte|hwy|highway|interstate|state\s+route|state\s+hwy|county\s+road|county\s+rd|county\s+route|county\s+hwy|county\s+highway|exit|milepost|mile|loop|spur|bypass|bus|business|alt|alternate)$""",
         RegexOption.IGNORE_CASE
     )
 
     internal fun isHighwayOrRoutePrefix(prefix: String): Boolean {
         val cleaned = normalizeWhitespace(prefix)
         if (cleaned.isEmpty()) return false
-        return ROUTE_OR_HIGHWAY_PREFIX_REGEX.matches(cleaned) ||
+        if (ROUTE_OR_HIGHWAY_PREFIX_REGEX.matches(cleaned) ||
             ROUTE_OR_HIGHWAY_TRAILING_KEYWORD_REGEX.containsMatchIn(cleaned)
+        ) {
+            return true
+        }
+        return US_STATE_AND_DC_NAMES.any { it.equals(cleaned, ignoreCase = true) }
     }
 
     /**
@@ -496,11 +505,11 @@ object AddressDisplayFormatter {
         RegexOption.IGNORE_CASE
     )
     private val PURE_COUNTY_SHIELD_REGEX = Regex(
-        """^(?:CR[\s-]+|County\s+(?:Route|Rte|Road|Rd|Highway|Hwy)\s+)(\d{1,4}[A-Za-z]?)(?:\s+(North|South|East|West|N|S|E|W))?$""",
+        """^(?:C[RH][\s-]+|County\s+(?:Route|Rte|Road|Rd|Highway|Hwy)\s+)(\d{1,4}[A-Za-z]?)(?:\s+(North|South|East|West|N|S|E|W))?$""",
         RegexOption.IGNORE_CASE
     )
     private val EMBEDDED_SHIELD_TOKEN_REGEX = Regex(
-        """\b(I|US|CR|SR|NY|NJ|CT|PA|MA|VT|NH|ME|MD|DE|VA|CA|TX|FL|OH|IL|MI|GA|NC|SC|WA|OR|CO|AZ)-(\d{1,4}[A-Za-z]?)(?:\s+(N|S|E|W|North|South|East|West)\b)?""",
+        """\b(I|US|CR|CH|SR|NY|NJ|CT|PA|MA|VT|NH|ME|MD|DE|DC|VA|CA|TX|FL|OH|IL|MI|GA|NC|SC|WA|OR|CO|AZ)-(\d{1,4}[A-Za-z]?)(?:\s+(N|S|E|W|North|South|East|West)\b)?""",
         RegexOption.IGNORE_CASE
     )
 
@@ -530,7 +539,7 @@ object AddressDisplayFormatter {
         PURE_COUNTY_SHIELD_REGEX.matchEntire(cleaned)?.let { m ->
             val num = m.groupValues[1].uppercase()
             val dir = m.groupValues[2].takeIf { it.isNotBlank() }?.let(::abbreviateCardinal)
-            val compact = cleaned.startsWith("CR-", ignoreCase = true)
+            val compact = cleaned.startsWith("CR-", ignoreCase = true) || cleaned.startsWith("CH-", ignoreCase = true)
             return RouteShieldSignature("COUNTY", null, num, dir, compact)
         }
         return null
@@ -559,7 +568,7 @@ object AddressDisplayFormatter {
             val embeddedSig = when (prefix) {
                 "I" -> RouteShieldSignature("I", null, num, dir, true)
                 "US" -> RouteShieldSignature("US", null, num, dir, true)
-                "CR" -> RouteShieldSignature("COUNTY", null, num, dir, true)
+                "CR", "CH" -> RouteShieldSignature("COUNTY", null, num, dir, true)
                 "SR" -> RouteShieldSignature("STATE", null, num, dir, true)
                 else -> RouteShieldSignature("STATE", prefix, num, dir, true)
             }
@@ -711,11 +720,17 @@ object AddressDisplayFormatter {
     private fun stripHouseNumberSingleSegment(segmentRaw: String): String {
         val cleaned = normalizeWhitespace(segmentRaw)
         if (cleaned.isEmpty()) return ""
-        val streetSegment = cleaned.substringBefore(",").trim()
-        if (streetSegment.isEmpty()) return ""
+        if (isUncommittedPlaceholderStreet(cleaned)) return cleaned
+        val rawStreetSegment = cleaned.substringBefore(",").trim()
+        if (rawStreetSegment.isEmpty()) return ""
+        val streetSegment = normalizeTriStateRoadName(rawStreetSegment).ifBlank { rawStreetSegment }
         val withoutLeading = LEADING_HOUSE_NUMBER_REGEX.matchEntire(streetSegment)?.let { m ->
             val rest = m.groupValues[2].trim()
-            if (rest.isNotEmpty()) rest else streetSegment
+            if (rest.isNotEmpty() && !CARDINAL_ONLY_TOKEN_REGEX.matches(rest)) {
+                rest
+            } else {
+                streetSegment
+            }
         } ?: streetSegment
         val withoutTrailing = TRAILING_HOUSE_NUMBER_REGEX.matchEntire(withoutLeading)?.let { m ->
             val prefix = m.groupValues[1].trim()
@@ -725,7 +740,7 @@ object AddressDisplayFormatter {
                 withoutLeading
             }
         } ?: withoutLeading
-        return normalizeTriStateRoadName(withoutTrailing)
+        return normalizeTriStateRoadName(withoutTrailing).ifBlank { withoutTrailing }
     }
 
     /**
