@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 112.11.21.2 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 113.11.21.3 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---
@@ -247,6 +247,9 @@ When **Play-Compliant AA Layout** is enabled (default on the Play Store build, o
    - Displays primary turn arrow, distance countdown, street name, and lane/maneuver instructions, plus cascading **NEXT** and **THEN** preview pills.
    - Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain (`<= 150 ft` arrival-badge gating), split-junction maneuver progression checks turn alignment with directional turn-advance & watchdog protection, moving-speed (`> 5 mph`) city parallel-street blip rejection keeps guidance steady, ETA remaining-time stays clamped accurately, and reroutes preserve traversed route tails cleanly.
    - **Two-Tier Street & Shield Formatting:** Interstates stay shield-first (`I-287 E`), while US Highways, State Routes, and County Routes render street-first (`Boston Post Rd • [US-1 N]`, `Westchester Ave • [NY-119]`, `Bryant Ave • [CH-153]`); City Mode preserves the persistent current-street bar across shield extraction, route numbers are protected from house-number stripping, and `NEXT` / `THEN` pills ellipsize long names instead of dropping street text.
+   - **Unified Intersection Intelligence (`RLC > Traffic Light > Cross-Street Stop Sign`):** Subordinate cross-street stop signs within 28 m of active signalized or red-light-camera intersections are suppressed (preserving `USER_LOCKED` pins), next-leg stop signs behind sharp `>= 45°` turns are deferred until approach, and active route road names are passed immediately on road-control recomputes.
+   - **MRCD-Verified Red-Light Camera Promotion & RF-Wins Alert De-Duplication:** Traffic lights matched to confirmed MRCD hotspots (40 m / ±40° heading, 25 m headingless fallback, `>= 2` passes or immediate on `USER_LOCKED`) are promoted and merged with Overpass RLCs within 45 m into a single MRCD-ring verified icon across Android Auto, Phone Navigate, and Heatmap. Motion-locked 1-tap **"Not a Camera"** demote / **"Restore Camera"** controls auto-revert if the MRCD hotspot is deleted, muted, or tagged false. Live MRCD RF wins within 15 s / 150 m and attaches a non-clipping **`RLC`** badge on active MRCD HUD alerts.
+   - **Garage Exit & Navigation Reliability:** Includes post-loss solid-lock release hardening for saved garages, pre-vertex incoming approach bearing & parallel-corridor reroute reset, same-road slight-right interchange continuation cleanup, and active-navigation Favorite-zone street-override protection.
    - **Intersection Turn Guard & Session Hygiene:** Pre-vertex incoming approach-bearing gate prevents premature `>= 35°` directional turn advances before completing the corner; vehicle-profile and map-theme transitions are idempotent, and session parsed-alert counts are preserved after a clean BLE disconnect.
    - **Session Band Pills:** Empty `Ka`/`K`/`L`/`X`/`M`/`W` pills display `-` instead of `0` with locked tabular minimum widths across Android Auto and Phone.
    - Active-route traffic light icons cluster at **~50 m** (stop signs at **~22 m**) for display clarity, with road-control inner artwork centered cleanly (~70% of the halo) across head-unit densities. Co-located traffic-light suppression applies only to actively rendered Red-Light Camera icons on the map, and directional stop-sign rolling-pass filtering uses a raised `>= 20 mph` threshold so neighborhood rolling stops do not hide valid stop signs.

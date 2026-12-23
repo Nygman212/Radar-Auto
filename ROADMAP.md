@@ -2,7 +2,12 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 112 (`112.11.21.2` — Phase 11.21.2 — Tag `v112.11.21.2`)
+## Current Baseline: Build 113 (`113.11.21.3` — Phase 11.21.3 — Tag `v113.11.21.3`)
+* **Build 113 (`113.11.21.3` — Phase 11.21.3 — Tag `v113.11.21.3`):**
+  * **Unified Intersection Intelligence (`RLC > Traffic Light > Cross-Street Stop Sign`):** Suppresses subordinate cross-street stop signs within 28 m of active signalized or red-light-camera intersections (while preserving `USER_LOCKED` pins), defers next-leg stop signs behind sharp `>= 45°` turns until approach, and passes active route road names immediately on road-control recomputes.
+  * **MRCD-Verified Red-Light Camera Promotion & RF-Wins Alert De-Duplication:** Promotes traffic lights matched to confirmed MRCD hotspots (40 m / ±40° heading, 25 m headingless fallback, `>= 2` passes or immediate on `USER_LOCKED`), merges Overpass RLCs within 45 m into a single MRCD-ring verified icon across Android Auto, Phone Navigate, and Heatmap, adds 1-tap motion-locked `"Not a Camera"` demote / `"Restore Camera"` controls (auto-reverting if the MRCD hotspot is deleted, muted, or tagged false), and lets live MRCD RF win within 15 s / 150 m while attaching a non-clipping `"RLC"` badge on active MRCD HUD alerts.
+  * **Share Intel Pattern-of-Life Privacy Hardening:** Enforces 4-decimal coordinate rounding globally (5 decimals strictly for `USER_LOCKED` manual overrides), 60 m same-band hotspot clustering, bucketed hit counts (`1` / `2` / `3`), highway-only exported road names, 3-way Road Filter (`All Roads`, `Thin Surface`, `Highways Only`), corroborated MRCD-camera export without raw OSM dumps, per-export handle rotation, and local-only Home/Work tile intersection warning with 1-tap tile drop across compact and tablet export sheets.
+  * **Garage Exit & Navigation Reliability:** Post-loss solid-lock release hardening for saved garages, pre-vertex incoming approach bearing & parallel-corridor reroute reset, same-road slight-right interchange continuation cleanup, and active-navigation Favorite-zone street-override protection.
 * **Build 112 (`112.11.21.2` — Phase 11.21.2 Road-Test Stability & Road Formatter Polish — Tag `v112.11.21.2`):**
   * **Two-Tier Street & Shield Formatting:** Interstates stay shield-first (`I-287 E`), while US Highways, State Routes, and County Routes render street-first (`Boston Post Rd • [US-1 N]`, `Westchester Ave • [NY-119]`, `Bryant Ave • [CH-153]`); City Mode preserves the persistent current-street bar across shield extraction, route numbers are protected from house-number stripping, and `NEXT` / `THEN` pills ellipsize long names instead of dropping street text.
   * **Prompt Indoor Garage Mode & Street Latch:** Sustained detector or satellite GPS loss inside saved garage zones (`<= 15 mph`) arms Garage Mode promptly even when cached car/Wi-Fi location fixes continue, displays the Garage Mode badge in Free Drive, defaults saved garages to mute all bands (selectable in Settings, while unplanned road GPS loss leaves `Ka`/`Laser`/`POP` unmuted), holds the 2-second outdoor solid-lock release, latches saved garage addresses against perimeter street jumps across larger garage decks, and holds Home/Work driveway pins steady at `<= 5 mph`.
@@ -53,7 +58,7 @@ This document outlines the current baseline, upcoming release phases, future fea
 ---
 
 ## Upcoming Queue
-* **Next (Phase 11.21.3 / Build 113):** Intersection Signal-Precedence Filter (`RLC > Traffic Light > Cross-Street Stop Sign`), confirmed MRCD + Traffic Light RLC corroboration, and Share Intel privacy hardening, followed by Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` time-delta badge, and expanded push-to-talk Driving Voice Commands + in-app Voice Cheat Sheet.
+* **Next (Phase 11.21.4 / Build 114 — `v114.11.21.4`):** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` Delta Badge, and Driving Voice Commands + Cheat Sheet.
 * **Phase 12:** OBD-II & Vehicle Telemetry (BLE/SPP on-demand adapter, VIN auto-ID, 4-corner TPMS, EV PIDs, 99.9 MPG decimal gas gauges, parked DTC scan/clear).
 * **Phase 13:** Google Play Store Release (`NavigationTemplate` compliance & Closed Testing).
 
