@@ -1,11 +1,15 @@
 package com.example.phone
 
+import android.content.Context
 import com.example.db.AlertDatabaseRepository
+import com.example.db.AlertHistoryEntity
 import com.example.db.AutoMuteOrigin
 import com.example.db.AutoMuteZoneEntity
+import com.example.db.ImportedTrafficCameraEntity
 import com.example.db.LearnedRoadControlEntity
 import com.example.db.ManualRoadControlAction
 import com.example.db.RejectedSuggestionEntity
+import com.example.db.TrafficCameraEntity
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.AutoMuteSuggestion
 import com.example.heatmap.ChartTimeWindow
@@ -22,6 +26,7 @@ import com.example.heatmap.IntelPackExportOptions
 import com.example.heatmap.IntelPackImportOptions
 import com.example.heatmap.IntelPackImportResult
 import com.example.heatmap.IntelPackPreviewSummary
+import com.example.heatmap.IntelRoadFilter
 import com.example.heatmap.IntelSharePrefs
 import com.example.heatmap.IntelTileCountSummary
 import com.example.heatmap.MergeBackupPlan
@@ -29,11 +34,14 @@ import com.example.heatmap.RadarFrequencyChartEngine
 import com.example.heatmap.RadarFrequencySeries
 import com.example.lockout.LockoutEngine
 import com.example.sabre.AheadFilter
+import com.example.service.ConfirmedMrcdHotspotAnchor
+import com.example.service.ExternalRoadControlNode
 import com.example.service.RoadControlLearningEngine
 import com.example.service.TrafficCameraRepository
 import com.example.state.AlertEncounter
 import com.example.state.Bogey
 import com.example.state.CachedOsmRoadControl
+import com.example.state.DemotedRlcPromotionEntry
 import com.example.state.GeoLockoutRule
 import com.example.state.HeatMapCluster
 import com.example.state.HeatmapBandQuickFilter
@@ -93,12 +101,29 @@ private data class RoadControlCameraInputs(
     val rules: List<GeoLockoutRule>
 )
 
+private data class RoadControlPromotionInputs(
+    val promotedRlcCameras: List<TrafficCamera>,
+    val demotedEntries: List<DemotedRlcPromotionEntry>,
+    val mrcdHotspots: List<ConfirmedMrcdHotspotAnchor>
+)
+
+private data class IntelExportBaseInputs(
+    val alerts: List<AlertHistoryEntity>,
+    val zones: List<AutoMuteZoneEntity>,
+    val roadControls: List<LearnedRoadControlEntity>,
+    val trafficCameras: List<TrafficCameraEntity>,
+    val importedCameras: List<ImportedTrafficCameraEntity>
+)
+
 private data class FullRoadControlCacheSnapshot(
     val localPins: List<HeatmapRoadControlPin>,
     val unTombstonedOsmNodes: List<CachedOsmRoadControl>,
     val tombstones: List<LearnedRoadControlEntity>,
     val mergedCameras: List<TrafficCamera>,
-    val rules: List<GeoLockoutRule>
+    val rules: List<GeoLockoutRule>,
+    val promotedRlcCameras: List<TrafficCamera> = emptyList(),
+    val demotedEntries: List<DemotedRlcPromotionEntry> = emptyList(),
+    val mrcdHotspots: List<ConfirmedMrcdHotspotAnchor> = emptyList()
 )
 
 /**
@@ -109,7 +134,8 @@ internal class HeatmapViewModelDelegate(
     private val scope: CoroutineScope,
     private val alertDbRepository: AlertDatabaseRepository,
     private val settings: StateFlow<RadarHudSettings>,
-    private val saveSettings: (RadarHudSettings) -> Unit
+    private val saveSettings: (RadarHudSettings) -> Unit,
+    private val appContext: Context? = null
 ) {
     val autoMuteZones: StateFlow<List<AutoMuteZoneEntity>> = alertDbRepository.autoMuteZonesFlow
         .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
@@ -221,6 +247,30 @@ internal class HeatmapViewModelDelegate(
         )
     }
 
+    private val confirmedMrcdHotspots = combine(
+        alertEncounters,
+        autoMuteZones
+    ) { encounters, zones ->
+        RoadControlLearningEngine.clusterConfirmedMrcdHotspots(
+            encounters = encounters,
+            enabledAutoMuteZones = zones.filter { it.enabled }
+        )
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+
+    private val roadControlPromotionInputs = combine(
+        RadarAppState.promotedRlcCameras,
+        RadarAppState.demotedRlcPromotions,
+        confirmedMrcdHotspots
+    ) { promotedRlcCameras, demotedEntries, mrcdHotspots ->
+        RoadControlPromotionInputs(
+            promotedRlcCameras = promotedRlcCameras,
+            demotedEntries = demotedEntries,
+            mrcdHotspots = mrcdHotspots
+        )
+    }
+
     /**
      * Unified Heatmap Road Controls canvas list combining ALL active local Room overrides
      * (`USER_LOCKED` / `CONFIRMED`, excluding legacy passive `CANDIDATE` rows and tombstones —
@@ -235,7 +285,11 @@ internal class HeatmapViewModelDelegate(
      * long-press resolution scans the complete cache rather than only the 250-pin map subset.
      */
     val heatmapRoadControlPins: StateFlow<List<HeatmapRoadControlPin>> =
-        combine(roadControlCoreInputs, roadControlCameraInputs) { core, camInputs ->
+        combine(
+            roadControlCoreInputs,
+            roadControlCameraInputs,
+            roadControlPromotionInputs
+        ) { core, camInputs, promoInputs ->
             val learnedEntities = core.learnedEntities
             val osmNodes = core.osmNodes
             val mergedCameras = TrafficCameraRepository.mergedCachedAndLiveCameras(
@@ -243,6 +297,9 @@ internal class HeatmapViewModelDelegate(
                 liveSabreAlerts = camInputs.liveSabreAlerts
             )
             val rules = camInputs.rules
+            val promotedRlcCameras = promoInputs.promotedRlcCameras
+            val demotedEntries = promoInputs.demotedEntries
+            val mrcdHotspots = promoInputs.mrcdHotspots
             val suppressionRadius = RoadControlLearningEngine.TOMBSTONE_SUPPRESSION_RADIUS_METERS
             val overrideMatchRadius = RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS
             val activeLearned = learnedEntities.filter { entity ->
@@ -284,23 +341,29 @@ internal class HeatmapViewModelDelegate(
                 } else {
                     rawDistinctTrips.coerceAtLeast(1)
                 }
+                val rawPin = HeatmapRoadControlPin(
+                    id = entity.id,
+                    controlType = effectiveType,
+                    latitude = entity.latitude,
+                    longitude = entity.longitude,
+                    roadName = entity.roadName.orEmpty(),
+                    source = if (entity.userLocked) RoadControlSource.USER_LOCKED else RoadControlSource.LEARNED,
+                    status = effectiveStatus,
+                    stopCount = entity.stopCount,
+                    passThroughCount = entity.passThroughCount,
+                    distinctTripCount = effectiveDistinctTrips,
+                    userLocked = entity.userLocked,
+                    headingDeg = entity.headingDeg,
+                    coLocatedCameraId = coLocatedCam?.id,
+                    coLocatedCameraType = coLocatedCam?.type,
+                    isRlcMrcdMuted = isMuted
+                )
                 localPins.add(
-                    HeatmapRoadControlPin(
-                        id = entity.id,
-                        controlType = effectiveType,
-                        latitude = entity.latitude,
-                        longitude = entity.longitude,
-                        roadName = entity.roadName.orEmpty(),
-                        source = if (entity.userLocked) RoadControlSource.USER_LOCKED else RoadControlSource.LEARNED,
-                        status = effectiveStatus,
-                        stopCount = entity.stopCount,
-                        passThroughCount = entity.passThroughCount,
-                        distinctTripCount = effectiveDistinctTrips,
-                        userLocked = entity.userLocked,
-                        headingDeg = entity.headingDeg,
-                        coLocatedCameraId = coLocatedCam?.id,
-                        coLocatedCameraType = coLocatedCam?.type,
-                        isRlcMrcdMuted = isMuted
+                    applyRlcPromotionProjection(
+                        pin = rawPin,
+                        promotedRlcCameras = promotedRlcCameras,
+                        demotedEntries = demotedEntries,
+                        mrcdHotspots = mrcdHotspots
                     )
                 )
             }
@@ -333,7 +396,10 @@ internal class HeatmapViewModelDelegate(
                     unTombstonedOsmNodes = eligibleOsmNodes,
                     tombstones = tombstones,
                     mergedCameras = mergedCameras,
-                    rules = rules
+                    rules = rules,
+                    promotedRlcCameras = promotedRlcCameras,
+                    demotedEntries = demotedEntries,
+                    mrcdHotspots = mrcdHotspots
                 )
             )
 
@@ -381,23 +447,29 @@ internal class HeatmapViewModelDelegate(
                     }
                     val isMuted = coLocatedCam != null &&
                         LockoutEngine.findActiveLinkedRlcMrcdLockout(coLocatedCam, rules) != null
+                    val rawOsmPin = HeatmapRoadControlPin(
+                        id = osm.id,
+                        controlType = effectiveOsmType,
+                        latitude = osm.latitude,
+                        longitude = osm.longitude,
+                        roadName = osm.roadName,
+                        source = RoadControlSource.OSM,
+                        status = RoadControlStatus.CONFIRMED,
+                        stopCount = 0,
+                        passThroughCount = 0,
+                        distinctTripCount = 0,
+                        userLocked = false,
+                        headingDeg = null,
+                        coLocatedCameraId = coLocatedCam?.id,
+                        coLocatedCameraType = coLocatedCam?.type,
+                        isRlcMrcdMuted = isMuted
+                    )
                     displayOsmPins.add(
-                        HeatmapRoadControlPin(
-                            id = osm.id,
-                            controlType = effectiveOsmType,
-                            latitude = osm.latitude,
-                            longitude = osm.longitude,
-                            roadName = osm.roadName,
-                            source = RoadControlSource.OSM,
-                            status = RoadControlStatus.CONFIRMED,
-                            stopCount = 0,
-                            passThroughCount = 0,
-                            distinctTripCount = 0,
-                            userLocked = false,
-                            headingDeg = null,
-                            coLocatedCameraId = coLocatedCam?.id,
-                            coLocatedCameraType = coLocatedCam?.type,
-                            isRlcMrcdMuted = isMuted
+                        applyRlcPromotionProjection(
+                            pin = rawOsmPin,
+                            promotedRlcCameras = promotedRlcCameras,
+                            demotedEntries = demotedEntries,
+                            mrcdHotspots = mrcdHotspots
                         )
                     )
                 }
@@ -518,26 +590,45 @@ internal class HeatmapViewModelDelegate(
     private val _selectedIntelExportTileIds = MutableStateFlow<Set<String>>(emptySet())
     val selectedIntelExportTileIds: StateFlow<Set<String>> = _selectedIntelExportTileIds.asStateFlow()
 
+    private val _intelExportRoadFilter = MutableStateFlow(IntelRoadFilter.ALL_ROADS)
+    val intelExportRoadFilter: StateFlow<IntelRoadFilter> = _intelExportRoadFilter.asStateFlow()
+
     private val _importedIntelPacks = MutableStateFlow<List<ImportedIntelPackRecord>>(emptyList())
     val importedIntelPacks: StateFlow<List<ImportedIntelPackRecord>> = _importedIntelPacks.asStateFlow()
 
     private val _importedIntelSuggestions = MutableStateFlow<List<ImportedIntelSuggestionRecord>>(emptyList())
     val importedIntelSuggestions: StateFlow<List<ImportedIntelSuggestionRecord>> = _importedIntelSuggestions.asStateFlow()
 
+    private val intelExportBaseInputs = combine(
+        alertDbRepository.allAlertsFlow,
+        autoMuteZones,
+        alertDbRepository.observeLearnedRoadControls(),
+        alertDbRepository.observeTrafficCameras(),
+        alertDbRepository.observeImportedCameras()
+    ) { alerts, zones, roadControls, trafficCameras, importedCameras ->
+        IntelExportBaseInputs(
+            alerts = alerts,
+            zones = zones,
+            roadControls = roadControls,
+            trafficCameras = trafficCameras,
+            importedCameras = importedCameras
+        )
+    }
+
     val exportableIntelTileSummaries: StateFlow<List<IntelTileCountSummary>> =
         combine(
-            alertDbRepository.allAlertsFlow,
-            autoMuteZones,
-            alertDbRepository.observeLearnedRoadControls(),
-            alertDbRepository.observeTrafficCameras(),
-            alertDbRepository.observeImportedCameras()
-        ) { alerts, zones, roadControls, trafficCameras, importedCameras ->
+            intelExportBaseInputs,
+            _intelExportRoadFilter,
+            RadarAppState.promotedRlcCameras
+        ) { base, roadFilter, promotedRlcCameras ->
             AlertDatabaseRepository.computeIntelTileCountSummaries(
-                alertHistory = alerts,
-                autoMuteZones = zones,
-                roadControls = roadControls,
-                trafficCameras = trafficCameras,
-                importedCameras = importedCameras
+                alertHistory = base.alerts,
+                autoMuteZones = base.zones,
+                roadControls = base.roadControls,
+                trafficCameras = base.trafficCameras,
+                importedCameras = base.importedCameras,
+                roadFilter = roadFilter,
+                promotedRlcCameras = promotedRlcCameras
             )
         }
             .distinctUntilChanged()
@@ -546,6 +637,7 @@ internal class HeatmapViewModelDelegate(
 
     init {
         refreshIntelShareState()
+        loadPersistedDemotedRlcPromotionsIfEmpty()
     }
 
     private val localAutoMuteSuggestions: StateFlow<List<AutoMuteSuggestion>> =
@@ -672,11 +764,16 @@ internal class HeatmapViewModelDelegate(
             }
             val isMuted = coLocatedCam != null &&
                 LockoutEngine.findActiveLinkedRlcMrcdLockout(coLocatedCam, snapshot.rules) != null
-            return resolved.copy(
-                controlType = effectiveOsmType,
-                coLocatedCameraId = coLocatedCam?.id,
-                coLocatedCameraType = coLocatedCam?.type,
-                isRlcMrcdMuted = isMuted
+            return applyRlcPromotionProjection(
+                pin = resolved.copy(
+                    controlType = effectiveOsmType,
+                    coLocatedCameraId = coLocatedCam?.id,
+                    coLocatedCameraType = coLocatedCam?.type,
+                    isRlcMrcdMuted = isMuted
+                ),
+                promotedRlcCameras = snapshot.promotedRlcCameras,
+                demotedEntries = snapshot.demotedEntries,
+                mrcdHotspots = snapshot.mrcdHotspots
             )
         }
         val currentPins = heatmapRoadControlPins.value
@@ -956,6 +1053,144 @@ internal class HeatmapViewModelDelegate(
             } else {
                 "Unmuted co-located RLC & MRCD at ${pin.roadName.ifBlank { camera.roadName.ifBlank { "intersection" } }}"
             }
+        )
+    }
+
+    private fun demotedRlcPromotionsFile(filesDirOverride: File? = null): File? {
+        val dir = filesDirOverride ?: appContext?.filesDir ?: return null
+        return File(dir, RoadControlLearningEngine.DEMOTED_RLC_PROMOTIONS_FILENAME)
+    }
+
+    private fun loadPersistedDemotedRlcPromotionsIfEmpty() {
+        val file = demotedRlcPromotionsFile() ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val persisted = RoadControlLearningEngine.loadDemotedRlcPromotions(file)
+                if (persisted.isNotEmpty() && RadarAppState.demotedRlcPromotions.value.isEmpty()) {
+                    RadarAppState.updateDemotedRlcPromotions(persisted)
+                }
+            }
+        }
+    }
+
+    /**
+     * Marks a traffic light as "Not a Camera", persisting the [DemotedRlcPromotionEntry] sidecar
+     * atomically on [Dispatchers.IO] and updating [RadarAppState.demotedRlcPromotions] and
+     * [RadarAppState.promotedRlcCameras] immediately so AA, Phone Nav, and Heatmap stay in lockstep.
+     */
+    fun demoteHeatmapRoadControlFromRlc(
+        pin: HeatmapRoadControlPin,
+        filesDirOverride: File? = null
+    ) {
+        if (!pin.latitude.isFinite() || !pin.longitude.isFinite()) return
+        val nowMs = System.currentTimeMillis()
+        val existing = RadarAppState.demotedRlcPromotions.value
+        val filtered = existing.filterNot { entry ->
+            entry.nodeId.trim() == pin.id.trim() ||
+                (entry.latitude.isFinite() && entry.longitude.isFinite() &&
+                    AheadFilter.haversineMeters(
+                        LatLngPoint(pin.latitude, pin.longitude),
+                        LatLngPoint(entry.latitude, entry.longitude)
+                    ) <= RoadControlLearningEngine.IDEA01_DEMOTE_SUPPRESSION_RADIUS_METERS)
+        }
+        val updatedDemoted = filtered + DemotedRlcPromotionEntry(
+            nodeId = pin.id,
+            latitude = pin.latitude,
+            longitude = pin.longitude,
+            demotedAtMs = nowMs
+        )
+        RadarAppState.updateDemotedRlcPromotions(updatedDemoted)
+
+        val remainingPromoted = RadarAppState.promotedRlcCameras.value.filterNot { cam ->
+            val refId = cam.promotedFromRoadControlId ?: cam.id.removePrefix("idea01_rlc_")
+            RoadControlLearningEngine.isDemotedRlcPromotion(
+                nodeId = refId,
+                lat = cam.lat,
+                lon = cam.lng,
+                demotedEntries = updatedDemoted
+            )
+        }
+        if (remainingPromoted != RadarAppState.promotedRlcCameras.value) {
+            RadarAppState.updatePromotedRlcCameras(remainingPromoted)
+        }
+
+        val targetFile = demotedRlcPromotionsFile(filesDirOverride)
+        if (targetFile != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    RoadControlLearningEngine.saveDemotedRlcPromotions(targetFile, updatedDemoted)
+                }
+            }
+        }
+        RadarAppState.appendLog(
+            "ROAD CTRL",
+            "Demoted ${pin.roadName.ifBlank { "intersection" }} from MRCD Red-Light Camera"
+        )
+    }
+
+    /**
+     * Clears any demotion suppression for [pin], persisting the updated sidecar atomically on
+     * [Dispatchers.IO] and immediately recomputing promoted RLC cameras so AA, Phone Nav, and
+     * Heatmap restore in lockstep even when the foreground service is idle.
+     */
+    fun restoreHeatmapRoadControlToRlc(
+        pin: HeatmapRoadControlPin,
+        filesDirOverride: File? = null
+    ) {
+        if (!pin.latitude.isFinite() || !pin.longitude.isFinite()) return
+        val existing = RadarAppState.demotedRlcPromotions.value
+        val updatedDemoted = existing.filterNot { entry ->
+            entry.nodeId.trim() == pin.id.trim() ||
+                (entry.latitude.isFinite() && entry.longitude.isFinite() &&
+                    AheadFilter.haversineMeters(
+                        LatLngPoint(pin.latitude, pin.longitude),
+                        LatLngPoint(entry.latitude, entry.longitude)
+                    ) <= RoadControlLearningEngine.IDEA01_DEMOTE_SUPPRESSION_RADIUS_METERS)
+        }
+        RadarAppState.updateDemotedRlcPromotions(updatedDemoted)
+
+        val targetFile = demotedRlcPromotionsFile(filesDirOverride)
+        scope.launch(Dispatchers.IO) {
+            if (targetFile != null) {
+                runCatching {
+                    RoadControlLearningEngine.saveDemotedRlcPromotions(targetFile, updatedDemoted)
+                }
+            }
+            runCatching {
+                val learnedControls = alertDbRepository.getLearnedRoadControlsSnapshot()
+                val externalNodes = RadarAppState.cachedOsmRoadControls.value.map { cached ->
+                    ExternalRoadControlNode(
+                        id = cached.id,
+                        controlType = cached.controlType,
+                        latitude = cached.latitude,
+                        longitude = cached.longitude,
+                        roadName = cached.roadName
+                    )
+                }
+                val encounters = alertEncounters.value
+                val enabledZones = autoMuteZones.value.filter { it.enabled }
+                val hotspots = RoadControlLearningEngine.clusterConfirmedMrcdHotspots(
+                    encounters = encounters,
+                    enabledAutoMuteZones = enabledZones
+                )
+                val resolvedControls = RoadControlLearningEngine.resolveEffectiveRoadControls(
+                    externalNodes = externalNodes,
+                    localOverrides = learnedControls,
+                    trafficCameras = emptyList()
+                )
+                val nextPromoted = RoadControlLearningEngine.resolveIdea01PromotedRlcCameras(
+                    resolvedControls = resolvedControls,
+                    mrcdHotspots = hotspots,
+                    demotedEntries = updatedDemoted
+                )
+                if (nextPromoted != RadarAppState.promotedRlcCameras.value) {
+                    RadarAppState.updatePromotedRlcCameras(nextPromoted)
+                }
+            }
+        }
+        RadarAppState.appendLog(
+            "ROAD CTRL",
+            "Restored MRCD Red-Light Camera eligibility at ${pin.roadName.ifBlank { "intersection" }}"
         )
     }
 
@@ -1290,6 +1525,17 @@ internal class HeatmapViewModelDelegate(
         _selectedIntelExportTileIds.value = emptySet()
     }
 
+    fun setIntelExportRoadFilter(filter: IntelRoadFilter) {
+        _intelExportRoadFilter.value = filter
+    }
+
+    fun dropIntelExportTiles(tileIdsToDrop: Set<String>) {
+        if (tileIdsToDrop.isEmpty()) return
+        val normalizedDrop = tileIdsToDrop.mapNotNull { IntelPackCodec.parseTileId(it)?.tileId }.toSet()
+        val dropSet = if (normalizedDrop.isNotEmpty()) normalizedDrop + tileIdsToDrop else tileIdsToDrop
+        _selectedIntelExportTileIds.value = _selectedIntelExportTileIds.value - dropSet
+    }
+
     fun updateIntelContributorHandle(rawHandle: String, filesDir: File? = null): IntelSharePrefs {
         val current = _intelSharePrefs.value
         val updated = current.copy(
@@ -1335,9 +1581,13 @@ internal class HeatmapViewModelDelegate(
                 options.selectedTileIds
             }
             val effectiveOptions = options.copy(
-                selectedTileIds = IntelPackCodec.normalizeSelectedTileIds(resolvedTileIds).toSet()
+                selectedTileIds = IntelPackCodec.normalizeSelectedTileIds(resolvedTileIds).toSet(),
+                roadFilter = options.roadFilter
             )
-            val result = alertDbRepository.exportIntelPackJson(effectiveOptions)
+            val result = alertDbRepository.exportIntelPackJson(
+                options = effectiveOptions,
+                promotedRlcCameras = RadarAppState.promotedRlcCameras.value
+            )
             val summary = IntelPackCodec.summarizePack(result.first)
             RadarAppState.appendLog(
                 "INTEL PACK",
@@ -1879,6 +2129,129 @@ internal class HeatmapViewModelDelegate(
                 merged.add(suggestion)
             }
             return merged
+        }
+
+        /**
+         * Pure-JVM projection attaching `IDEA-01` MRCD-promoted Red-Light Camera state,
+         * demotion suppression status, and confirmed MRCD pass count onto a [HeatmapRoadControlPin].
+         */
+        internal fun applyRlcPromotionProjection(
+            pin: HeatmapRoadControlPin,
+            promotedRlcCameras: List<TrafficCamera>,
+            demotedEntries: List<DemotedRlcPromotionEntry>,
+            mrcdHotspots: List<ConfirmedMrcdHotspotAnchor>
+        ): HeatmapRoadControlPin {
+            if (pin.controlType != RoadControlType.TRAFFIC_LIGHT) {
+                return pin.copy(
+                    isMrcdPromotedRlc = false,
+                    isDemotedFromRlc = false,
+                    mrcdPassCount = 0
+                )
+            }
+            val isDemoted = RoadControlLearningEngine.isDemotedRlcPromotion(
+                nodeId = pin.id,
+                lat = pin.latitude,
+                lon = pin.longitude,
+                demotedEntries = demotedEntries
+            )
+            val matchedPromoted = if (isDemoted) {
+                null
+            } else {
+                findMatchingPromotedRlcCamera(pin, promotedRlcCameras)
+            }
+            val isPromoted = matchedPromoted != null
+            val passCount = resolveMrcdPassCountForPin(
+                pin = pin,
+                mrcdHotspots = mrcdHotspots,
+                isPromoted = isPromoted
+            )
+            val effectiveCamId = if (isDemoted && pin.coLocatedCameraId?.startsWith("idea01_rlc_") == true) {
+                null
+            } else {
+                pin.coLocatedCameraId ?: matchedPromoted?.id
+            }
+            val effectiveCamType = if (effectiveCamId == null) {
+                null
+            } else {
+                pin.coLocatedCameraType ?: matchedPromoted?.type
+            }
+            return pin.copy(
+                coLocatedCameraId = effectiveCamId,
+                coLocatedCameraType = effectiveCamType,
+                isMrcdPromotedRlc = isPromoted,
+                isDemotedFromRlc = isDemoted,
+                mrcdPassCount = passCount
+            )
+        }
+
+        private fun findMatchingPromotedRlcCamera(
+            pin: HeatmapRoadControlPin,
+            promotedRlcCameras: List<TrafficCamera>
+        ): TrafficCamera? {
+            if (promotedRlcCameras.isEmpty()) return null
+            val cleanPinId = pin.id.trim()
+            val expectedCamId = "idea01_rlc_$cleanPinId"
+            promotedRlcCameras.firstOrNull { cam ->
+                cam.promotedFromRoadControlId?.trim() == cleanPinId || cam.id == expectedCamId
+            }?.let { return it }
+
+            if (!pin.latitude.isFinite() || !pin.longitude.isFinite()) return null
+            val pinPt = LatLngPoint(pin.latitude, pin.longitude)
+            var best: TrafficCamera? = null
+            var bestDist = Double.POSITIVE_INFINITY
+            for (i in promotedRlcCameras.indices) {
+                val cam = promotedRlcCameras[i]
+                if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+                val dist = AheadFilter.haversineMeters(pinPt, LatLngPoint(cam.lat, cam.lng))
+                if (dist.isFinite() &&
+                    dist <= RoadControlLearningEngine.MANUAL_OVERRIDE_MATCH_RADIUS_METERS &&
+                    dist < bestDist
+                ) {
+                    best = cam
+                    bestDist = dist
+                }
+            }
+            return best
+        }
+
+        private fun resolveMrcdPassCountForPin(
+            pin: HeatmapRoadControlPin,
+            mrcdHotspots: List<ConfirmedMrcdHotspotAnchor>,
+            isPromoted: Boolean
+        ): Int {
+            if (mrcdHotspots.isEmpty() || !pin.latitude.isFinite() || !pin.longitude.isFinite()) {
+                return if (isPromoted) 1 else 0
+            }
+            val pinPt = LatLngPoint(pin.latitude, pin.longitude)
+            val pinHeading = pin.headingDeg?.takeIf { it.isFinite() }
+            var bestStrictPassCount = 0
+            var bestWidePassCount = 0
+            for (i in mrcdHotspots.indices) {
+                val hotspot = mrcdHotspots[i]
+                if (!hotspot.anchorLat.isFinite() || !hotspot.anchorLon.isFinite()) continue
+                val dist = AheadFilter.haversineMeters(
+                    pinPt,
+                    LatLngPoint(hotspot.anchorLat, hotspot.anchorLon)
+                )
+                if (!dist.isFinite() || dist > RoadControlLearningEngine.IDEA01_SIGNAL_MATCH_RADIUS_METERS) {
+                    continue
+                }
+                if (hotspot.distinctPassCount > bestWidePassCount) {
+                    bestWidePassCount = hotspot.distinctPassCount
+                }
+                val hotspotHeading = hotspot.bearingDeg?.takeIf { it.isFinite() }
+                val matchesStrict = if (pinHeading != null && hotspotHeading != null) {
+                    val diff = abs((pinHeading - hotspotHeading + 540.0) % 360.0 - 180.0).coerceIn(0.0, 180.0)
+                    diff <= RoadControlLearningEngine.IDEA01_SIGNAL_HEADING_TOLERANCE_DEG
+                } else {
+                    dist <= RoadControlLearningEngine.IDEA01_SIGNAL_HEADINGLESS_FALLBACK_METERS
+                }
+                if (matchesStrict && hotspot.distinctPassCount > bestStrictPassCount) {
+                    bestStrictPassCount = hotspot.distinctPassCount
+                }
+            }
+            val resolved = if (bestStrictPassCount > 0) bestStrictPassCount else if (isPromoted) bestWidePassCount else 0
+            return if (isPromoted) resolved.coerceAtLeast(1) else resolved
         }
     }
 }

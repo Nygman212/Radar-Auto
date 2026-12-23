@@ -25,6 +25,7 @@ import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -42,6 +43,7 @@ object TomTomRoutingClient {
     const val DEFAULT_MAX_ALTERNATIVES: Int = 2
     const val ANTI_DETOUR_MIN_DISTANCE_RATIO: Double = 1.25
     const val ANTI_DETOUR_MAX_ETA_PENALTY_SECONDS: Int = 120
+    const val MAX_SAME_ROAD_SLIGHT_CONTINUATION_ANGLE_DEG: Double = 35.0
 
     data class RouteFetchOutcome(
         val routes: List<OpenRoutePlan>,
@@ -806,21 +808,52 @@ object TomTomRoutingClient {
                                     rawRef.startsWith("US-", ignoreCase = true) ||
                                     roadName.startsWith("I-", ignoreCase = true) ||
                                     roadName.startsWith("US-", ignoreCase = true)
-                                steps.add(
-                                    OpenRouteStep(
-                                        instruction = instruction,
-                                        roadName = roadName,
-                                        maneuverLat = mLat,
-                                        maneuverLng = mLng,
-                                        distanceMeters = segDist,
-                                        durationSeconds = segDur,
-                                        maneuverDirection = direction,
+                                val prevOsrmStep = steps.lastOrNull()
+                                val incomingOsrmRoad = steps.asReversed()
+                                    .firstOrNull { it.roadName.isNotBlank() }
+                                    ?.roadName
+                                    .orEmpty()
+                                val osrmSyntheticManeuver = when {
+                                    type.equals("fork", ignoreCase = true) && modifier.equals("slight right", ignoreCase = true) -> "KEEP_RIGHT"
+                                    (type.equals("continue", ignoreCase = true) || type.equals("new name", ignoreCase = true)) &&
+                                        modifier.equals("slight right", ignoreCase = true) -> "SLIGHT_RIGHT"
+                                    else -> ""
+                                }
+                                if (osrmSyntheticManeuver.isNotEmpty() &&
+                                    prevOsrmStep != null &&
+                                    prevOsrmStep.maneuverDirection != ManeuverDirection.ARRIVE &&
+                                    isSameRoadSlightRightInterchangeContinuation(
+                                        incomingRoadName = incomingOsrmRoad,
+                                        candidateRoadName = roadName,
+                                        maneuverRaw = osrmSyntheticManeuver,
+                                        mappedDirection = direction,
+                                        turnAngleDeg = null,
                                         exitNumber = exitNumber,
-                                        routeOffsetMeters = offsetMeters,
-                                        cumulativeTravelTimeSeconds = cumulativeSec,
-                                        isHighwayApproach = isHighwayApproach
+                                        signpostText = destinationsRaw,
+                                        message = instruction
                                     )
-                                )
+                                ) {
+                                    steps[steps.lastIndex] = prevOsrmStep.copy(
+                                        distanceMeters = prevOsrmStep.distanceMeters + segDist,
+                                        durationSeconds = prevOsrmStep.durationSeconds + segDur
+                                    )
+                                } else {
+                                    steps.add(
+                                        OpenRouteStep(
+                                            instruction = instruction,
+                                            roadName = roadName,
+                                            maneuverLat = mLat,
+                                            maneuverLng = mLng,
+                                            distanceMeters = segDist,
+                                            durationSeconds = segDur,
+                                            maneuverDirection = direction,
+                                            exitNumber = exitNumber,
+                                            routeOffsetMeters = offsetMeters,
+                                            cumulativeTravelTimeSeconds = cumulativeSec,
+                                            isHighwayApproach = isHighwayApproach
+                                        )
+                                    )
+                                }
                                 offsetMeters += segDist
                                 cumulativeSec += segDur
                             }
@@ -1213,6 +1246,31 @@ object TomTomRoutingClient {
                     roadLabel.startsWith("I-", ignoreCase = true) ||
                     roadLabel.startsWith("US-", ignoreCase = true)
 
+                val prevStep = steps.lastOrNull()
+                val incomingRoadForContinuation = steps.asReversed()
+                    .firstOrNull { it.roadName.isNotBlank() }
+                    ?.roadName
+                    .orEmpty()
+                if (prevStep != null &&
+                    prevStep.maneuverDirection != ManeuverDirection.ARRIVE &&
+                    isSameRoadSlightRightInterchangeContinuation(
+                        incomingRoadName = incomingRoadForContinuation,
+                        candidateRoadName = roadLabel,
+                        maneuverRaw = maneuverRaw,
+                        mappedDirection = direction,
+                        turnAngleDeg = turnAngleDeg,
+                        exitNumber = exitNumber,
+                        signpostText = signpostText,
+                        message = rawMessage
+                    )
+                ) {
+                    steps[steps.lastIndex] = prevStep.copy(
+                        distanceMeters = prevStep.distanceMeters + segDist,
+                        durationSeconds = prevStep.durationSeconds + segDur
+                    )
+                    continue
+                }
+
                 steps.add(
                     OpenRouteStep(
                         instruction = message,
@@ -1375,17 +1433,237 @@ object TomTomRoutingClient {
         RegexOption.IGNORE_CASE
     )
 
+    private val SHIELD_CODE_AND_DIR_REGEX = Regex(
+        """^([A-Z]+-\d{1,4}[A-Z]?)(?:\s+(NORTH|SOUTH|EAST|WEST|N|S|E|W))?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val EXPLICIT_EXIT_CALLOUT_REGEX = Regex(
+        """\b(?:take\s+exit|exit\s+\d+[A-Za-z]?|off[- ]ramp)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val MESSAGE_ONTO_ROAD_REGEX = Regex(
+        """\bonto\s+([^,.;]+?)(?:\s+toward\b|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val MESSAGE_STAY_ON_ROAD_REGEX = Regex(
+        """\b(?:stay|continue)\s+on\s+([^,.;]+?)(?:\s+toward\b|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val TRAILING_CARDINAL_TOKEN_REGEX = Regex(
+        """\b(north|south|east|west|northbound|southbound|eastbound|westbound|nb|sb|eb|wb|n|s|e|w)\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal data class CanonicalShieldToken(
+        val baseCode: String,
+        val cardinal: Char?
+    )
+
+    private fun parseCardinalChar(raw: String?): Char? {
+        val upper = raw?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+        return when (upper) {
+            "N", "NB", "NORTH", "NORTHBOUND" -> 'N'
+            "S", "SB", "SOUTH", "SOUTHBOUND" -> 'S'
+            "E", "EB", "EAST", "EASTBOUND" -> 'E'
+            "W", "WB", "WEST", "WESTBOUND" -> 'W'
+            else -> null
+        }
+    }
+
+    internal fun extractCanonicalShieldTokens(source: String): List<CanonicalShieldToken> {
+        if (source.isBlank()) return emptyList()
+        return buildList {
+            for (match in INTERCHANGE_HIGHWAY_SHIELD_REGEX.findAll(source)) {
+                val normalized = AddressDisplayFormatter.normalizeTriStateRoadName(match.groupValues[1]).trim()
+                if (normalized.isBlank()) continue
+                val parsed = SHIELD_CODE_AND_DIR_REGEX.matchEntire(normalized)
+                if (parsed != null) {
+                    add(
+                        CanonicalShieldToken(
+                            baseCode = parsed.groupValues[1].uppercase(Locale.US),
+                            cardinal = parseCardinalChar(parsed.groupValues.getOrNull(2))
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun areShieldTokensCompatible(a: CanonicalShieldToken, b: CanonicalShieldToken): Boolean =
+        a.baseCode == b.baseCode && (a.cardinal == null || b.cardinal == null || a.cardinal == b.cardinal)
+
+    private fun extractTrailingCardinalFromLabel(label: String): Char? {
+        val normalized = AddressDisplayFormatter.normalizeTriStateRoadName(label).trim()
+        val match = TRAILING_CARDINAL_TOKEN_REGEX.find(normalized) ?: return null
+        return parseCardinalChar(match.groupValues[1])
+    }
+
+    private fun normalizeRoadComponentKeyWithoutCardinal(component: String): String {
+        val normalized = AddressDisplayFormatter.normalizeTriStateRoadName(component).trim()
+        val stripped = TRAILING_CARDINAL_TOKEN_REGEX.replace(normalized, "").trim()
+        return com.example.state.ActiveNavigationState.roadNameComparisonKey(stripped.ifBlank { normalized })
+    }
+
+    /**
+     * Pure-JVM road identity comparator determining whether [candidateRoad] continues along the
+     * same highway shield or bridge/corridor name as [incomingRoad] without a cardinal reversal.
+     */
+    fun isSameRoadContinuationTarget(
+        incomingRoad: String,
+        candidateRoad: String
+    ): Boolean {
+        if (incomingRoad.isBlank() || candidateRoad.isBlank()) return false
+        val incomingShields = extractCanonicalShieldTokens(incomingRoad)
+        val candidateShields = extractCanonicalShieldTokens(candidateRoad)
+        if (incomingShields.isNotEmpty() && candidateShields.isNotEmpty()) {
+            return incomingShields.any { inc ->
+                candidateShields.any { cand -> areShieldTokensCompatible(inc, cand) }
+            }
+        }
+        val incomingComponents = incomingRoad.split('•', '/')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val candidateComponents = candidateRoad.split('•', '/')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        for (incComp in incomingComponents) {
+            val incKey = normalizeRoadComponentKeyWithoutCardinal(incComp)
+            if (incKey.isBlank()) continue
+            val incCard = extractTrailingCardinalFromLabel(incComp)
+            for (candComp in candidateComponents) {
+                val candKey = normalizeRoadComponentKeyWithoutCardinal(candComp)
+                if (candKey.isBlank() || incKey != candKey) continue
+                val candCard = extractTrailingCardinalFromLabel(candComp)
+                if (incCard == null || candCard == null || incCard == candCard) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Pure-JVM guard identifying same-road slight-angle (`SLIGHT_RIGHT` / `KEEP_RIGHT` /
+     * `BEAR_RIGHT`) non-exit interchange and bridge continuations so shallow mainline bends do
+     * not emit redundant extra turn stages, while preserving genuine exits, `SWITCH_MOTORWAY`
+     * splits, steep connectors (`> [maxSlightAngleDeg]`), and forks onto distinct roads/shields.
+     */
+    fun isSameRoadSlightRightInterchangeContinuation(
+        incomingRoadName: String,
+        candidateRoadName: String,
+        maneuverRaw: String,
+        mappedDirection: ManeuverDirection,
+        turnAngleDeg: Double? = null,
+        exitNumber: String? = null,
+        signpostText: String = "",
+        message: String = "",
+        maxSlightAngleDeg: Double = MAX_SAME_ROAD_SLIGHT_CONTINUATION_ANGLE_DEG
+    ): Boolean {
+        if (incomingRoadName.isBlank()) return false
+        if (!exitNumber.isNullOrBlank()) return false
+
+        val upperManeuver = maneuverRaw.trim().uppercase(Locale.US)
+        if (upperManeuver.contains("EXIT") ||
+            upperManeuver.contains("SWITCH_MOTORWAY") ||
+            upperManeuver.contains("ENTER_MOTORWAY") ||
+            upperManeuver.contains("ENTER_HIGHWAY") ||
+            upperManeuver.contains("RAMP") ||
+            upperManeuver.contains("SHARP") ||
+            upperManeuver.contains("ROUNDABOUT") ||
+            upperManeuver.contains("UTURN") ||
+            upperManeuver.contains("LEFT") ||
+            upperManeuver.startsWith("ARRIVE") ||
+            upperManeuver == "DEPART"
+        ) {
+            return false
+        }
+
+        val isSlightOrKeepRightDirection =
+            mappedDirection == ManeuverDirection.SLIGHT_RIGHT ||
+                mappedDirection == ManeuverDirection.FORK_RIGHT
+        val isSlightOrKeepRightRaw =
+            upperManeuver.contains("SLIGHT_RIGHT") ||
+                upperManeuver.contains("BEAR_RIGHT") ||
+                upperManeuver.contains("KEEP_RIGHT") ||
+                (upperManeuver.isBlank() && isSlightOrKeepRightDirection)
+        if (!isSlightOrKeepRightDirection || !isSlightOrKeepRightRaw) {
+            return false
+        }
+
+        val safeMaxAngle = if (maxSlightAngleDeg.isFinite() && maxSlightAngleDeg > 0.0) {
+            maxSlightAngleDeg
+        } else {
+            MAX_SAME_ROAD_SLIGHT_CONTINUATION_ANGLE_DEG
+        }
+        if (turnAngleDeg != null && turnAngleDeg.isFinite()) {
+            if (abs(turnAngleDeg) > safeMaxAngle || turnAngleDeg < -5.0) {
+                return false
+            }
+        }
+
+        if (EXPLICIT_EXIT_CALLOUT_REGEX.containsMatchIn(message) ||
+            EXPLICIT_EXIT_CALLOUT_REGEX.containsMatchIn(signpostText)
+        ) {
+            return false
+        }
+
+        val ontoRoad = MESSAGE_ONTO_ROAD_REGEX.find(message)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (ontoRoad.isNotBlank() && !isSameRoadContinuationTarget(incomingRoadName, ontoRoad)) {
+            return false
+        }
+
+        val signpostShields = extractCanonicalShieldTokens(signpostText)
+        val incomingShields = extractCanonicalShieldTokens(incomingRoadName)
+        if (signpostShields.isNotEmpty()) {
+            if (incomingShields.isEmpty()) return false
+            val sharesIncomingShield = signpostShields.any { sp ->
+                incomingShields.any { inc -> areShieldTokensCompatible(inc, sp) }
+            }
+            if (!sharesIncomingShield) return false
+        }
+
+        if (candidateRoadName.isNotBlank()) {
+            return isSameRoadContinuationTarget(incomingRoadName, candidateRoadName)
+        }
+
+        val stayOnRoad = MESSAGE_STAY_ON_ROAD_REGEX.find(message)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        return when {
+            ontoRoad.isNotBlank() -> isSameRoadContinuationTarget(incomingRoadName, ontoRoad)
+            stayOnRoad.isNotBlank() -> isSameRoadContinuationTarget(incomingRoadName, stayOnRoad)
+            signpostText.isNotBlank() -> isSameRoadContinuationTarget(incomingRoadName, signpostText)
+            else -> false
+        }
+    }
+
     internal fun extractPromotedDestinationShield(
         currentRoadLabel: String,
         signpostText: String,
         message: String
     ): String? {
         val currentKey = com.example.state.ActiveNavigationState.roadNameComparisonKey(currentRoadLabel)
+        val currentShields = extractCanonicalShieldTokens(currentRoadLabel)
         fun findDistinctShield(source: String): String? {
             if (source.isBlank()) return null
+            var checkedFirstShield = false
             for (match in INTERCHANGE_HIGHWAY_SHIELD_REGEX.findAll(source)) {
                 val normalized = AddressDisplayFormatter.normalizeTriStateRoadName(match.groupValues[1])
                 if (normalized.isBlank()) continue
+                val candidateTokens = extractCanonicalShieldTokens(normalized)
+                if (!checkedFirstShield && candidateTokens.isNotEmpty()) {
+                    checkedFirstShield = true
+                    if (currentShields.isNotEmpty() &&
+                        candidateTokens.any { cand ->
+                            currentShields.any { curr -> areShieldTokensCompatible(curr, cand) }
+                        }
+                    ) {
+                        // Primary signpost shield continues on the current highway; do not promote secondary co-signed shields.
+                        return null
+                    }
+                }
                 val key = com.example.state.ActiveNavigationState.roadNameComparisonKey(normalized)
                 if (key.isNotEmpty() && key != currentKey) {
                     return normalized

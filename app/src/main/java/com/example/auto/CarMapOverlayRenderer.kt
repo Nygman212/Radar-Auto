@@ -1205,10 +1205,11 @@ class CarMapOverlayRenderer {
         activeRoutePoints: List<LatLngPoint> = emptyList(),
         detectorGpsPois: List<DetectorGpsPoi> = emptyList(),
         sabreAlerts: List<RoadAlert> = emptyList(),
-        mapOrientationDeg: Float = map.mapOrientation
+        mapOrientationDeg: Float = map.mapOrientation,
+        promotedRlcCameras: List<TrafficCamera> = emptyList()
     ): Boolean {
         val normalizedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale)
-        val mergedCameras = if (detectorGpsPois.any {
+        val withDetectorCameras = if (detectorGpsPois.any {
                 it.type == DetectorGpsPoiType.SPEED_CAMERA || it.type == DetectorGpsPoiType.RED_LIGHT_CAMERA
             }
         ) {
@@ -1219,6 +1220,15 @@ class CarMapOverlayRenderer {
             )
         } else {
             cameras
+        }
+        val mergedCameras = if (promotedRlcCameras.isNotEmpty()) {
+            TrafficCameraRepository.mergePromotedMrcdRlcCameras(
+                baseCameras = withDetectorCameras,
+                promotedRlcCameras = promotedRlcCameras,
+                mergeRadiusMeters = TrafficCameraRepository.PROMOTED_RLC_MERGE_RADIUS_METERS
+            )
+        } else {
+            withDetectorCameras
         }
         visibleCamerasScratch.clear()
         val eligibleCameras = ArrayList<TrafficCamera>(mergedCameras.size)
@@ -1362,7 +1372,7 @@ class CarMapOverlayRenderer {
             val dirBucket = cam.bearingDeg?.takeIf { it.isFinite() }?.let { bearing ->
                 quantizeDirectionBucket((bearing.toFloat() + cleanOrientationDeg))
             } ?: -1
-            val styleTag = "${cam.type.ordinal}|$dirBucket"
+            val styleTag = "${cam.type.ordinal}|$dirBucket|${if (cam.mrcdVerified) 1 else 0}"
             if (existingMarker == null || marker.relatedObject != styleTag || iconStyleChanged) {
                 val fill = when (cam.type) {
                     TrafficCameraType.SPEED_CAMERA -> Color.rgb(168, 85, 247) // Vivid Violet
@@ -1372,14 +1382,19 @@ class CarMapOverlayRenderer {
                 val limitPart = cam.speedLimitMph?.let { " • Limit $it mph" }.orEmpty()
                 val roadPart = cam.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                 val headingPart = cam.bearingDeg?.takeIf { it.isFinite() }?.let { " • ${it.roundToInt()}°" }.orEmpty()
-                marker.title = cam.type.label
+                marker.title = if (cam.mrcdVerified) {
+                    "${cam.type.label} (MRCD Verified)"
+                } else {
+                    cam.type.label
+                }
                 marker.snippet = "${cam.source}$limitPart$headingPart$roadPart"
                 marker.icon = if (ctx != null) {
                     val baseDrawable = WzSabreMarkerDrawables.createCameraMarkerDrawable(
                         context = ctx,
                         cameraType = cam.type,
                         sizeDp = sizeDp,
-                        hazardIconScale = normalizedScale
+                        hazardIconScale = normalizedScale,
+                        mrcdVerified = cam.mrcdVerified
                     )
                     if (dirBucket >= 0) {
                         createDirectionalCameraDrawable(
@@ -1387,7 +1402,8 @@ class CarMapOverlayRenderer {
                             baseDrawable = baseDrawable,
                             cameraType = cam.type,
                             sizePx = sizePx,
-                            screenAngleBucketDeg = dirBucket * DIRECTION_TICK_STEP_DEG
+                            screenAngleBucketDeg = dirBucket * DIRECTION_TICK_STEP_DEG,
+                            mrcdVerified = cam.mrcdVerified
                         )
                     } else {
                         baseDrawable
@@ -1454,6 +1470,7 @@ class CarMapOverlayRenderer {
             sig = 31 * sig + cam.type.ordinal
             sig = 31 * sig + (cam.lat * 100_000.0).roundToInt()
             sig = 31 * sig + (cam.lng * 100_000.0).roundToInt()
+            sig = 31 * sig + if (cam.mrcdVerified) 1 else 0
         }
         return sig
     }
@@ -1565,10 +1582,11 @@ class CarMapOverlayRenderer {
         baseDrawable: Drawable,
         cameraType: TrafficCameraType,
         sizePx: Int,
-        screenAngleBucketDeg: Float
+        screenAngleBucketDeg: Float,
+        mrcdVerified: Boolean = false
     ): Drawable {
         val safeSize = sizePx.coerceIn(18, 360)
-        val cacheKey = "${cameraType.ordinal}|$safeSize|${screenAngleBucketDeg.roundToInt()}"
+        val cacheKey = "${cameraType.ordinal}|$safeSize|${screenAngleBucketDeg.roundToInt()}|${if (mrcdVerified) 1 else 0}"
         val cached = cameraDirectionalBitmapCache[cacheKey]
         if (cached != null && !cached.isRecycled) {
             return BitmapDrawable(context.resources, cached)
@@ -4008,6 +4026,7 @@ class CarMapOverlayRenderer {
                 hash = 31 * hash + cam.id.hashCode()
                 hash = 31 * hash + cam.type.ordinal
                 hash = 31 * hash + (cam.bearingDeg?.roundToInt() ?: -1)
+                hash = 31 * hash + if (cam.mrcdVerified) 1 else 0
             }
             return hash
         }

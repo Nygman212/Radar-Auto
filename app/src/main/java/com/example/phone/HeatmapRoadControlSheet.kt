@@ -18,14 +18,20 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -84,7 +90,11 @@ fun HeatmapRoadControlBottomSheet(
     onConfirm: (HeatmapRoadControlPin) -> Unit,
     onDeleteAndIgnore: (HeatmapRoadControlPin) -> Unit,
     onDismiss: () -> Unit,
-    onToggleRlcMrcdMute: (HeatmapRoadControlPin, Boolean) -> Unit = { _, _ -> }
+    onToggleRlcMrcdMute: (HeatmapRoadControlPin, Boolean) -> Unit = { _, _ -> },
+    isPassengerMotionLocked: Boolean = false,
+    onGuardPassengerEdit: ((() -> Unit) -> Unit)? = null,
+    onDemoteRlcPromotion: (HeatmapRoadControlPin) -> Unit = {},
+    onRestoreRlcPromotion: (HeatmapRoadControlPin) -> Unit = {}
 ) {
     val colors = RadarTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -102,6 +112,10 @@ fun HeatmapRoadControlBottomSheet(
             onDeleteAndIgnore = onDeleteAndIgnore,
             onDismiss = onDismiss,
             onToggleRlcMrcdMute = onToggleRlcMrcdMute,
+            isPassengerMotionLocked = isPassengerMotionLocked,
+            onGuardPassengerEdit = onGuardPassengerEdit,
+            onDemoteRlcPromotion = onDemoteRlcPromotion,
+            onRestoreRlcPromotion = onRestoreRlcPromotion,
             modifier = Modifier.navigationBarsPadding()
         )
     }
@@ -116,10 +130,24 @@ internal fun HeatmapRoadControlSheetContent(
     onDeleteAndIgnore: (HeatmapRoadControlPin) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    onToggleRlcMrcdMute: (HeatmapRoadControlPin, Boolean) -> Unit = { _, _ -> }
+    onToggleRlcMrcdMute: (HeatmapRoadControlPin, Boolean) -> Unit = { _, _ -> },
+    isPassengerMotionLocked: Boolean = false,
+    onGuardPassengerEdit: ((() -> Unit) -> Unit)? = null,
+    onDemoteRlcPromotion: (HeatmapRoadControlPin) -> Unit = {},
+    onRestoreRlcPromotion: (HeatmapRoadControlPin) -> Unit = {}
 ) {
     val colors = RadarTheme.colors
     var showDeleteConfirmDialog by remember(pin.id) { mutableStateOf(false) }
+    val mutationsEnabled = !(isPassengerMotionLocked && onGuardPassengerEdit == null)
+    fun runGuardedMutation(action: () -> Unit) {
+        if (!mutationsEnabled) return
+        val guard = onGuardPassengerEdit
+        if (guard != null) {
+            guard(action)
+        } else {
+            action()
+        }
+    }
     val isStopSign = pin.controlType == RoadControlType.STOP_SIGN
     val switchLabel = if (isStopSign) {
         stringResource(R.string.road_control_switch_to_traffic_light)
@@ -148,6 +176,7 @@ internal fun HeatmapRoadControlSheetContent(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(bottom = 18.dp)
             .testTag("road_control_inspector_sheet"),
@@ -268,6 +297,199 @@ internal fun HeatmapRoadControlSheetContent(
             }
         }
 
+        // Motion lock safety notice when vehicle is moving > 5 mph
+        if (isPassengerMotionLocked) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.warningAccent.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, colors.warningAccent.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("road_control_motion_lock_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = colors.warningAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (onGuardPassengerEdit != null) {
+                            "Driving > 5 mph • Passenger confirmation required to edit"
+                        } else {
+                            "Driving > 5 mph • Editing locked while moving"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textPrimary
+                    )
+                }
+            }
+        }
+
+        // MRCD-Promoted Red-Light Camera verification card + 1-tap "Not a Camera" demote control
+        if (pin.isMrcdPromotedRlc) {
+            val confirmedPasses = pin.mrcdPassCount.coerceAtLeast(1)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.warningAccent.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, colors.warningAccent.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("road_control_mrcd_promoted_rlc_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CameraAlt,
+                            contentDescription = null,
+                            tint = colors.warningAccent,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(20.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "MRCD Verified Red-Light Camera",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = "$confirmedPasses confirmed MRCD pass(es)",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.warningAccent
+                            )
+                            Text(
+                                text = "Auto-promoted from repeated MRCD alerts at this intersection.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { runGuardedMutation { onDemoteRlcPromotion(pin) } },
+                        enabled = mutationsEnabled,
+                        border = BorderStroke(1.dp, colors.warningAccent.copy(alpha = 0.75f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("road_control_not_a_camera_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VisibilityOff,
+                            contentDescription = null,
+                            tint = colors.warningAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Not a Camera",
+                            color = colors.warningAccent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Demoted RLC suppression card + 1-tap "Restore Camera" control
+        if (pin.isDemotedFromRlc) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.cardElevated,
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("road_control_demoted_rlc_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VisibilityOff,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(20.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Camera Promotion Suppressed",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = "Kept as a standard Traffic Light and excluded from MRCD camera promotion.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { runGuardedMutation { onRestoreRlcPromotion(pin) } },
+                        enabled = mutationsEnabled,
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.75f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("road_control_restore_camera_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Restore,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Restore Camera",
+                            color = colors.accent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
         // Co-located RLC + MRCD Lockout Toggle (shown only for TRAFFIC_LIGHT pins with an RLC <= 75 m)
         if (pin.hasCoLocatedRlcCamera) {
             val activeAccent = colors.accent
@@ -350,7 +572,10 @@ internal fun HeatmapRoadControlSheetContent(
                     }
                     Switch(
                         checked = pin.isRlcMrcdMuted,
-                        onCheckedChange = { checked -> onToggleRlcMrcdMute(pin, checked) },
+                        enabled = mutationsEnabled,
+                        onCheckedChange = { checked ->
+                            runGuardedMutation { onToggleRlcMrcdMute(pin, checked) }
+                        },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = colors.onAccentContainer,
                             checkedTrackColor = activeAccent,
@@ -369,7 +594,8 @@ internal fun HeatmapRoadControlSheetContent(
 
         // Action 1: Switch Type (Stop Sign <-> Traffic Light) -> persists userLocked = true
         Button(
-            onClick = { onSwitchType(pin) },
+            onClick = { runGuardedMutation { onSwitchType(pin) } },
+            enabled = mutationsEnabled,
             colors = ButtonDefaults.buttonColors(
                 containerColor = colors.accentContainer,
                 contentColor = colors.onAccentContainer
@@ -395,7 +621,8 @@ internal fun HeatmapRoadControlSheetContent(
 
         // Action 2: Confirm -> locks current determination (userLocked = true)
         OutlinedButton(
-            onClick = { onConfirm(pin) },
+            onClick = { runGuardedMutation { onConfirm(pin) } },
+            enabled = mutationsEnabled,
             border = BorderStroke(1.dp, colors.successAccent.copy(alpha = 0.7f)),
             shape = RoundedCornerShape(12.dp),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -424,7 +651,8 @@ internal fun HeatmapRoadControlSheetContent(
 
         // Action 3: Delete & Ignore Spot -> guarded behind confirmation dialog (userDeleted = true tombstone ~25m)
         OutlinedButton(
-            onClick = { showDeleteConfirmDialog = true },
+            onClick = { runGuardedMutation { showDeleteConfirmDialog = true } },
+            enabled = mutationsEnabled,
             border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.75f)),
             shape = RoundedCornerShape(12.dp),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -473,6 +701,7 @@ internal fun HeatmapRoadControlSheetContent(
                         showDeleteConfirmDialog = false
                         onDeleteAndIgnore(pin)
                     },
+                    enabled = mutationsEnabled,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.dangerBg,
                         contentColor = colors.onDanger

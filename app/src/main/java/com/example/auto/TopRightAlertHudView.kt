@@ -65,6 +65,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         const val CONFIRMED_BADGE_FULL_LABEL: String = "CONFIRMED"
         const val CONFIRMED_BADGE_COMPACT_LABEL: String = "CONF"
         const val CONFIRMED_BADGE_ICON_LABEL: String = "✓"
+        const val RLC_CORROBORATED_BADGE_LABEL: String = "RLC"
         const val MAX_GHOST_TAIL_SECONDS: Int = 10
         const val JAMMER_STATUS_JAMMING: String = "JAMMING"
         const val JAMMER_STATUS_DISARMED: String = "DISARMED"
@@ -107,6 +108,16 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             capabilities: DetectorCapabilities,
             band: RadarBand
         ): Boolean = band == RadarBand.LASER && isUnidenDetectorCapabilities(capabilities)
+
+        /**
+         * Pure-JVM predicate returning `true` strictly for [RadarBand.MRCD] or [RadarBand.GATSO]
+         * primary radar threats when [corroboratedRlcPillActive] is `true`.
+         */
+        fun shouldShowCorroboratedRlcBadge(
+            primaryBand: RadarBand?,
+            corroboratedRlcPillActive: Boolean
+        ): Boolean = corroboratedRlcPillActive &&
+            (primaryBand == RadarBand.MRCD || primaryBand == RadarBand.GATSO)
 
         /**
          * Normalizes LIDAR Gun ID display text for compact 720p Android Auto cards:
@@ -460,6 +471,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastIsGhostTail: Boolean = false
     private var lastIsInstantOnHit: Boolean = false
     private var lastIsCorrelatedThreat: Boolean = false
+    private var lastIsCorroboratedRlcBadge: Boolean = false
+    private var lastConfirmedBadgeFillColor: Int = Color.rgb(220, 38, 38)
+    private var lastConfirmedBadgeStrokeColor: Int = Color.rgb(254, 205, 211)
     private var lastGhostRemainingSec: Int = 0
     private var lastIoBadgeFullLabel: String = ""
     private var lastIoBadgeCompactLabel: String = ""
@@ -517,7 +531,12 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     open val moreBadgeText: String get() = moreBadgeView.text.toString()
     open val isShowingMoreBadge: Boolean get() = moreBadgeView.visibility == View.VISIBLE
     open val confirmedThreatBadgeText: String get() = confirmedThreatBadgeView.text.toString()
-    open val isShowingConfirmedThreat: Boolean get() = lastIsCorrelatedThreat && confirmedThreatBadgeView.visibility == View.VISIBLE
+    open val isShowingConfirmedThreat: Boolean
+        get() = lastIsCorrelatedThreat && !lastIsCorroboratedRlcBadge && confirmedThreatBadgeView.visibility == View.VISIBLE
+    val isShowingCorroboratedRlcBadge: Boolean
+        get() = lastIsCorroboratedRlcBadge && confirmedThreatBadgeView.visibility == View.VISIBLE
+    val confirmedBadgeFillColor: Int get() = lastConfirmedBadgeFillColor
+    val confirmedBadgeStrokeColor: Int get() = lastConfirmedBadgeStrokeColor
     open val titleText: String get() = primaryTitleView.text.toString()
     open val subtitleText: String get() = secondaryBogeyRowViews
         .filter { it.visibility == View.VISIBLE }
@@ -734,6 +753,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             background = confirmedThreatDrawable
             maxLines = 1
             isSingleLine = true
+            ellipsize = null
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -772,6 +792,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             background = moreBadgeDrawable
             maxLines = 1
             isSingleLine = true
+            ellipsize = null
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1008,11 +1029,14 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             }
         }
         AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        primaryTitleView.ellipsize = null
         AutoHudTextFit.applyScaledSingleLineText(ioHitBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(confirmedThreatBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        confirmedThreatBadgeView.ellipsize = null
         AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         muteHintView.ellipsize = null
         AutoHudTextFit.applyScaledSingleLineText(moreBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        moreBadgeView.ellipsize = null
         AutoHudTextFit.applyScaledSingleLineText(bogeyCountBadgeView, 11.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(laserJammerStatusBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(laserGunLabelView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
@@ -1060,11 +1084,17 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val compactIoHPad = dp(3.5f)
         val defaultConfirmedHPad = dp(4.5f)
         val compactConfirmedHPad = dp(3.5f)
+        val rlcCompactConfirmedHPad = dp(3f)
         val iconConfirmedHPad = dp(4f)
         val defaultMuteHPad = dp(4f)
         val compactMuteHPad = dp(3f)
         val iconMuteHPad = dp(3.5f)
+        val defaultMoreHPad = dp(4.5f)
+        val compactMoreHPad = dp(3f)
+        val defaultChipGapPx = dp(3f)
+        val compactChipGapPx = dp(2f)
         val badgeVPad = dp(1.5f)
+        val isRlcBadge = lastIsCorroboratedRlcBadge
 
         val fullIoLabel = lastIoBadgeFullLabel.ifEmpty { ioHitBadgeView.text.toString() }
         val compactIoLabel = lastIoBadgeCompactLabel.ifEmpty { fullIoLabel }
@@ -1086,11 +1116,6 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             return ceil(headerMeasurePaint.measureText(text))
         }
 
-        fun viewMarginsPx(view: View): Int {
-            val lp = view.layoutParams as? LayoutParams ?: return 0
-            return lp.marginStart + lp.marginEnd
-        }
-
         val titleText = primaryTitleView.text.toString()
         val moreText = moreBadgeView.text.toString()
 
@@ -1101,10 +1126,12 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         var targetMorePx = baseMorePx
         var targetIoLabel = fullIoLabel
         var targetIoHPad = defaultIoHPad
-        var targetConfirmedLabel = CONFIRMED_BADGE_FULL_LABEL
+        var targetConfirmedLabel = if (isRlcBadge) RLC_CORROBORATED_BADGE_LABEL else CONFIRMED_BADGE_FULL_LABEL
         var targetConfirmedHPad = defaultConfirmedHPad
         var targetMuteLabel = fullMuteLabel
         var targetMuteHPad = defaultMuteHPad
+        var targetMoreHPad = defaultMoreHPad
+        var targetChipGapPx = defaultChipGapPx
 
         fun measureRowNeededPx(): Float {
             var total = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
@@ -1112,22 +1139,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (showIo) {
                 total += measureTextWidth(ioHitBadgeView, targetIoLabel, targetIoPx) +
                     (targetIoHPad * 2) +
-                    viewMarginsPx(ioHitBadgeView) + 1f
+                    targetChipGapPx + 2f
             }
             if (showConfirmed) {
                 total += measureTextWidth(confirmedThreatBadgeView, targetConfirmedLabel, targetConfirmedPx) +
                     (targetConfirmedHPad * 2) +
-                    viewMarginsPx(confirmedThreatBadgeView) + 1f
+                    targetChipGapPx + 2f
             }
             if (showMute) {
                 total += measureTextWidth(muteHintView, targetMuteLabel, targetMutePx) +
                     (targetMuteHPad * 2) +
-                    viewMarginsPx(muteHintView) + 1f
+                    targetChipGapPx + 2f
             }
             if (showMore) {
                 total += measureTextWidth(moreBadgeView, moreText, targetMorePx) +
-                    moreBadgeView.paddingLeft + moreBadgeView.paddingRight +
-                    viewMarginsPx(moreBadgeView) + 1f
+                    (targetMoreHPad * 2) +
+                    targetChipGapPx + 2f
             }
             return total + dp(2f)
         }
@@ -1188,20 +1215,47 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 }
             }
 
-            // Step 2b: Compact `CONF` label fallback before clipping can ever occur
+            // Step 2b: Compact `CONF` label fallback (or exact non-clipping `RLC` width protection)
             if (showConfirmed && needed > availWidthPx) {
-                targetConfirmedLabel = CONFIRMED_BADGE_COMPACT_LABEL
-                targetConfirmedHPad = compactConfirmedHPad
-                needed = measureRowNeededPx()
-                if (needed > availWidthPx) {
-                    val extraScale = (availWidthPx.toFloat() / needed).coerceIn(0.84f, 0.99f)
-                    targetTitlePx = maxOf(baseTitlePx * 0.65f, targetTitlePx * extraScale)
+                if (isRlcBadge) {
+                    targetConfirmedLabel = RLC_CORROBORATED_BADGE_LABEL
+                    targetConfirmedHPad = rlcCompactConfirmedHPad
+                    if (showMore) {
+                        targetMoreHPad = compactMoreHPad
+                        targetMorePx = minOf(targetMorePx, baseMorePx * 0.78f)
+                    }
+                    targetConfirmedPx = minOf(targetConfirmedPx, baseConfirmedPx * 0.78f)
+                    if (showMute) {
+                        targetMuteHPad = compactMuteHPad
+                        targetMutePx = minOf(targetMutePx, baseMutePx * 0.78f)
+                    }
+                    targetChipGapPx = compactChipGapPx
                     needed = measureRowNeededPx()
+                    if (needed > availWidthPx) {
+                        val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
+                            primaryTitleView.paddingLeft + primaryTitleView.paddingRight
+                        val nonTitleW = (needed - titleW).coerceAtLeast(0f)
+                        val availForTitle = (availWidthPx - nonTitleW).coerceAtLeast(dp(44f).toFloat())
+                        if (titleW > 0f && availForTitle < titleW) {
+                            val shrink = (availForTitle / titleW).coerceIn(0.52f, 0.99f)
+                            targetTitlePx = maxOf(baseTitlePx * 0.52f, targetTitlePx * shrink)
+                            needed = measureRowNeededPx()
+                        }
+                    }
+                } else {
+                    targetConfirmedLabel = CONFIRMED_BADGE_COMPACT_LABEL
+                    targetConfirmedHPad = compactConfirmedHPad
+                    needed = measureRowNeededPx()
+                    if (needed > availWidthPx) {
+                        val extraScale = (availWidthPx.toFloat() / needed).coerceIn(0.84f, 0.99f)
+                        targetTitlePx = maxOf(baseTitlePx * 0.65f, targetTitlePx * extraScale)
+                        needed = measureRowNeededPx()
+                    }
                 }
             }
 
-            // Step 3: Compact checkmark icon-badge fallback under heavy multi-bogey chip load
-            if (showConfirmed && needed > availWidthPx) {
+            // Step 3: Compact checkmark icon-badge fallback under heavy multi-bogey chip load (CONF mode only)
+            if (showConfirmed && !isRlcBadge && needed > availWidthPx) {
                 targetConfirmedLabel = CONFIRMED_BADGE_ICON_LABEL
                 targetConfirmedPx = baseConfirmedPx
                 targetConfirmedHPad = iconConfirmedHPad
@@ -1213,15 +1267,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (showMute && needed > availWidthPx) {
                 targetMuteHPad = compactMuteHPad
                 targetMutePx = minOf(targetMutePx, baseMutePx * 0.78f)
+                if (showMore) {
+                    targetMoreHPad = compactMoreHPad
+                    targetMorePx = minOf(targetMorePx, baseMorePx * 0.78f)
+                }
+                targetChipGapPx = compactChipGapPx
                 needed = measureRowNeededPx()
                 if (needed > availWidthPx) {
+                    val minTitleRatio = if (isRlcBadge) 0.50f else 0.62f
+                    val minTitleWidthDp = if (isRlcBadge) 42f else 48f
                     val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
                         primaryTitleView.paddingLeft + primaryTitleView.paddingRight
                     val nonTitleW = (needed - titleW).coerceAtLeast(0f)
-                    val availForTitle = (availWidthPx - nonTitleW).coerceAtLeast(dp(48f).toFloat())
+                    val availForTitle = (availWidthPx - nonTitleW).coerceAtLeast(dp(minTitleWidthDp).toFloat())
                     if (titleW > 0f && availForTitle < titleW) {
-                        val shrink = (availForTitle / titleW).coerceIn(0.62f, 0.99f)
-                        targetTitlePx = maxOf(baseTitlePx * 0.62f, targetTitlePx * shrink)
+                        val shrink = (availForTitle / titleW).coerceIn(minTitleRatio, 0.99f)
+                        targetTitlePx = maxOf(baseTitlePx * minTitleRatio, targetTitlePx * shrink)
                         needed = measureRowNeededPx()
                     }
                 }
@@ -1240,13 +1301,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
             // Step 5: Final primary frequency flex guard so right-side chips never clip at card edge
             if (needed > availWidthPx && needed > 0f) {
-                val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
-                    primaryTitleView.paddingLeft + primaryTitleView.paddingRight
-                val nonTitleW = (needed - titleW).coerceAtLeast(0f)
-                val availForTitle = (availWidthPx - nonTitleW).coerceAtLeast(dp(48f).toFloat())
-                if (titleW > 0f && availForTitle < titleW) {
-                    val shrink = (availForTitle / titleW).coerceIn(0.62f, 0.99f)
-                    targetTitlePx = maxOf(baseTitlePx * 0.62f, targetTitlePx * shrink)
+                if (showMore && targetMoreHPad != compactMoreHPad) {
+                    targetMoreHPad = compactMoreHPad
+                    targetChipGapPx = compactChipGapPx
+                    needed = measureRowNeededPx()
+                }
+                if (needed > availWidthPx) {
+                    val minTitleRatio = if (isRlcBadge) 0.50f else 0.58f
+                    val minTitleWidthDp = if (isRlcBadge) 40f else 46f
+                    val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
+                        primaryTitleView.paddingLeft + primaryTitleView.paddingRight
+                    val nonTitleW = (needed - titleW).coerceAtLeast(0f)
+                    val availForTitle = (availWidthPx - nonTitleW).coerceAtLeast(dp(minTitleWidthDp).toFloat())
+                    if (titleW > 0f && availForTitle < titleW) {
+                        val shrink = (availForTitle / titleW).coerceIn(minTitleRatio, 0.99f)
+                        targetTitlePx = maxOf(baseTitlePx * minTitleRatio, targetTitlePx * shrink)
+                    }
                 }
             }
         }
@@ -1257,8 +1327,20 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        fun applyMarginStartIfChanged(view: View, marginStartPx: Int) {
+            val lp = view.layoutParams as? LayoutParams ?: return
+            if (lp.marginStart != marginStartPx) {
+                lp.marginStart = marginStartPx
+                view.layoutParams = lp
+            }
+        }
+
         applyTextSizeIfChanged(primaryTitleView, targetTitlePx)
+        if (primaryTitleView.ellipsize != null) {
+            primaryTitleView.ellipsize = null
+        }
         if (showIo) {
+            applyMarginStartIfChanged(ioHitBadgeView, targetChipGapPx)
             applyTextSizeIfChanged(ioHitBadgeView, targetIoPx)
             if (ioHitBadgeView.paddingLeft != targetIoHPad ||
                 ioHitBadgeView.paddingRight != targetIoHPad
@@ -1270,6 +1352,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             }
         }
         if (showConfirmed) {
+            applyMarginStartIfChanged(confirmedThreatBadgeView, targetChipGapPx)
             applyTextSizeIfChanged(confirmedThreatBadgeView, targetConfirmedPx)
             if (confirmedThreatBadgeView.paddingLeft != targetConfirmedHPad ||
                 confirmedThreatBadgeView.paddingRight != targetConfirmedHPad
@@ -1279,8 +1362,28 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (confirmedThreatBadgeView.text != targetConfirmedLabel) {
                 confirmedThreatBadgeView.text = targetConfirmedLabel
             }
+            val protectedConfirmedMinW = (measureTextWidth(
+                confirmedThreatBadgeView,
+                targetConfirmedLabel,
+                targetConfirmedPx
+            ) + (targetConfirmedHPad * 2) + 2f).roundToInt()
+            if (confirmedThreatBadgeView.minWidth != protectedConfirmedMinW) {
+                confirmedThreatBadgeView.minWidth = protectedConfirmedMinW
+            }
+            if (confirmedThreatBadgeView.maxWidth != Int.MAX_VALUE) {
+                confirmedThreatBadgeView.maxWidth = Int.MAX_VALUE
+            }
+            if (confirmedThreatBadgeView.ellipsize != null) {
+                confirmedThreatBadgeView.ellipsize = null
+            }
+        } else {
+            if (confirmedThreatBadgeView.minWidth != 0) confirmedThreatBadgeView.minWidth = 0
+            if (confirmedThreatBadgeView.maxWidth != Int.MAX_VALUE) {
+                confirmedThreatBadgeView.maxWidth = Int.MAX_VALUE
+            }
         }
         if (showMute) {
+            applyMarginStartIfChanged(muteHintView, targetChipGapPx)
             applyTextSizeIfChanged(muteHintView, targetMutePx)
             if (muteHintView.paddingLeft != targetMuteHPad ||
                 muteHintView.paddingRight != targetMuteHPad
@@ -1305,7 +1408,18 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (muteHintView.minWidth != 0) muteHintView.minWidth = 0
             if (muteHintView.maxWidth != Int.MAX_VALUE) muteHintView.maxWidth = Int.MAX_VALUE
         }
-        if (showMore) applyTextSizeIfChanged(moreBadgeView, targetMorePx)
+        if (showMore) {
+            applyMarginStartIfChanged(moreBadgeView, targetChipGapPx)
+            applyTextSizeIfChanged(moreBadgeView, targetMorePx)
+            if (moreBadgeView.paddingLeft != targetMoreHPad ||
+                moreBadgeView.paddingRight != targetMoreHPad
+            ) {
+                moreBadgeView.setPadding(targetMoreHPad, badgeVPad, targetMoreHPad, badgeVPad)
+            }
+            if (moreBadgeView.ellipsize != null) {
+                moreBadgeView.ellipsize = null
+            }
+        }
     }
 
     /**
@@ -1531,7 +1645,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         laserJammerConnected: Boolean = false,
         laserJammerState: LaserJammerState = LaserJammerState.NONE,
         laserGunIdCode: Int? = null,
-        laserGunName: String? = null
+        laserGunName: String? = null,
+        corroboratedRlcPillActive: Boolean = false
     ) {
         if (capabilities != null) {
             activeCapabilities = capabilities
@@ -1661,6 +1776,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             lastPrimaryDirection = RadarDirection.UNKNOWN
             lastPrimaryAlertKey = ""
             lastMuteReason = null
+            lastIsCorrelatedThreat = false
+            lastIsCorroboratedRlcBadge = false
+            applyConfirmedBadgeVisualStyle(isCorroboratedRlc = false)
             lastLaserJammerConnected = false
             lastLaserJammerState = LaserJammerState.NONE
             lastLaserGunLabel = ""
@@ -1739,6 +1857,11 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         lastGhostRemainingSec = if (effectiveGhostTail) clampedGhostSec else 0
         lastIsInstantOnHit = primary.isInstantOn && !(isGhostTail && !effectiveGhostTail)
         lastIsCorrelatedThreat = primary.isCorrelatedThreat
+        val showCorroboratedRlcBadge = shouldShowCorroboratedRlcBadge(
+            primaryBand = primary.band,
+            corroboratedRlcPillActive = corroboratedRlcPillActive
+        )
+        lastIsCorroboratedRlcBadge = showCorroboratedRlcBadge
         lastIsCritical = effectiveGhostTail ||
             lastIsInstantOnHit ||
             primary.isCorrelatedThreat ||
@@ -1831,6 +1954,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         lastIoBadgeCompactLabel = ioCompactLabel
         val hasCompanionHeaderChip = lastIsSilent ||
             ioFullLabel.isNotEmpty() ||
+            showCorroboratedRlcBadge ||
             primary.isCorrelatedThreat ||
             overflowCount > 0
         val primaryLabel = formatPrimaryHeaderTitle(
@@ -1848,13 +1972,25 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             ioHitBadgeView.visibility = View.GONE
         }
 
-        if (primary.isCorrelatedThreat) {
-            if (confirmedThreatBadgeView.text != CONFIRMED_BADGE_FULL_LABEL) {
-                confirmedThreatBadgeView.text = CONFIRMED_BADGE_FULL_LABEL
+        when {
+            showCorroboratedRlcBadge -> {
+                applyConfirmedBadgeVisualStyle(isCorroboratedRlc = true)
+                if (confirmedThreatBadgeView.text != RLC_CORROBORATED_BADGE_LABEL) {
+                    confirmedThreatBadgeView.text = RLC_CORROBORATED_BADGE_LABEL
+                }
+                confirmedThreatBadgeView.visibility = View.VISIBLE
             }
-            confirmedThreatBadgeView.visibility = View.VISIBLE
-        } else {
-            confirmedThreatBadgeView.visibility = View.GONE
+            primary.isCorrelatedThreat -> {
+                applyConfirmedBadgeVisualStyle(isCorroboratedRlc = false)
+                if (confirmedThreatBadgeView.text != CONFIRMED_BADGE_FULL_LABEL) {
+                    confirmedThreatBadgeView.text = CONFIRMED_BADGE_FULL_LABEL
+                }
+                confirmedThreatBadgeView.visibility = View.VISIBLE
+            }
+            else -> {
+                applyConfirmedBadgeVisualStyle(isCorroboratedRlc = false)
+                confirmedThreatBadgeView.visibility = View.GONE
+            }
         }
 
         if (lastIsSilent) {
@@ -1950,7 +2086,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 append(", ")
                 append(ioFullLabel)
             }
-            if (primary.isCorrelatedThreat) {
+            if (showCorroboratedRlcBadge) {
+                append(", red light camera")
+            } else if (primary.isCorrelatedThreat) {
                 append(", confirmed")
             }
             if (lastIsSilent && muteHintView.visibility == View.VISIBLE) {
@@ -1973,6 +2111,20 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         if (visibility != View.VISIBLE) {
             visibility = View.VISIBLE
         }
+    }
+
+    private fun applyConfirmedBadgeVisualStyle(isCorroboratedRlc: Boolean) {
+        val fillColor = Color.rgb(220, 38, 38) // #DC2626
+        val strokeColor = if (isCorroboratedRlc) {
+            Color.rgb(252, 165, 165) // #FCA5A5 crimson RLC pill stroke
+        } else {
+            Color.rgb(254, 205, 211) // #FECDD3 standard CONF pill stroke
+        }
+        lastConfirmedBadgeFillColor = fillColor
+        lastConfirmedBadgeStrokeColor = strokeColor
+        confirmedThreatDrawable.setColor(fillColor)
+        confirmedThreatDrawable.setStroke(dp(1f).coerceAtLeast(1), strokeColor)
+        confirmedThreatBadgeView.setTextColor(Color.WHITE)
     }
 
     /**

@@ -182,6 +182,17 @@ fun HeatmapScreen(
     val roadControlPins by viewModel.heatmapRoadControlPins.collectAsStateWithLifecycle()
     val verifiedManualRoadControls by viewModel.verifiedManualRoadControlPins.collectAsStateWithLifecycle()
     val shareIntelState by viewModel.shareIntelUiState.collectAsStateWithLifecycle()
+    val isProjectionMotionLocked by viewModel.isPassengerMotionLocked.collectAsStateWithLifecycle()
+    val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
+    val isMotionLocked = isProjectionMotionLocked && !passengerOverrideConfirmed
+    var pendingPassengerAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val guardPassengerEdit: (() -> Unit) -> Unit = { action ->
+        if (isMotionLocked) {
+            pendingPassengerAction = action
+        } else {
+            action()
+        }
+    }
     val selectedIntelTotals = remember(shareIntelState.selectedTileIds, shareIntelState.tileCounts) {
         computeSelectedIntelExportTotals(
             selectedTileIds = shareIntelState.selectedTileIds,
@@ -1874,6 +1885,31 @@ fun HeatmapScreen(
                     null,
                     null
                 )
+            },
+            isPassengerMotionLocked = isMotionLocked,
+            onGuardPassengerEdit = guardPassengerEdit,
+            onDemoteRlcPromotion = { target ->
+                viewModel.demoteHeatmapRoadControlFromRlc(target)
+                lastResolvedRoadControlPin = target.copy(
+                    isMrcdPromotedRlc = false,
+                    isDemotedFromRlc = true
+                )
+                onShowFeedback(
+                    "Demoted ${target.roadName.ifBlank { "intersection" }} back to Traffic Light",
+                    null,
+                    null
+                )
+            },
+            onRestoreRlcPromotion = { target ->
+                viewModel.restoreHeatmapRoadControlToRlc(target)
+                lastResolvedRoadControlPin = target.copy(
+                    isDemotedFromRlc = false
+                )
+                onShowFeedback(
+                    "Restored MRCD camera promotion at ${target.roadName.ifBlank { "intersection" }}",
+                    null,
+                    null
+                )
             }
         )
     }
@@ -1941,6 +1977,23 @@ fun HeatmapScreen(
                 if (!isExportingIntelPack) {
                     showIntelExportSheet = false
                 }
+            },
+            roadFilter = shareIntelState.roadFilter,
+            onSelectRoadFilter = viewModel::setIntelExportRoadFilter,
+            homeWorkIntersection = shareIntelState.homeWorkIntersection,
+            onDropHomeWorkTiles = viewModel::dropIntelExportTiles
+        )
+    }
+
+    pendingPassengerAction?.let { deferredAction ->
+        GaragePassengerConfirmDialog(
+            onConfirmPassenger = {
+                viewModel.confirmPassengerOverride()
+                pendingPassengerAction = null
+                deferredAction()
+            },
+            onDismiss = {
+                pendingPassengerAction = null
             }
         )
     }

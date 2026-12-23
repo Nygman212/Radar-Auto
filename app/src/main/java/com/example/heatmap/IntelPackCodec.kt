@@ -7,10 +7,15 @@ import com.example.db.ImportedTrafficCameraEntity
 import com.example.db.LearnedRoadControlEntity
 import com.example.db.TrafficCameraEntity
 import com.example.lockout.LockoutEngine
+import com.example.sabre.AheadFilter
 import com.example.service.MiniJsonParser
 import com.example.state.Bogey
+import com.example.state.FavoriteDestination
+import com.example.state.FavoriteSlotType
+import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RoadControlType
+import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
 import java.io.BufferedWriter
 import java.io.File
@@ -86,6 +91,15 @@ enum class IntelConflictRule {
     PREFER_IMPORTED
 }
 
+enum class IntelRoadFilter(
+    val label: String,
+    val shortLabel: String
+) {
+    ALL_ROADS("All Roads", "All Roads"),
+    THIN_SURFACE_STREETS("Thin Surface Streets", "Thin Surface"),
+    HIGHWAYS_ONLY("Highways Only", "Highways Only")
+}
+
 data class IntelRadarHotspotDto(
     val band: RadarBand,
     val frequencyMhz: Int? = null,
@@ -121,7 +135,8 @@ data class IntelTrafficCameraDto(
     val lat: Double,
     val lon: Double,
     val roadName: String = "",
-    val month: String
+    val month: String,
+    val corroboratedTrafficLight: Boolean = false
 )
 
 data class IntelTilePayload(
@@ -156,7 +171,9 @@ data class IntelPackExportOptions(
     val exportAnonymously: Boolean = false,
     val regionTags: List<String> = emptyList(),
     val createdAtMs: Long = System.currentTimeMillis(),
-    val packId: String? = null
+    val packId: String? = null,
+    val roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+    val rotateHandleForExport: Boolean = false
 )
 
 data class IntelPackImportOptions(
@@ -215,8 +232,36 @@ data class ImportedIntelPackRecord(
  */
 data class IntelSharePrefs(
     val contributorHandle: String,
-    val exportAnonymously: Boolean = false
+    val exportAnonymously: Boolean = false,
+    val rotateHandlePerExport: Boolean = false
 )
+
+/**
+ * Pure-JVM privacy guard outcome flagging selected `0.25° × 0.25°` export tiles that
+ * intersect the user's saved `HOME` or `WORK` [FavoriteDestination] coordinates
+ * (including any configured Entrance Pin). `CUSTOM` favorites are ignored.
+ */
+data class HomeWorkTileIntersection(
+    val homeTileIds: Set<String> = emptySet(),
+    val workTileIds: Set<String> = emptySet(),
+    val selectedHomeTileIds: Set<String> = emptySet(),
+    val selectedWorkTileIds: Set<String> = emptySet()
+) {
+    val allSensitiveTileIds: Set<String>
+        get() = homeTileIds + workTileIds
+
+    val intersectingTileIds: Set<String>
+        get() = selectedHomeTileIds + selectedWorkTileIds
+
+    val hasIntersection: Boolean
+        get() = selectedHomeTileIds.isNotEmpty() || selectedWorkTileIds.isNotEmpty()
+
+    val hasHomeIntersection: Boolean
+        get() = selectedHomeTileIds.isNotEmpty()
+
+    val hasWorkIntersection: Boolean
+        get() = selectedWorkTileIds.isNotEmpty()
+}
 
 /**
  * Per-tile exportable ground-truth item count summary for the fixed `0.25° × 0.25°` tile grid.
@@ -362,6 +407,8 @@ object IntelPackCodec {
     const val CURRENT_SCHEMA_VERSION: Int = 1
     const val TILE_SIZE_DEG: Double = 0.25
     const val MAX_SELECTED_TILES: Int = 20
+    const val HOTSPOT_EXPORT_CLUSTER_RADIUS_METERS: Double = 60.0
+    const val CORROBORATED_CAMERA_EXPORT_MERGE_RADIUS_METERS: Double = 45.0
 
     const val IMPORTED_INTEL_PACKS_FILENAME: String = "imported_intel_packs.json"
     const val IMPORTED_INTEL_SUGGESTIONS_FILENAME: String = "imported_intel_suggestions.json"
@@ -379,6 +426,38 @@ object IntelPackCodec {
     private const val MAX_EPOCH_MS: Long = 4_102_444_800_000L // 2100-01-01T00:00:00Z
     private const val SCOUT_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private val YEAR_MONTH_REGEX = Regex("""^(\d{4})-(0[1-9]|1[0-2])""")
+
+    private val INTERSTATE_HIGHWAY_REGEX = Regex(
+        """(?i)\b(?:I-\d{1,3}[A-Za-z]?|IH[-\s]?\d{1,3}[A-Za-z]?|Interstate\s+(?:Hwy\.?\s+|Highway\s+|Rte\.?\s+|Route\s+)?\d{1,3}[A-Za-z]?)\b"""
+    )
+    private val US_HIGHWAY_REGEX = Regex(
+        """(?i)\b(?:US-\d{1,3}[A-Za-z]?|U\.S\.\s*(?:Rte\.?|Route|Hwy\.?|Highway)?\s*[-#]?\s*\d{1,3}[A-Za-z]?|US\s+(?:Rte\.?|Route|Hwy\.?|Highway)\s*[-#]?\s*\d{1,3}[A-Za-z]?)\b"""
+    )
+    private val US_SPACE_HIGHWAY_REGEX = Regex(
+        """\bUS\s+\d{1,3}[A-Za-z]?\b"""
+    )
+    private val STATE_CODE_HIGHWAY_REGEX = Regex(
+        """\b(?!NO-|PO-)[A-Z]{2}-\d{1,4}[A-Za-z]?\b"""
+    )
+    private val NUMBERED_ROUTE_HIGHWAY_REGEX = Regex(
+        """(?i)\b(?:SR|CR|CH|SH|FM|RM|TH|State\s+Route|State\s+Road|State\s+Hwy\.?|State\s+Highway|County\s+Road|County\s+Route|County\s+Hwy\.?|County\s+Highway|Hwy\.?|Highway|Rte\.?|Route)\s*[-#]?\s*\d{1,4}[A-Za-z]?\b"""
+    )
+    private val TRANS_CANADA_REGEX = Regex(
+        """(?i)\bTrans[-\s]+Canada\b"""
+    )
+    private val CONTROLLED_ACCESS_KEYWORD_REGEX = Regex(
+        """(?i)\b(?:Expy|Expressway|Fwy|Freeway|Tpke|Turnpike|Thruway|Pkwy|Parkway|Beltway|Motorway|Autobahn)\b"""
+    )
+    private val BARE_CONTROLLED_ACCESS_KEYWORD_ONLY_REGEX = Regex(
+        """(?i)^(?:Expy|Expressway|Fwy|Freeway|Tpke|Turnpike|Thruway|Pkwy|Parkway|Beltway|Motorway|Autobahn)(?:\s+(?:N|S|E|W|NB|SB|EB|WB|North|South|East|West))?$"""
+    )
+    private val LEADING_HOUSE_NUMBER_REGEX = Regex(
+        """^\d{1,6}(?:-\d{1,6})?[A-Za-z]?\s+(.+)$"""
+    )
+    private val ROAD_SEGMENT_SPLIT_REGEX = Regex(
+        """\s*(?:[•·|/;—–,&]|\s-\s|\s@\s|\sat\s|\snear\s)\s*""",
+        RegexOption.IGNORE_CASE
+    )
 
     // -------------------------------------------------------------------------
     // 0.25° × 0.25° Global Tile Grid
@@ -429,8 +508,148 @@ object IntelPackCodec {
     }
 
     // -------------------------------------------------------------------------
-    // Privacy Timestamp Coarsening & Ground-Truth Scrubbers
+    // Privacy Coordinate Rounding, Highway Scrubber, Home/Work Guard & Clustering
     // -------------------------------------------------------------------------
+
+    /**
+     * Rounds a coordinate to 4 decimal places (`~11 m` precision) for exported
+     * radar hotspots, directional lockouts, and validated traffic cameras.
+     */
+    fun roundCoordinate4(value: Double): Double {
+        if (!value.isFinite()) return value
+        val rounded = (value * 10_000.0).roundToLong() / 10_000.0
+        return if (rounded == -0.0) 0.0 else rounded
+    }
+
+    /**
+     * Rounds a coordinate to 5 decimal places (`~1.1 m` precision) strictly for
+     * manually confirmed `USER_LOCKED` road controls.
+     */
+    fun roundCoordinate5(value: Double): Double {
+        if (!value.isFinite()) return value
+        val rounded = (value * 100_000.0).roundToLong() / 100_000.0
+        return if (rounded == -0.0) 0.0 else rounded
+    }
+
+    /**
+     * Coarsens raw cluster pass counts into 3 privacy-preserving confidence tiers:
+     * `<= 2 -> 1`, `3..9 -> 2`, `>= 10 -> 3`.
+     */
+    fun bucketExportHitCount(rawHitCount: Int): Int = when {
+        rawHitCount <= 2 -> 1
+        rawHitCount <= 9 -> 2
+        else -> 3
+    }
+
+    /**
+     * Pure-JVM highway classifier matching interstates, `US-`/`U.S. Route`,
+     * numbered state/county highways (`[A-Z]{2}-\d+`, `SR`/`CR`/`CH`/`Hwy`/`Rte`/`Route \d+`),
+     * `Trans-Canada`, and controlled-access arterials (`Expy`/`Expressway`/`Fwy`/`Freeway`/
+     * `Tpke`/`Turnpike`/`Thruway`/`Pkwy`/`Parkway`/`Beltway`/`Motorway`/`Autobahn`).
+     */
+    fun isHighwayRoadName(rawRoadName: String?): Boolean {
+        val clean = sanitizeRoadName(rawRoadName.orEmpty())
+        if (clean.isEmpty()) return false
+        return INTERSTATE_HIGHWAY_REGEX.containsMatchIn(clean) ||
+            US_HIGHWAY_REGEX.containsMatchIn(clean) ||
+            US_SPACE_HIGHWAY_REGEX.containsMatchIn(clean) ||
+            STATE_CODE_HIGHWAY_REGEX.containsMatchIn(clean) ||
+            NUMBERED_ROUTE_HIGHWAY_REGEX.containsMatchIn(clean) ||
+            TRANS_CANADA_REGEX.containsMatchIn(clean) ||
+            CONTROLLED_ACCESS_KEYWORD_REGEX.containsMatchIn(clean)
+    }
+
+    /**
+     * Privacy road-name scrubber applied strictly on export:
+     * - Non-highway surface streets scrub to `""` so residential/neighborhood names never leak.
+     * - Compound labels containing highway tokens strip non-highway sub-segments and leading
+     *   street/house address numbers (e.g., `"NY-119 • 120 Local St"` -> `"NY-119"`,
+     *   `"I-95 S"` -> `"I-95 S"`).
+     */
+    fun scrubExportRoadName(rawRoadName: String?): String {
+        val clean = sanitizeRoadName(rawRoadName.orEmpty())
+        if (clean.isEmpty() || !isHighwayRoadName(clean)) return ""
+
+        val rawSegments = ROAD_SEGMENT_SPLIT_REGEX.split(clean)
+        val keptSegments = ArrayList<String>(rawSegments.size)
+        val seenKeys = HashSet<String>()
+
+        for (rawSeg in rawSegments) {
+            var seg = rawSeg.trim().replace(Regex("""\s+"""), " ")
+            if (seg.isEmpty() || !isHighwayRoadName(seg)) continue
+
+            val houseMatch = LEADING_HOUSE_NUMBER_REGEX.matchEntire(seg)
+            if (houseMatch != null) {
+                val remainder = houseMatch.groupValues[1].trim()
+                if (isHighwayRoadName(remainder) &&
+                    !BARE_CONTROLLED_ACCESS_KEYWORD_ONLY_REGEX.matches(remainder)
+                ) {
+                    seg = remainder
+                }
+            }
+
+            if (seg.isNotEmpty() && isHighwayRoadName(seg)) {
+                val dedupKey = seg.lowercase(Locale.US)
+                if (seenKeys.add(dedupKey)) {
+                    keptSegments.add(seg)
+                }
+            }
+        }
+
+        if (keptSegments.isEmpty()) return ""
+        return keptSegments.joinToString(" / ").take(MAX_ROAD_NAME_LENGTH)
+    }
+
+    /**
+     * Pure-JVM Home/Work tile intersection guard: inspects saved `HOME` and `WORK`
+     * [FavoriteDestination] slots (both primary destination coordinates and any valid
+     * Entrance Pin, ignoring `(0.0, 0.0)` and `CUSTOM` favorites) and reports which
+     * `0.25° × 0.25°` tiles overlap [selectedTileIds].
+     */
+    fun computeHomeWorkTileIntersection(
+        selectedTileIds: Collection<String>,
+        favorites: List<FavoriteDestination>
+    ): HomeWorkTileIntersection {
+        val normalizedSelected = LinkedHashSet<String>()
+        for (raw in selectedTileIds) {
+            val key = parseTileId(raw) ?: continue
+            normalizedSelected.add(key.tileId)
+        }
+
+        val homeKeys = ArrayList<IntelTileKey>()
+        val workKeys = ArrayList<IntelTileKey>()
+
+        for (i in favorites.indices) {
+            val fav = favorites[i]
+            val targetList = when (fav.slotType) {
+                FavoriteSlotType.HOME -> homeKeys
+                FavoriteSlotType.WORK -> workKeys
+                FavoriteSlotType.CUSTOM -> continue
+            }
+            val destLat = fav.destination.lat
+            val destLon = fav.destination.lng
+            if (isValidNonZeroLatLon(destLat, destLon)) {
+                targetList.add(tileKeyFor(destLat, destLon))
+            }
+            val pinLat = fav.entranceLat
+            val pinLon = fav.entranceLon
+            if (fav.hasEntrancePin && pinLat != null && pinLon != null && isValidNonZeroLatLon(pinLat, pinLon)) {
+                targetList.add(tileKeyFor(pinLat, pinLon))
+            }
+        }
+
+        val homeTiles = homeKeys.sorted().mapTo(LinkedHashSet()) { it.tileId }
+        val workTiles = workKeys.sorted().mapTo(LinkedHashSet()) { it.tileId }
+        val selectedHome = homeTiles.filterTo(LinkedHashSet()) { it in normalizedSelected }
+        val selectedWork = workTiles.filterTo(LinkedHashSet()) { it in normalizedSelected }
+
+        return HomeWorkTileIntersection(
+            homeTileIds = homeTiles,
+            workTileIds = workTiles,
+            selectedHomeTileIds = selectedHome,
+            selectedWorkTileIds = selectedWork
+        )
+    }
 
     /**
      * Coarsens an epoch millisecond timestamp strictly to UTC `"YYYY-MM"`.
@@ -527,13 +746,353 @@ object IntelPackCodec {
     }
 
     /**
-     * Builds a scrubbed, tile-grouped [IntelPackDocument] from local Room entities.
+     * Deterministic same-band greedy `<= 60.0 m` radar hotspot clustering on eligible rows
+     * sorted by `occurredAtMs ASC, id ASC`. Emits `roundCoordinate4` centroids grouped by
+     * rounded `tileKeyFor(roundedLat, roundedLon)`, dominant `frequencyMhz`, latest UTC
+     * `"YYYY-MM"`, and 3-tier [bucketExportHitCount], honoring [roadFilter].
+     */
+    fun clusterHotspotsForExport(
+        alertHistory: List<AlertHistoryEntity>,
+        roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS
+    ): Map<String, List<IntelRadarHotspotDto>> {
+        if (alertHistory.isEmpty()) return emptyMap()
+
+        val eligible = ArrayList<AlertHistoryEntity>(alertHistory.size)
+        for (i in alertHistory.indices) {
+            val entity = alertHistory[i]
+            if (!isEligibleHotspotForExport(entity)) continue
+            if (roadFilter == IntelRoadFilter.HIGHWAYS_ONLY && !isHighwayRoadName(entity.roadName)) {
+                continue
+            }
+            eligible.add(entity)
+        }
+        if (eligible.isEmpty()) return emptyMap()
+
+        eligible.sortWith(
+            compareBy<AlertHistoryEntity> { it.occurredAtMs }
+                .thenBy { it.id }
+        )
+
+        val clustersByBand = LinkedHashMap<RadarBand, MutableList<HotspotExportCluster>>()
+        for (idx in eligible.indices) {
+            val entity = eligible[idx]
+            val band = parseRadarBand(entity.radarBand) ?: continue
+            val freqMhz = Bogey.normalizeGhzToMhz(entity.frequencyGhz)?.takeIf { it > 0 }
+            val ts = entity.occurredAtMs.takeIf { it > 0L }
+                ?: entity.endedAtMs.takeIf { it > 0L }
+                ?: entity.startedAtMs
+            val isHighway = isHighwayRoadName(entity.roadName)
+            val bandClusters = clustersByBand.getOrPut(band) { ArrayList() }
+
+            var nearestCluster: HotspotExportCluster? = null
+            var nearestDist = Double.POSITIVE_INFINITY
+            val entityPt = LatLngPoint(entity.lat, entity.lng)
+
+            for (cIdx in bandClusters.indices) {
+                val candidate = bandClusters[cIdx]
+                val dist = AheadFilter.haversineMeters(
+                    entityPt,
+                    LatLngPoint(candidate.centroidLat, candidate.centroidLon)
+                )
+                if (dist.isFinite() && dist <= HOTSPOT_EXPORT_CLUSTER_RADIUS_METERS && dist < nearestDist) {
+                    nearestDist = dist
+                    nearestCluster = candidate
+                }
+            }
+
+            if (nearestCluster == null) {
+                val created = HotspotExportCluster(
+                    band = band,
+                    latSum = entity.lat,
+                    lonSum = entity.lng,
+                    rawClusterHits = 1,
+                    latestTs = ts,
+                    mrcdConfirmed = entity.mrcdConfirmed,
+                    hasHighwayRoad = isHighway
+                )
+                if (freqMhz != null) {
+                    created.recordFrequency(freqMhz, idx)
+                }
+                bandClusters.add(created)
+            } else {
+                nearestCluster.latSum += entity.lat
+                nearestCluster.lonSum += entity.lng
+                nearestCluster.rawClusterHits += 1
+                if (ts > nearestCluster.latestTs) {
+                    nearestCluster.latestTs = ts
+                }
+                if (entity.mrcdConfirmed) {
+                    nearestCluster.mrcdConfirmed = true
+                }
+                if (isHighway) {
+                    nearestCluster.hasHighwayRoad = true
+                }
+                if (freqMhz != null) {
+                    nearestCluster.recordFrequency(freqMhz, idx)
+                }
+            }
+        }
+
+        val hotspotsByTile = LinkedHashMap<String, MutableList<IntelRadarHotspotDto>>()
+        for (bandClusters in clustersByBand.values) {
+            for (cIdx in bandClusters.indices) {
+                val cluster = bandClusters[cIdx]
+                if (roadFilter == IntelRoadFilter.THIN_SURFACE_STREETS &&
+                    !cluster.hasHighwayRoad &&
+                    cluster.rawClusterHits < 2 &&
+                    !cluster.mrcdConfirmed
+                ) {
+                    continue
+                }
+                val roundedLat = roundCoordinate4(cluster.centroidLat)
+                val roundedLon = roundCoordinate4(cluster.centroidLon)
+                if (!isValidLatLon(roundedLat, roundedLon)) continue
+                val tileId = tileKeyFor(roundedLat, roundedLon).tileId
+                hotspotsByTile.getOrPut(tileId) { ArrayList() }.add(
+                    IntelRadarHotspotDto(
+                        band = cluster.band,
+                        frequencyMhz = cluster.dominantFrequencyMhz(),
+                        lat = roundedLat,
+                        lon = roundedLon,
+                        hitCount = bucketExportHitCount(cluster.rawClusterHits),
+                        month = coarsenTimestampToYearMonth(cluster.latestTs),
+                        mrcdConfirmed = cluster.mrcdConfirmed
+                    )
+                )
+            }
+        }
+        return hotspotsByTile
+    }
+
+    internal fun collectLockoutsForExport(
+        autoMuteZones: List<AutoMuteZoneEntity>,
+        roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+        allowedTiles: Set<String>? = null
+    ): Pair<Map<String, List<IntelLockoutDto>>, Int> {
+        val lockoutsByTile = LinkedHashMap<String, MutableList<IntelLockoutDto>>()
+        var strippedProtected = 0
+        for (i in autoMuteZones.indices) {
+            val zone = autoMuteZones[i]
+            if (!zone.enabled || zone.alertSource() != AlertSource.RADAR) continue
+            if (!isValidLatLon(zone.lat, zone.lng)) continue
+            val roundedLat = roundCoordinate4(zone.lat)
+            val roundedLon = roundCoordinate4(zone.lng)
+            val tileId = tileKeyFor(roundedLat, roundedLon).tileId
+            if (allowedTiles != null && tileId !in allowedTiles) continue
+            val band = zone.resolvedRadarBand() ?: continue
+            if (band == RadarBand.UNKNOWN) continue
+            if (!LockoutEngine.isIntelPackLockoutBandAllowed(band)) {
+                strippedProtected++
+                continue
+            }
+            val isHighway = isHighwayRoadName(zone.roadName)
+            when (roadFilter) {
+                IntelRoadFilter.ALL_ROADS -> Unit
+                IntelRoadFilter.THIN_SURFACE_STREETS -> {
+                    if (!isHighway && zone.hitCount < 2 && !zone.mrcdConfirmed) continue
+                }
+                IntelRoadFilter.HIGHWAYS_ONLY -> {
+                    if (!isHighway) continue
+                }
+            }
+            val freqMhz = Bogey.normalizeGhzToMhz(zone.frequencyGhz)
+            val cleanRadius = zone.radiusMeters
+                .takeIf { it.isFinite() && it > 0.0 }
+                ?.coerceIn(40.0, 600.0)
+                ?: 180.0
+            val cleanBearing = zone.bearingDeg?.takeIf { it.isFinite() }?.let { normalizeBearing(it) }
+            lockoutsByTile.getOrPut(tileId) { ArrayList() }.add(
+                IntelLockoutDto(
+                    band = band,
+                    frequencyMhz = freqMhz,
+                    lat = roundedLat,
+                    lon = roundedLon,
+                    radiusMeters = cleanRadius,
+                    bearingDeg = cleanBearing,
+                    matchHeading = zone.matchHeading && cleanBearing != null,
+                    roadName = scrubExportRoadName(zone.roadName),
+                    month = coarsenTimestampToYearMonth(zone.createdAtMs)
+                )
+            )
+        }
+        return lockoutsByTile to strippedProtected
+    }
+
+    internal fun collectRoadControlsForExport(
+        roadControls: List<LearnedRoadControlEntity>,
+        roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+        allowedTiles: Set<String>? = null
+    ): Map<String, List<IntelRoadControlDto>> {
+        val roadControlsByTile = LinkedHashMap<String, MutableList<IntelRoadControlDto>>()
+        for (i in roadControls.indices) {
+            val ctrl = roadControls[i]
+            if (!isEligibleRoadControlForExport(ctrl)) continue
+            val type = parseRoadControlType(ctrl.controlType) ?: continue
+            if (roadFilter == IntelRoadFilter.HIGHWAYS_ONLY && !isHighwayRoadName(ctrl.roadName)) {
+                continue
+            }
+            val roundedLat = roundCoordinate5(ctrl.latitude)
+            val roundedLon = roundCoordinate5(ctrl.longitude)
+            val tileId = tileKeyFor(roundedLat, roundedLon).tileId
+            if (allowedTiles != null && tileId !in allowedTiles) continue
+            val ts = ctrl.lastSeenAtMs.takeIf { it > 0L } ?: ctrl.createdAtMs
+            roadControlsByTile.getOrPut(tileId) { ArrayList() }.add(
+                IntelRoadControlDto(
+                    controlType = type,
+                    lat = roundedLat,
+                    lon = roundedLon,
+                    roadName = scrubExportRoadName(ctrl.roadName),
+                    month = coarsenTimestampToYearMonth(ts)
+                )
+            )
+        }
+        return roadControlsByTile
+    }
+
+    internal fun collectCamerasForExport(
+        alertHistory: List<AlertHistoryEntity>,
+        autoMuteZones: List<AutoMuteZoneEntity>,
+        trafficCameras: List<TrafficCameraEntity>,
+        importedCameras: List<ImportedTrafficCameraEntity> = emptyList(),
+        extraMrcdConfirmedCameraIds: Set<String> = emptySet(),
+        promotedRlcCameras: List<TrafficCamera> = emptyList(),
+        roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+        allowedTiles: Set<String>? = null
+    ): Map<String, List<IntelTrafficCameraDto>> {
+        val confirmedIds = LinkedHashSet<String>()
+        confirmedIds.addAll(extractMrcdConfirmedCameraIds(alertHistory, autoMuteZones))
+        for (id in extraMrcdConfirmedCameraIds) {
+            val trimmed = id.trim()
+            if (trimmed.isNotEmpty()) confirmedIds.add(trimmed)
+        }
+
+        val candidates = ArrayList<MutableCameraExportCandidate>()
+        if (confirmedIds.isNotEmpty()) {
+            val emittedCamIds = HashSet<String>()
+            for (i in trafficCameras.indices) {
+                val cam = trafficCameras[i]
+                val camId = cam.id.trim()
+                if (camId !in confirmedIds || !emittedCamIds.add(camId)) continue
+                if (!isValidLatLon(cam.lat, cam.lng)) continue
+                candidates.add(
+                    MutableCameraExportCandidate(
+                        cameraType = parseTrafficCameraType(cam.cameraType),
+                        lat = cam.lat,
+                        lon = cam.lng,
+                        sourceRoadName = cam.roadName,
+                        updatedAtMs = cam.updatedAtMs,
+                        corroboratedTrafficLight = false
+                    )
+                )
+            }
+            for (i in importedCameras.indices) {
+                val cam = importedCameras[i]
+                val camId = cam.id.trim()
+                if (camId !in confirmedIds || !emittedCamIds.add(camId)) continue
+                if (!isValidLatLon(cam.latitude, cam.longitude)) continue
+                candidates.add(
+                    MutableCameraExportCandidate(
+                        cameraType = parseTrafficCameraType(cam.cameraType),
+                        lat = cam.latitude,
+                        lon = cam.longitude,
+                        sourceRoadName = cam.roadName.orEmpty(),
+                        updatedAtMs = cam.importedAtMs,
+                        corroboratedTrafficLight = false
+                    )
+                )
+            }
+        }
+
+        if (promotedRlcCameras.isNotEmpty()) {
+            val emittedPromotedIds = HashSet<String>()
+            for (i in promotedRlcCameras.indices) {
+                val promoted = promotedRlcCameras[i]
+                val promId = promoted.id.trim()
+                if (promId.isNotEmpty() && !emittedPromotedIds.add(promId)) continue
+                if (!isValidLatLon(promoted.lat, promoted.lng)) continue
+
+                val promPt = LatLngPoint(promoted.lat, promoted.lng)
+                var nearestMatch: MutableCameraExportCandidate? = null
+                var nearestDist = Double.POSITIVE_INFINITY
+                for (cIdx in candidates.indices) {
+                    val existing = candidates[cIdx]
+                    val dist = AheadFilter.haversineMeters(
+                        promPt,
+                        LatLngPoint(existing.lat, existing.lon)
+                    )
+                    if (dist.isFinite() &&
+                        dist <= CORROBORATED_CAMERA_EXPORT_MERGE_RADIUS_METERS &&
+                        dist < nearestDist
+                    ) {
+                        nearestDist = dist
+                        nearestMatch = existing
+                    }
+                }
+
+                if (nearestMatch != null) {
+                    nearestMatch.corroboratedTrafficLight = true
+                    if ((nearestMatch.sourceRoadName.isBlank() && promoted.roadName.isNotBlank()) ||
+                        (!isHighwayRoadName(nearestMatch.sourceRoadName) && isHighwayRoadName(promoted.roadName))
+                    ) {
+                        nearestMatch.sourceRoadName = promoted.roadName
+                    }
+                    if (promoted.updatedAtMs > nearestMatch.updatedAtMs) {
+                        nearestMatch.updatedAtMs = promoted.updatedAtMs
+                    }
+                } else {
+                    candidates.add(
+                        MutableCameraExportCandidate(
+                            cameraType = promoted.type,
+                            lat = promoted.lat,
+                            lon = promoted.lng,
+                            sourceRoadName = promoted.roadName,
+                            updatedAtMs = promoted.updatedAtMs,
+                            corroboratedTrafficLight = true
+                        )
+                    )
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) return emptyMap()
+
+        val camerasByTile = LinkedHashMap<String, MutableList<IntelTrafficCameraDto>>()
+        for (i in candidates.indices) {
+            val cand = candidates[i]
+            if (roadFilter == IntelRoadFilter.HIGHWAYS_ONLY && !isHighwayRoadName(cand.sourceRoadName)) {
+                continue
+            }
+            val roundedLat = roundCoordinate4(cand.lat)
+            val roundedLon = roundCoordinate4(cand.lon)
+            val tileId = tileKeyFor(roundedLat, roundedLon).tileId
+            if (allowedTiles != null && tileId !in allowedTiles) continue
+            camerasByTile.getOrPut(tileId) { ArrayList() }.add(
+                IntelTrafficCameraDto(
+                    cameraType = cand.cameraType,
+                    lat = roundedLat,
+                    lon = roundedLon,
+                    roadName = scrubExportRoadName(cand.sourceRoadName),
+                    month = coarsenTimestampToYearMonth(cand.updatedAtMs),
+                    corroboratedTrafficLight = cand.corroboratedTrafficLight
+                )
+            )
+        }
+        return camerasByTile
+    }
+
+    /**
+     * Builds a scrubbed, tile-grouped [IntelPackDocument] from local Room entities and
+     * corroborated `IDEA-01` promoted RLC cameras.
      * Enforces:
      * - Fixed `0.25° × 0.25°` tile membership capped to [MAX_SELECTED_TILES] (`20`).
+     * - `roundCoordinate4` (`~11 m`) on hotspots/lockouts/cameras and `roundCoordinate5` (`~1.1 m`) on road controls.
+     * - 60 m greedy hotspot clustering + 3-tier hit-count bucketing.
+     * - Highway-only `roadName` scrubbing (`""` on non-highway surface streets).
+     * - 3-way [IntelRoadFilter] (`ALL_ROADS`, `THIN_SURFACE_STREETS`, `HIGHWAYS_ONLY`).
      * - UTC `"YYYY-MM"` timestamp coarsening.
      * - Hard Ka / Laser / POP lockout stripping (count recorded in `strippedProtectedLockoutCount`).
      * - `USER_LOCKED` (`userLocked && !userDeleted`) road-control filtering.
-     * - `mrcdConfirmed == true` validated camera filtering.
+     * - `mrcdConfirmed == true` / `corroboratedTrafficLight == true` validated camera filtering with `<= 45.0 m` dedup.
      * - Zero breadcrumbs, garages, Home/Work pins, vehicle profiles, or API keys.
      */
     fun buildPackDocument(
@@ -543,177 +1102,54 @@ object IntelPackCodec {
         roadControls: List<LearnedRoadControlEntity> = emptyList(),
         trafficCameras: List<TrafficCameraEntity> = emptyList(),
         importedCameras: List<ImportedTrafficCameraEntity> = emptyList(),
-        extraMrcdConfirmedCameraIds: Set<String> = emptySet()
+        extraMrcdConfirmedCameraIds: Set<String> = emptySet(),
+        promotedRlcCameras: List<TrafficCamera> = emptyList()
     ): IntelPackDocument {
         val normalizedTileIds = normalizeSelectedTileIds(options.selectedTileIds)
         val allowedTiles = normalizedTileIds.toSet()
 
-        val hotspotsByTile = LinkedHashMap<String, MutableList<IntelRadarHotspotDto>>()
-        val lockoutsByTile = LinkedHashMap<String, MutableList<IntelLockoutDto>>()
-        val roadControlsByTile = LinkedHashMap<String, MutableList<IntelRoadControlDto>>()
-        val camerasByTile = LinkedHashMap<String, MutableList<IntelTrafficCameraDto>>()
-
-        // 1. Verified radar hotspots (aggregated per quantized spot + band + freq + month)
-        if (options.includeHotspots && allowedTiles.isNotEmpty()) {
-            val grouped = LinkedHashMap<HotspotGroupKey, HotspotAccumulator>()
-            for (i in alertHistory.indices) {
-                val entity = alertHistory[i]
-                if (!isEligibleHotspotForExport(entity)) continue
-                val tileId = tileKeyFor(entity.lat, entity.lng).tileId
-                if (tileId !in allowedTiles) continue
-                val band = parseRadarBand(entity.radarBand) ?: continue
-                val freqMhz = Bogey.normalizeGhzToMhz(entity.frequencyGhz)
-                val ts = entity.occurredAtMs.takeIf { it > 0L }
-                    ?: entity.endedAtMs.takeIf { it > 0L }
-                    ?: entity.startedAtMs
-                val month = coarsenTimestampToYearMonth(ts)
-                val key = HotspotGroupKey(
-                    tileId = tileId,
-                    band = band,
-                    frequencyMhz = freqMhz,
-                    latBucket = (entity.lat * 10_000.0).roundToLong(),
-                    lonBucket = (entity.lng * 10_000.0).roundToLong(),
-                    month = month
-                )
-                val acc = grouped[key]
-                if (acc == null) {
-                    grouped[key] = HotspotAccumulator(
-                        tileId = tileId,
-                        band = band,
-                        frequencyMhz = freqMhz,
-                        latSum = entity.lat,
-                        lonSum = entity.lng,
-                        hitCount = 1,
-                        month = month,
-                        mrcdConfirmed = entity.mrcdConfirmed
-                    )
-                } else {
-                    acc.latSum += entity.lat
-                    acc.lonSum += entity.lng
-                    acc.hitCount += 1
-                    if (entity.mrcdConfirmed) acc.mrcdConfirmed = true
-                }
-            }
-            for (acc in grouped.values) {
-                hotspotsByTile.getOrPut(acc.tileId) { ArrayList() }.add(
-                    IntelRadarHotspotDto(
-                        band = acc.band,
-                        frequencyMhz = acc.frequencyMhz,
-                        lat = acc.latSum / acc.hitCount.toDouble(),
-                        lon = acc.lonSum / acc.hitCount.toDouble(),
-                        hitCount = acc.hitCount,
-                        month = acc.month,
-                        mrcdConfirmed = acc.mrcdConfirmed
-                    )
-                )
-            }
+        val hotspotsByTile = if (options.includeHotspots && allowedTiles.isNotEmpty()) {
+            clusterHotspotsForExport(
+                alertHistory = alertHistory,
+                roadFilter = options.roadFilter
+            )
+        } else {
+            emptyMap()
         }
 
-        // 2. Directional auto-mutes / lockouts (hard-strip Ka, Laser, POP)
-        var strippedProtected = 0
-        if (options.includeLockouts && allowedTiles.isNotEmpty()) {
-            for (i in autoMuteZones.indices) {
-                val zone = autoMuteZones[i]
-                if (!zone.enabled || zone.alertSource() != AlertSource.RADAR) continue
-                if (!isValidLatLon(zone.lat, zone.lng)) continue
-                val tileId = tileKeyFor(zone.lat, zone.lng).tileId
-                if (tileId !in allowedTiles) continue
-                val band = zone.resolvedRadarBand() ?: continue
-                if (band == RadarBand.UNKNOWN) continue
-                if (!LockoutEngine.isIntelPackLockoutBandAllowed(band)) {
-                    strippedProtected++
-                    continue
-                }
-                val freqMhz = Bogey.normalizeGhzToMhz(zone.frequencyGhz)
-                val cleanRadius = zone.radiusMeters
-                    .takeIf { it.isFinite() && it > 0.0 }
-                    ?.coerceIn(40.0, 600.0)
-                    ?: 180.0
-                val cleanBearing = zone.bearingDeg?.takeIf { it.isFinite() }?.let { normalizeBearing(it) }
-                lockoutsByTile.getOrPut(tileId) { ArrayList() }.add(
-                    IntelLockoutDto(
-                        band = band,
-                        frequencyMhz = freqMhz,
-                        lat = zone.lat,
-                        lon = zone.lng,
-                        radiusMeters = cleanRadius,
-                        bearingDeg = cleanBearing,
-                        matchHeading = zone.matchHeading && cleanBearing != null,
-                        roadName = sanitizeRoadName(zone.roadName),
-                        month = coarsenTimestampToYearMonth(zone.createdAtMs)
-                    )
-                )
-            }
+        val (lockoutsByTile, strippedProtected) = if (options.includeLockouts && allowedTiles.isNotEmpty()) {
+            collectLockoutsForExport(
+                autoMuteZones = autoMuteZones,
+                roadFilter = options.roadFilter,
+                allowedTiles = allowedTiles
+            )
+        } else {
+            emptyMap<String, List<IntelLockoutDto>>() to 0
         }
 
-        // 3. Manual road-control overrides (strictly USER_LOCKED && !userDeleted)
-        if (options.includeRoadControls && allowedTiles.isNotEmpty()) {
-            for (i in roadControls.indices) {
-                val ctrl = roadControls[i]
-                if (!isEligibleRoadControlForExport(ctrl)) continue
-                val tileId = tileKeyFor(ctrl.latitude, ctrl.longitude).tileId
-                if (tileId !in allowedTiles) continue
-                val type = parseRoadControlType(ctrl.controlType) ?: continue
-                val ts = ctrl.lastSeenAtMs.takeIf { it > 0L } ?: ctrl.createdAtMs
-                roadControlsByTile.getOrPut(tileId) { ArrayList() }.add(
-                    IntelRoadControlDto(
-                        controlType = type,
-                        lat = ctrl.latitude,
-                        lon = ctrl.longitude,
-                        roadName = sanitizeRoadName(ctrl.roadName.orEmpty()),
-                        month = coarsenTimestampToYearMonth(ts)
-                    )
-                )
-            }
+        val roadControlsByTile = if (options.includeRoadControls && allowedTiles.isNotEmpty()) {
+            collectRoadControlsForExport(
+                roadControls = roadControls,
+                roadFilter = options.roadFilter,
+                allowedTiles = allowedTiles
+            )
+        } else {
+            emptyMap()
         }
 
-        // 4. Validated traffic cameras (strictly mrcdConfirmed == true)
-        if (options.includeCameras && allowedTiles.isNotEmpty()) {
-            val confirmedIds = LinkedHashSet<String>()
-            confirmedIds.addAll(extractMrcdConfirmedCameraIds(alertHistory, autoMuteZones))
-            for (id in extraMrcdConfirmedCameraIds) {
-                val trimmed = id.trim()
-                if (trimmed.isNotEmpty()) confirmedIds.add(trimmed)
-            }
-            if (confirmedIds.isNotEmpty()) {
-                val emittedCamIds = HashSet<String>()
-                for (i in trafficCameras.indices) {
-                    val cam = trafficCameras[i]
-                    val camId = cam.id.trim()
-                    if (camId !in confirmedIds || !emittedCamIds.add(camId)) continue
-                    if (!isValidLatLon(cam.lat, cam.lng)) continue
-                    val tileId = tileKeyFor(cam.lat, cam.lng).tileId
-                    if (tileId !in allowedTiles) continue
-                    val camType = parseTrafficCameraType(cam.cameraType)
-                    camerasByTile.getOrPut(tileId) { ArrayList() }.add(
-                        IntelTrafficCameraDto(
-                            cameraType = camType,
-                            lat = cam.lat,
-                            lon = cam.lng,
-                            roadName = sanitizeRoadName(cam.roadName),
-                            month = coarsenTimestampToYearMonth(cam.updatedAtMs)
-                        )
-                    )
-                }
-                for (i in importedCameras.indices) {
-                    val cam = importedCameras[i]
-                    val camId = cam.id.trim()
-                    if (camId !in confirmedIds || !emittedCamIds.add(camId)) continue
-                    if (!isValidLatLon(cam.latitude, cam.longitude)) continue
-                    val tileId = tileKeyFor(cam.latitude, cam.longitude).tileId
-                    if (tileId !in allowedTiles) continue
-                    val camType = parseTrafficCameraType(cam.cameraType)
-                    camerasByTile.getOrPut(tileId) { ArrayList() }.add(
-                        IntelTrafficCameraDto(
-                            cameraType = camType,
-                            lat = cam.latitude,
-                            lon = cam.longitude,
-                            roadName = sanitizeRoadName(cam.roadName.orEmpty()),
-                            month = coarsenTimestampToYearMonth(cam.importedAtMs)
-                        )
-                    )
-                }
-            }
+        val camerasByTile = if (options.includeCameras && allowedTiles.isNotEmpty()) {
+            collectCamerasForExport(
+                alertHistory = alertHistory,
+                autoMuteZones = autoMuteZones,
+                trafficCameras = trafficCameras,
+                importedCameras = importedCameras,
+                extraMrcdConfirmedCameraIds = extraMrcdConfirmedCameraIds,
+                promotedRlcCameras = promotedRlcCameras,
+                roadFilter = options.roadFilter,
+                allowedTiles = allowedTiles
+            )
+        } else {
+            emptyMap()
         }
 
         val tileMap = LinkedHashMap<String, IntelTilePayload>()
@@ -729,10 +1165,10 @@ object IntelPackCodec {
             }
         }
 
-        val resolvedHandle = if (options.exportAnonymously) {
-            ANONYMOUS_CONTRIBUTOR_HANDLE
-        } else {
-            sanitizeContributorHandle(options.contributorHandle, ANONYMOUS_CONTRIBUTOR_HANDLE)
+        val resolvedHandle = when {
+            options.exportAnonymously -> ANONYMOUS_CONTRIBUTOR_HANDLE
+            options.rotateHandleForExport -> generateScoutHandle()
+            else -> sanitizeContributorHandle(options.contributorHandle, ANONYMOUS_CONTRIBUTOR_HANDLE)
         }
         val resolvedPackId = options.packId
             ?.trim()
@@ -818,9 +1254,9 @@ object IntelPackCodec {
                 if (h.frequencyMhz != null && h.frequencyMhz > 0) {
                     sb.append(",\"frequencyMhz\":").append(h.frequencyMhz)
                 }
-                sb.append(",\"lat\":").append(h.lat)
-                sb.append(",\"lon\":").append(h.lon)
-                sb.append(",\"hitCount\":").append(h.hitCount.coerceAtLeast(1))
+                sb.append(",\"lat\":").append(roundCoordinate4(h.lat))
+                sb.append(",\"lon\":").append(roundCoordinate4(h.lon))
+                sb.append(",\"hitCount\":").append(h.hitCount.coerceIn(1, 3))
                 sb.append(",\"month\":")
                 appendJsonString(sb, sanitizeYearMonth(h.month))
                 sb.append(",\"mrcdConfirmed\":").append(h.mrcdConfirmed)
@@ -837,15 +1273,15 @@ object IntelPackCodec {
                 if (l.frequencyMhz != null && l.frequencyMhz > 0) {
                     sb.append(",\"frequencyMhz\":").append(l.frequencyMhz)
                 }
-                sb.append(",\"lat\":").append(l.lat)
-                sb.append(",\"lon\":").append(l.lon)
+                sb.append(",\"lat\":").append(roundCoordinate4(l.lat))
+                sb.append(",\"lon\":").append(roundCoordinate4(l.lon))
                 sb.append(",\"radiusMeters\":").append(safeRadius)
                 if (safeBearing != null) {
                     sb.append(",\"bearingDeg\":").append(safeBearing)
                 }
                 sb.append(",\"matchHeading\":").append(l.matchHeading && safeBearing != null)
                 sb.append(",\"roadName\":")
-                appendJsonString(sb, sanitizeRoadName(l.roadName))
+                appendJsonString(sb, scrubExportRoadName(l.roadName))
                 sb.append(",\"month\":")
                 appendJsonString(sb, sanitizeYearMonth(l.month))
                 sb.append('}')
@@ -856,10 +1292,10 @@ object IntelPackCodec {
                 val rc = validControls[i]
                 sb.append("{\"controlType\":")
                 appendJsonString(sb, rc.controlType.name)
-                sb.append(",\"lat\":").append(rc.lat)
-                sb.append(",\"lon\":").append(rc.lon)
+                sb.append(",\"lat\":").append(roundCoordinate5(rc.lat))
+                sb.append(",\"lon\":").append(roundCoordinate5(rc.lon))
                 sb.append(",\"roadName\":")
-                appendJsonString(sb, sanitizeRoadName(rc.roadName))
+                appendJsonString(sb, scrubExportRoadName(rc.roadName))
                 sb.append(",\"month\":")
                 appendJsonString(sb, sanitizeYearMonth(rc.month))
                 sb.append('}')
@@ -870,12 +1306,13 @@ object IntelPackCodec {
                 val cam = validCameras[i]
                 sb.append("{\"cameraType\":")
                 appendJsonString(sb, cam.cameraType.name)
-                sb.append(",\"lat\":").append(cam.lat)
-                sb.append(",\"lon\":").append(cam.lon)
+                sb.append(",\"lat\":").append(roundCoordinate4(cam.lat))
+                sb.append(",\"lon\":").append(roundCoordinate4(cam.lon))
                 sb.append(",\"roadName\":")
-                appendJsonString(sb, sanitizeRoadName(cam.roadName))
+                appendJsonString(sb, scrubExportRoadName(cam.roadName))
                 sb.append(",\"month\":")
                 appendJsonString(sb, sanitizeYearMonth(cam.month))
+                sb.append(",\"corroboratedTrafficLight\":").append(cam.corroboratedTrafficLight)
                 sb.append('}')
             }
             sb.append("]}")
@@ -1030,13 +1467,15 @@ object IntelPackCodec {
                         if (!isValidLatLon(lat, lon)) continue
                         val roadName = sanitizeRoadName(asTrimmedString(map["roadName"]))
                         val month = sanitizeYearMonth(asString(map["month"]), fallbackEpochMs = 0L)
+                        val corroboratedTrafficLight = asBoolean(map["corroboratedTrafficLight"]) ?: false
                         cameras.add(
                             IntelTrafficCameraDto(
                                 cameraType = camType,
                                 lat = lat,
                                 lon = lon,
                                 roadName = roadName,
-                                month = month
+                                month = month,
+                                corroboratedTrafficLight = corroboratedTrafficLight
                             )
                         )
                     }
@@ -1276,11 +1715,14 @@ object IntelPackCodec {
         return cleaned.ifEmpty { fallback }
     }
 
-    fun resolveExportContributorHandle(prefs: IntelSharePrefs): String {
-        return if (prefs.exportAnonymously) {
-            ANONYMOUS_CONTRIBUTOR_HANDLE
-        } else {
-            sanitizeContributorHandle(prefs.contributorHandle, ANONYMOUS_CONTRIBUTOR_HANDLE)
+    fun resolveExportContributorHandle(
+        prefs: IntelSharePrefs,
+        random: Random = Random.Default
+    ): String {
+        return when {
+            prefs.exportAnonymously -> ANONYMOUS_CONTRIBUTOR_HANDLE
+            prefs.rotateHandlePerExport -> generateScoutHandle(random)
+            else -> sanitizeContributorHandle(prefs.contributorHandle, ANONYMOUS_CONTRIBUTOR_HANDLE)
         }
     }
 
@@ -1306,7 +1748,8 @@ object IntelPackCodec {
                     } else {
                         IntelSharePrefs(
                             contributorHandle = cleanHandle,
-                            exportAnonymously = asBoolean(root["exportAnonymously"]) ?: false
+                            exportAnonymously = asBoolean(root["exportAnonymously"]) ?: false,
+                            rotateHandlePerExport = asBoolean(root["rotateHandlePerExport"]) ?: false
                         )
                     }
                 }
@@ -1318,7 +1761,8 @@ object IntelPackCodec {
 
         val generated = IntelSharePrefs(
             contributorHandle = generateScoutHandle(random),
-            exportAnonymously = false
+            exportAnonymously = false,
+            rotateHandlePerExport = false
         )
         saveIntelSharePrefs(file, generated)
         return generated
@@ -1329,11 +1773,12 @@ object IntelPackCodec {
             prefs.contributorHandle,
             fallback = generateScoutHandle()
         )
-        val sb = StringBuilder(128)
+        val sb = StringBuilder(160)
         sb.append("{\"schemaVersion\":").append(CURRENT_SCHEMA_VERSION)
         sb.append(",\"contributorHandle\":")
         appendJsonString(sb, cleanHandle)
         sb.append(",\"exportAnonymously\":").append(prefs.exportAnonymously)
+        sb.append(",\"rotateHandlePerExport\":").append(prefs.rotateHandlePerExport)
         sb.append('}')
         return writeTextAtomically(file, sb.toString())
     }
@@ -1677,24 +2122,57 @@ object IntelPackCodec {
         else -> null
     }
 
-    private data class HotspotGroupKey(
-        val tileId: String,
-        val band: RadarBand,
-        val frequencyMhz: Int?,
-        val latBucket: Long,
-        val lonBucket: Long,
-        val month: String
-    )
+    private fun isValidNonZeroLatLon(lat: Double, lon: Double): Boolean {
+        return isValidLatLon(lat, lon) && (lat != 0.0 || lon != 0.0)
+    }
 
-    private data class HotspotAccumulator(
-        val tileId: String,
+    private class HotspotExportCluster(
         val band: RadarBand,
-        val frequencyMhz: Int?,
         var latSum: Double,
         var lonSum: Double,
-        var hitCount: Int,
-        val month: String,
-        var mrcdConfirmed: Boolean
+        var rawClusterHits: Int,
+        var latestTs: Long,
+        var mrcdConfirmed: Boolean,
+        var hasHighwayRoad: Boolean
+    ) {
+        private val freqCounts = LinkedHashMap<Int, Int>()
+        private val freqLatestOrder = HashMap<Int, Int>()
+
+        val centroidLat: Double
+            get() = latSum / rawClusterHits.toDouble()
+
+        val centroidLon: Double
+            get() = lonSum / rawClusterHits.toDouble()
+
+        fun recordFrequency(freqMhz: Int, orderIndex: Int) {
+            freqCounts[freqMhz] = (freqCounts[freqMhz] ?: 0) + 1
+            freqLatestOrder[freqMhz] = orderIndex
+        }
+
+        fun dominantFrequencyMhz(): Int? {
+            if (freqCounts.isEmpty()) return null
+            var bestFreq: Int? = null
+            var bestCount = -1
+            var bestOrder = -1
+            for ((freq, count) in freqCounts) {
+                val order = freqLatestOrder[freq] ?: -1
+                if (count > bestCount || (count == bestCount && order > bestOrder)) {
+                    bestFreq = freq
+                    bestCount = count
+                    bestOrder = order
+                }
+            }
+            return bestFreq
+        }
+    }
+
+    private class MutableCameraExportCandidate(
+        val cameraType: TrafficCameraType,
+        val lat: Double,
+        val lon: Double,
+        var sourceRoadName: String,
+        var updatedAtMs: Long,
+        var corroboratedTrafficLight: Boolean
     )
 
     private fun asBoolean(value: Any?): Boolean? = when (value) {

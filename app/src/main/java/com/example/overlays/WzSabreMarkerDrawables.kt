@@ -51,7 +51,8 @@ object WzSabreMarkerDrawables {
     private data class CameraCacheKey(
         val cameraType: TrafficCameraType,
         val sizePx: Int,
-        val dimmed: Boolean
+        val dimmed: Boolean,
+        val mrcdVerified: Boolean = false
     )
 
     private data class RoadControlCacheKey(
@@ -87,6 +88,10 @@ object WzSabreMarkerDrawables {
 
     /** Crisp dark outer contrast stroke/halo (`#0F172A`) for separation over satellite tiles and heatmap blobs. */
     const val OUTER_CONTRAST_HALO_COLOR_ARGB: Int = 0xFF0F172A.toInt()
+
+    /** High-contrast Radar Amber (`#F59E0B`) & Electric Cyan (`#00E5FF`) RF verification ring accents. */
+    const val MRCD_VERIFIED_RING_AMBER_ARGB: Int = 0xFFF59E0B.toInt()
+    const val MRCD_VERIFIED_RING_CYAN_ARGB: Int = 0xFF00E5FF.toInt()
 
     /** Smooth behind-vehicle fade window (`50 ft` -> `150 ft` behind) and full culling threshold (`> 150 ft`). */
     const val PASSED_FADE_START_FEET: Double = 50.0
@@ -329,7 +334,8 @@ object WzSabreMarkerDrawables {
         cameraType: TrafficCameraType,
         sizeDp: Float = recommendedCameraSizeDp(DEFAULT_HAZARD_ICON_SCALE),
         dimmed: Boolean = false,
-        hazardIconScale: Float? = null
+        hazardIconScale: Float? = null,
+        mrcdVerified: Boolean = false
     ): Drawable {
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val effectiveSizeDp = if (hazardIconScale != null) {
@@ -338,7 +344,12 @@ object WzSabreMarkerDrawables {
             sizeDp
         }
         val sizePx = (effectiveSizeDp * density).roundToInt().coerceIn(18, 360)
-        val bmp = createCameraBitmap(cameraType, sizePx, dimmed)
+        val bmp = createCameraBitmap(
+            cameraType = cameraType,
+            sizePx = sizePx,
+            dimmed = dimmed,
+            mrcdVerified = mrcdVerified
+        )
         return BitmapDrawable(context.resources, bmp)
     }
 
@@ -378,14 +389,15 @@ object WzSabreMarkerDrawables {
     fun createCameraBitmap(
         cameraType: TrafficCameraType,
         sizePx: Int,
-        dimmed: Boolean = false
+        dimmed: Boolean = false,
+        mrcdVerified: Boolean = false
     ): Bitmap {
         val safeSize = sizePx.coerceIn(18, 360)
-        val key = CameraCacheKey(cameraType, safeSize, dimmed)
+        val key = CameraCacheKey(cameraType, safeSize, dimmed, mrcdVerified)
         synchronized(cameraBitmapCache) {
             cameraBitmapCache[key]?.takeIf { !it.isRecycled }?.let { return it }
         }
-        val rendered = renderCameraMarkerBitmap(cameraType, safeSize, dimmed)
+        val rendered = renderCameraMarkerBitmap(cameraType, safeSize, dimmed, mrcdVerified)
         synchronized(cameraBitmapCache) {
             cameraBitmapCache[key] = rendered
             while (cameraBitmapCache.size > MAX_CACHE_ENTRIES) {
@@ -672,11 +684,15 @@ object WzSabreMarkerDrawables {
     /**
      * Renders a scaled upright traffic camera marker with a crisp `#0F172A` dark outer contrast
      * stroke/halo, white inner border, vivid camera type fill, and centered camera lens glyph.
+     * When [mrcdVerified] is `true`, surrounds the camera badge with a segmented Radar Amber
+     * (`#F59E0B`) / Electric Cyan (`#00E5FF`) RF verification ring framed inside a `#0F172A`
+     * dark contrast halo for instant recognition against unverified static cameras.
      */
     private fun renderCameraMarkerBitmap(
         cameraType: TrafficCameraType,
         size: Int,
-        dimmed: Boolean
+        dimmed: Boolean,
+        mrcdVerified: Boolean = false
     ): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -692,39 +708,89 @@ object WzSabreMarkerDrawables {
         }
 
         // #0F172A dark outer contrast halo/stroke
+        val outerHaloRadius = if (mrcdVerified) s * 0.492f else s * 0.465f
         val outerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((252 * alphaScale).roundToInt(), 15, 23, 42) // #0F172A
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy, s * 0.465f, outerHaloPaint)
+        canvas.drawCircle(cx, cy, outerHaloRadius, outerHaloPaint)
+
+        if (mrcdVerified) {
+            // Segmented Radar Amber (#F59E0B) / Electric Cyan (#00E5FF) RF verification arcs
+            // framed inside the #0F172A outer & inner dark contrast halo.
+            val ringRadius = s * 0.438f
+            val ringOval = RectF(cx - ringRadius, cy - ringRadius, cx + ringRadius, cy + ringRadius)
+            val arcStrokeWidth = (s * 0.072f).coerceAtLeast(1.8f)
+
+            val amberArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb((255 * alphaScale).roundToInt(), 245, 158, 11) // #F59E0B
+                style = Paint.Style.STROKE
+                strokeWidth = arcStrokeWidth
+                strokeCap = Paint.Cap.ROUND
+            }
+            val cyanArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb((255 * alphaScale).roundToInt(), 0, 229, 255) // #00E5FF
+                style = Paint.Style.STROKE
+                strokeWidth = arcStrokeWidth
+                strokeCap = Paint.Cap.ROUND
+            }
+
+            canvas.drawArc(ringOval, 202f, 56f, false, amberArcPaint)
+            canvas.drawArc(ringOval, 22f, 56f, false, amberArcPaint)
+            canvas.drawArc(ringOval, 292f, 56f, false, cyanArcPaint)
+            canvas.drawArc(ringOval, 112f, 56f, false, cyanArcPaint)
+        }
+
+        val whiteRimRadius = if (mrcdVerified) s * 0.335f else s * 0.395f
+        val whiteRimStroke = if (mrcdVerified) {
+            (s * 0.052f).coerceAtLeast(1.5f)
+        } else {
+            (s * 0.06f).coerceAtLeast(1.6f)
+        }
+        val fillRadius = if (mrcdVerified) s * 0.308f else s * 0.365f
+        val lensOuterRadius = if (mrcdVerified) s * 0.145f else s * 0.165f
+        val lensCoreRadius = if (mrcdVerified) s * 0.082f else s * 0.095f
 
         // Crisp white inner contrast ring
         val whiteRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((250 * alphaScale).roundToInt(), 255, 255, 255)
             style = Paint.Style.STROKE
-            strokeWidth = (s * 0.06f).coerceAtLeast(1.6f)
+            strokeWidth = whiteRimStroke
         }
-        canvas.drawCircle(cx, cy, s * 0.395f, whiteRimPaint)
+        canvas.drawCircle(cx, cy, whiteRimRadius, whiteRimPaint)
 
         // Vivid camera badge fill
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = accentFill
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy, s * 0.365f, fillPaint)
+        canvas.drawCircle(cx, cy, fillRadius, fillPaint)
 
         // Centered camera lens ring & dark aperture core (#0F172A)
         val lensOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((245 * alphaScale).roundToInt(), 255, 255, 255)
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy, s * 0.165f, lensOuterPaint)
+        canvas.drawCircle(cx, cy, lensOuterRadius, lensOuterPaint)
 
         val lensCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((252 * alphaScale).roundToInt(), 15, 23, 42)
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy, s * 0.095f, lensCorePaint)
+        canvas.drawCircle(cx, cy, lensCoreRadius, lensCorePaint)
+
+        if (mrcdVerified) {
+            val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb((245 * alphaScale).roundToInt(), 0, 229, 255)
+                style = Paint.Style.FILL
+            }
+            canvas.drawCircle(
+                cx + s * 0.026f,
+                cy - s * 0.026f,
+                (s * 0.024f).coerceAtLeast(0.9f),
+                glintPaint
+            )
+        }
 
         return bmp
     }

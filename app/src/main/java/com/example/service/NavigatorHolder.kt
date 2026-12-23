@@ -148,6 +148,10 @@ object NavigatorHolder {
     internal const val SPLIT_JUNCTION_MIN_TURN_ANGLE_DEG = 20.0
     const val DIRECTIONAL_TURN_HEADING_GATE_MIN_ANGLE_DEG: Double = 35.0
     const val DIRECTIONAL_TURN_UNALIGNED_PAST_ANCHOR_METERS: Double = 30.0
+    const val PRE_VERTEX_APPROACH_LOOKBACK_METERS: Double = 25.0
+    const val PRE_VERTEX_SHORT_LEG_MIN_CHORD_METERS: Double = 3.0
+    const val PARALLEL_CORRIDOR_MIN_SEPARATION_METERS: Double = 30.0
+    const val PARALLEL_CORRIDOR_MIN_DIVERGENCE_RATIO: Double = 0.08
     internal const val ARRIVAL_RADIUS_MAX_FEET = 150.0
     internal const val ARRIVAL_RADIUS_METERS = 45.72 // 150.0 ft strict maximum arrival radius
     internal const val ARRIVAL_PASS_BY_MIN_RADIUS_METERS = 22.86 // 75.0 ft tight pass-by radius at higher speeds
@@ -865,6 +869,41 @@ object NavigatorHolder {
         destinationEntranceExitStartedMs = null
     }
 
+    /**
+     * Resets corridor-tracking, road-snap, off-route strike, diverging cooldown, and TBT watchdog
+     * latch state cleanly when rerouting onto a parallel/distinct corridor or new destination.
+     */
+    internal fun resetCorridorAndRerouteLatchState(
+        clearRejectedCorridorHistory: Boolean = false,
+        clearAlternativeCycleState: Boolean = false,
+        clearPendingFirstFixReroute: Boolean = true
+    ) {
+        offRouteStrikeCount = 0
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
+        lastRerouteAtMs = 0L
+        pendingTimeoutRetryReroute = false
+        if (clearPendingFirstFixReroute) {
+            pendingFirstFixReroute = false
+        }
+        resetDestinationEntranceGuard()
+        lastMatchedRoutePointIndex = 0
+        passedPolylineIndex = 0
+        lastValidRoadSnappedPoint = null
+        lastObservedLateralMeters = null
+        lastMultipathJumpAtMs = 0L
+        lastMonotonicRemainingMeters = null
+        trackedStepIndex = -1
+        stepWatchdog.reset()
+        etaStabilizer.reset()
+        if (clearRejectedCorridorHistory) {
+            clearRejectedCorridors()
+        }
+        if (clearAlternativeCycleState) {
+            clearAlternativeCycleTracking()
+        }
+    }
+
     private fun normalizeCorridorName(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         val withoutTraffic = raw.substringBefore(" • +").substringBefore("+")
@@ -1018,12 +1057,18 @@ object NavigatorHolder {
 
     /**
      * Pure-JVM length-weighted fraction (`0.0..1.0`) of [candidate]'s path whose segment midpoints
-     * lie more than [DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS] away from [fastest].
+     * lie more than [corridorMeters] away from [fastest].
      */
     internal fun computeRoutePathDivergenceRatio(
         fastest: OpenRoutePlan,
-        candidate: OpenRoutePlan
+        candidate: OpenRoutePlan,
+        corridorMeters: Double = DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS
     ): Double {
+        val safeCorridorMeters = if (corridorMeters.isFinite() && corridorMeters > 0.0) {
+            corridorMeters
+        } else {
+            DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS
+        }
         val fastPts = subsampleRoutePoints(fastest.points, maxPoints = 128)
         val candPts = subsampleRoutePoints(candidate.points, maxPoints = 128)
         if (fastPts.size < 2 || candPts.size < 2) {
@@ -1044,15 +1089,61 @@ object NavigatorHolder {
                 val d = pointToSegmentMeters(mid, fastPts[j], fastPts[j + 1])
                 if (d < minDist) {
                     minDist = d
-                    if (minDist <= DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS) break
+                    if (minDist <= safeCorridorMeters) break
                 }
             }
-            if (minDist > DRIVERS_ROUTE_DIVERGENCE_CORRIDOR_METERS) {
+            if (minDist > safeCorridorMeters) {
                 divergedLen += segLen
             }
         }
         if (totalCandLen <= 0.0) return 0.0
         return (divergedLen / totalCandLen).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Pure-JVM detector returning `true` when [candidatePlan] switches onto a parallel or distinct
+     * corridor relative to [previousPlan] (including parallel avenues / frontage roads separated
+     * laterally by `>= [minLateralSeparationMeters]`, default `30.0 m`).
+     */
+    fun isParallelCorridorReroute(
+        previousPlan: OpenRoutePlan?,
+        candidatePlan: OpenRoutePlan,
+        minLateralSeparationMeters: Double = PARALLEL_CORRIDOR_MIN_SEPARATION_METERS,
+        minDivergenceRatio: Double = PARALLEL_CORRIDOR_MIN_DIVERGENCE_RATIO
+    ): Boolean {
+        if (previousPlan == null || previousPlan === candidatePlan) return false
+        if (isDirectCorridorPreviewPlan(previousPlan) || isDirectCorridorPreviewPlan(candidatePlan)) {
+            return false
+        }
+        val prevFp = computeRouteCorridorFingerprint(previousPlan)
+        val candFp = computeRouteCorridorFingerprint(candidatePlan)
+        if (arePolylinesEquivalent(previousPlan, candidatePlan) && prevFp == candFp) {
+            return false
+        }
+        if (prevFp != candFp) return true
+        val prevSummary = normalizeCorridorName(extractCleanCorridorLabel(previousPlan))
+        val candSummary = normalizeCorridorName(extractCleanCorridorLabel(candidatePlan))
+        if (prevSummary.isNotBlank() && candSummary.isNotBlank() && prevSummary != candSummary) {
+            return true
+        }
+        if (previousPlan.points.size >= 2 && candidatePlan.points.size >= 2) {
+            val safeSeparation = if (minLateralSeparationMeters.isFinite()) {
+                minLateralSeparationMeters.coerceAtLeast(5.0)
+            } else {
+                PARALLEL_CORRIDOR_MIN_SEPARATION_METERS
+            }
+            val safeRatio = if (minDivergenceRatio.isFinite()) {
+                minDivergenceRatio.coerceIn(0.01, 1.0)
+            } else {
+                PARALLEL_CORRIDOR_MIN_DIVERGENCE_RATIO
+            }
+            return computeRoutePathDivergenceRatio(
+                fastest = previousPlan,
+                candidate = candidatePlan,
+                corridorMeters = safeSeparation
+            ) >= safeRatio
+        }
+        return !arePolylinesEquivalent(previousPlan, candidatePlan)
     }
 
     /**
@@ -2295,10 +2386,21 @@ object NavigatorHolder {
         candidate: OpenRoutePlan
     ): Boolean {
         if (arePolylinesEquivalent(activePlan, candidate)) return true
+        if (activePlan.points.size >= 2 && candidate.points.size >= 2) {
+            val parallelDivergence = computeRoutePathDivergenceRatio(
+                fastest = activePlan,
+                candidate = candidate,
+                corridorMeters = PARALLEL_CORRIDOR_MIN_SEPARATION_METERS
+            )
+            if (parallelDivergence >= PARALLEL_CORRIDOR_MIN_DIVERGENCE_RATIO) {
+                return false
+            }
+        }
         val activeSummary = normalizeCorridorName(extractCleanCorridorLabel(activePlan))
         val candidateSummary = normalizeCorridorName(extractCleanCorridorLabel(candidate))
         if (activeSummary.isNotBlank() && candidateSummary.isNotBlank()) {
-            return activeSummary == candidateSummary
+            return activeSummary == candidateSummary &&
+                computeRouteCorridorFingerprint(activePlan) == computeRouteCorridorFingerprint(candidate)
         }
         if (activePlan.points.size >= 2 && candidate.points.size >= 2) {
             return computeRoutePathDivergenceRatio(activePlan, candidate) < DRIVERS_ROUTE_MIN_PATH_DIVERGENCE_RATIO
@@ -4240,6 +4342,7 @@ object NavigatorHolder {
                         usedOsrmFallback = usedOsrm,
                         fallbackReason = fallbackReason,
                         preserveCycleState = false,
+                        preserveRejectedCorridors = true,
                         previousOriginOverride = origin,
                         previousPassedIndexOverride = preReroutePassedIndex
                     )
@@ -4405,6 +4508,7 @@ object NavigatorHolder {
         updateFallbackNotice: Boolean = true,
         emitNewFallbackEventId: Boolean = true,
         preserveCycleState: Boolean = false,
+        preserveRejectedCorridors: Boolean = false,
         isCachedOfflinePlan: Boolean = false,
         previousOriginOverride: LatLngPoint? = null,
         previousPassedIndexOverride: Int? = null
@@ -4427,6 +4531,8 @@ object NavigatorHolder {
         val previousPassedIdx = previousPassedIndexOverride
             ?: maxOf(passedPolylineIndex, lastMatchedRoutePointIndex)
         val destinationChanged = previousPlan?.destination?.placeId != plan.destination.placeId
+        val switchedToParallelCorridor = !destinationChanged &&
+            isParallelCorridorReroute(previousPlan = previousPlan, candidatePlan = cleanedPlan)
         if (destinationChanged) {
             clearPreservedTraversedRouteTail()
         } else if (previousPlan != null &&
@@ -4449,12 +4555,21 @@ object NavigatorHolder {
         activePlan = cleanedPlan
         alternativePlans = alternatives
         activeAlternativeIndex = selectedIndex.coerceIn(0, (alternatives.size - 1).coerceAtLeast(0))
-        offRouteStrikeCount = 0
-        fastOffCourseConsecutiveTicks = 0
-        previousAutoRerouteCrossTrackMeters = null
-        if (destinationChanged) {
-            resetDestinationEntranceGuard()
-            clearRejectedCorridors()
+        if (destinationChanged || switchedToParallelCorridor) {
+            resetCorridorAndRerouteLatchState(
+                clearRejectedCorridorHistory = destinationChanged || (!preserveRejectedCorridors && !preserveCycleState),
+                clearAlternativeCycleState = destinationChanged,
+                clearPendingFirstFixReroute = !isDirectCorridorPreviewPlan(cleanedPlan)
+            )
+        } else {
+            offRouteStrikeCount = 0
+            fastOffCourseConsecutiveTicks = 0
+            previousAutoRerouteCrossTrackMeters = null
+            lastMatchedRoutePointIndex = 0
+            passedPolylineIndex = 0
+            lastValidRoadSnappedPoint = null
+            lastObservedLateralMeters = null
+            stepWatchdog.reset()
         }
         if (!preserveCycleState || destinationChanged || alternativesFetchedAtMs == 0L) {
             resetAlternativeCycleTracking(
@@ -4467,11 +4582,6 @@ object NavigatorHolder {
                 visitedAlternativeIndices.add(activeAlternativeIndex)
             }
         }
-        lastMatchedRoutePointIndex = 0
-        passedPolylineIndex = 0
-        lastValidRoadSnappedPoint = null
-        lastObservedLateralMeters = null
-        stepWatchdog.reset()
 
         val initialIdx = if (cleanedPlan.steps.size > 1 &&
             cleanedPlan.steps.firstOrNull()?.maneuverDirection == ManeuverDirection.DEPART
@@ -5230,29 +5340,43 @@ object NavigatorHolder {
      * Pure-JVM helper computing the true incoming approach-leg tangent (degrees `0..360`) strictly
      * *before* the maneuver corner vertex along [routePoints].
      *
-     * Locates the maneuver vertex along [routePoints] (biasing toward the active pass at/ahead of
-     * [matchedHintIndex] on looping routes) and walks backward `>= [lookbackMeters]` (default
-     * `25.0 m`) prior to the corner vertex so snapping `guardedProjection` slightly past the
-     * vertex onto the outgoing leg can never collapse `turnAngleDeg` to `0°`. Falls back safely
-     * when total pre-vertex geometry is shorter than [lookbackMeters] (requiring `>= 3.0 m`).
+     * - Locates the maneuver corner vertex along [routePoints] using a distance-based pre-hint
+     *   search window (`<= 80 m` back from [matchedHintIndex]) so dense 1–2 m polylines never
+     *   overshoot onto the outgoing leg when the vehicle snaps slightly past the vertex.
+     * - Walks backward `>= [lookbackMeters]` (default [PRE_VERTEX_APPROACH_LOOKBACK_METERS],
+     *   `25.0 m`) strictly prior to the maneuver vertex, clamped at any [previousManeuverPoint]
+     *   floor so rapid multi-step turns never wrap across an earlier turn corner.
+     * - Falls back safely on short incoming legs (`< 25.0 m`) to the leg-start-to-vertex chord
+     *   (requiring `>= [PRE_VERTEX_SHORT_LEG_MIN_CHORD_METERS]`, `3.0 m`).
      */
-    fun resolveIncomingApproachLegBearingDeg(
+    @JvmOverloads
+    fun computePreVertexIncomingApproachBearingDeg(
         routePoints: List<LatLngPoint>,
         maneuverPoint: LatLngPoint,
         matchedHintIndex: Int? = null,
-        lookbackMeters: Double = 25.0
+        lookbackMeters: Double = PRE_VERTEX_APPROACH_LOOKBACK_METERS,
+        previousManeuverPoint: LatLngPoint? = null
     ): Double? {
         if (routePoints.size < 2) return null
         if (!maneuverPoint.lat.isFinite() || !maneuverPoint.lng.isFinite()) return null
         val safeLookback = if (lookbackMeters.isFinite()) {
-            lookbackMeters.coerceAtLeast(3.0)
+            lookbackMeters.coerceAtLeast(PRE_VERTEX_SHORT_LEG_MIN_CHORD_METERS)
         } else {
-            25.0
+            PRE_VERTEX_APPROACH_LOOKBACK_METERS
         }
 
         var vertexIdx = -1
+        var bestVertexDist = Double.MAX_VALUE
         if (matchedHintIndex != null && matchedHintIndex in routePoints.indices) {
-            val scanStart = (matchedHintIndex - 8).coerceAtLeast(0)
+            var scanStart = matchedHintIndex
+            var backWalkMeters = 0.0
+            while (scanStart > 0 && backWalkMeters < 80.0) {
+                val seg = AheadFilter.haversineMeters(routePoints[scanStart - 1], routePoints[scanStart])
+                if (seg.isFinite() && seg > 0.0) {
+                    backWalkMeters += seg
+                }
+                scanStart--
+            }
             var localBestIdx = -1
             var localBestDist = Double.MAX_VALUE
             for (i in scanStart..routePoints.lastIndex) {
@@ -5263,21 +5387,66 @@ object NavigatorHolder {
                         localBestDist = d
                         localBestIdx = i
                     }
-                } else if (localBestIdx >= 0 && d > 30.0) {
+                } else if (localBestIdx >= 0 && d > 35.0) {
                     break
                 }
             }
             vertexIdx = localBestIdx
+            bestVertexDist = localBestDist
         }
         if (vertexIdx < 0) {
             vertexIdx = findNearestPointIndex(maneuverPoint, routePoints)
+            if (vertexIdx in routePoints.indices) {
+                bestVertexDist = AheadFilter.haversineMeters(routePoints[vertexIdx], maneuverPoint)
+            }
         }
-        if (vertexIdx <= 0) return null
+        while (vertexIdx > 0) {
+            val prevCandidate = routePoints[vertexIdx - 1]
+            val currCandidate = routePoints[vertexIdx]
+            val microStepMeters = AheadFilter.haversineMeters(prevCandidate, currCandidate)
+            val prevDistToManeuver = AheadFilter.haversineMeters(prevCandidate, maneuverPoint)
+            if (microStepMeters <= 0.75 && prevDistToManeuver <= bestVertexDist + 0.5) {
+                vertexIdx--
+            } else {
+                break
+            }
+        }
+        if (vertexIdx <= 0) {
+            val startPt = routePoints.firstOrNull() ?: return null
+            val directChord = AheadFilter.haversineMeters(startPt, maneuverPoint)
+            return if (directChord.isFinite() && directChord >= PRE_VERTEX_SHORT_LEG_MIN_CHORD_METERS) {
+                AheadFilter.bearingDegrees(startPt, maneuverPoint)
+            } else {
+                null
+            }
+        }
+
+        var floorIdx = 0
+        if (previousManeuverPoint != null &&
+            previousManeuverPoint.lat.isFinite() &&
+            previousManeuverPoint.lng.isFinite()
+        ) {
+            var bestPrevIdx = -1
+            var bestPrevDist = Double.MAX_VALUE
+            for (i in (vertexIdx - 1) downTo 0) {
+                val pt = routePoints.getOrNull(i) ?: continue
+                val d = AheadFilter.haversineMeters(pt, previousManeuverPoint)
+                if (d <= 15.0 && d < bestPrevDist) {
+                    bestPrevDist = d
+                    bestPrevIdx = i
+                } else if (bestPrevIdx >= 0 && d > 35.0) {
+                    break
+                }
+            }
+            if (bestPrevIdx in 0 until vertexIdx) {
+                floorIdx = bestPrevIdx
+            }
+        }
 
         val anchorPt = routePoints.getOrNull(vertexIdx) ?: return null
         var currPt = anchorPt
         var walkedMeters = 0.0
-        for (j in (vertexIdx - 1) downTo 0) {
+        for (j in (vertexIdx - 1) downTo floorIdx) {
             val prevPt = routePoints.getOrNull(j) ?: continue
             val segLen = AheadFilter.haversineMeters(prevPt, currPt)
             if (!segLen.isFinite() || segLen <= 0.05) {
@@ -5299,14 +5468,42 @@ object NavigatorHolder {
             currPt = prevPt
         }
 
-        val earliestPt = routePoints.firstOrNull() ?: return null
-        val fallbackChordMeters = AheadFilter.haversineMeters(earliestPt, anchorPt)
-        return if (fallbackChordMeters.isFinite() && fallbackChordMeters >= 3.0) {
-            AheadFilter.bearingDegrees(earliestPt, anchorPt)
+        val legStartPt = routePoints.getOrNull(floorIdx) ?: routePoints.firstOrNull() ?: return null
+        val fallbackChordMeters = AheadFilter.haversineMeters(legStartPt, anchorPt)
+        if (fallbackChordMeters.isFinite() && fallbackChordMeters >= PRE_VERTEX_SHORT_LEG_MIN_CHORD_METERS) {
+            return AheadFilter.bearingDegrees(legStartPt, anchorPt)
+        }
+        if (previousManeuverPoint != null &&
+            previousManeuverPoint.lat.isFinite() &&
+            previousManeuverPoint.lng.isFinite()
+        ) {
+            val prevToManeuverMeters = AheadFilter.haversineMeters(previousManeuverPoint, maneuverPoint)
+            if (prevToManeuverMeters.isFinite() && prevToManeuverMeters >= PRE_VERTEX_SHORT_LEG_MIN_CHORD_METERS) {
+                return AheadFilter.bearingDegrees(previousManeuverPoint, maneuverPoint)
+            }
+        }
+        val legStartToManeuverMeters = AheadFilter.haversineMeters(legStartPt, maneuverPoint)
+        return if (legStartToManeuverMeters.isFinite() && legStartToManeuverMeters >= PRE_VERTEX_SHORT_LEG_MIN_CHORD_METERS) {
+            AheadFilter.bearingDegrees(legStartPt, maneuverPoint)
         } else {
             null
         }
     }
+
+    @JvmOverloads
+    fun resolveIncomingApproachLegBearingDeg(
+        routePoints: List<LatLngPoint>,
+        maneuverPoint: LatLngPoint,
+        matchedHintIndex: Int? = null,
+        lookbackMeters: Double = PRE_VERTEX_APPROACH_LOOKBACK_METERS,
+        previousManeuverPoint: LatLngPoint? = null
+    ): Double? = computePreVertexIncomingApproachBearingDeg(
+        routePoints = routePoints,
+        maneuverPoint = maneuverPoint,
+        matchedHintIndex = matchedHintIndex,
+        lookbackMeters = lookbackMeters,
+        previousManeuverPoint = previousManeuverPoint
+    )
 
     /**
      * Pure-JVM predicate identifying directional intersection turns (`LEFT`, `RIGHT`, `SHARP_*`,
@@ -5945,10 +6142,14 @@ object NavigatorHolder {
                     else ->
                         AheadFilter.projectOntoRoute(stepTarget, plan.points)?.first
                 }
+                val prevStepPoint = steps.getOrNull(idx - 1)?.let {
+                    LatLngPoint(it.maneuverLat, it.maneuverLng)
+                }
                 val stepApproachLegBearing = resolveIncomingApproachLegBearingDeg(
                     routePoints = plan.points,
                     maneuverPoint = stepTarget,
-                    matchedHintIndex = carPointIdx.takeIf { it >= 0 }
+                    matchedHintIndex = carPointIdx.takeIf { it >= 0 },
+                    previousManeuverPoint = prevStepPoint
                 )
                 val stepNextLegBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
                 if (shouldAdvanceActiveManeuverStep(
@@ -6004,10 +6205,14 @@ object NavigatorHolder {
                 AheadFilter.haversineMeters(carPt, LatLngPoint(next.maneuverLat, next.maneuverLng))
             }
             val nextLegBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
+            val preWatchdogPrevPoint = steps.getOrNull(idx - 1)?.let {
+                LatLngPoint(it.maneuverLat, it.maneuverLng)
+            }
             val currentLegBearing = resolveIncomingApproachLegBearingDeg(
                 routePoints = plan.points,
                 maneuverPoint = preWatchdogTarget,
-                matchedHintIndex = carPointIdx.takeIf { it >= 0 }
+                matchedHintIndex = carPointIdx.takeIf { it >= 0 },
+                previousManeuverPoint = preWatchdogPrevPoint
             )
 
             val preWatchdogStepOffsetMeters: Double? = preWatchdogStep.routeOffsetMeters

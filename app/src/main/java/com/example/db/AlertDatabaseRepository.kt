@@ -15,6 +15,7 @@ import com.example.heatmap.IntelPackDocument
 import com.example.heatmap.IntelPackExportOptions
 import com.example.heatmap.IntelPackImportOptions
 import com.example.heatmap.IntelPackImportResult
+import com.example.heatmap.IntelRoadFilter
 import com.example.heatmap.IntelSharePrefs
 import com.example.heatmap.IntelTileCountSummary
 import com.example.heatmap.IntelTileKey
@@ -189,11 +190,12 @@ class AlertDatabaseRepository(
 
         /**
          * Pure-JVM per-tile ground-truth count aggregator aligned 1:1 with
-         * [IntelPackCodec.buildPackDocument] eligibility rules:
-         * - Verified radar hotspots (grouped per quantized spot/band/freq/month)
-         * - Enabled non-protected radar lockouts (Ka/Laser/POP hard-excluded)
-         * - Manually locked road controls (`userLocked && !userDeleted && status != DISMISSED`)
-         * - `mrcdConfirmed == true` validated cameras only
+         * [IntelPackCodec.buildPackDocument] eligibility, clustering, coordinate rounding,
+         * [IntelRoadFilter], and corroborated `IDEA-01` RLC camera merge rules:
+         * - Verified radar hotspots (60 m greedy clustering, `roundCoordinate4` tile assignment)
+         * - Enabled non-protected radar lockouts (Ka/Laser/POP hard-excluded, `roundCoordinate4`)
+         * - Manually locked road controls (`userLocked && !userDeleted && status != DISMISSED`, `roundCoordinate5`)
+         * - `mrcdConfirmed == true` / `corroboratedTrafficLight == true` cameras (`<= 45.0 m` dedup, `roundCoordinate4`)
          */
         fun computeIntelTileCountSummaries(
             alertHistory: List<AlertHistoryEntity>,
@@ -201,74 +203,37 @@ class AlertDatabaseRepository(
             roadControls: List<LearnedRoadControlEntity>,
             trafficCameras: List<TrafficCameraEntity>,
             importedCameras: List<ImportedTrafficCameraEntity> = emptyList(),
-            extraMrcdConfirmedCameraIds: Set<String> = emptySet()
+            extraMrcdConfirmedCameraIds: Set<String> = emptySet(),
+            roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+            promotedRlcCameras: List<TrafficCamera> = emptyList()
         ): List<IntelTileCountSummary> {
-            val hotspotBucketsByTile = HashMap<String, HashSet<String>>()
-            val lockoutCountByTile = HashMap<String, Int>()
-            val roadControlCountByTile = HashMap<String, Int>()
-            val cameraCountByTile = HashMap<String, Int>()
+            val hotspotsByTile = IntelPackCodec.clusterHotspotsForExport(
+                alertHistory = alertHistory,
+                roadFilter = roadFilter
+            )
+            val (lockoutsByTile, _) = IntelPackCodec.collectLockoutsForExport(
+                autoMuteZones = autoMuteZones,
+                roadFilter = roadFilter
+            )
+            val roadControlsByTile = IntelPackCodec.collectRoadControlsForExport(
+                roadControls = roadControls,
+                roadFilter = roadFilter
+            )
+            val camerasByTile = IntelPackCodec.collectCamerasForExport(
+                alertHistory = alertHistory,
+                autoMuteZones = autoMuteZones,
+                trafficCameras = trafficCameras,
+                importedCameras = importedCameras,
+                extraMrcdConfirmedCameraIds = extraMrcdConfirmedCameraIds,
+                promotedRlcCameras = promotedRlcCameras,
+                roadFilter = roadFilter
+            )
+
             val seenTiles = LinkedHashSet<String>()
-
-            for (i in alertHistory.indices) {
-                val entity = alertHistory[i]
-                if (!IntelPackCodec.isEligibleHotspotForExport(entity)) continue
-                val tileId = IntelPackCodec.tileKeyFor(entity.lat, entity.lng).tileId
-                seenTiles.add(tileId)
-                val bandName = entity.radarBand?.trim()?.uppercase(Locale.US).orEmpty()
-                val freqMhz = Bogey.normalizeGhzToMhz(entity.frequencyGhz)
-                val ts = entity.occurredAtMs.takeIf { it > 0L }
-                    ?: entity.endedAtMs.takeIf { it > 0L }
-                    ?: entity.startedAtMs
-                val month = IntelPackCodec.coarsenTimestampToYearMonth(ts)
-                val latBucket = (entity.lat * 10_000.0).roundToLong()
-                val lonBucket = (entity.lng * 10_000.0).roundToLong()
-                val bucketKey = "$bandName:${freqMhz ?: "any"}:$latBucket:$lonBucket:$month"
-                hotspotBucketsByTile.getOrPut(tileId) { HashSet() }.add(bucketKey)
-            }
-
-            for (i in autoMuteZones.indices) {
-                val zone = autoMuteZones[i]
-                if (!IntelPackCodec.isEligibleLockoutForExport(zone)) continue
-                val tileId = IntelPackCodec.tileKeyFor(zone.lat, zone.lng).tileId
-                seenTiles.add(tileId)
-                lockoutCountByTile[tileId] = (lockoutCountByTile[tileId] ?: 0) + 1
-            }
-
-            for (i in roadControls.indices) {
-                val ctrl = roadControls[i]
-                if (!IntelPackCodec.isEligibleRoadControlForExport(ctrl)) continue
-                val tileId = IntelPackCodec.tileKeyFor(ctrl.latitude, ctrl.longitude).tileId
-                seenTiles.add(tileId)
-                roadControlCountByTile[tileId] = (roadControlCountByTile[tileId] ?: 0) + 1
-            }
-
-            val confirmedIds = LinkedHashSet<String>()
-            confirmedIds.addAll(IntelPackCodec.extractMrcdConfirmedCameraIds(alertHistory, autoMuteZones))
-            for (id in extraMrcdConfirmedCameraIds) {
-                val clean = id.trim()
-                if (clean.isNotEmpty()) confirmedIds.add(clean)
-            }
-            if (confirmedIds.isNotEmpty()) {
-                val countedCamIds = HashSet<String>()
-                for (i in trafficCameras.indices) {
-                    val cam = trafficCameras[i]
-                    val camId = cam.id.trim()
-                    if (camId !in confirmedIds || !countedCamIds.add(camId)) continue
-                    if (!isValidCoordinate(cam.lat, cam.lng)) continue
-                    val tileId = IntelPackCodec.tileKeyFor(cam.lat, cam.lng).tileId
-                    seenTiles.add(tileId)
-                    cameraCountByTile[tileId] = (cameraCountByTile[tileId] ?: 0) + 1
-                }
-                for (i in importedCameras.indices) {
-                    val cam = importedCameras[i]
-                    val camId = cam.id.trim()
-                    if (camId !in confirmedIds || !countedCamIds.add(camId)) continue
-                    if (!isValidCoordinate(cam.latitude, cam.longitude)) continue
-                    val tileId = IntelPackCodec.tileKeyFor(cam.latitude, cam.longitude).tileId
-                    seenTiles.add(tileId)
-                    cameraCountByTile[tileId] = (cameraCountByTile[tileId] ?: 0) + 1
-                }
-            }
+            seenTiles.addAll(hotspotsByTile.keys)
+            seenTiles.addAll(lockoutsByTile.keys)
+            seenTiles.addAll(roadControlsByTile.keys)
+            seenTiles.addAll(camerasByTile.keys)
 
             val summaries = ArrayList<IntelTileCountSummary>(seenTiles.size)
             for (tileId in seenTiles) {
@@ -276,10 +241,10 @@ class AlertDatabaseRepository(
                 val summary = IntelTileCountSummary(
                     tileId = key.tileId,
                     bounds = IntelPackCodec.tileBounds(key),
-                    hotspotCount = hotspotBucketsByTile[tileId]?.size ?: 0,
-                    lockoutCount = lockoutCountByTile[tileId] ?: 0,
-                    roadControlCount = roadControlCountByTile[tileId] ?: 0,
-                    cameraCount = cameraCountByTile[tileId] ?: 0
+                    hotspotCount = hotspotsByTile[tileId]?.size ?: 0,
+                    lockoutCount = lockoutsByTile[tileId]?.size ?: 0,
+                    roadControlCount = roadControlsByTile[tileId]?.size ?: 0,
+                    cameraCount = camerasByTile[tileId]?.size ?: 0
                 )
                 if (summary.totalCount > 0) {
                     summaries.add(summary)
@@ -1976,7 +1941,11 @@ class AlertDatabaseRepository(
         )
     }
 
-    suspend fun computeExportableIntelTileSummaries(): List<IntelTileCountSummary> {
+    suspend fun computeExportableIntelTileSummaries(
+        roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+        promotedRlcCameras: List<TrafficCamera> = emptyList(),
+        extraMrcdConfirmedCameraIds: Set<String> = emptySet()
+    ): List<IntelTileCountSummary> {
         return withContext(Dispatchers.IO) {
             val alerts = alertDao.getAllAlerts()
             val zones = zoneDao.getAllZones().also { cachedAutoMuteZones = it }
@@ -1988,13 +1957,18 @@ class AlertDatabaseRepository(
                 autoMuteZones = zones,
                 roadControls = roadControls,
                 trafficCameras = trafficCameras,
-                importedCameras = importedCameras
+                importedCameras = importedCameras,
+                extraMrcdConfirmedCameraIds = extraMrcdConfirmedCameraIds,
+                roadFilter = roadFilter,
+                promotedRlcCameras = promotedRlcCameras
             )
         }
     }
 
     suspend fun exportIntelPackJson(
-        options: IntelPackExportOptions
+        options: IntelPackExportOptions,
+        promotedRlcCameras: List<TrafficCamera> = emptyList(),
+        extraMrcdConfirmedCameraIds: Set<String> = emptySet()
     ): Pair<IntelPackDocument, String> {
         return withContext(Dispatchers.IO) {
             val alerts = if (options.includeHotspots || options.includeCameras) {
@@ -2028,7 +2002,9 @@ class AlertDatabaseRepository(
                 autoMuteZones = zones,
                 roadControls = roadControls,
                 trafficCameras = trafficCameras,
-                importedCameras = importedCameras
+                importedCameras = importedCameras,
+                extraMrcdConfirmedCameraIds = extraMrcdConfirmedCameraIds,
+                promotedRlcCameras = promotedRlcCameras
             )
             val json = IntelPackCodec.encodePackJson(document)
             document to json

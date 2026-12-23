@@ -22,6 +22,7 @@ import com.example.heatmap.ChartTimeWindow
 import com.example.heatmap.HeatmapAlertGroup
 import com.example.heatmap.HeatmapClusterSignature
 import com.example.heatmap.HeatmapSpatialCluster
+import com.example.heatmap.HomeWorkTileIntersection
 import com.example.heatmap.ImportedIntelPackRecord
 import com.example.heatmap.IntelPackCodec
 import com.example.heatmap.IntelPackDocument
@@ -29,6 +30,7 @@ import com.example.heatmap.IntelPackExportOptions
 import com.example.heatmap.IntelPackImportOptions
 import com.example.heatmap.IntelPackImportResult
 import com.example.heatmap.IntelPackPreviewSummary
+import com.example.heatmap.IntelRoadFilter
 import com.example.heatmap.IntelSharePrefs
 import com.example.heatmap.IntelTileCountSummary
 import com.example.heatmap.MergeBackupPlan
@@ -128,7 +130,9 @@ data class ShareIntelUiState(
         contributorHandle = IntelPackCodec.ANONYMOUS_CONTRIBUTOR_HANDLE,
         exportAnonymously = false
     ),
-    val importedPacks: List<ImportedIntelPackRecord> = emptyList()
+    val importedPacks: List<ImportedIntelPackRecord> = emptyList(),
+    val roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+    val homeWorkIntersection: HomeWorkTileIntersection = HomeWorkTileIntersection()
 )
 
 data class PermissionStatusSnapshot(
@@ -457,7 +461,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         scope = viewModelScope,
         alertDbRepository = alertDbRepository,
         settings = settings,
-        saveSettings = ::saveSettings
+        saveSettings = ::saveSettings,
+        appContext = application.applicationContext
     )
 
     private val navSearchDelegate = NavigationSearchDelegate(
@@ -520,20 +525,34 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val importedIntelPacks: StateFlow<List<ImportedIntelPackRecord>> get() = heatmapDelegate.importedIntelPacks
     val exportableIntelTileSummaries: StateFlow<List<IntelTileCountSummary>>
         get() = heatmapDelegate.exportableIntelTileSummaries
+    val intelExportRoadFilter: StateFlow<IntelRoadFilter>
+        get() = heatmapDelegate.intelExportRoadFilter
     val shareIntelUiState: StateFlow<ShareIntelUiState> =
         combine(
-            _isShareIntelMode,
-            heatmapDelegate.selectedIntelExportTileIds,
-            heatmapDelegate.exportableIntelTileSummaries,
-            heatmapDelegate.intelSharePrefs,
-            heatmapDelegate.importedIntelPacks
-        ) { inMode, selectedIds, summaries, prefs, packs ->
-            ShareIntelUiState(
-                isShareIntelMode = inMode,
-                selectedTileIds = selectedIds,
-                tileCounts = summaries.associateBy { it.tileId },
-                prefs = prefs,
-                importedPacks = packs
+            combine(
+                _isShareIntelMode,
+                heatmapDelegate.selectedIntelExportTileIds,
+                heatmapDelegate.exportableIntelTileSummaries,
+                heatmapDelegate.intelSharePrefs,
+                heatmapDelegate.importedIntelPacks
+            ) { inMode, selectedIds, summaries, prefs, packs ->
+                ShareIntelUiState(
+                    isShareIntelMode = inMode,
+                    selectedTileIds = selectedIds,
+                    tileCounts = summaries.associateBy { it.tileId },
+                    prefs = prefs,
+                    importedPacks = packs
+                )
+            },
+            heatmapDelegate.intelExportRoadFilter,
+            favoriteDestinations
+        ) { baseState, roadFilter, favorites ->
+            baseState.copy(
+                roadFilter = roadFilter,
+                homeWorkIntersection = IntelPackCodec.computeHomeWorkTileIntersection(
+                    selectedTileIds = baseState.selectedTileIds,
+                    favorites = favorites
+                )
             )
         }
             .distinctUntilChanged()
@@ -3526,6 +3545,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun setSelectedIntelExportTiles(tileIds: Collection<String>) =
         heatmapDelegate.setSelectedIntelExportTiles(tileIds)
     fun clearSelectedIntelExportTiles() = heatmapDelegate.clearSelectedIntelExportTiles()
+    fun setIntelExportRoadFilter(filter: IntelRoadFilter) =
+        heatmapDelegate.setIntelExportRoadFilter(filter)
+    fun dropIntelExportTiles(tileIds: Set<String>) =
+        heatmapDelegate.dropIntelExportTiles(tileIds)
     fun updateIntelContributorHandle(rawHandle: String): IntelSharePrefs =
         heatmapDelegate.updateIntelContributorHandle(rawHandle)
     fun regenerateIntelScoutHandle(): IntelSharePrefs =
@@ -3603,6 +3626,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         pin: com.example.state.HeatmapRoadControlPin,
         enabled: Boolean
     ) = heatmapDelegate.setTrafficLightRlcMrcdLockout(pin, enabled, serviceRunning.value)
+    fun demoteHeatmapRoadControlFromRlc(pin: com.example.state.HeatmapRoadControlPin) =
+        heatmapDelegate.demoteHeatmapRoadControlFromRlc(pin)
+    fun restoreHeatmapRoadControlToRlc(pin: com.example.state.HeatmapRoadControlPin) =
+        heatmapDelegate.restoreHeatmapRoadControlToRlc(pin)
     fun clearSabreHistory() = heatmapDelegate.clearSabreHistory()
 
     fun toggleInstantMute60s() {

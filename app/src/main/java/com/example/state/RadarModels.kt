@@ -2400,7 +2400,9 @@ data class TrafficCamera(
     val speedLimitMph: Int? = null,
     val roadName: String = "",
     val source: String = "OSM",
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val mrcdVerified: Boolean = false,
+    val promotedFromRoadControlId: String? = null
 )
 
 data class ActiveCameraAlert(
@@ -2409,7 +2411,8 @@ data class ActiveCameraAlert(
     val announcedAtMs: Long = System.currentTimeMillis(),
     val isSuppressedByLockout: Boolean = false,
     val matchedLockoutId: String? = null,
-    val mrcdConfirmed: Boolean = false
+    val mrcdConfirmed: Boolean = false,
+    val suppressedByLiveMrcdRf: Boolean = false
 ) {
     val distanceMiles: Double get() = distanceMeters / 1609.344
 
@@ -3120,7 +3123,10 @@ data class HeatmapRoadControlPin(
     val headingDeg: Double? = null,
     val coLocatedCameraId: String? = null,
     val coLocatedCameraType: TrafficCameraType? = null,
-    val isRlcMrcdMuted: Boolean = false
+    val isRlcMrcdMuted: Boolean = false,
+    val isMrcdPromotedRlc: Boolean = false,
+    val isDemotedFromRlc: Boolean = false,
+    val mrcdPassCount: Int = 0
 ) {
     val totalPassCount: Int
         get() = (stopCount + passThroughCount).coerceAtLeast(distinctTripCount)
@@ -3131,6 +3137,18 @@ data class HeatmapRoadControlPin(
             (coLocatedCameraType == TrafficCameraType.RED_LIGHT_CAMERA ||
                 coLocatedCameraType == TrafficCameraType.COMBINED)
 }
+
+/**
+ * Pure-JVM sidecar record persisted atomically in `filesDir/demoted_rlc_promotions.json`
+ * when a driver demotes an `IDEA-01` MRCD-promoted Red-Light Camera back to a Traffic Light
+ * (zero Room schema migration).
+ */
+data class DemotedRlcPromotionEntry(
+    val nodeId: String,
+    val latitude: Double,
+    val longitude: Double,
+    val demotedAtMs: Long = 0L
+)
 
 /**
  * Merged road control (confirmed learned node or non-suppressed cached OSM node) within the

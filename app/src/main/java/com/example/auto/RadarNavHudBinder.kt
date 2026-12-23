@@ -19,16 +19,20 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.car.app.CarToast
 import com.example.R
+import com.example.audio.AlertAudioManager
 import com.example.phone.RouteOverviewGeometry
 import com.example.sabre.AheadFilter
 import com.example.service.AddressDisplayFormatter
 import com.example.service.RadarForegroundService
 import com.example.service.SelfModeDriveReplayEngine
+import com.example.service.TrafficCameraAlertEngine
 import com.example.service.WzSabreBannerManager
+import com.example.state.ActiveCameraAlert
 import com.example.state.ActiveNavigationState
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatItem
+import com.example.state.ActiveThreatSource
 import com.example.state.AverageSpeedZoneState
 import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
@@ -44,6 +48,7 @@ import com.example.state.MapViewTheme
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RadarHudSettings
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.SabreHeatZone
@@ -202,6 +207,147 @@ internal class RadarNavHudBinder(
                 riskScore >= 30 -> RadarNavScreen.Companion.CorridorStatusLevel.MODERATE_RISK
                 else -> RadarNavScreen.Companion.CorridorStatusLevel.CLEAR
             }
+        }
+
+        private const val STATIC_CAMERA_BANNER_DEDUP_RADIUS_METERS = 60.0
+
+        /**
+         * Pure-JVM predicate returning `true` when [activeCameraAlert] is actively deduplicated
+         * by live or recent (`15 s / 150 m`) MRCD/GATSO RF so Android Auto suppresses rendering a
+         * duplicate static GPS camera banner alongside the `"RLC"`-badged radar card.
+         */
+        internal fun shouldSuppressStaticCameraBannerForLiveMrcdRf(
+            activeCameraAlert: ActiveCameraAlert?
+        ): Boolean = activeCameraAlert?.suppressedByLiveMrcdRf == true
+
+        /**
+         * Pure-JVM predicate returning `true` when a static `<= 650 m` GPS camera alert should be
+         * rendered on the AA hazard/camera banner slot (detector silent / not suppressed by live
+         * MRCD RF, enabled in [settings], and not trip-dismissed).
+         */
+        internal fun shouldRenderStaticCameraBanner(
+            activeCameraAlert: ActiveCameraAlert?,
+            settings: RadarHudSettings = RadarHudSettings(),
+            isDismissed: Boolean = false
+        ): Boolean {
+            val alert = activeCameraAlert ?: return false
+            if (shouldSuppressStaticCameraBannerForLiveMrcdRf(alert)) return false
+            if (isDismissed) return false
+            if (!TrafficCameraAlertEngine.isCameraTypeEnabled(alert.camera.type, settings)) return false
+            val maxMeters = TrafficCameraAlertEngine.ALERT_LOOKAHEAD_METERS.roundToInt()
+            return alert.distanceMeters in 0..maxMeters
+        }
+
+        internal fun isThreatSuppressedByLiveMrcdCameraDedup(
+            threat: ActiveThreatItem,
+            matchedRoadAlert: RoadAlert?,
+            activeCameraAlert: ActiveCameraAlert?
+        ): Boolean {
+            if (!shouldSuppressStaticCameraBannerForLiveMrcdRf(activeCameraAlert)) return false
+            val suppressedCam = activeCameraAlert?.camera ?: return false
+            if (threat.id == suppressedCam.id || "sabre_${threat.id}" == suppressedCam.id) {
+                return true
+            }
+            if (threat.sabreAlertType == SabreAlertType.CAMERA &&
+                matchedRoadAlert != null &&
+                matchedRoadAlert.lat.isFinite() &&
+                matchedRoadAlert.lng.isFinite() &&
+                suppressedCam.lat.isFinite() &&
+                suppressedCam.lng.isFinite()
+            ) {
+                val dist = AheadFilter.haversineMeters(
+                    LatLngPoint(matchedRoadAlert.lat, matchedRoadAlert.lng),
+                    LatLngPoint(suppressedCam.lat, suppressedCam.lng)
+                )
+                if (dist.isFinite() && dist <= STATIC_CAMERA_BANNER_DEDUP_RADIUS_METERS) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        internal fun isBannerSuppressedByLiveMrcdCameraDedup(
+            banner: ThreatBanner,
+            matchedRoadAlert: RoadAlert?,
+            activeCameraAlert: ActiveCameraAlert?
+        ): Boolean {
+            if (!shouldSuppressStaticCameraBannerForLiveMrcdRf(activeCameraAlert)) return false
+            val suppressedCam = activeCameraAlert?.camera ?: return false
+            if (banner.id == suppressedCam.id || "sabre_${banner.id}" == suppressedCam.id) {
+                return true
+            }
+            if (banner.sabreAlertType == SabreAlertType.CAMERA &&
+                matchedRoadAlert != null &&
+                matchedRoadAlert.lat.isFinite() &&
+                matchedRoadAlert.lng.isFinite() &&
+                suppressedCam.lat.isFinite() &&
+                suppressedCam.lng.isFinite()
+            ) {
+                val dist = AheadFilter.haversineMeters(
+                    LatLngPoint(matchedRoadAlert.lat, matchedRoadAlert.lng),
+                    LatLngPoint(suppressedCam.lat, suppressedCam.lng)
+                )
+                if (dist.isFinite() && dist <= STATIC_CAMERA_BANNER_DEDUP_RADIUS_METERS) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Pure-JVM synthesizer converting an unsuppressed `<= 650 m` [ActiveCameraAlert] into an
+         * [ActiveThreatItem] for Android Auto's hazard/camera banner slot when the detector is silent.
+         */
+        internal fun buildStaticCameraThreatItem(
+            cameraAlert: ActiveCameraAlert,
+            speedMph: Double = 0.0,
+            speedLimitMph: Int? = null,
+            settings: RadarHudSettings = RadarHudSettings()
+        ): ActiveThreatItem {
+            val cam = cameraAlert.camera
+            val distMeters = cameraAlert.distanceMeters.toDouble().coerceAtLeast(0.0)
+            val distFeet = ThreatDistanceFormatter.metersToFeet(distMeters)
+            val formattedDist = cameraAlert.formattedDistance()
+            val primaryHeader = "${cam.type.label} • $formattedDist"
+            val limitPart = cam.speedLimitMph?.let { "Limit $it mph" }
+            val roadPart = cam.roadName.takeIf { it.isNotBlank() }
+            val lockoutPart = when {
+                cameraAlert.isSuppressedByLockout && cameraAlert.mrcdConfirmed -> "MRCD CONFIRMED · LOCKOUT"
+                cameraAlert.isSuppressedByLockout -> "MUTED · LOCKOUT"
+                else -> null
+            }
+            val contextSubtitle = listOfNotNull(
+                cam.source.ifBlank { "OSM" },
+                limitPart,
+                roadPart,
+                lockoutPart
+            ).joinToString(" • ")
+            val effectiveLimit = cam.speedLimitMph ?: speedLimitMph
+            val underLimitMuted = AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
+                settings = settings,
+                currentSpeedMph = speedMph,
+                speedLimitMph = effectiveLimit
+            )
+            val isSilent = cameraAlert.isSuppressedByLockout || underLimitMuted
+            val isCritical = !isSilent && cameraAlert.distanceMeters <= 320
+            return ActiveThreatItem(
+                id = cam.id,
+                category = ActiveThreatCategory.POLICE,
+                badgeLabel = "CAMERA",
+                shortLabel = cam.type.label,
+                primaryHeader = primaryHeader,
+                contextSubtitle = contextSubtitle,
+                source = ActiveThreatSource.WAZE,
+                distanceMeters = distMeters,
+                distanceFeet = distFeet,
+                distanceMiles = cameraAlert.distanceMiles,
+                formattedDistance = formattedDist,
+                isSabreAlert = true,
+                isSilent = isSilent,
+                isCritical = isCritical,
+                sabreAlertType = SabreAlertType.CAMERA,
+                mutedRemainingSeconds = 0
+            )
         }
 
         internal fun computeWazeCompositeKeys(
@@ -505,6 +651,7 @@ internal class RadarNavHudBinder(
     )
     private var podBottomRowView: LinearLayout? = null
     private var laserJammerStateObserverJob: Job? = null
+    private var rlcCameraAlertStateObserverJob: Job? = null
     private var evTelemetryStateObserverJob: Job? = null
     private var lastAppliedTopLeftEvExpanded: Boolean = false
     private var cachedRouteOverviewEvKey: String? = null
@@ -806,6 +953,19 @@ internal class RadarNavHudBinder(
         laserJammerStateObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
             RadarAppState.laserJammerState.drop(1).collect {
                 updateTopRightAlertOverlay(syncBottomTicker = false)
+            }
+        }
+        rlcCameraAlertStateObserverJob?.cancel()
+        rlcCameraAlertStateObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
+            launch {
+                RadarAppState.corroboratedRlcPillActive.drop(1).collect {
+                    updateTopRightAlertOverlay(syncBottomTicker = false)
+                }
+            }
+            launch {
+                RadarAppState.activeCameraAlert.drop(1).collect {
+                    updateTopRightAlertOverlay(syncBottomTicker = true)
+                }
             }
         }
         evTelemetryStateObserverJob?.cancel()
@@ -2380,17 +2540,39 @@ internal class RadarNavHudBinder(
                     lng = matchedRoad?.lng ?: matchedIncident?.lng
                 )
             } else {
-                val fallback = screen.activeTopRightBanner?.takeIf { !it.isRadar && it.isSabreAlert }
-                    ?: screen.activePersistentSabreBanner?.takeIf { !it.isRadar && it.isSabreAlert }
-                fallback?.let { banner ->
-                    val matchedRoad = resolveRoadAlertForId(banner.id)
-                    BoundWazeBannerTarget(
-                        alertId = banner.id,
-                        roadAlert = matchedRoad,
-                        alertType = banner.sabreAlertType ?: matchedRoad?.type,
-                        lat = matchedRoad?.lat,
-                        lng = matchedRoad?.lng
+                val activeCamAlert = RadarAppState.activeCameraAlert.value
+                val staticCamDismissed = activeCamAlert != null &&
+                    RadarAppState.isSabreAlertDismissed(
+                        alertId = activeCamAlert.camera.id,
+                        type = SabreAlertType.CAMERA
                     )
+                if (activeCamAlert != null &&
+                    shouldRenderStaticCameraBanner(
+                        activeCameraAlert = activeCamAlert,
+                        settings = RadarAppState.settings.value,
+                        isDismissed = staticCamDismissed
+                    )
+                ) {
+                    BoundWazeBannerTarget(
+                        alertId = activeCamAlert.camera.id,
+                        roadAlert = null,
+                        alertType = SabreAlertType.CAMERA,
+                        lat = activeCamAlert.camera.lat,
+                        lng = activeCamAlert.camera.lng
+                    )
+                } else {
+                    val fallback = screen.activeTopRightBanner?.takeIf { !it.isRadar && it.isSabreAlert }
+                        ?: screen.activePersistentSabreBanner?.takeIf { !it.isRadar && it.isSabreAlert }
+                    fallback?.let { banner ->
+                        val matchedRoad = resolveRoadAlertForId(banner.id)
+                        BoundWazeBannerTarget(
+                            alertId = banner.id,
+                            roadAlert = matchedRoad,
+                            alertType = banner.sabreAlertType ?: matchedRoad?.type,
+                            lat = matchedRoad?.lat,
+                            lng = matchedRoad?.lng
+                        )
+                    }
                 }
             }
         } ?: return false
@@ -3306,21 +3488,87 @@ internal class RadarNavHudBinder(
         radarCard?.setStaticHighContrastMode(playCompliant && isMoving)
         hotspotCard?.setStaticHighContrastMode(playCompliant && isMoving)
 
-        val crowdThreats = screen.activeThreatUiState.rankedThreats.filter { threat ->
+        val settingsSnapshot = RadarAppState.settings.value
+        val activeCameraAlert = RadarAppState.activeCameraAlert.value
+        val isCorroboratedRlcPillActive = RadarAppState.corroboratedRlcPillActive.value
+
+        val baseCrowdThreats = screen.activeThreatUiState.rankedThreats.filter { threat ->
             if (threat.isRadar || threat.isHotspot || threat.category == ActiveThreatCategory.HOTSPOT) {
                 return@filter false
             }
             val matchedRoad = resolveRoadAlertForId(threat.id)
+            if (isThreatSuppressedByLiveMrcdCameraDedup(threat, matchedRoad, activeCameraAlert)) {
+                return@filter false
+            }
             if (matchedRoad != null) {
                 !RadarAppState.isSabreAlertDismissed(matchedRoad)
             } else {
                 !RadarAppState.isSabreAlertDismissed(alertId = threat.id, type = threat.sabreAlertType)
             }
         }
+        val staticCameraDismissed = activeCameraAlert != null &&
+            RadarAppState.isSabreAlertDismissed(
+                alertId = activeCameraAlert.camera.id,
+                type = SabreAlertType.CAMERA
+            )
+        val staticCameraThreat: ActiveThreatItem? = if (
+            activeCameraAlert != null &&
+            shouldRenderStaticCameraBanner(
+                activeCameraAlert = activeCameraAlert,
+                settings = settingsSnapshot,
+                isDismissed = staticCameraDismissed
+            )
+        ) {
+            val cam = activeCameraAlert.camera
+            val alreadyRepresentedInCrowd = baseCrowdThreats.any { threat ->
+                if (threat.id == cam.id || "sabre_${threat.id}" == cam.id) {
+                    true
+                } else if (threat.sabreAlertType == SabreAlertType.CAMERA) {
+                    val matchedRoad = resolveRoadAlertForId(threat.id)
+                    matchedRoad != null &&
+                        matchedRoad.lat.isFinite() &&
+                        matchedRoad.lng.isFinite() &&
+                        cam.lat.isFinite() &&
+                        cam.lng.isFinite() &&
+                        AheadFilter.haversineMeters(
+                            LatLngPoint(matchedRoad.lat, matchedRoad.lng),
+                            LatLngPoint(cam.lat, cam.lng)
+                        ) <= STATIC_CAMERA_BANNER_DEDUP_RADIUS_METERS
+                } else {
+                    false
+                }
+            }
+            if (alreadyRepresentedInCrowd) {
+                null
+            } else {
+                buildStaticCameraThreatItem(
+                    cameraAlert = activeCameraAlert,
+                    speedMph = screen.speedMph,
+                    speedLimitMph = screen.speedLimitMph,
+                    settings = settingsSnapshot
+                )
+            }
+        } else {
+            null
+        }
+        val crowdThreats: List<ActiveThreatItem> = if (staticCameraThreat == null) {
+            baseCrowdThreats
+        } else if (baseCrowdThreats.isEmpty()) {
+            listOf(staticCameraThreat)
+        } else {
+            (baseCrowdThreats + staticCameraThreat).sortedWith(
+                compareByDescending<ActiveThreatItem> { it.category.priorityRank }
+                    .thenBy { it.distanceMeters ?: Double.MAX_VALUE }
+            )
+        }
         val topCrowd = crowdThreats.firstOrNull()
         val fallbackBanner = screen.activeTopRightBanner?.takeIf { banner ->
-            if (banner.isRadar || !banner.isSabreAlert) return@takeIf false
+            if (banner.isRadar) return@takeIf false
             val matchedRoad = resolveRoadAlertForId(banner.id)
+            if (isBannerSuppressedByLiveMrcdCameraDedup(banner, matchedRoad, activeCameraAlert)) {
+                return@takeIf false
+            }
+            if (!banner.isSabreAlert) return@takeIf false
             if (matchedRoad != null) {
                 !RadarAppState.isSabreAlertDismissed(matchedRoad)
             } else {
@@ -3353,9 +3601,24 @@ internal class RadarNavHudBinder(
                 )
             }
         }
+        val previousHazardSuppressedOrClearedCamera = previousHazard != null && run {
+            val prevRoad = resolveRoadAlertForId(previousHazard.alertId)
+            val suppressedByMrcd = (previousHazard.crowdThreat != null &&
+                isThreatSuppressedByLiveMrcdCameraDedup(previousHazard.crowdThreat, prevRoad, activeCameraAlert)) ||
+                (previousHazard.fallbackBanner != null &&
+                    isBannerSuppressedByLiveMrcdCameraDedup(previousHazard.fallbackBanner, prevRoad, activeCameraAlert)) ||
+                (shouldSuppressStaticCameraBannerForLiveMrcdRf(activeCameraAlert) &&
+                    (previousHazard.alertId == activeCameraAlert?.camera?.id ||
+                        "sabre_${previousHazard.alertId}" == activeCameraAlert?.camera?.id))
+            val clearedSyntheticStaticCamera = previousHazard.crowdThreat?.badgeLabel == "CAMERA" &&
+                activeCameraAlert == null &&
+                prevRoad == null
+            suppressedByMrcd || clearedSyntheticStaticCamera
+        }
         val effectiveHazardAlert = hazardAlertClearBuffer.resolve(
             liveItem = liveHazardAlert,
-            allowBuffer = liveHazardAlert != null || !previousHazardDismissed
+            allowBuffer = liveHazardAlert != null ||
+                (!previousHazardDismissed && !previousHazardSuppressedOrClearedCamera)
         )
         val effectiveTopCrowd = effectiveHazardAlert?.crowdThreat
         val effectiveCrowdExtraCount = effectiveHazardAlert?.additionalCrowdCount ?: 0
@@ -3363,7 +3626,7 @@ internal class RadarNavHudBinder(
 
         if (!playCompliant) {
             rightWazeCard?.visibility = View.GONE
-            // 1. Top-Left Waze / TomTom Hazard Slot (strictly below THEN — single home for Waze alerts in custom mode)
+            // 1. Top-Left Waze / TomTom / Static Camera Hazard Slot (strictly below THEN — single home in custom mode)
             if (effectiveTopCrowd != null && wazeCard != null) {
                 val cleanedSubtitle = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
                     rawText = effectiveTopCrowd.contextSubtitle,
@@ -3383,18 +3646,21 @@ internal class RadarNavHudBinder(
                 stack?.setHazardAlertVisible(true)
                 val matchedRoadAlert = resolveRoadAlertForId(syncedCrowd.id)
                 val matchedIncident = screen.trafficIncidents.firstOrNull { it.id == syncedCrowd.id }
+                val matchedStaticCam = activeCameraAlert?.camera?.takeIf { it.id == syncedCrowd.id }
+                val resolvedLat = matchedRoadAlert?.lat ?: matchedIncident?.lat ?: matchedStaticCam?.lat
+                val resolvedLng = matchedRoadAlert?.lng ?: matchedIncident?.lng ?: matchedStaticCam?.lng
                 boundWazeBannerTarget = BoundWazeBannerTarget(
                     alertId = syncedCrowd.id,
                     roadAlert = matchedRoadAlert,
                     alertType = syncedCrowd.sabreAlertType ?: matchedRoadAlert?.type,
-                    lat = matchedRoadAlert?.lat ?: matchedIncident?.lat,
-                    lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
+                    lat = resolvedLat,
+                    lng = resolvedLng
                 )
                 screen.activeTopLeftWazeKeys = computeWazeCompositeKeys(
                     alertId = syncedCrowd.id,
                     alertType = syncedCrowd.sabreAlertType,
-                    lat = matchedRoadAlert?.lat ?: matchedIncident?.lat,
-                    lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
+                    lat = resolvedLat,
+                    lng = resolvedLng
                 )
             } else if (effectiveFallbackBanner != null && wazeCard != null) {
                 val sanitizedBanner = effectiveFallbackBanner.copy(
@@ -3638,7 +3904,8 @@ internal class RadarNavHudBinder(
             laserJammerConnected = resolvedJammerConnected,
             laserJammerState = resolvedJammerState,
             laserGunIdCode = resolvedLaserGunIdCode,
-            laserGunName = resolvedLaserGunName
+            laserGunName = resolvedLaserGunName,
+            corroboratedRlcPillActive = isCorroboratedRlcPillActive
         )
         syncSessionVisibilityForActiveAlert(
             isRadarOrLaserAlertVisible = radarCard?.visibility == View.VISIBLE
@@ -3646,7 +3913,7 @@ internal class RadarNavHudBinder(
 
         if (playCompliant) {
             // Single top-right priority alert slot directly beneath SESSION inside visibleArea:
-            // Strict priority: Active Radar > Live Waze Police/Hazard > Historical Hotspot
+            // Strict priority: Active Radar > Live Waze Police/Hazard/Static Camera > Historical Hotspot
             val radarVisible = radarCard?.visibility == View.VISIBLE
             if (radarVisible) {
                 boundWazeBannerTarget = null
@@ -3673,18 +3940,21 @@ internal class RadarNavHudBinder(
                 hotspotCard?.visibility = View.GONE
                 val matchedRoadAlert = resolveRoadAlertForId(syncedCrowd.id)
                 val matchedIncident = screen.trafficIncidents.firstOrNull { it.id == syncedCrowd.id }
+                val matchedStaticCam = activeCameraAlert?.camera?.takeIf { it.id == syncedCrowd.id }
+                val resolvedLat = matchedRoadAlert?.lat ?: matchedIncident?.lat ?: matchedStaticCam?.lat
+                val resolvedLng = matchedRoadAlert?.lng ?: matchedIncident?.lng ?: matchedStaticCam?.lng
                 boundWazeBannerTarget = BoundWazeBannerTarget(
                     alertId = syncedCrowd.id,
                     roadAlert = matchedRoadAlert,
                     alertType = syncedCrowd.sabreAlertType ?: matchedRoadAlert?.type,
-                    lat = matchedRoadAlert?.lat ?: matchedIncident?.lat,
-                    lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
+                    lat = resolvedLat,
+                    lng = resolvedLng
                 )
                 screen.activeTopLeftWazeKeys = computeWazeCompositeKeys(
                     alertId = syncedCrowd.id,
                     alertType = syncedCrowd.sabreAlertType,
-                    lat = matchedRoadAlert?.lat ?: matchedIncident?.lat,
-                    lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
+                    lat = resolvedLat,
+                    lng = resolvedLng
                 )
             } else if (effectiveFallbackBanner != null && rightWazeCard != null) {
                 val sanitizedBanner = effectiveFallbackBanner.copy(
@@ -3824,6 +4094,16 @@ internal class RadarNavHudBinder(
         if (threat.isSabreAlert &&
             RadarAppState.isSabreAlertDismissed(alertId = threat.id, type = threat.sabreAlertType)
         ) {
+            return
+        }
+        if (!threat.isRadar &&
+            isBannerSuppressedByLiveMrcdCameraDedup(
+                banner = threat,
+                matchedRoadAlert = resolveRoadAlertForId(threat.id),
+                activeCameraAlert = RadarAppState.activeCameraAlert.value
+            )
+        ) {
+            updateTopRightAlertOverlay()
             return
         }
         screen.activeTopRightBanner = threat
@@ -4934,6 +5214,8 @@ internal class RadarNavHudBinder(
         cancelSecondaryAlertClearBuffers()
         laserJammerStateObserverJob?.cancel()
         laserJammerStateObserverJob = null
+        rlcCameraAlertStateObserverJob?.cancel()
+        rlcCameraAlertStateObserverJob = null
         evTelemetryStateObserverJob?.cancel()
         evTelemetryStateObserverJob = null
         clearCachedRouteOverviewEvEstimate()

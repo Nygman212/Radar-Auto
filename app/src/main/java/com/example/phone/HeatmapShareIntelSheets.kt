@@ -71,6 +71,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +86,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.heatmap.HomeWorkTileIntersection
 import com.example.heatmap.ImportedIntelPackRecord
 import com.example.heatmap.IntelConflictRule
 import com.example.heatmap.IntelImportMode
@@ -93,6 +95,7 @@ import com.example.heatmap.IntelPackCodec
 import com.example.heatmap.IntelPackExportOptions
 import com.example.heatmap.IntelPackImportOptions
 import com.example.heatmap.IntelPackPreviewSummary
+import com.example.heatmap.IntelRoadFilter
 import com.example.heatmap.IntelSharePrefs
 import com.example.heatmap.IntelTileCountSummary
 import com.example.ui.theme.MonoFontFamily
@@ -222,11 +225,28 @@ fun deriveDefaultIntelRegionTags(selectedTileIds: Set<String>): List<String> {
 }
 
 /**
+ * Pure-JVM warning copy formatter for [HomeWorkTileIntersection] naming Home, Work, or Home & Work
+ * alongside the intersecting tile count.
+ */
+internal fun formatHomeWorkWarningLabel(intersection: HomeWorkTileIntersection): String {
+    val affectedArea = when {
+        intersection.hasHomeIntersection && intersection.hasWorkIntersection -> "Home & Work"
+        intersection.hasHomeIntersection -> "Home"
+        intersection.hasWorkIntersection -> "Work"
+        else -> return ""
+    }
+    val tileCount = intersection.intersectingTileIds.size
+    val tileNoun = if (tileCount == 1) "tile" else "tiles"
+    return "Selection overlaps $affectedArea ($tileCount $tileNoun)"
+}
+
+/**
  * Responsive Share Intel Mode Export sheet.
  * - Compact (`< 600 dp`): edge-to-edge Material 3 [ModalBottomSheet].
  * - Unfolded (`>= 600 dp`): centered width-capped dialog (`maxWidth = 600.dp`) with a 2-column
- *   internal layout (left: layer toggles & regional tags; right: contributor identity & privacy
- *   summary) and pinned bottom Export CTA.
+ *   internal layout (left: road filter, layer toggles & regional tags; right: contributor identity
+ *   & privacy summary), full-width Home/Work tile warning banner when applicable, and pinned bottom
+ *   Export CTA.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -241,7 +261,11 @@ fun ShareIntelExportSheet(
     onRegenerateScoutHandle: () -> Unit,
     onSetExportAnonymously: (Boolean) -> Unit,
     onExportPack: (IntelPackExportOptions) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    roadFilter: IntelRoadFilter = IntelRoadFilter.ALL_ROADS,
+    onSelectRoadFilter: (IntelRoadFilter) -> Unit = {},
+    homeWorkIntersection: HomeWorkTileIntersection = HomeWorkTileIntersection(),
+    onDropHomeWorkTiles: (Set<String>) -> Unit = {}
 ) {
     val colors = RadarTheme.colors
     val totals = remember(selectedTileIds, tileCounts) {
@@ -259,6 +283,9 @@ fun ShareIntelExportSheet(
     var exportAnonymously by remember { mutableStateOf(prefs.exportAnonymously) }
     LaunchedEffect(prefs.exportAnonymously) {
         exportAnonymously = prefs.exportAnonymously
+    }
+    var rotateHandleForExport by rememberSaveable(prefs.rotateHandlePerExport) {
+        mutableStateOf(prefs.rotateHandlePerExport)
     }
 
     val seededTags = remember(selectedTileIds, initialRegionTags) {
@@ -337,7 +364,9 @@ fun ShareIntelExportSheet(
                                     sanitizedHandle
                                 },
                                 exportAnonymously = exportAnonymously,
-                                regionTags = regionTags
+                                regionTags = regionTags,
+                                roadFilter = roadFilter,
+                                rotateHandleForExport = !exportAnonymously && rotateHandleForExport
                             )
                         )
                     },
@@ -368,6 +397,69 @@ fun ShareIntelExportSheet(
     ) { useTwoColumns ->
         val leftColumnContent: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                ShareIntelSectionHeader(
+                    title = "Road Filter",
+                    trailing = roadFilter.shortLabel
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("share_intel_road_filter_selector")
+                    ) {
+                        IntelRoadFilter.entries.forEach { option ->
+                            val isSelected = roadFilter == option
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) colors.accentContainer else colors.cardElevated,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (isSelected) colors.accent else colors.outline
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .selectable(
+                                        selected = isSelected,
+                                        role = Role.RadioButton,
+                                        onClick = { onSelectRoadFilter(option) }
+                                    )
+                                    .testTag("share_intel_road_filter_${option.name.lowercase(Locale.US)}")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = option.shortLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) colors.onAccentContainer else colors.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = when (roadFilter) {
+                            IntelRoadFilter.ALL_ROADS ->
+                                "Exports every eligible ground-truth item in selected tiles."
+                            IntelRoadFilter.THIN_SURFACE_STREETS ->
+                                "Thins dense neighborhood streets while keeping primary roads and corridors."
+                            IntelRoadFilter.HIGHWAYS_ONLY ->
+                                "Exports highway, freeway, and interstate corridors only."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+
                 ShareIntelSectionHeader(
                     title = "Ground-Truth Layers",
                     trailing = "$enabledItemCount selected"
@@ -591,6 +683,56 @@ fun ShareIntelExportSheet(
                                 )
                             )
                         }
+
+                        HorizontalDivider(color = colors.divider)
+
+                        val rotateEnabled = !exportAnonymously
+                        val rotateChecked = rotateEnabled && rotateHandleForExport
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .toggleable(
+                                    value = rotateChecked,
+                                    enabled = rotateEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { checked ->
+                                        rotateHandleForExport = checked
+                                    }
+                                )
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                                .testTag("share_intel_rotate_handle_toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Rotate Handle This Export",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (rotateEnabled) colors.textPrimary else colors.textMuted
+                                )
+                                Text(
+                                    text = if (rotateEnabled) {
+                                        "Uses a one-time Scout handle for this pack without changing your saved handle"
+                                    } else {
+                                        "Disabled while exporting anonymously"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (rotateEnabled) colors.textSecondary else colors.textMuted
+                                )
+                            }
+                            Switch(
+                                checked = rotateChecked,
+                                onCheckedChange = null,
+                                enabled = rotateEnabled,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                    checkedTrackColor = colors.accent
+                                )
+                            )
+                        }
                     }
                 }
 
@@ -634,19 +776,94 @@ fun ShareIntelExportSheet(
             }
         }
 
-        if (useTwoColumns) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.Top
-            ) {
-                Box(modifier = Modifier.weight(1f)) { leftColumnContent() }
-                Box(modifier = Modifier.weight(1f)) { rightColumnContent() }
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (homeWorkIntersection.hasIntersection) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.warningAccent.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, colors.warningAccent),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("share_intel_home_work_warning_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = colors.warningAccent,
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(20.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = formatHomeWorkWarningLabel(homeWorkIntersection),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.textPrimary
+                                )
+                                Text(
+                                    text = "Saved Home/Work pins are never exported, but dropping overlapping tiles prevents coarse neighborhood inference.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textPrimary
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onDropHomeWorkTiles(homeWorkIntersection.intersectingTileIds)
+                            },
+                            enabled = !isExporting,
+                            border = BorderStroke(1.dp, colors.warningAccent),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = colors.warningAccent
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("share_intel_drop_home_work_tiles_button")
+                        ) {
+                            Text(
+                                text = "Drop Home/Work Tiles",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
             }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                leftColumnContent()
-                rightColumnContent()
+
+            if (useTwoColumns) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Box(modifier = Modifier.weight(1f)) { leftColumnContent() }
+                    Box(modifier = Modifier.weight(1f)) { rightColumnContent() }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    leftColumnContent()
+                    rightColumnContent()
+                }
             }
         }
     }

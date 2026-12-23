@@ -3,9 +3,14 @@ package com.example.service
 import android.content.Context
 import android.location.Location
 import com.example.db.AlertDatabaseRepository
+import com.example.db.AutoMuteZoneEntity
 import com.example.db.LearnedRoadControlEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
+import com.example.lockout.LockoutEngine
 import com.example.sabre.AheadFilter
+import com.example.state.AlertEncounter
 import com.example.state.CachedOsmRoadControl
+import com.example.state.DemotedRlcPromotionEntry
 import com.example.state.FavoriteDestination
 import com.example.state.GpsLossZone
 import com.example.state.LatLngPoint
@@ -171,6 +176,25 @@ data class StopSignPassEvaluationResult(
 )
 
 /**
+ * Pure-JVM deterministic MRCD/GATSO hotspot cluster anchor computed for `IDEA-01`
+ * Traffic-Light -> Red-Light Camera promotion.
+ */
+data class ConfirmedMrcdHotspotAnchor(
+    val id: String,
+    val anchorLat: Double,
+    val anchorLon: Double,
+    val centroidLat: Double,
+    val centroidLon: Double,
+    val usedPeakRssiAnchor: Boolean,
+    val bearingDeg: Double?,
+    val distinctPassCount: Int,
+    val totalHitCount: Int,
+    val peakStrengthTen: Int,
+    val roadName: String = "",
+    val latestSeenAtMs: Long = 0L
+)
+
+/**
  * Read-only Stop-Sign & Traffic-Light overlay, provider cache, 75 m RLC corroboration,
  * and 0.5-mile corridor lookahead engine.
  *
@@ -214,6 +238,7 @@ class RoadControlLearningEngine(
 
         const val OSM_ROAD_CONTROLS_CACHE_FILENAME: String = "osm_road_controls_cache.json"
         const val IGNORED_STOP_SIGNS_FILENAME: String = "ignored_stop_signs.json"
+        const val DEMOTED_RLC_PROMOTIONS_FILENAME: String = "demoted_rlc_promotions.json"
         const val OSM_REFRESH_MIN_DISPLACEMENT_METERS: Double = 4_000.0
         const val OSM_REFRESH_TTL_MS: Long = 30L * 60L * 1_000L
         const val OSM_REFRESH_FAILURE_BACKOFF_MS: Long = 30_000L
@@ -229,8 +254,25 @@ class RoadControlLearningEngine(
         const val STOP_SIGN_MIN_AHEAD_METERS: Double = 8.0
         const val TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS: Double = -15.0
 
+        const val SIGNAL_INTERSECTION_STOP_SUPPRESSION_METERS: Double = 28.0
+        const val NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS: Double = 35.0
+        const val NEXT_LEG_TURN_ANGLE_MIN_DEG: Double = 45.0
+
+        const val IDEA01_SIGNAL_MATCH_RADIUS_METERS: Double = 40.0
+        const val IDEA01_SIGNAL_HEADINGLESS_FALLBACK_METERS: Double = 25.0
+        const val IDEA01_SIGNAL_HEADING_TOLERANCE_DEG: Double = 40.0
+        const val IDEA01_DEMOTE_SUPPRESSION_RADIUS_METERS: Double = 25.0
+        const val IDEA01_MIN_CONFIRMED_PASSES: Int = 2
+
+        private const val RLC_DOMINANT_ANCHOR_MAX_ROUTE_LATERAL_METERS: Double = 22.0
+        private const val PARALLEL_ROAD_ANCHOR_MIN_CROSS_TRACK_METERS: Double = 12.0
+        private const val PARALLEL_ROAD_STOP_MAX_CROSS_TRACK_METERS: Double = 5.0
+        private const val BEVELED_CORNER_MAX_CHORD_METERS: Double = 25.0
+        private const val IDEA01_BLANK_SESSION_DISTINCT_PASS_GAP_MS: Long = 15L * 60L * 1_000L
+
         private const val DISK_CACHE_SCHEMA_VERSION: Int = 1
         private const val IGNORED_STOP_SIGNS_SCHEMA_VERSION: Int = 1
+        private const val DEMOTED_RLC_PROMOTIONS_SCHEMA_VERSION: Int = 1
 
         fun toDomainModel(entity: LearnedRoadControlEntity): LearnedRoadControl = LearnedRoadControl(
             id = entity.id,
@@ -582,6 +624,188 @@ class RoadControlLearningEngine(
             } catch (_: Throwable) {
                 false
             }
+        }
+
+        /**
+         * Pure-JVM atomic writer for `filesDir/demoted_rlc_promotions.json` (zero `org.json`,
+         * zero Room schema migration). Persists explicit user demotions of `IDEA-01` promoted
+         * Red-Light Cameras via sibling `.tmp` + `Files.move`. Never throws.
+         */
+        fun saveDemotedRlcPromotions(
+            file: File,
+            entries: List<DemotedRlcPromotionEntry>
+        ): Boolean {
+            val tmpFile = File(file.parentFile, "${file.name}.tmp")
+            return try {
+                val parent = file.parentFile
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs()
+                }
+                FileOutputStream(tmpFile).use { fos ->
+                    BufferedWriter(OutputStreamWriter(fos, StandardCharsets.UTF_8)).use { writer ->
+                        writer.write("{\"version\":")
+                        writer.write(DEMOTED_RLC_PROMOTIONS_SCHEMA_VERSION.toString())
+                        writer.write(",\"entries\":[")
+                        var wroteFirst = false
+                        for (i in entries.indices) {
+                            val entry = entries[i]
+                            val cleanId = entry.nodeId.trim()
+                            if (cleanId.isEmpty()) continue
+                            if (!entry.latitude.isFinite() || !entry.longitude.isFinite() ||
+                                entry.latitude !in -90.0..90.0 || entry.longitude !in -180.0..180.0
+                            ) {
+                                continue
+                            }
+                            if (wroteFirst) {
+                                writer.append(',')
+                            } else {
+                                wroteFirst = true
+                            }
+                            writer.write("{\"nodeId\":")
+                            writeJsonString(writer, cleanId)
+                            writer.write(",\"lat\":")
+                            writer.write(entry.latitude.toString())
+                            writer.write(",\"lon\":")
+                            writer.write(entry.longitude.toString())
+                            writer.write(",\"demotedAtMs\":")
+                            writer.write(entry.demotedAtMs.toString())
+                            writer.append('}')
+                        }
+                        writer.write("]}")
+                        writer.flush()
+                    }
+                    runCatching { fos.fd.sync() }
+                }
+
+                try {
+                    Files.move(
+                        tmpFile.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: Throwable) {
+                    try {
+                        Files.move(
+                            tmpFile.toPath(),
+                            file.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                    } catch (_: Throwable) {
+                        if (file.exists()) {
+                            file.delete()
+                        }
+                        if (!tmpFile.renameTo(file)) {
+                            runCatching { tmpFile.delete() }
+                            return false
+                        }
+                    }
+                }
+                true
+            } catch (_: Throwable) {
+                runCatching { tmpFile.delete() }
+                false
+            }
+        }
+
+        /**
+         * Pure-JVM loader for `filesDir/demoted_rlc_promotions.json` backed by [MiniJsonParser]
+         * (zero `org.json`). Safely returns `emptyList()` on missing, empty, or corrupt files.
+         */
+        fun loadDemotedRlcPromotions(file: File): List<DemotedRlcPromotionEntry> {
+            return try {
+                if (!file.exists() || !file.isFile || file.length() <= 0L) {
+                    return emptyList()
+                }
+                val raw = file.readText(StandardCharsets.UTF_8)
+                if (raw.isBlank()) return emptyList()
+                val root = MiniJsonParser.parseObject(raw) ?: return emptyList()
+                val rawEntries = root["entries"] as? List<*> ?: return emptyList()
+                if (rawEntries.isEmpty()) return emptyList()
+
+                val loaded = ArrayList<DemotedRlcPromotionEntry>(rawEntries.size)
+                for (rawItem in rawEntries) {
+                    val map = rawItem as? Map<*, *> ?: continue
+                    val nodeId = asTrimmedString(map["nodeId"] ?: map["id"])
+                    if (nodeId.isEmpty()) continue
+                    val lat = asDouble(map["lat"] ?: map["latitude"]) ?: continue
+                    val lon = asDouble(map["lon"] ?: map["longitude"]) ?: continue
+                    if (!lat.isFinite() || !lon.isFinite() ||
+                        lat !in -90.0..90.0 || lon !in -180.0..180.0
+                    ) {
+                        continue
+                    }
+                    val demotedAtMs = asLong(map["demotedAtMs"]) ?: 0L
+                    loaded.add(
+                        DemotedRlcPromotionEntry(
+                            nodeId = nodeId,
+                            latitude = lat,
+                            longitude = lon,
+                            demotedAtMs = demotedAtMs
+                        )
+                    )
+                }
+                loaded
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+
+        /**
+         * Removes `demoted_rlc_promotions.json` and any stray sibling `.tmp` file. Never throws.
+         */
+        fun clearDemotedRlcPromotions(file: File): Boolean {
+            return try {
+                val tmpFile = File(file.parentFile, "${file.name}.tmp")
+                if (tmpFile.exists()) {
+                    tmpFile.delete()
+                }
+                if (file.exists()) {
+                    file.delete()
+                }
+                !file.exists() && !tmpFile.exists()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
+         * Pure-JVM check returning `true` when [nodeId] or `(lat, lon)` within [radiusMeters]
+         * (default `25.0 m`) has been explicitly demoted from `IDEA-01` RLC promotion.
+         */
+        fun isDemotedRlcPromotion(
+            nodeId: String,
+            lat: Double,
+            lon: Double,
+            demotedEntries: List<DemotedRlcPromotionEntry>,
+            radiusMeters: Double = IDEA01_DEMOTE_SUPPRESSION_RADIUS_METERS
+        ): Boolean {
+            if (demotedEntries.isEmpty()) return false
+            val cleanId = nodeId.trim()
+            val hasValidCoords = lat.isFinite() && lon.isFinite() &&
+                lat in -90.0..90.0 && lon in -180.0..180.0
+            val safeRadius = if (radiusMeters.isFinite()) {
+                radiusMeters.coerceAtLeast(0.0)
+            } else {
+                IDEA01_DEMOTE_SUPPRESSION_RADIUS_METERS
+            }
+            val targetPt = if (hasValidCoords) LatLngPoint(lat, lon) else null
+            for (i in demotedEntries.indices) {
+                val entry = demotedEntries[i]
+                if (cleanId.isNotEmpty() && entry.nodeId.trim() == cleanId) {
+                    return true
+                }
+                if (targetPt != null && entry.latitude.isFinite() && entry.longitude.isFinite()) {
+                    val dist = AheadFilter.haversineMeters(
+                        targetPt,
+                        LatLngPoint(entry.latitude, entry.longitude)
+                    )
+                    if (dist.isFinite() && dist <= safeRadius) {
+                        return true
+                    }
+                }
+            }
+            return false
         }
 
         /**
@@ -1674,6 +1898,781 @@ class RoadControlLearningEngine(
             return representatives.sortedBy { it.distanceMeters }
         }
 
+        private data class DominantSignalAnchor(
+            val point: LatLngPoint,
+            val roadName: String,
+            val routeCrossTrackMeters: Double?
+        )
+
+        internal fun isAheadInCorridorOrConeStatic(
+            carPt: LatLngPoint,
+            carHeadingDeg: Double?,
+            targetPt: LatLngPoint,
+            controlType: RoadControlType,
+            controlHeadingDeg: Double?,
+            routePoints: List<LatLngPoint>,
+            corridorWidthMeters: Double,
+            userLocked: Boolean = false,
+            isExternalOsm: Boolean = false,
+            controlRoadName: String? = null,
+            activeRouteRoadName: String? = null
+        ): Boolean {
+            if (routePoints.size >= 2) {
+                return isRoadControlAlignedWithRoute(
+                    controlType = controlType,
+                    controlHeadingDeg = controlHeadingDeg,
+                    carPt = carPt,
+                    targetPt = targetPt,
+                    routePoints = routePoints,
+                    requestedCorridorMeters = corridorWidthMeters,
+                    userLocked = userLocked,
+                    isExternalOsm = isExternalOsm,
+                    controlRoadName = controlRoadName,
+                    activeRouteRoadName = activeRouteRoadName
+                )
+            }
+            if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return true
+            val forwardMeters = AheadFilter.forwardDotProductMeters(carPt, carHeadingDeg, targetPt)
+            val minForwardMeters = when (controlType) {
+                RoadControlType.TRAFFIC_LIGHT -> TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS
+                RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
+            }
+            if (forwardMeters < minForwardMeters) return false
+            val distMeters = AheadFilter.haversineMeters(carPt, targetPt)
+            val isAtTrafficLightStopLine = controlType == RoadControlType.TRAFFIC_LIGHT &&
+                distMeters.isFinite() &&
+                distMeters <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
+            if (!isAtTrafficLightStopLine) {
+                val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
+                if (angularDifferenceDeg(carHeadingDeg, bearingToTarget) > CRUISE_CONE_HALF_ANGLE_DEG) {
+                    return false
+                }
+            }
+            if (!userLocked &&
+                controlType == RoadControlType.STOP_SIGN &&
+                controlHeadingDeg != null &&
+                controlHeadingDeg.isFinite()
+            ) {
+                if (angularDifferenceDeg(controlHeadingDeg, carHeadingDeg) > STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        /**
+         * Pure-JVM intersection precedence filter suppressing subordinate cross-street or slip-lane
+         * [RoadControlType.STOP_SIGN] candidates within [suppressionRadiusMeters] (`28.0 m`) of a
+         * corridor/cone-aligned dominant [RoadControlType.TRAFFIC_LIGHT] or `RED_LIGHT_CAMERA` /
+         * `COMBINED` camera ahead.
+         *
+         * Manual [RoadControlSource.USER_LOCKED] (`ResolvedRoadControl.userLocked == true`) pins are
+         * unconditionally immune.
+         */
+        fun filterSubordinateCrossStreetStopSigns(
+            candidates: List<UpcomingRoadControl>,
+            resolvedControls: List<ResolvedRoadControl>,
+            trafficCameras: List<TrafficCamera>,
+            carPt: LatLngPoint,
+            carHeadingDeg: Double?,
+            routePoints: List<LatLngPoint>,
+            corridorWidthMeters: Double,
+            activeRouteRoadName: String? = null,
+            suppressionRadiusMeters: Double = SIGNAL_INTERSECTION_STOP_SUPPRESSION_METERS
+        ): List<UpcomingRoadControl> {
+            if (candidates.isEmpty() || candidates.none { it.controlType == RoadControlType.STOP_SIGN }) {
+                return candidates
+            }
+            if (!carPt.lat.isFinite() || !carPt.lng.isFinite()) {
+                return candidates
+            }
+            val safeSuppressionRadius = if (suppressionRadiusMeters.isFinite()) {
+                suppressionRadiusMeters.coerceAtLeast(0.0)
+            } else {
+                SIGNAL_INTERSECTION_STOP_SUPPRESSION_METERS
+            }
+            if (safeSuppressionRadius <= 0.0) return candidates
+
+            val lockedIds = HashSet<String>()
+            for (i in resolvedControls.indices) {
+                val rc = resolvedControls[i]
+                if (rc.userLocked || rc.source == RoadControlSource.USER_LOCKED) {
+                    lockedIds.add(rc.id)
+                }
+            }
+
+            val hasActiveRoute = routePoints.size >= 2
+            val maxAnchorDistanceMeters = LOOKAHEAD_METERS + safeSuppressionRadius
+            val dominantAnchors = ArrayList<DominantSignalAnchor>()
+
+            // 1. Corridor/cone-aligned dominant TRAFFIC_LIGHT controls ahead
+            for (i in resolvedControls.indices) {
+                val rc = resolvedControls[i]
+                if (rc.controlType != RoadControlType.TRAFFIC_LIGHT) continue
+                if (!rc.latitude.isFinite() || !rc.longitude.isFinite()) continue
+                val rcPt = LatLngPoint(rc.latitude, rc.longitude)
+                val distFromCar = AheadFilter.haversineMeters(carPt, rcPt)
+                if (!distFromCar.isFinite() || distFromCar > maxAnchorDistanceMeters) continue
+                val rcLocked = rc.userLocked || rc.source == RoadControlSource.USER_LOCKED
+                val rcOsm = rc.source == RoadControlSource.OSM && !rcLocked
+                if (!isAheadInCorridorOrConeStatic(
+                        carPt = carPt,
+                        carHeadingDeg = carHeadingDeg,
+                        targetPt = rcPt,
+                        controlType = RoadControlType.TRAFFIC_LIGHT,
+                        controlHeadingDeg = rc.headingDeg,
+                        routePoints = routePoints,
+                        corridorWidthMeters = corridorWidthMeters,
+                        userLocked = rcLocked,
+                        isExternalOsm = rcOsm,
+                        controlRoadName = rc.roadName,
+                        activeRouteRoadName = activeRouteRoadName
+                    )
+                ) {
+                    continue
+                }
+                val crossTrack = if (hasActiveRoute) {
+                    AheadFilter.signedRouteAheadMeters(carPt, rcPt, routePoints)?.second
+                } else {
+                    null
+                }
+                dominantAnchors.add(
+                    DominantSignalAnchor(
+                        point = rcPt,
+                        roadName = rc.roadName,
+                        routeCrossTrackMeters = crossTrack
+                    )
+                )
+            }
+
+            // 2. Corridor/cone-aligned RED_LIGHT_CAMERA / COMBINED cameras ahead
+            for (i in trafficCameras.indices) {
+                val cam = trafficCameras[i]
+                if (cam.type != TrafficCameraType.RED_LIGHT_CAMERA &&
+                    cam.type != TrafficCameraType.COMBINED
+                ) {
+                    continue
+                }
+                if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+                val camPt = LatLngPoint(cam.lat, cam.lng)
+                val distFromCar = AheadFilter.haversineMeters(carPt, camPt)
+                if (!distFromCar.isFinite() || distFromCar > maxAnchorDistanceMeters) continue
+                val camDir = cam.bearingDeg?.takeIf { it.isFinite() }
+
+                if (hasActiveRoute) {
+                    val signed = AheadFilter.signedRouteAheadMeters(carPt, camPt, routePoints) ?: continue
+                    val (aheadMeters, crossTrackMeters) = signed
+                    if (!aheadMeters.isFinite() || !crossTrackMeters.isFinite()) continue
+                    if (aheadMeters !in TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS..maxAnchorDistanceMeters) {
+                        continue
+                    }
+                    if (crossTrackMeters > RLC_DOMINANT_ANCHOR_MAX_ROUTE_LATERAL_METERS) continue
+                    if (camDir != null) {
+                        val refTangent = resolveNearestRouteTangentBearingDeg(camPt, routePoints)
+                            ?: carHeadingDeg?.takeIf { it.isFinite() }
+                        if (refTangent != null &&
+                            angularDifferenceDeg(refTangent, camDir) > TrafficCameraAlertEngine.CAMERA_HEADING_TOLERANCE_DEG
+                        ) {
+                            continue
+                        }
+                    }
+                    dominantAnchors.add(
+                        DominantSignalAnchor(
+                            point = camPt,
+                            roadName = cam.roadName,
+                            routeCrossTrackMeters = crossTrackMeters
+                        )
+                    )
+                } else {
+                    if (carHeadingDeg != null && carHeadingDeg.isFinite()) {
+                        val forwardMeters = AheadFilter.forwardDotProductMeters(carPt, carHeadingDeg, camPt)
+                        if (forwardMeters < TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS) continue
+                        val isAtStopLine = distFromCar <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
+                        if (!isAtStopLine) {
+                            val bearingToCam = AheadFilter.bearingDegrees(carPt, camPt)
+                            if (angularDifferenceDeg(carHeadingDeg, bearingToCam) > CRUISE_CONE_HALF_ANGLE_DEG) {
+                                continue
+                            }
+                        }
+                        if (camDir != null &&
+                            angularDifferenceDeg(carHeadingDeg, camDir) > TrafficCameraAlertEngine.CAMERA_HEADING_TOLERANCE_DEG
+                        ) {
+                            continue
+                        }
+                    }
+                    dominantAnchors.add(
+                        DominantSignalAnchor(
+                            point = camPt,
+                            roadName = cam.roadName,
+                            routeCrossTrackMeters = null
+                        )
+                    )
+                }
+            }
+
+            if (dominantAnchors.isEmpty()) return candidates
+
+            val activeRouteTokens = normalizeRoadNameTokens(activeRouteRoadName)
+            val filtered = ArrayList<UpcomingRoadControl>(candidates.size)
+
+            for (i in candidates.indices) {
+                val candidate = candidates[i]
+                if (candidate.controlType != RoadControlType.STOP_SIGN ||
+                    candidate.source == RoadControlSource.USER_LOCKED ||
+                    candidate.id in lockedIds ||
+                    !candidate.latitude.isFinite() ||
+                    !candidate.longitude.isFinite()
+                ) {
+                    filtered.add(candidate)
+                    continue
+                }
+
+                val stopPt = LatLngPoint(candidate.latitude, candidate.longitude)
+                val stopTokens = normalizeRoadNameTokens(candidate.roadName)
+                val stopCrossTrack = if (hasActiveRoute) {
+                    distanceToRoutePolylineMeters(stopPt, routePoints)
+                } else {
+                    Double.POSITIVE_INFINITY
+                }
+                val refHeading = if (hasActiveRoute) {
+                    resolveNearestRouteTangentBearingDeg(stopPt, routePoints)
+                        ?: carHeadingDeg?.takeIf { it.isFinite() }
+                } else {
+                    carHeadingDeg?.takeIf { it.isFinite() }
+                }
+                val stopHeading = candidate.headingDeg?.takeIf { it.isFinite() }
+
+                var suppressed = false
+                for (j in dominantAnchors.indices) {
+                    val anchor = dominantAnchors[j]
+                    val distToAnchor = AheadFilter.haversineMeters(stopPt, anchor.point)
+                    if (!distToAnchor.isFinite() || distToAnchor > safeSuppressionRadius) continue
+
+                    val anchorCrossTrack = if (hasActiveRoute) {
+                        anchor.routeCrossTrackMeters ?: distanceToRoutePolylineMeters(anchor.point, routePoints)
+                    } else {
+                        Double.POSITIVE_INFINITY
+                    }
+                    val hasPositiveRouteTokenOverlap = stopTokens.isNotEmpty() &&
+                        activeRouteTokens.isNotEmpty() &&
+                        stopTokens.any { it in activeRouteTokens }
+                    val isSeparateParallelRoad = hasActiveRoute &&
+                        anchorCrossTrack > PARALLEL_ROAD_ANCHOR_MIN_CROSS_TRACK_METERS &&
+                        stopCrossTrack <= PARALLEL_ROAD_STOP_MAX_CROSS_TRACK_METERS &&
+                        hasPositiveRouteTokenOverlap
+
+                    // (a) Street-name mismatch against active route road name or dominant anchor road name
+                    val mismatchActiveRoute = isRoadNameMismatchForExternalStopSign(
+                        candidate.roadName,
+                        activeRouteRoadName
+                    )
+                    val mismatchAnchorRoad = !isSeparateParallelRoad &&
+                        isRoadNameMismatchForExternalStopSign(candidate.roadName, anchor.roadName)
+                    if (mismatchActiveRoute || mismatchAnchorRoad) {
+                        suppressed = true
+                        break
+                    }
+
+                    // (b) Explicit stop-sign heading differs from route tangent / car heading by > 35°
+                    if (stopHeading != null &&
+                        refHeading != null &&
+                        angularDifferenceDeg(stopHeading, refHeading) > STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG
+                    ) {
+                        suppressed = true
+                        break
+                    }
+
+                    // (c) External OSM stop sign at a signalized intersection
+                    if (candidate.source == RoadControlSource.OSM) {
+                        val sameCorridorSignal = hasActiveRoute &&
+                            anchorCrossTrack <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS &&
+                            !isSeparateParallelRoad
+                        if (stopTokens.isEmpty() || !hasActiveRoute || sameCorridorSignal) {
+                            suppressed = true
+                            break
+                        }
+                    }
+                }
+
+                if (!suppressed) {
+                    filtered.add(candidate)
+                }
+            }
+
+            return filtered
+        }
+
+        /**
+         * Pure-JVM next-leg sharp-turn stop-sign reveal gate (Prospect St -> Vermont Ave fix):
+         * Returns `false` (deferring display) when the active route path between [carPt] and
+         * [stopPt] traverses an upcoming turn vertex of `>= minSharpTurnDeg` (`45.0°`) while the
+         * vehicle is still `> revealDistanceToTurnMeters` (`35.0 m`) before that corner AND
+         * [carHeadingDeg] is not yet aligned within `<= 35.0°` of the post-turn leg tangent.
+         *
+         * Straight / slight-bend (`< 45.0°`) current-leg stop signs return `true` at full lookahead.
+         */
+        fun isStopSignOnCurrentApproachBeforeSharpTurn(
+            carPt: LatLngPoint,
+            stopPt: LatLngPoint,
+            carHeadingDeg: Double?,
+            routePoints: List<LatLngPoint>,
+            revealDistanceToTurnMeters: Double = NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS,
+            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG
+        ): Boolean {
+            if (routePoints.size < 3 ||
+                !carPt.lat.isFinite() || !carPt.lng.isFinite() ||
+                !stopPt.lat.isFinite() || !stopPt.lng.isFinite()
+            ) {
+                return true
+            }
+            val pts = ArrayList<LatLngPoint>(routePoints.size)
+            for (i in routePoints.indices) {
+                val p = routePoints[i]
+                if (!p.lat.isFinite() || !p.lng.isFinite()) continue
+                if (pts.isEmpty() || AheadFilter.haversineMeters(pts.last(), p) >= 0.5) {
+                    pts.add(p)
+                }
+            }
+            if (pts.size < 3) return true
+
+            val safeRevealMeters = if (revealDistanceToTurnMeters.isFinite()) {
+                revealDistanceToTurnMeters.coerceAtLeast(0.0)
+            } else {
+                NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS
+            }
+            val safeMinTurnDeg = if (minSharpTurnDeg.isFinite()) {
+                minSharpTurnDeg.coerceIn(10.0, 175.0)
+            } else {
+                NEXT_LEG_TURN_ANGLE_MIN_DEG
+            }
+
+            val segCount = pts.size - 1
+            val cumDist = DoubleArray(pts.size)
+            val segBearings = DoubleArray(segCount)
+            for (i in 0 until segCount) {
+                cumDist[i + 1] = cumDist[i] + AheadFilter.haversineMeters(pts[i], pts[i + 1])
+                segBearings[i] = AheadFilter.bearingDegrees(pts[i], pts[i + 1])
+            }
+
+            var carSegIdx = 0
+            var bestCarLateral = Double.MAX_VALUE
+            var carProgressMeters = 0.0
+            for (i in 0 until segCount) {
+                val (perp, t) = AheadFilter.pointToSegmentMeters(carPt, pts[i], pts[i + 1])
+                if (perp < bestCarLateral) {
+                    bestCarLateral = perp
+                    carSegIdx = i
+                    carProgressMeters = cumDist[i] + t * (cumDist[i + 1] - cumDist[i])
+                }
+            }
+
+            var stopSegIdx = 0
+            var bestStopLateral = Double.MAX_VALUE
+            var stopProgressMeters = 0.0
+            for (i in 0 until segCount) {
+                val (perp, t) = AheadFilter.pointToSegmentMeters(stopPt, pts[i], pts[i + 1])
+                if (perp < bestStopLateral) {
+                    bestStopLateral = perp
+                    stopSegIdx = i
+                    stopProgressMeters = cumDist[i] + t * (cumDist[i + 1] - cumDist[i])
+                }
+            }
+
+            if (stopSegIdx <= carSegIdx || stopProgressMeters <= carProgressMeters) {
+                return true
+            }
+
+            val validCarHeading = carHeadingDeg?.takeIf { it.isFinite() }
+            for (v in (carSegIdx + 1)..stopSegIdx) {
+                val vertexProgress = cumDist[v]
+                if (vertexProgress < carProgressMeters) continue
+                if (stopProgressMeters <= vertexProgress + 1.0) continue
+
+                val inBearing = segBearings[v - 1]
+                var outSegIdx = v
+                var turnAngleDeg = angularDifferenceDeg(inBearing, segBearings[v])
+
+                if (turnAngleDeg < safeMinTurnDeg) {
+                    var k = v + 1
+                    while (k <= stopSegIdx &&
+                        (cumDist[k] - vertexProgress) <= BEVELED_CORNER_MAX_CHORD_METERS &&
+                        stopProgressMeters > cumDist[k] + 1.0
+                    ) {
+                        val chordAngle = angularDifferenceDeg(inBearing, segBearings[k])
+                        if (chordAngle > turnAngleDeg) {
+                            turnAngleDeg = chordAngle
+                            outSegIdx = k
+                        }
+                        k++
+                    }
+                }
+
+                if (turnAngleDeg >= safeMinTurnDeg) {
+                    val distToTurnMeters = (vertexProgress - carProgressMeters).coerceAtLeast(0.0)
+                    val withinRevealWindow = distToTurnMeters <= safeRevealMeters
+                    val postTurnTangentDeg = segBearings[outSegIdx]
+                    val alignedWithNewLeg = validCarHeading != null &&
+                        angularDifferenceDeg(validCarHeading, postTurnTangentDeg) <= STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG
+                    if (!withinRevealWindow && !alignedWithNewLeg) {
+                        return false
+                    }
+                }
+            }
+
+            return true
+        }
+
+        private fun isIntelPackEncounter(encounter: AlertEncounter): Boolean {
+            val session = encounter.tripSessionId.trim()
+            val id = encounter.id.trim()
+            val road = encounter.roadName.trim()
+            val explanation = encounter.aiExplanation?.trim().orEmpty()
+            return session.equals("INTEL_PACK", ignoreCase = true) ||
+                session.startsWith("intel:", ignoreCase = true) ||
+                session.contains("INTEL_PACK", ignoreCase = true) ||
+                id.startsWith("intel_hs_", ignoreCase = true) ||
+                id.contains("INTEL_PACK", ignoreCase = true) ||
+                road.contains("INTEL_PACK", ignoreCase = true) ||
+                road.startsWith("Shared Intel", ignoreCase = true) ||
+                explanation.contains("INTEL_PACK", ignoreCase = true)
+        }
+
+        /**
+         * Pure-JVM eligibility gate for `IDEA-01` MRCD/GATSO -> Red-Light Camera promotion:
+         * - Strictly `MRCD` or `GATSO` ([LockoutEngine.isMrcdOrGatsoBand] — never `KA`, `LASER`,
+         *   `POP`, `K`, `X`, or `UNKNOWN`).
+         * - Rejects junked, BSM-flagged, weak-excluded, and moving-follow encounters.
+         * - Requires valid finite non-zero coordinates.
+         * - Rejects encounters carrying any non-threat or `"FALSE"` classification tag.
+         * - Rejects encounters matched/muted by any enabled [AutoMuteZoneEntity].
+         */
+        fun isEligibleMrcdEncounterForRlcPromotion(
+            encounter: AlertEncounter,
+            enabledAutoMuteZones: List<AutoMuteZoneEntity> = emptyList()
+        ): Boolean {
+            if (AutoMuteIntelligenceEngine.isRadarBandProtected(encounter.band)) return false
+            if (!LockoutEngine.isMrcdOrGatsoBand(encounter.band)) return false
+            if (encounter.isJunked ||
+                encounter.isBsmFlagged ||
+                encounter.excludedWeakSignal ||
+                encounter.isMovingFollowSource
+            ) {
+                return false
+            }
+            if (!CameraLocationResolver.isValidLatLng(encounter.lat, encounter.lng)) {
+                return false
+            }
+            if (encounter.tags.any { tag ->
+                    !tag.isThreat ||
+                        tag.name.contains("FALSE", ignoreCase = true) ||
+                        tag.label.contains("FALSE", ignoreCase = true)
+                }
+            ) {
+                return false
+            }
+            if (enabledAutoMuteZones.isNotEmpty() &&
+                AutoMuteIntelligenceEngine.findMatchingRadarEncounterMuteZone(
+                    encounter = encounter,
+                    zones = enabledAutoMuteZones
+                ) != null
+            ) {
+                return false
+            }
+            return true
+        }
+
+        /**
+         * Pure-JVM deterministic clustering of eligible MRCD/GATSO encounters into
+         * [ConfirmedMrcdHotspotAnchor] records:
+         * - Clusters within `40.0 m` + `±40.0°` finite bearing alignment (`<= 25.0 m` fallback when
+         *   either lacks a finite bearing).
+         * - Anchors to the peak-RSSI encounter coordinates when one encounter's peak strength/bars
+         *   strictly dominates (`usedPeakRssiAnchor = true`), otherwise arithmetic centroid
+         *   (`usedPeakRssiAnchor = false`).
+         * - Computes circular mean bearing via [AutoMuteIntelligenceEngine.circularMeanBearingDeg]
+         *   and distinct pass count across distinct non-blank `tripSessionId`s, `>= 15 min` gaps
+         *   for blank session IDs, and `maxOf(1, telemetryTickCount)` for `mrcdConfirmed`
+         *   `"INTEL_PACK"` rows.
+         */
+        fun clusterConfirmedMrcdHotspots(
+            encounters: List<AlertEncounter>,
+            enabledAutoMuteZones: List<AutoMuteZoneEntity> = emptyList()
+        ): List<ConfirmedMrcdHotspotAnchor> {
+            if (encounters.isEmpty()) return emptyList()
+            val eligible = encounters.filter { enc ->
+                isEligibleMrcdEncounterForRlcPromotion(enc, enabledAutoMuteZones)
+            }
+            if (eligible.isEmpty()) return emptyList()
+
+            val sorted = eligible.sortedWith(
+                compareBy<AlertEncounter> { it.startedAtMs }
+                    .thenBy { it.endedAtMs }
+                    .thenBy { it.id }
+                    .thenBy { it.lat }
+                    .thenBy { it.lng }
+            )
+
+            class MutableMrcdCluster(first: AlertEncounter) {
+                val members = ArrayList<AlertEncounter>(4).apply { add(first) }
+                var centroidLat: Double = first.lat
+                var centroidLon: Double = first.lng
+                var meanBearingDeg: Double? = first.bearingDeg?.takeIf { it.isFinite() }?.let { normalizeHeadingDeg(it) }
+
+                fun addMember(enc: AlertEncounter) {
+                    members.add(enc)
+                    val count = members.size.toDouble()
+                    centroidLat = members.sumOf { it.lat } / count
+                    centroidLon = members.sumOf { it.lng } / count
+                    meanBearingDeg = AutoMuteIntelligenceEngine.circularMeanBearingDeg(
+                        members.mapNotNull { m -> m.bearingDeg?.takeIf { it.isFinite() } }
+                    )
+                }
+            }
+
+            val clusters = ArrayList<MutableMrcdCluster>()
+            for (i in sorted.indices) {
+                val enc = sorted[i]
+                val encPt = LatLngPoint(enc.lat, enc.lng)
+                val encBearing = enc.bearingDeg?.takeIf { it.isFinite() }
+                var bestIdx = -1
+                var bestDist = Double.POSITIVE_INFINITY
+
+                for (cIdx in clusters.indices) {
+                    val cluster = clusters[cIdx]
+                    val dist = AheadFilter.haversineMeters(
+                        LatLngPoint(cluster.centroidLat, cluster.centroidLon),
+                        encPt
+                    )
+                    if (!dist.isFinite()) continue
+                    val clusterBearing = cluster.meanBearingDeg
+                    val matches = if (clusterBearing != null && encBearing != null) {
+                        dist <= IDEA01_SIGNAL_MATCH_RADIUS_METERS &&
+                            angularDifferenceDeg(clusterBearing, encBearing) <= IDEA01_SIGNAL_HEADING_TOLERANCE_DEG
+                    } else {
+                        dist <= IDEA01_SIGNAL_HEADINGLESS_FALLBACK_METERS
+                    }
+                    if (matches && dist < bestDist) {
+                        bestDist = dist
+                        bestIdx = cIdx
+                    }
+                }
+
+                if (bestIdx >= 0) {
+                    clusters[bestIdx].addMember(enc)
+                } else {
+                    clusters.add(MutableMrcdCluster(enc))
+                }
+            }
+
+            val result = ArrayList<ConfirmedMrcdHotspotAnchor>(clusters.size)
+            for (idx in clusters.indices) {
+                val cluster = clusters[idx]
+                val members = cluster.members
+                val centroidLat = cluster.centroidLat
+                val centroidLon = cluster.centroidLon
+
+                var maxStrengthTen = Int.MIN_VALUE
+                var maxPeakBars = Int.MIN_VALUE
+                var bestPeakMember: AlertEncounter? = null
+                var topTieCount = 0
+
+                for (mIdx in members.indices) {
+                    val m = members[mIdx]
+                    val strengthTen = m.peakStrengthTen.coerceIn(1, 10)
+                    val bars = m.peakBars
+                    if (strengthTen > maxStrengthTen ||
+                        (strengthTen == maxStrengthTen && bars > maxPeakBars)
+                    ) {
+                        maxStrengthTen = strengthTen
+                        maxPeakBars = bars
+                        bestPeakMember = m
+                        topTieCount = 1
+                    } else if (strengthTen == maxStrengthTen && bars == maxPeakBars) {
+                        topTieCount++
+                    }
+                }
+
+                val strictlyDominated = members.size >= 2 && topTieCount == 1 && bestPeakMember != null
+                val anchorLat = if (strictlyDominated) bestPeakMember!!.lat else centroidLat
+                val anchorLon = if (strictlyDominated) bestPeakMember!!.lng else centroidLon
+
+                val distinctSessions = HashSet<String>()
+                val blankSessionTimestamps = ArrayList<Long>()
+                var intelConfirmedPasses = 0
+                var rawHitCount = 0
+
+                for (mIdx in members.indices) {
+                    val m = members[mIdx]
+                    val isIntel = isIntelPackEncounter(m)
+                    rawHitCount += if (isIntel) maxOf(1, m.telemetryTickCount) else 1
+                    if (isIntel && m.mrcdConfirmed) {
+                        intelConfirmedPasses += maxOf(1, m.telemetryTickCount)
+                    } else {
+                        val cleanSession = m.tripSessionId.trim()
+                        if (cleanSession.isNotEmpty()) {
+                            distinctSessions.add(cleanSession)
+                        } else {
+                            val ts = m.startedAtMs.takeIf { it > 0L } ?: m.endedAtMs
+                            blankSessionTimestamps.add(ts)
+                        }
+                    }
+                }
+
+                var blankPasses = 0
+                if (blankSessionTimestamps.isNotEmpty()) {
+                    blankSessionTimestamps.sort()
+                    blankPasses = 1
+                    var lastCountedTs = blankSessionTimestamps[0]
+                    for (tIdx in 1 until blankSessionTimestamps.size) {
+                        val ts = blankSessionTimestamps[tIdx]
+                        if (ts - lastCountedTs >= IDEA01_BLANK_SESSION_DISTINCT_PASS_GAP_MS) {
+                            blankPasses++
+                            lastCountedTs = ts
+                        }
+                    }
+                }
+
+                val distinctPassCount = (distinctSessions.size + blankPasses + intelConfirmedPasses)
+                    .coerceAtLeast(1)
+                val totalHitCount = maxOf(distinctPassCount, rawHitCount)
+                val roadName = members.firstOrNull { m ->
+                    m.roadName.isNotBlank() && !m.roadName.trim().startsWith("Shared Intel", ignoreCase = true)
+                }?.roadName?.trim()
+                    ?: members.firstOrNull { it.roadName.isNotBlank() }?.roadName?.trim()
+                    ?: ""
+                val latestSeenAtMs = members.maxOf { maxOf(it.endedAtMs, it.startedAtMs) }.coerceAtLeast(0L)
+                val latE5 = (anchorLat * 100_000.0).roundToInt()
+                val lonE5 = (anchorLon * 100_000.0).roundToInt()
+
+                result.add(
+                    ConfirmedMrcdHotspotAnchor(
+                        id = "mrcd_hotspot_${latE5}_${lonE5}_$idx",
+                        anchorLat = anchorLat,
+                        anchorLon = anchorLon,
+                        centroidLat = centroidLat,
+                        centroidLon = centroidLon,
+                        usedPeakRssiAnchor = strictlyDominated,
+                        bearingDeg = cluster.meanBearingDeg,
+                        distinctPassCount = distinctPassCount,
+                        totalHitCount = totalHitCount,
+                        peakStrengthTen = maxStrengthTen.coerceIn(1, 10),
+                        roadName = roadName,
+                        latestSeenAtMs = latestSeenAtMs
+                    )
+                )
+            }
+
+            return result
+        }
+
+        /**
+         * Pure-JVM `IDEA-01` Traffic-Light -> Red-Light Camera promoter:
+         * - Skips any signal matching [isDemotedRlcPromotion].
+         * - Requires `distinctPassCount >= 1` for `USER_LOCKED` [RoadControlType.TRAFFIC_LIGHT]
+         *   and `distinctPassCount >= 2` ([IDEA01_MIN_CONFIRMED_PASSES]) for unlocked `OSM`/`LEARNED`
+         *   [RoadControlType.TRAFFIC_LIGHT] controls.
+         * - Matches within `<= 40.0 m` AND `<= 40.0°` when both bearings exist (strictly rejecting
+         *   `> 40.0°` even if `< 25.0 m`), or `<= 25.0 m` distance-only fallback when either lacks heading.
+         * - Emits [TrafficCamera] entries with `id = "idea01_rlc_${signal.id}"`,
+         *   `type = TrafficCameraType.RED_LIGHT_CAMERA`, `source = "MRCD Verified"`,
+         *   `mrcdVerified = true`, and `promotedFromRoadControlId = signal.id`.
+         */
+        fun resolveIdea01PromotedRlcCameras(
+            resolvedControls: List<ResolvedRoadControl>,
+            mrcdHotspots: List<ConfirmedMrcdHotspotAnchor>,
+            demotedEntries: List<DemotedRlcPromotionEntry> = emptyList(),
+            nowMs: Long = System.currentTimeMillis()
+        ): List<TrafficCamera> {
+            if (resolvedControls.isEmpty() || mrcdHotspots.isEmpty()) return emptyList()
+            val promoted = ArrayList<TrafficCamera>()
+
+            for (i in resolvedControls.indices) {
+                val signal = resolvedControls[i]
+                if (signal.controlType != RoadControlType.TRAFFIC_LIGHT) continue
+                if (!CameraLocationResolver.isValidLatLng(signal.latitude, signal.longitude)) continue
+                if (isDemotedRlcPromotion(
+                        nodeId = signal.id,
+                        lat = signal.latitude,
+                        lon = signal.longitude,
+                        demotedEntries = demotedEntries
+                    )
+                ) {
+                    continue
+                }
+
+                val isUserLocked = signal.userLocked || signal.source == RoadControlSource.USER_LOCKED
+                val minPasses = if (isUserLocked) 1 else IDEA01_MIN_CONFIRMED_PASSES
+                val signalPt = LatLngPoint(signal.latitude, signal.longitude)
+                val signalHeading = signal.headingDeg?.takeIf { it.isFinite() }
+
+                var bestHotspot: ConfirmedMrcdHotspotAnchor? = null
+                var bestDist = Double.POSITIVE_INFINITY
+                val matchedBearings = ArrayList<Double>(2)
+
+                for (hIdx in mrcdHotspots.indices) {
+                    val hotspot = mrcdHotspots[hIdx]
+                    if (hotspot.distinctPassCount < minPasses) continue
+                    if (!CameraLocationResolver.isValidLatLng(hotspot.anchorLat, hotspot.anchorLon)) continue
+                    val dist = AheadFilter.haversineMeters(
+                        signalPt,
+                        LatLngPoint(hotspot.anchorLat, hotspot.anchorLon)
+                    )
+                    if (!dist.isFinite()) continue
+                    val hotspotHeading = hotspot.bearingDeg?.takeIf { it.isFinite() }
+                    val matches = if (signalHeading != null && hotspotHeading != null) {
+                        dist <= IDEA01_SIGNAL_MATCH_RADIUS_METERS &&
+                            angularDifferenceDeg(signalHeading, hotspotHeading) <= IDEA01_SIGNAL_HEADING_TOLERANCE_DEG
+                    } else {
+                        dist <= IDEA01_SIGNAL_HEADINGLESS_FALLBACK_METERS
+                    }
+                    if (!matches) continue
+
+                    if (hotspotHeading != null) {
+                        matchedBearings.add(hotspotHeading)
+                    }
+                    if (bestHotspot == null ||
+                        dist < bestDist - 0.5 ||
+                        (abs(dist - bestDist) <= 0.5 && hotspot.distinctPassCount > bestHotspot.distinctPassCount)
+                    ) {
+                        bestHotspot = hotspot
+                        bestDist = dist
+                    }
+                }
+
+                val winningHotspot = bestHotspot ?: continue
+                val hasOpposingDirections = signalHeading == null &&
+                    matchedBearings.size >= 2 &&
+                    matchedBearings.any { b1 ->
+                        matchedBearings.any { b2 ->
+                            angularDifferenceDeg(b1, b2) > TrafficCameraAlertEngine.CAMERA_HEADING_TOLERANCE_DEG
+                        }
+                    }
+                val resolvedBearing = when {
+                    signalHeading != null -> normalizeHeadingDeg(signalHeading)
+                    hasOpposingDirections -> null
+                    else -> winningHotspot.bearingDeg?.takeIf { it.isFinite() }?.let { normalizeHeadingDeg(it) }
+                }
+
+                promoted.add(
+                    TrafficCamera(
+                        id = "idea01_rlc_${signal.id}",
+                        type = TrafficCameraType.RED_LIGHT_CAMERA,
+                        lat = signal.latitude,
+                        lng = signal.longitude,
+                        bearingDeg = resolvedBearing,
+                        speedLimitMph = null,
+                        roadName = signal.roadName.ifBlank { winningHotspot.roadName },
+                        source = "MRCD Verified",
+                        updatedAtMs = nowMs,
+                        mrcdVerified = true,
+                        promotedFromRoadControlId = signal.id
+                    )
+                )
+            }
+
+            return promoted
+        }
+
         private fun roadControlSourcePriority(source: RoadControlSource): Int = when (source) {
             RoadControlSource.USER_LOCKED -> 0
             RoadControlSource.LEARNED -> 1
@@ -2121,6 +3120,17 @@ class RoadControlLearningEngine(
             ) {
                 continue
             }
+            if (routePoints.size >= 2 &&
+                item.controlType == RoadControlType.STOP_SIGN &&
+                !isStopSignOnCurrentApproachBeforeSharpTurn(
+                    carPt = carPt,
+                    stopPt = nodePt,
+                    carHeadingDeg = carHeading,
+                    routePoints = routePoints
+                )
+            ) {
+                continue
+            }
             upcoming.add(
                 UpcomingRoadControl(
                     id = item.id,
@@ -2136,10 +3146,21 @@ class RoadControlLearningEngine(
             )
         }
 
+        val precedenceFiltered = filterSubordinateCrossStreetStopSigns(
+            candidates = upcoming,
+            resolvedControls = resolved,
+            trafficCameras = trafficCameras,
+            carPt = carPt,
+            carHeadingDeg = carHeading,
+            routePoints = routePoints,
+            corridorWidthMeters = corridorWidthMeters,
+            activeRouteRoadName = activeRouteRoadName
+        )
+
         val displayControls = if (routePoints.size >= 2) {
-            clusterActiveRouteUpcomingRoadControls(upcoming)
+            clusterActiveRouteUpcomingRoadControls(precedenceFiltered)
         } else {
-            upcoming.sortedBy { it.distanceMeters }
+            precedenceFiltered.sortedBy { it.distanceMeters }
         }
 
         return displayControls.take(MAX_UPCOMING_CONTROLS)
@@ -2157,47 +3178,17 @@ class RoadControlLearningEngine(
         isExternalOsm: Boolean = false,
         controlRoadName: String? = null,
         activeRouteRoadName: String? = null
-    ): Boolean {
-        if (routePoints.size >= 2) {
-            return isRoadControlAlignedWithRoute(
-                controlType = controlType,
-                controlHeadingDeg = controlHeadingDeg,
-                carPt = carPt,
-                targetPt = targetPt,
-                routePoints = routePoints,
-                requestedCorridorMeters = corridorWidthMeters,
-                userLocked = userLocked,
-                isExternalOsm = isExternalOsm,
-                controlRoadName = controlRoadName,
-                activeRouteRoadName = activeRouteRoadName
-            )
-        }
-        if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return true
-        val forwardMeters = AheadFilter.forwardDotProductMeters(carPt, carHeadingDeg, targetPt)
-        val minForwardMeters = when (controlType) {
-            RoadControlType.TRAFFIC_LIGHT -> TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS
-            RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
-        }
-        if (forwardMeters < minForwardMeters) return false
-        val distMeters = AheadFilter.haversineMeters(carPt, targetPt)
-        val isAtTrafficLightStopLine = controlType == RoadControlType.TRAFFIC_LIGHT &&
-            distMeters.isFinite() &&
-            distMeters <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
-        if (!isAtTrafficLightStopLine) {
-            val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
-            if (angularDifferenceDeg(carHeadingDeg, bearingToTarget) > CRUISE_CONE_HALF_ANGLE_DEG) {
-                return false
-            }
-        }
-        if (!userLocked &&
-            controlType == RoadControlType.STOP_SIGN &&
-            controlHeadingDeg != null &&
-            controlHeadingDeg.isFinite()
-        ) {
-            if (angularDifferenceDeg(controlHeadingDeg, carHeadingDeg) > STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG) {
-                return false
-            }
-        }
-        return true
-    }
+    ): Boolean = isAheadInCorridorOrConeStatic(
+        carPt = carPt,
+        carHeadingDeg = carHeadingDeg,
+        targetPt = targetPt,
+        controlType = controlType,
+        controlHeadingDeg = controlHeadingDeg,
+        routePoints = routePoints,
+        corridorWidthMeters = corridorWidthMeters,
+        userLocked = userLocked,
+        isExternalOsm = isExternalOsm,
+        controlRoadName = controlRoadName,
+        activeRouteRoadName = activeRouteRoadName
+    )
 }

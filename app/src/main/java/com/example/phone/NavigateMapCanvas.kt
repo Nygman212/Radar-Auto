@@ -247,11 +247,12 @@ internal object PhoneNavigateMapAlertFilter {
 }
 
 /**
- * Pure-JVM Phone Map parity helper (Phase 11.20.4f-2):
+ * Pure-JVM Phone Map parity helper (Phase 11.20.4f-2 + Build 113 `IDEA-01` MRCD RLC parity):
  * Resolves the active visible [TrafficCameraType.RED_LIGHT_CAMERA] / [TrafficCameraType.COMBINED]
  * cameras on the Phone Map (merging cached OSM/DB cameras, live filtered WzSabre camera alerts,
- * and active detector GPS camera POIs, then culling already-passed cameras) when
- * [redLightCamEnabled] is `true`. Returns `emptyList()` when [redLightCamEnabled] is `false`.
+ * active detector GPS camera POIs, and MRCD-promoted RLC cameras, then culling already-passed
+ * cameras) when [redLightCamEnabled] is `true`. Returns `emptyList()` when [redLightCamEnabled]
+ * is `false`.
  */
 internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
     trafficCameras: List<TrafficCamera>,
@@ -260,16 +261,31 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
     redLightCamEnabled: Boolean,
     carPoint: LatLngPoint? = null,
     carHeadingDeg: Double? = null,
-    routePoints: List<LatLngPoint> = emptyList()
+    routePoints: List<LatLngPoint> = emptyList(),
+    promotedRlcCameras: List<TrafficCamera> = emptyList()
 ): List<TrafficCamera> {
     if (!redLightCamEnabled) return emptyList()
-    if (trafficCameras.isEmpty() && detectorGpsPois.isEmpty() && filteredSabreAlerts.isEmpty()) {
+    val inlinePromoted = trafficCameras.filter { cam ->
+        cam.id.startsWith("idea01_rlc_") &&
+            promotedRlcCameras.none { p -> p.id == cam.id }
+    }
+    val effectivePromoted = when {
+        inlinePromoted.isEmpty() -> promotedRlcCameras
+        promotedRlcCameras.isEmpty() -> inlinePromoted
+        else -> promotedRlcCameras + inlinePromoted
+    }
+    if (trafficCameras.isEmpty() &&
+        detectorGpsPois.isEmpty() &&
+        filteredSabreAlerts.isEmpty() &&
+        effectivePromoted.isEmpty()
+    ) {
         return emptyList()
     }
     val merged = TrafficCameraRepository.mergedCachedAndLiveCameras(
         cachedCameras = trafficCameras,
         liveSabreAlerts = filteredSabreAlerts,
-        detectorGpsPois = detectorGpsPois
+        detectorGpsPois = detectorGpsPois,
+        promotedRlcCameras = effectivePromoted
     )
     if (merged.isEmpty()) return emptyList()
     val activeRlc = ArrayList<TrafficCamera>(merged.size)
@@ -305,9 +321,220 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
 
 internal const val MAX_ROAD_CONTROL_MARKER_POOL_SIZE = 32
 internal const val MAX_ROAD_CONTROL_DRAWABLE_CACHE_SIZE = 32
+internal const val MAX_PHONE_CAMERA_MARKER_POOL_SIZE = 32
+internal const val MAX_PHONE_CAMERA_DRAWABLE_CACHE_SIZE = 32
+internal const val PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS: Double =
+    TrafficCameraRepository.PROMOTED_RLC_MERGE_RADIUS_METERS // 45.0 m
 internal const val MAX_SABRE_MARKER_POOL_SIZE = 64
 internal const val MAX_SABRE_DRAWABLE_CACHE_SIZE = 64
 internal const val PHONE_ROAD_CONTROL_BASE_DP = 28f
+
+/**
+ * Pure-JVM helper returning `true` when an unverified [TrafficCamera] (`mrcdVerified == false`)
+ * is already represented by a co-located active live WzSabre camera marker within
+ * [dedupRadiusMeters] (`45.0 m`). Never suppresses `mrcdVerified == true` cameras so a verified
+ * RLC + MRCD-ring badge is always displayed at its intersection.
+ */
+internal fun isPhoneCameraDuplicatedByLiveSabreMarker(
+    cam: TrafficCamera,
+    filteredSabreAlerts: List<RoadAlert>,
+    carPoint: LatLngPoint? = null,
+    carHeadingDeg: Double? = null,
+    routePoints: List<LatLngPoint> = emptyList(),
+    dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS
+): Boolean {
+    if (cam.mrcdVerified) return false
+    if (filteredSabreAlerts.isEmpty()) return false
+    if (!cam.lat.isFinite() || !cam.lng.isFinite()) return false
+    val safeRadius = if (dedupRadiusMeters.isFinite() && dedupRadiusMeters > 0.0) {
+        dedupRadiusMeters
+    } else {
+        PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS
+    }
+    val camPt = LatLngPoint(cam.lat, cam.lng)
+    for (i in 0 until filteredSabreAlerts.size) {
+        val alert = filteredSabreAlerts[i]
+        if (!alert.lat.isFinite() || !alert.lng.isFinite()) continue
+        val isSabreCam = alert.type == SabreAlertType.CAMERA ||
+            TrafficCameraRepository.classifySabreCamera(alert) != null ||
+            alert.rawSubtype.contains("CAMERA", ignoreCase = true) ||
+            alert.label.contains("Camera", ignoreCase = true)
+        if (!isSabreCam) continue
+        if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                eventLat = alert.lat,
+                eventLng = alert.lng,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints
+            )
+        ) {
+            continue
+        }
+        if (WzSabreMarkerDrawables.computePassedEventOpacity(
+                eventLat = alert.lat,
+                eventLng = alert.lng,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints
+            ) <= 0.01f
+        ) {
+            continue
+        }
+        val dist = AheadFilter.haversineMeters(camPt, LatLngPoint(alert.lat, alert.lng))
+        if (dist.isFinite() && dist <= safeRadius) {
+            return true
+        }
+    }
+    return false
+}
+
+/**
+ * Pure-JVM resolver returning the bounded (`<= 32`) list of [TrafficCamera] markers to render
+ * on `NavigateMapCanvas` via [PooledPhoneCameraLayerState], combining [activePhoneRlcCameras]
+ * with enabled cached/detector/promoted [TrafficCamera] entries not already duplicated by a
+ * co-located live WzSabre camera marker within `45.0 m`.
+ */
+internal fun resolvePhoneRenderableTrafficCameras(
+    isRouteInProgress: Boolean,
+    trafficCameras: List<TrafficCamera>,
+    promotedRlcCameras: List<TrafficCamera> = emptyList(),
+    detectorGpsPois: List<DetectorGpsPoi> = emptyList(),
+    activePhoneRlcCameras: List<TrafficCamera> = emptyList(),
+    filteredSabreAlerts: List<RoadAlert> = emptyList(),
+    speedCamEnabled: Boolean,
+    redLightCamEnabled: Boolean,
+    carPoint: LatLngPoint? = null,
+    carHeadingDeg: Double? = null,
+    routePoints: List<LatLngPoint> = emptyList(),
+    dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
+    maxCount: Int = MAX_PHONE_CAMERA_MARKER_POOL_SIZE
+): List<TrafficCamera> {
+    if (!isRouteInProgress || (!speedCamEnabled && !redLightCamEnabled) || maxCount <= 0) {
+        return emptyList()
+    }
+    val inlinePromoted = trafficCameras.filter { cam ->
+        cam.id.startsWith("idea01_rlc_") &&
+            promotedRlcCameras.none { p -> p.id == cam.id }
+    }
+    val effectivePromoted = when {
+        inlinePromoted.isEmpty() -> promotedRlcCameras
+        promotedRlcCameras.isEmpty() -> inlinePromoted
+        else -> promotedRlcCameras + inlinePromoted
+    }
+    val mergedBase = if (trafficCameras.isEmpty() &&
+        detectorGpsPois.isEmpty() &&
+        effectivePromoted.isEmpty()
+    ) {
+        emptyList()
+    } else {
+        TrafficCameraRepository.mergedCachedAndLiveCameras(
+            cachedCameras = trafficCameras,
+            liveSabreAlerts = emptyList(),
+            detectorGpsPois = detectorGpsPois,
+            promotedRlcCameras = effectivePromoted
+        )
+    }
+    val safeRadius = if (dedupRadiusMeters.isFinite() && dedupRadiusMeters > 0.0) {
+        dedupRadiusMeters
+    } else {
+        PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS
+    }
+    val combinedCandidates = ArrayList<TrafficCamera>(mergedBase.size + activePhoneRlcCameras.size)
+    for (i in 0 until activePhoneRlcCameras.size) {
+        combinedCandidates.add(activePhoneRlcCameras[i])
+    }
+    for (i in 0 until mergedBase.size) {
+        val candidate = mergedBase[i]
+        val existingIdx = combinedCandidates.indexOfFirst { existing ->
+            (existing.id.isNotBlank() && existing.id == candidate.id) ||
+                (existing.type == candidate.type &&
+                    existing.lat.isFinite() && existing.lng.isFinite() &&
+                    candidate.lat.isFinite() && candidate.lng.isFinite() &&
+                    AheadFilter.haversineMeters(
+                        LatLngPoint(existing.lat, existing.lng),
+                        LatLngPoint(candidate.lat, candidate.lng)
+                    ) <= safeRadius)
+        }
+        if (existingIdx >= 0) {
+            val prior = combinedCandidates[existingIdx]
+            if (!prior.mrcdVerified && candidate.mrcdVerified) {
+                combinedCandidates[existingIdx] = prior.copy(
+                    mrcdVerified = true,
+                    promotedFromRoadControlId = prior.promotedFromRoadControlId
+                        ?: candidate.promotedFromRoadControlId
+                )
+            }
+        } else {
+            combinedCandidates.add(candidate)
+        }
+    }
+    if (combinedCandidates.isEmpty()) return emptyList()
+
+    val eligible = ArrayList<TrafficCamera>(combinedCandidates.size)
+    for (i in 0 until combinedCandidates.size) {
+        val cam = combinedCandidates[i]
+        if (cam.id.isBlank()) continue
+        if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+        if (cam.lat == 0.0 && cam.lng == 0.0) continue
+        val enabledForType = when (cam.type) {
+            TrafficCameraType.SPEED_CAMERA -> speedCamEnabled
+            TrafficCameraType.RED_LIGHT_CAMERA -> redLightCamEnabled
+            TrafficCameraType.COMBINED -> speedCamEnabled || redLightCamEnabled
+        }
+        if (!enabledForType) continue
+        if (isPhoneCameraDuplicatedByLiveSabreMarker(
+                cam = cam,
+                filteredSabreAlerts = filteredSabreAlerts,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints,
+                dedupRadiusMeters = safeRadius
+            )
+        ) {
+            continue
+        }
+        if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                eventLat = cam.lat,
+                eventLng = cam.lng,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints
+            )
+        ) {
+            continue
+        }
+        val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+            eventLat = cam.lat,
+            eventLng = cam.lng,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg,
+            routePoints = routePoints
+        )
+        if (fadeAlpha <= 0.01f) continue
+        eligible.add(cam)
+    }
+    if (eligible.size > maxCount) {
+        eligible.sortWith { a, b ->
+            if (a.mrcdVerified != b.mrcdVerified) {
+                if (a.mrcdVerified) -1 else 1
+            } else if (carPoint != null) {
+                val da = AheadFilter.haversineMeters(carPoint, LatLngPoint(a.lat, a.lng))
+                val db = AheadFilter.haversineMeters(carPoint, LatLngPoint(b.lat, b.lng))
+                da.compareTo(db)
+            } else {
+                val aRlc = a.type == TrafficCameraType.RED_LIGHT_CAMERA || a.type == TrafficCameraType.COMBINED
+                val bRlc = b.type == TrafficCameraType.RED_LIGHT_CAMERA || b.type == TrafficCameraType.COMBINED
+                if (aRlc != bRlc) {
+                    if (aRlc) -1 else 1
+                } else {
+                    0
+                }
+            }
+        }
+        return ArrayList(eligible.subList(0, maxCount))
+    }
+    return eligible
+}
 internal const val PHONE_COMPACT_CAR_MIN_DP = 24f
 internal const val PHONE_COMPACT_CAR_MAX_DP = 28f
 internal const val PHONE_LIVE_CAR_INTERVAL_MS = 1_000L
@@ -462,6 +689,12 @@ internal data class SabreDrawableCacheKey(
     val sizePx: Int
 )
 
+internal data class PhoneCameraDrawableCacheKey(
+    val cameraType: TrafficCameraType,
+    val mrcdVerified: Boolean,
+    val sizePx: Int
+)
+
 internal class PooledRoadControlLayerState {
     val pool = ArrayList<Marker>(MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
     val drawableCache = LinkedHashMap<RoadControlDrawableCacheKey, Drawable>(
@@ -595,6 +828,18 @@ internal class PooledSabreLayerState {
         return earliest
     }
 
+    fun lastAttachedIndex(overlays: List<Overlay>): Int {
+        var latest = -1
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) break
+            val idx = overlays.indexOf(pool[i])
+            if (idx > latest) {
+                latest = idx
+            }
+        }
+        return latest
+    }
+
     fun areAllActiveAttached(overlays: List<Overlay>): Boolean {
         for (i in 0 until activeCount) {
             if (i >= pool.size || !overlays.contains(pool[i])) return false
@@ -629,6 +874,101 @@ internal class PooledSabreLayerState {
     }
 }
 
+internal class PooledPhoneCameraLayerState {
+    val pool = ArrayList<Marker>(MAX_PHONE_CAMERA_MARKER_POOL_SIZE)
+    val drawableCache = LinkedHashMap<PhoneCameraDrawableCacheKey, Drawable>(
+        MAX_PHONE_CAMERA_DRAWABLE_CACHE_SIZE,
+        0.75f,
+        true
+    )
+    val visibleCamerasScratch = ArrayList<TrafficCamera>(MAX_PHONE_CAMERA_MARKER_POOL_SIZE)
+    val visibleAlphasScratch = FloatArray(MAX_PHONE_CAMERA_MARKER_POOL_SIZE)
+    var activeCount: Int = 0
+    var lastSignature: Int? = null
+
+    fun acquireMarker(index: Int, mapView: MapView): Marker {
+        if (index < pool.size) return pool[index]
+        val created = Marker(mapView).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            isFlat = false
+            rotation = ProximityRingStyle.ICON_ROTATE_DEG
+        }
+        pool.add(created)
+        return created
+    }
+
+    fun getOrCreateDrawable(
+        key: PhoneCameraDrawableCacheKey,
+        factory: () -> Drawable
+    ): Drawable {
+        drawableCache[key]?.let { return it }
+        val created = factory()
+        drawableCache[key] = created
+        while (drawableCache.size > MAX_PHONE_CAMERA_DRAWABLE_CACHE_SIZE) {
+            val eldest = drawableCache.keys.firstOrNull() ?: break
+            drawableCache.remove(eldest)
+        }
+        return created
+    }
+
+    fun firstAttachedIndex(overlays: List<Overlay>): Int {
+        var earliest = -1
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) break
+            val idx = overlays.indexOf(pool[i])
+            if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+                earliest = idx
+            }
+        }
+        return earliest
+    }
+
+    fun lastAttachedIndex(overlays: List<Overlay>): Int {
+        var latest = -1
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) break
+            val idx = overlays.indexOf(pool[i])
+            if (idx > latest) {
+                latest = idx
+            }
+        }
+        return latest
+    }
+
+    fun areAllActiveAttached(overlays: List<Overlay>): Boolean {
+        for (i in 0 until activeCount) {
+            if (i >= pool.size || !overlays.contains(pool[i])) return false
+        }
+        return true
+    }
+
+    fun areAllActiveWithinRange(overlays: List<Overlay>, minFloor: Int, maxCeiling: Int): Boolean {
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) return false
+            val idx = overlays.indexOf(pool[i])
+            if (idx < minFloor || idx >= maxCeiling) return false
+        }
+        return true
+    }
+
+    fun dispose(mapView: MapView) {
+        val overlays = mapView.overlays
+        for (i in 0 until pool.size) {
+            val marker = pool[i]
+            runCatching { marker.closeInfoWindow() }
+            marker.setOnMarkerClickListener(null)
+            marker.setInfoWindow(null)
+            marker.relatedObject = null
+            overlays.remove(marker)
+        }
+        pool.clear()
+        drawableCache.clear()
+        visibleCamerasScratch.clear()
+        activeCount = 0
+        lastSignature = null
+    }
+}
+
 private fun isRouteCalloutPill(overlay: Overlay): Boolean =
     overlay is Marker && !overlay.title.isNullOrBlank()
 
@@ -653,18 +993,26 @@ private fun findAfterRoutePolylinesFloor(
 private fun findRoadControlInsertCeiling(
     overlays: List<Overlay>,
     sabreLayerState: PooledSabreLayerState,
+    cameraLayerState: PooledPhoneCameraLayerState,
     routeOverlays: List<Overlay>,
+    parkedPinMarker: Marker?,
     carMarker: Marker?
 ): Int {
     var ceiling = overlays.size
     val sabreIdx = sabreLayerState.firstAttachedIndex(overlays)
     if (sabreIdx in 0 until ceiling) ceiling = sabreIdx
+    val camIdx = cameraLayerState.firstAttachedIndex(overlays)
+    if (camIdx in 0 until ceiling) ceiling = camIdx
     for (i in 0 until routeOverlays.size) {
         val ov = routeOverlays[i]
         if (isRouteCalloutPill(ov)) {
             val idx = overlays.indexOf(ov)
             if (idx in 0 until ceiling) ceiling = idx
         }
+    }
+    if (parkedPinMarker != null) {
+        val parkedIdx = overlays.indexOf(parkedPinMarker)
+        if (parkedIdx in 0 until ceiling) ceiling = parkedIdx
     }
     if (carMarker != null) {
         val carIdx = overlays.indexOf(carMarker)
@@ -675,7 +1023,36 @@ private fun findRoadControlInsertCeiling(
 
 private fun findSabreInsertCeiling(
     overlays: List<Overlay>,
+    cameraLayerState: PooledPhoneCameraLayerState,
     routeOverlays: List<Overlay>,
+    parkedPinMarker: Marker?,
+    carMarker: Marker?
+): Int {
+    var ceiling = overlays.size
+    val camIdx = cameraLayerState.firstAttachedIndex(overlays)
+    if (camIdx in 0 until ceiling) ceiling = camIdx
+    for (i in 0 until routeOverlays.size) {
+        val ov = routeOverlays[i]
+        if (isRouteCalloutPill(ov)) {
+            val idx = overlays.indexOf(ov)
+            if (idx in 0 until ceiling) ceiling = idx
+        }
+    }
+    if (parkedPinMarker != null) {
+        val parkedIdx = overlays.indexOf(parkedPinMarker)
+        if (parkedIdx in 0 until ceiling) ceiling = parkedIdx
+    }
+    if (carMarker != null) {
+        val carIdx = overlays.indexOf(carMarker)
+        if (carIdx in 0 until ceiling) ceiling = carIdx
+    }
+    return ceiling
+}
+
+private fun findPhoneCameraInsertCeiling(
+    overlays: List<Overlay>,
+    routeOverlays: List<Overlay>,
+    parkedPinMarker: Marker?,
     carMarker: Marker?
 ): Int {
     var ceiling = overlays.size
@@ -685,6 +1062,10 @@ private fun findSabreInsertCeiling(
             val idx = overlays.indexOf(ov)
             if (idx in 0 until ceiling) ceiling = idx
         }
+    }
+    if (parkedPinMarker != null) {
+        val parkedIdx = overlays.indexOf(parkedPinMarker)
+        if (parkedIdx in 0 until ceiling) ceiling = parkedIdx
     }
     if (carMarker != null) {
         val carIdx = overlays.indexOf(carMarker)
@@ -740,6 +1121,7 @@ internal fun RouteOverviewMapCanvas(
     val dismissedSabreAlertIds by RadarAppState.dismissedSabreAlertIds.collectAsStateWithLifecycle()
     val upcomingRoadControls by RadarAppState.upcomingRoadControls.collectAsStateWithLifecycle()
     val trafficCameras by RadarAppState.trafficCameras.collectAsStateWithLifecycle()
+    val promotedRlcCameras by RadarAppState.promotedRlcCameras.collectAsStateWithLifecycle()
     val detectorGpsPois by RadarAppState.detectorGpsPois.collectAsStateWithLifecycle()
     val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val activeHazardIconScale = remember(activeVehicleProfile) {
@@ -808,6 +1190,7 @@ internal fun RouteOverviewMapCanvas(
     }
     val sabrePoolState = remember { PooledSabreLayerState() }
     val roadControlPoolState = remember { PooledRoadControlLayerState() }
+    val cameraPoolState = remember { PooledPhoneCameraLayerState() }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
     var parkedPinMarker by remember { mutableStateOf<Marker?>(null) }
     var parkedPinDrawableCache by remember { mutableStateOf<Triple<Boolean, Int, Drawable>?>(null) }
@@ -952,6 +1335,7 @@ internal fun RouteOverviewMapCanvas(
             lastBreadcrumbSignature = null
             roadControlPoolState.dispose(mapView)
             sabrePoolState.dispose(mapView)
+            cameraPoolState.dispose(mapView)
             labelsTileOverlay?.let { existing ->
                 runCatching { existing.onDetach(mapView) }
                 mapView.overlays.remove(existing)
@@ -972,6 +1356,7 @@ internal fun RouteOverviewMapCanvas(
             lastBreadcrumbSignature = null
             roadControlPoolState.lastSignature = null
             sabrePoolState.lastSignature = null
+            cameraPoolState.lastSignature = null
             runCatching {
                 mapView.setUseDataConnection(false)
                 mapView.onPause()
@@ -1101,6 +1486,7 @@ internal fun RouteOverviewMapCanvas(
         isRouteInProgress,
         settings.redLightCameraAlertsEnabled,
         trafficCameras,
+        promotedRlcCameras,
         detectorGpsPois,
         filteredPhoneMapAlerts,
         currentCarPoint,
@@ -1117,7 +1503,8 @@ internal fun RouteOverviewMapCanvas(
                 redLightCamEnabled = settings.redLightCameraAlertsEnabled,
                 carPoint = currentCarPoint,
                 carHeadingDeg = currentCarHeadingDeg,
-                routePoints = routePoints
+                routePoints = routePoints,
+                promotedRlcCameras = promotedRlcCameras
             )
         }
     }
@@ -1727,7 +2114,13 @@ internal fun RouteOverviewMapCanvas(
         if (carIdx >= 0) {
             mapView.overlays.add(carIdx, marker)
         } else {
-            mapView.overlays.add(marker)
+            val firstPillOverlay = routeOverlays.firstOrNull { isRouteCalloutPill(it) }
+            val pillIdx = firstPillOverlay?.let { mapView.overlays.indexOf(it) } ?: -1
+            if (pillIdx >= 0) {
+                mapView.overlays.add(pillIdx, marker)
+            } else {
+                mapView.overlays.add(marker)
+            }
         }
         mapView.invalidate()
     }
@@ -1867,7 +2260,9 @@ internal fun RouteOverviewMapCanvas(
         var insertCeiling = findRoadControlInsertCeiling(
             overlays = overlays,
             sabreLayerState = sabrePoolState,
+            cameraLayerState = cameraPoolState,
             routeOverlays = routeOverlays,
+            parkedPinMarker = parkedPinMarker,
             carMarker = carMarker
         ).coerceAtLeast(minFloor)
 
@@ -1900,7 +2295,9 @@ internal fun RouteOverviewMapCanvas(
         insertCeiling = findRoadControlInsertCeiling(
             overlays = overlays,
             sabreLayerState = sabrePoolState,
+            cameraLayerState = cameraPoolState,
             routeOverlays = routeOverlays,
+            parkedPinMarker = parkedPinMarker,
             carMarker = carMarker
         ).coerceAtLeast(minFloor)
 
@@ -2058,7 +2455,9 @@ internal fun RouteOverviewMapCanvas(
             .coerceAtLeast(afterRoutePolylinesFloor)
         var insertCeiling = findSabreInsertCeiling(
             overlays = overlays,
+            cameraLayerState = cameraPoolState,
             routeOverlays = routeOverlays,
+            parkedPinMarker = parkedPinMarker,
             carMarker = carMarker
         ).coerceAtLeast(afterRoadControlsFloor)
 
@@ -2092,7 +2491,9 @@ internal fun RouteOverviewMapCanvas(
             .coerceAtLeast(refreshedRouteFloor)
         insertCeiling = findSabreInsertCeiling(
             overlays = overlays,
+            cameraLayerState = cameraPoolState,
             routeOverlays = routeOverlays,
+            parkedPinMarker = parkedPinMarker,
             carMarker = carMarker
         ).coerceAtLeast(afterRoadControlsFloor)
 
@@ -2163,6 +2564,228 @@ internal fun RouteOverviewMapCanvas(
 
         sabrePoolState.activeCount = visibleAlerts.size
         if (overlaysMutated || previousActiveCount != visibleAlerts.size) {
+            mapView.invalidate()
+        }
+    }
+
+    // Render active RLC (including MRCD-verified promoted/upgraded RLCs) and enabled cached/detector
+    // TrafficCamera markers not duplicated by a co-located live WzSabre camera marker within 45 m,
+    // using a bounded reusable Marker pool (<= 32) Z-ordered above road-control pins and below the
+    // vehicle avatar so suppressed co-located TRAFFIC_LIGHT signals always display their RLC icon.
+    LaunchedEffect(
+        mapView,
+        isRouteInProgress,
+        settings.speedCameraAlertsEnabled,
+        settings.redLightCameraAlertsEnabled,
+        trafficCameras,
+        promotedRlcCameras,
+        detectorGpsPois,
+        activePhoneRlcCameras,
+        filteredPhoneMapAlerts,
+        activeHazardIconScale,
+        currentLocation?.latitude,
+        currentLocation?.longitude,
+        currentLocation?.bearing,
+        routePoints,
+        shouldKeepMapActive
+    ) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
+
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val densityBucket = (density * 100f).roundToInt()
+        val normalizedScale = WzSabreMarkerDrawables.normalizeHazardIconScale(activeHazardIconScale)
+        val sizeDp = WzSabreMarkerDrawables.recommendedCameraSizeDp(
+            hazardIconScale = normalizedScale,
+            offCorridor = false
+        )
+        val sizePx = WzSabreMarkerDrawables.recommendedCameraSizePx(
+            hazardIconScale = normalizedScale,
+            density = density,
+            offCorridor = false
+        )
+        val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+        val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+            ?: headingSession.currentHeadingDeg?.toDouble()
+
+        val resolvedCameras = resolvePhoneRenderableTrafficCameras(
+            isRouteInProgress = isRouteInProgress,
+            trafficCameras = trafficCameras,
+            promotedRlcCameras = promotedRlcCameras,
+            detectorGpsPois = detectorGpsPois,
+            activePhoneRlcCameras = activePhoneRlcCameras,
+            filteredSabreAlerts = filteredPhoneMapAlerts,
+            speedCamEnabled = settings.speedCameraAlertsEnabled,
+            redLightCamEnabled = settings.redLightCameraAlertsEnabled,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg,
+            routePoints = routePoints,
+            dedupRadiusMeters = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
+            maxCount = MAX_PHONE_CAMERA_MARKER_POOL_SIZE
+        )
+
+        val visibleCameras = cameraPoolState.visibleCamerasScratch
+        val visibleAlphas = cameraPoolState.visibleAlphasScratch
+        visibleCameras.clear()
+        val limit = minOf(resolvedCameras.size, MAX_PHONE_CAMERA_MARKER_POOL_SIZE)
+        for (i in 0 until limit) {
+            val cam = resolvedCameras[i]
+            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                eventLat = cam.lat,
+                eventLng = cam.lng,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints
+            )
+            if (fadeAlpha <= 0.01f) continue
+            val slotIdx = visibleCameras.size
+            visibleCameras.add(cam)
+            visibleAlphas[slotIdx] = fadeAlpha
+        }
+
+        var nextSig = if (isRouteInProgress) 1 else 0
+        nextSig = 31 * nextSig + if (settings.speedCameraAlertsEnabled) 1 else 0
+        nextSig = 31 * nextSig + if (settings.redLightCameraAlertsEnabled) 1 else 0
+        nextSig = 31 * nextSig + densityBucket
+        nextSig = 31 * nextSig + sizePx
+        nextSig = 31 * nextSig + visibleCameras.size
+        for (i in 0 until visibleCameras.size) {
+            val cam = visibleCameras[i]
+            nextSig = 31 * nextSig + cam.id.hashCode()
+            nextSig = 31 * nextSig + cam.type.ordinal
+            nextSig = 31 * nextSig + if (cam.mrcdVerified) 1 else 0
+            nextSig = 31 * nextSig + (cam.lat * 100_000.0).roundToInt()
+            nextSig = 31 * nextSig + (cam.lng * 100_000.0).roundToInt()
+            nextSig = 31 * nextSig + cam.roadName.hashCode()
+            nextSig = 31 * nextSig + (cam.speedLimitMph ?: -1)
+            nextSig = 31 * nextSig + (visibleAlphas[i] * 25f).roundToInt()
+        }
+
+        val overlays = mapView.overlays
+        val afterBreadcrumbsFloor = breadcrumbOverlays.lastOrNull()
+            ?.let { overlays.indexOf(it) + 1 }
+            ?.coerceAtLeast(0)
+            ?: 0
+        val afterLabelsFloor = maxOf(
+            labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+            afterBreadcrumbsFloor
+        )
+        val afterRoutePolylinesFloor = findAfterRoutePolylinesFloor(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            baseFloor = afterLabelsFloor
+        )
+        val afterRoadControls = (roadControlPoolState.lastAttachedIndex(overlays) + 1)
+            .coerceAtLeast(afterRoutePolylinesFloor)
+        var afterSabreFloor = (sabrePoolState.lastAttachedIndex(overlays) + 1)
+            .coerceAtLeast(afterRoadControls)
+        var insertCeiling = findPhoneCameraInsertCeiling(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            parkedPinMarker = parkedPinMarker,
+            carMarker = carMarker
+        ).coerceAtLeast(afterSabreFloor)
+
+        if (cameraPoolState.lastSignature == nextSig &&
+            cameraPoolState.activeCount == visibleCameras.size &&
+            cameraPoolState.areAllActiveAttached(overlays) &&
+            cameraPoolState.areAllActiveWithinRange(overlays, afterSabreFloor, insertCeiling)
+        ) {
+            return@LaunchedEffect
+        }
+        val previousActiveCount = cameraPoolState.activeCount
+        cameraPoolState.lastSignature = nextSig
+
+        var overlaysMutated = false
+        for (i in visibleCameras.size until cameraPoolState.pool.size) {
+            val unused = cameraPoolState.pool[i]
+            if (overlays.remove(unused)) {
+                runCatching { unused.closeInfoWindow() }
+                overlaysMutated = true
+            }
+        }
+        val refreshedRouteFloor = findAfterRoutePolylinesFloor(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            baseFloor = maxOf(
+                labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0,
+                breadcrumbOverlays.lastOrNull()?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+            )
+        )
+        val refreshedAfterRoadControls = (roadControlPoolState.lastAttachedIndex(overlays) + 1)
+            .coerceAtLeast(refreshedRouteFloor)
+        afterSabreFloor = (sabrePoolState.lastAttachedIndex(overlays) + 1)
+            .coerceAtLeast(refreshedAfterRoadControls)
+        insertCeiling = findPhoneCameraInsertCeiling(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            parkedPinMarker = parkedPinMarker,
+            carMarker = carMarker
+        ).coerceAtLeast(afterSabreFloor)
+
+        for (i in 0 until visibleCameras.size) {
+            val cam = visibleCameras[i]
+            val fadeAlpha = visibleAlphas[i]
+            val marker = cameraPoolState.acquireMarker(i, mapView)
+            val existingPos = marker.position
+            if (existingPos == null) {
+                marker.position = GeoPoint(cam.lat, cam.lng)
+            } else if (existingPos.latitude != cam.lat || existingPos.longitude != cam.lng) {
+                existingPos.setCoords(cam.lat, cam.lng)
+            }
+            marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            marker.isFlat = false
+            marker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+            marker.alpha = fadeAlpha
+            marker.title = if (cam.mrcdVerified) {
+                "${cam.type.label} (MRCD Verified)"
+            } else {
+                cam.type.label
+            }
+            val limitPart = cam.speedLimitMph?.let { " • Limit $it mph" }.orEmpty()
+            val roadPart = cam.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            marker.snippet = "${cam.source}$limitPart$roadPart"
+
+            val drawableKey = PhoneCameraDrawableCacheKey(
+                cameraType = cam.type,
+                mrcdVerified = cam.mrcdVerified,
+                sizePx = sizePx
+            )
+            if (marker.relatedObject != drawableKey) {
+                marker.icon = cameraPoolState.getOrCreateDrawable(drawableKey) {
+                    WzSabreMarkerDrawables.createCameraMarkerDrawable(
+                        context = context,
+                        cameraType = cam.type,
+                        sizeDp = sizeDp,
+                        dimmed = false,
+                        hazardIconScale = normalizedScale,
+                        mrcdVerified = cam.mrcdVerified
+                    )
+                }
+                marker.relatedObject = drawableKey
+            }
+
+            val currentIdx = overlays.indexOf(marker)
+            if (currentIdx < 0) {
+                overlays.add(insertCeiling.coerceIn(afterSabreFloor, overlays.size), marker)
+                insertCeiling++
+            } else if (currentIdx < afterSabreFloor || currentIdx >= insertCeiling) {
+                overlays.removeAt(currentIdx)
+                if (currentIdx < afterSabreFloor) {
+                    afterSabreFloor = (afterSabreFloor - 1).coerceAtLeast(0)
+                }
+                val adjustedCeiling = if (currentIdx < insertCeiling) {
+                    (insertCeiling - 1).coerceAtLeast(afterSabreFloor)
+                } else {
+                    insertCeiling
+                }
+                overlays.add(adjustedCeiling.coerceIn(afterSabreFloor, overlays.size), marker)
+                insertCeiling = adjustedCeiling + 1
+            }
+            overlaysMutated = true
+        }
+
+        cameraPoolState.activeCount = visibleCameras.size
+        if (overlaysMutated || previousActiveCount != visibleCameras.size) {
             mapView.invalidate()
         }
     }
@@ -2376,7 +2999,7 @@ internal fun RouteOverviewMapCanvas(
         routeOverlays.forEach { mapView.overlays.add(it) }
 
         // Enforce strict Z-order above route polylines and beneath callout pills:
-        // routePolylines < roadControls < sabreAlerts < parkedPin < carMarker < calloutPills
+        // routePolylines < roadControls < sabreAlerts < phoneCameras < parkedPin < carMarker < calloutPills
         val firstPillOverlay = routeOverlays.firstOrNull { isRouteCalloutPill(it) }
         fun insertAboveRouteBelowPills(marker: Marker) {
             mapView.overlays.remove(marker)
@@ -2401,6 +3024,15 @@ internal fun RouteOverviewMapCanvas(
             val sabreMarker = sabrePoolState.pool[i]
             if (mapView.overlays.contains(sabreMarker)) {
                 insertAboveRouteBelowPills(sabreMarker)
+            }
+        }
+        for (i in 0 until cameraPoolState.activeCount) {
+            if (i >= cameraPoolState.pool.size) break
+            val camMarker = cameraPoolState.pool[i]
+            if (mapView.overlays.contains(camMarker)) {
+                camMarker.isFlat = false
+                camMarker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                insertAboveRouteBelowPills(camMarker)
             }
         }
         parkedPinMarker?.let { marker ->

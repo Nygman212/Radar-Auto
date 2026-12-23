@@ -1230,8 +1230,12 @@ class TrafficCameraRepository(
         const val AUTO_REFRESH_RETRY_COOLDOWN_MS: Long = 15L * 60L * 1_000L
         const val DEDUP_RADIUS_METERS: Double = 35.0
         const val DETECTOR_GPS_DEDUP_RADIUS_METERS: Double = 40.0
+        const val PROMOTED_RLC_MERGE_RADIUS_METERS: Double = 45.0
         const val DETECTOR_GPS_SOURCE: String = "DETECTOR_GPS"
         private const val GRID_CELL_DEG: Double = 0.0004 // ~44 m lat cell
+
+        @Volatile
+        var promotedRlcCamerasProvider: () -> List<TrafficCamera> = { emptyList() }
 
         fun shouldRunWeeklyAutoRefresh(
             weeklyWifiAutoRefreshEnabled: Boolean,
@@ -1458,19 +1462,94 @@ class TrafficCameraRepository(
         }
 
         /**
-         * Merges cached OSM/SABRE cameras with live WzSabre [RoadAlert] camera reports (35 m dedup)
-         * and active Uniden R8w `0x01`/`0x02` detector GPS camera POIs (40 m subtype-preserving
-         * dedup, excluding `0x03` User Marks) so directional lookahead, map plotting, and 75 m
+         * Pure-JVM `45.0 m` (`IDEA-01`) merger upgrading any existing `RED_LIGHT_CAMERA` or
+         * `COMBINED` camera within [mergeRadiusMeters] in place to `mrcdVerified = true` as a
+         * single deduplicated marker, or appending unmatched promoted `RED_LIGHT_CAMERA` markers.
+         */
+        fun mergePromotedMrcdRlcCameras(
+            baseCameras: List<TrafficCamera>,
+            promotedRlcCameras: List<TrafficCamera>,
+            mergeRadiusMeters: Double = PROMOTED_RLC_MERGE_RADIUS_METERS
+        ): List<TrafficCamera> {
+            if (promotedRlcCameras.isEmpty()) return baseCameras
+            val safeRadius = if (mergeRadiusMeters.isFinite() && mergeRadiusMeters > 0.0) {
+                mergeRadiusMeters
+            } else {
+                PROMOTED_RLC_MERGE_RADIUS_METERS
+            }
+            val result = ArrayList<TrafficCamera>(baseCameras.size + promotedRlcCameras.size).apply {
+                addAll(baseCameras)
+            }
+
+            for (i in promotedRlcCameras.indices) {
+                val promoted = promotedRlcCameras[i]
+                if (promoted.type != TrafficCameraType.RED_LIGHT_CAMERA &&
+                    promoted.type != TrafficCameraType.COMBINED
+                ) {
+                    continue
+                }
+                if (!CameraLocationResolver.isValidLatLng(promoted.lat, promoted.lng)) continue
+                val promotedPt = LatLngPoint(promoted.lat, promoted.lng)
+
+                var bestMatchIdx = -1
+                var bestMatchDist = Double.POSITIVE_INFINITY
+                for (j in result.indices) {
+                    val existing = result[j]
+                    if (existing.type != TrafficCameraType.RED_LIGHT_CAMERA &&
+                        existing.type != TrafficCameraType.COMBINED
+                    ) {
+                        continue
+                    }
+                    if (promoted.id.isNotBlank() && existing.id == promoted.id) {
+                        bestMatchIdx = j
+                        bestMatchDist = 0.0
+                        break
+                    }
+                    if (!CameraLocationResolver.isValidLatLng(existing.lat, existing.lng)) continue
+                    val dist = AheadFilter.haversineMeters(
+                        promotedPt,
+                        LatLngPoint(existing.lat, existing.lng)
+                    )
+                    if (dist.isFinite() && dist <= safeRadius && dist < bestMatchDist) {
+                        bestMatchDist = dist
+                        bestMatchIdx = j
+                    }
+                }
+
+                if (bestMatchIdx >= 0) {
+                    val existing = result[bestMatchIdx]
+                    result[bestMatchIdx] = existing.copy(
+                        bearingDeg = existing.bearingDeg ?: promoted.bearingDeg,
+                        roadName = existing.roadName.ifBlank { promoted.roadName },
+                        mrcdVerified = true,
+                        promotedFromRoadControlId = existing.promotedFromRoadControlId
+                            ?: promoted.promotedFromRoadControlId
+                    )
+                } else {
+                    result.add(promoted.copy(mrcdVerified = true))
+                }
+            }
+
+            return result
+        }
+
+        /**
+         * Merges cached OSM/SABRE cameras with live WzSabre [RoadAlert] camera reports (35 m dedup),
+         * active Uniden R8w `0x01`/`0x02` detector GPS camera POIs (40 m subtype-preserving dedup,
+         * excluding `0x03` User Marks), and `IDEA-01` MRCD-promoted Red-Light Cameras (45 m in-place
+         * RLC/Combined verification merge) so directional lookahead, map plotting, and 75 m
          * RLC-to-Traffic-Light corroboration always reflect all active sources.
          */
         fun mergedCachedAndLiveCameras(
             cachedCameras: List<TrafficCamera>,
             liveSabreAlerts: List<RoadAlert> = emptyList(),
             nowMs: Long = System.currentTimeMillis(),
-            detectorGpsPois: List<DetectorGpsPoi> = RadarAppState.detectorGpsPois.value
+            detectorGpsPois: List<DetectorGpsPoi> = RadarAppState.detectorGpsPois.value,
+            promotedRlcCameras: List<TrafficCamera> = promotedRlcCamerasProvider()
         ): List<TrafficCamera> {
             val persistentCached = cachedCameras.filterNot {
-                it.source.equals(DETECTOR_GPS_SOURCE, ignoreCase = true)
+                it.source.equals(DETECTOR_GPS_SOURCE, ignoreCase = true) ||
+                    it.id.startsWith("idea01_rlc_")
             }
             val liveCameras = liveSabreAlerts.mapNotNull { classifySabreCamera(it, nowMs) }
             val osmAndSabre = when {
@@ -1486,13 +1565,25 @@ class TrafficCameraRepository(
                     radiusMeters = DEDUP_RADIUS_METERS
                 )
             }
-            if (detectorGpsPois.isEmpty()) return osmAndSabre
-            return mergeDetectorGpsCameras(
-                baseCameras = osmAndSabre,
-                detectorGpsPois = detectorGpsPois,
-                radiusMeters = DETECTOR_GPS_DEDUP_RADIUS_METERS,
-                nowMs = nowMs
-            )
+            val withDetectorPois = if (detectorGpsPois.isEmpty()) {
+                osmAndSabre
+            } else {
+                mergeDetectorGpsCameras(
+                    baseCameras = osmAndSabre,
+                    detectorGpsPois = detectorGpsPois,
+                    radiusMeters = DETECTOR_GPS_DEDUP_RADIUS_METERS,
+                    nowMs = nowMs
+                )
+            }
+            return if (promotedRlcCameras.isEmpty()) {
+                withDetectorPois
+            } else {
+                mergePromotedMrcdRlcCameras(
+                    baseCameras = withDetectorPois,
+                    promotedRlcCameras = promotedRlcCameras,
+                    mergeRadiusMeters = PROMOTED_RLC_MERGE_RADIUS_METERS
+                )
+            }
         }
 
         /**
@@ -1857,6 +1948,14 @@ object TrafficCameraAlertEngine {
     const val CAMERA_HEADING_TOLERANCE_DEG: Double = 55.0
     const val MRCD_CAMERA_MATCH_RADIUS_METERS: Double = 100.0
     const val LOW_SPEED_HEADING_GUARD_MPH: Double = LockoutEngine.LOW_SPEED_HEADING_GUARD_MPH
+    const val RF_WINS_RLC_DEDUP_WINDOW_MS: Long = 15_000L
+    const val RF_WINS_RLC_DEDUP_DISTANCE_METERS: Double = 150.0
+
+    data class RfWinsRlcDedupDecision(
+        val rfWinsSuppressStaticCameraCallout: Boolean,
+        val attachRlcPillToActiveMrcdBanner: Boolean,
+        val corroboratedCameraId: String? = null
+    )
 
     fun isCameraTypeEnabled(type: TrafficCameraType, settings: RadarHudSettings): Boolean = when (type) {
         TrafficCameraType.SPEED_CAMERA -> settings.speedCameraAlertsEnabled
@@ -2008,6 +2107,83 @@ object TrafficCameraAlertEngine {
         isR8BleConnected: Boolean
     ): Boolean = isR8BleConnected &&
         camera.source.equals(TrafficCameraRepository.DETECTOR_GPS_SOURCE, ignoreCase = true)
+
+    /**
+     * Pure-JVM `15 s / 150 m` RF-Wins Red-Light Camera alert deduplication evaluator:
+     * - When the detector is silent (no active MRCD/GATSO bogey and no recent MRCD RF within
+     *   [RF_WINS_RLC_DEDUP_WINDOW_MS] + [RF_WINS_RLC_DEDUP_DISTANCE_METERS]), returns
+     *   `rfWinsSuppressStaticCameraCallout = false` so the static `650 m` RLC callout fires normally.
+     * - When live MRCD/GATSO RF is active on the `<= 650 m` RLC approach, suppresses the duplicate
+     *   static camera callout and sets `attachRlcPillToActiveMrcdBanner = true`.
+     * - When live MRCD/GATSO RF was seen within the last `15_000 ms` and `<= 150.0 m`, continues
+     *   suppressing the duplicate static camera callout (`attachRlcPillToActiveMrcdBanner = false`
+     *   once the live bogey is no longer active).
+     */
+    fun evaluateRfWinsRlcAlertDedup(
+        aheadCameraAlert: ActiveCameraAlert?,
+        hasLiveMrcdOrGatsoBogeyNow: Boolean,
+        lastLiveMrcdRfSeenAtMs: Long,
+        lastLiveMrcdRfPoint: LatLngPoint?,
+        carPoint: LatLngPoint?,
+        nowMs: Long
+    ): RfWinsRlcDedupDecision {
+        val alert = aheadCameraAlert ?: return RfWinsRlcDedupDecision(
+            rfWinsSuppressStaticCameraCallout = false,
+            attachRlcPillToActiveMrcdBanner = false,
+            corroboratedCameraId = null
+        )
+        val camera = alert.camera
+        if (camera.type != TrafficCameraType.RED_LIGHT_CAMERA &&
+            camera.type != TrafficCameraType.COMBINED
+        ) {
+            return RfWinsRlcDedupDecision(
+                rfWinsSuppressStaticCameraCallout = false,
+                attachRlcPillToActiveMrcdBanner = false,
+                corroboratedCameraId = null
+            )
+        }
+        if (alert.distanceMeters < 0 || alert.distanceMeters > ALERT_LOOKAHEAD_METERS.roundToInt()) {
+            return RfWinsRlcDedupDecision(
+                rfWinsSuppressStaticCameraCallout = false,
+                attachRlcPillToActiveMrcdBanner = false,
+                corroboratedCameraId = null
+            )
+        }
+
+        if (hasLiveMrcdOrGatsoBogeyNow) {
+            return RfWinsRlcDedupDecision(
+                rfWinsSuppressStaticCameraCallout = true,
+                attachRlcPillToActiveMrcdBanner = true,
+                corroboratedCameraId = camera.id
+            )
+        }
+
+        val withinRecentTimeWindow = lastLiveMrcdRfSeenAtMs > 0L &&
+            nowMs >= lastLiveMrcdRfSeenAtMs &&
+            (nowMs - lastLiveMrcdRfSeenAtMs) <= RF_WINS_RLC_DEDUP_WINDOW_MS
+        val withinRecentDistanceWindow = withinRecentTimeWindow &&
+            lastLiveMrcdRfPoint != null &&
+            carPoint != null &&
+            lastLiveMrcdRfPoint.lat.isFinite() &&
+            lastLiveMrcdRfPoint.lng.isFinite() &&
+            carPoint.lat.isFinite() &&
+            carPoint.lng.isFinite() &&
+            AheadFilter.haversineMeters(lastLiveMrcdRfPoint, carPoint) <= RF_WINS_RLC_DEDUP_DISTANCE_METERS
+
+        return if (withinRecentDistanceWindow) {
+            RfWinsRlcDedupDecision(
+                rfWinsSuppressStaticCameraCallout = true,
+                attachRlcPillToActiveMrcdBanner = false,
+                corroboratedCameraId = camera.id
+            )
+        } else {
+            RfWinsRlcDedupDecision(
+                rfWinsSuppressStaticCameraCallout = false,
+                attachRlcPillToActiveMrcdBanner = false,
+                corroboratedCameraId = null
+            )
+        }
+    }
 
     private fun angularDifferenceDeg(a: Double, b: Double): Double {
         val diff = abs((a - b + 540.0) % 360.0 - 180.0)

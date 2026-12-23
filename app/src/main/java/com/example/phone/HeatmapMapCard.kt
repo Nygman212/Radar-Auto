@@ -87,6 +87,7 @@ import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RoadControlSource
 import com.example.state.SabreHistoricalAlert
+import com.example.state.TrafficCameraType
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
@@ -127,6 +128,27 @@ internal fun isDrawableBitmapUsable(drawable: Drawable?): Boolean {
     if (drawable == null) return false
     val bmp = (drawable as? BitmapDrawable)?.bitmap
     return bmp == null || !bmp.isRecycled
+}
+
+/**
+ * Pure-JVM cache key builder for Heatmap road-control / verified RLC pins so promoted RLCs,
+ * co-located cameras, and MRCD-verified ring states never collide in `badgeDrawableCache`.
+ */
+internal fun buildRoadControlBadgeCacheKey(
+    pin: HeatmapRoadControlPin,
+    isSelected: Boolean
+): String {
+    val isLearnedOrLocked = pin.source == RoadControlSource.LEARNED ||
+        pin.source == RoadControlSource.USER_LOCKED
+    val isCameraPin = pin.isMrcdPromotedRlc || pin.hasCoLocatedRlcCamera
+    val mrcdVerified = pin.isMrcdPromotedRlc || pin.isRlcMrcdMuted
+    val cameraTypeName = if (isCameraPin) {
+        (pin.coLocatedCameraType ?: TrafficCameraType.RED_LIGHT_CAMERA).name
+    } else {
+        "NONE"
+    }
+    val prefix = if (isSelected) "rc_sel" else "rc_unsel"
+    return "$prefix:${pin.controlType.name}:$isLearnedOrLocked:${pin.isMrcdPromotedRlc}:${pin.hasCoLocatedRlcCamera}:$mrcdVerified:$cameraTypeName"
 }
 
 enum class HeatmapLongPressGateResult {
@@ -449,15 +471,27 @@ internal fun GroupedAlertHeatmapCard(
     fun roadControlIcon(pin: HeatmapRoadControlPin, isSelected: Boolean): Drawable {
         val isLearnedOrLocked = pin.source == RoadControlSource.LEARNED ||
             pin.source == RoadControlSource.USER_LOCKED
+        val isCameraPin = pin.isMrcdPromotedRlc || pin.hasCoLocatedRlcCamera
+        val mrcdVerified = pin.isMrcdPromotedRlc || pin.isRlcMrcdMuted
+        val cameraType = pin.coLocatedCameraType ?: TrafficCameraType.RED_LIGHT_CAMERA
+        val cacheKey = buildRoadControlBadgeCacheKey(pin = pin, isSelected = isSelected)
         return if (isSelected) {
-            val selectedKey = "rc_sel:${pin.controlType.name}:$isLearnedOrLocked"
-            cachedBadgeDrawable(selectedKey) {
-                val baseDrawable = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
-                    context = context,
-                    controlType = pin.controlType,
-                    hazardIconScale = 1.25f,
-                    isLearned = isLearnedOrLocked
-                )
+            cachedBadgeDrawable(cacheKey) {
+                val baseDrawable = if (isCameraPin) {
+                    WzSabreMarkerDrawables.createCameraMarkerDrawable(
+                        context = context,
+                        cameraType = cameraType,
+                        hazardIconScale = 1.25f,
+                        mrcdVerified = mrcdVerified
+                    )
+                } else {
+                    WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                        context = context,
+                        controlType = pin.controlType,
+                        hazardIconScale = 1.25f,
+                        isLearned = isLearnedOrLocked
+                    )
+                }
                 createSelectedRoadControlMarkerDrawable(
                     context = context,
                     baseDrawable = baseDrawable,
@@ -465,14 +499,22 @@ internal fun GroupedAlertHeatmapCard(
                 )
             }
         } else {
-            val unselectedKey = "rc_unsel:${pin.controlType.name}:$isLearnedOrLocked"
-            cachedBadgeDrawable(unselectedKey) {
-                WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
-                    context = context,
-                    controlType = pin.controlType,
-                    hazardIconScale = 1.05f,
-                    isLearned = isLearnedOrLocked
-                )
+            cachedBadgeDrawable(cacheKey) {
+                if (isCameraPin) {
+                    WzSabreMarkerDrawables.createCameraMarkerDrawable(
+                        context = context,
+                        cameraType = cameraType,
+                        hazardIconScale = 1.05f,
+                        mrcdVerified = mrcdVerified
+                    )
+                } else {
+                    WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                        context = context,
+                        controlType = pin.controlType,
+                        hazardIconScale = 1.05f,
+                        isLearned = isLearnedOrLocked
+                    )
+                }
             }
         }
     }
@@ -565,7 +607,6 @@ internal fun GroupedAlertHeatmapCard(
             clusterMarkers.forEach { marker ->
                 runCatching {
                     mapView.overlays.remove(marker)
-                    marker.onDetach(mapView)
                 }
             }
             clusterMarkers.clear()
@@ -576,7 +617,6 @@ internal fun GroupedAlertHeatmapCard(
             roadControlMarkers.forEach { marker ->
                 runCatching {
                     mapView.overlays.remove(marker)
-                    marker.onDetach(mapView)
                 }
             }
             roadControlMarkers.clear()
@@ -826,7 +866,6 @@ internal fun GroupedAlertHeatmapCard(
 
                         clusterMarkers.forEach { oldMarker ->
                             view.overlays.remove(oldMarker)
-                            runCatching { oldMarker.onDetach(view) }
                         }
                         clusterMarkers.clear()
                         clusterMarkerBySpatialId.clear()
@@ -948,7 +987,6 @@ internal fun GroupedAlertHeatmapCard(
 
                         roadControlMarkers.forEach { oldMarker ->
                             view.overlays.remove(oldMarker)
-                            runCatching { oldMarker.onDetach(view) }
                         }
                         roadControlMarkers.clear()
                         roadControlMarkerById.clear()
@@ -963,7 +1001,11 @@ internal fun GroupedAlertHeatmapCard(
                                     isFlat = false
                                     rotation = ProximityRingStyle.ICON_ROTATE_DEG
                                     alpha = if (isSelected) 1.0f else 0.96f
-                                    title = pin.controlType.label
+                                    title = when {
+                                        pin.isMrcdPromotedRlc -> "${TrafficCameraType.RED_LIGHT_CAMERA.label} (MRCD Verified)"
+                                        pin.hasCoLocatedRlcCamera -> (pin.coLocatedCameraType ?: TrafficCameraType.RED_LIGHT_CAMERA).label
+                                        else -> pin.controlType.label
+                                    }
                                     snippet = pin.roadName.ifBlank { pin.source.label }
                                     icon = roadControlIcon(pin, isSelected)
                                     setOnMarkerClickListener { _, _ ->

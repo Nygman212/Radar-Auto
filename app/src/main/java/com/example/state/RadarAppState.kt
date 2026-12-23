@@ -854,6 +854,15 @@ object RadarAppState {
     private val _activeCameraAlert = MutableStateFlow<ActiveCameraAlert?>(null)
     val activeCameraAlert: StateFlow<ActiveCameraAlert?> = _activeCameraAlert.asStateFlow()
 
+    private val _promotedRlcCameras = MutableStateFlow<List<TrafficCamera>>(emptyList())
+    val promotedRlcCameras: StateFlow<List<TrafficCamera>> = _promotedRlcCameras.asStateFlow()
+
+    private val _demotedRlcPromotions = MutableStateFlow<List<DemotedRlcPromotionEntry>>(emptyList())
+    val demotedRlcPromotions: StateFlow<List<DemotedRlcPromotionEntry>> = _demotedRlcPromotions.asStateFlow()
+
+    private val _corroboratedRlcPillActive = MutableStateFlow(false)
+    val corroboratedRlcPillActive: StateFlow<Boolean> = _corroboratedRlcPillActive.asStateFlow()
+
     private val _pendingMrcdCameraSuggestions = MutableStateFlow<List<AutoMuteSuggestion>>(emptyList())
     val pendingMrcdCameraSuggestions: StateFlow<List<AutoMuteSuggestion>> = _pendingMrcdCameraSuggestions.asStateFlow()
 
@@ -1123,6 +1132,19 @@ object RadarAppState {
 
     private val _activeCameraAlertLiveData = MutableLiveData<ActiveCameraAlert?>(null)
     val activeCameraAlertLiveData: LiveData<ActiveCameraAlert?> = _activeCameraAlertLiveData
+
+    private val _promotedRlcCamerasLiveData = MutableLiveData<List<TrafficCamera>>(emptyList())
+    val promotedRlcCamerasLiveData: LiveData<List<TrafficCamera>> = _promotedRlcCamerasLiveData
+
+    private val _demotedRlcPromotionsLiveData = MutableLiveData<List<DemotedRlcPromotionEntry>>(emptyList())
+    val demotedRlcPromotionsLiveData: LiveData<List<DemotedRlcPromotionEntry>> = _demotedRlcPromotionsLiveData
+
+    private val _corroboratedRlcPillActiveLiveData = MutableLiveData(false)
+    val corroboratedRlcPillActiveLiveData: LiveData<Boolean> = _corroboratedRlcPillActiveLiveData
+
+    init {
+        TrafficCameraRepository.promotedRlcCamerasProvider = { _promotedRlcCameras.value }
+    }
 
     private val _gpsLossMuteStateLiveData = MutableLiveData(GpsLossMuteState())
     val gpsLossMuteStateLiveData: LiveData<GpsLossMuteState> = _gpsLossMuteStateLiveData
@@ -5193,6 +5215,8 @@ object RadarAppState {
         clearActiveNavigationState()
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
+        _corroboratedRlcPillActive.value = false
+        _corroboratedRlcPillActiveLiveData.setOrPost(false)
         clearDismissedSabreTracking()
         dispatch(RadarCommand.StopGuidance)
     }
@@ -5266,6 +5290,8 @@ object RadarAppState {
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
         clearRoutingFallbackNotice()
+        _corroboratedRlcPillActive.value = false
+        _corroboratedRlcPillActiveLiveData.setOrPost(false)
         clearDismissedSabreTracking()
         appendLog("TRIP", reason)
         notifyTelemetryTripEnded(
@@ -5294,6 +5320,8 @@ object RadarAppState {
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
         clearRoutingFallbackNotice()
+        _corroboratedRlcPillActive.value = false
+        _corroboratedRlcPillActiveLiveData.setOrPost(false)
         clearDismissedSabreTracking()
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         dispatch(RadarCommand.StopGuidance)
@@ -5420,6 +5448,9 @@ object RadarAppState {
         _trafficCamerasLiveData.setOrPost(emptyList())
         _activeCameraAlert.value = null
         _activeCameraAlertLiveData.setOrPost(null)
+        _corroboratedRlcPillActive.value = false
+        _corroboratedRlcPillActiveLiveData.setOrPost(false)
+        TrafficCameraRepository.promotedRlcCamerasProvider = { _promotedRlcCameras.value }
         _upcomingRoadControls.value = emptyList()
         _upcomingRoadControlsLiveData.setOrPost(emptyList())
         _gpsLossZones.value = emptyList()
@@ -5521,7 +5552,8 @@ object RadarAppState {
         val merged = TrafficCameraRepository.mergedCachedAndLiveCameras(
             cachedCameras = _baseTrafficCameras,
             liveSabreAlerts = emptyList(),
-            detectorGpsPois = _detectorGpsPois.value
+            detectorGpsPois = _detectorGpsPois.value,
+            promotedRlcCameras = _promotedRlcCameras.value
         )
         _trafficCameras.value = merged
         _trafficCamerasLiveData.setOrPost(merged)
@@ -5530,9 +5562,18 @@ object RadarAppState {
     fun cachedTrafficCameraCount(): Int = _baseTrafficCameras.size
 
     fun updateTrafficCameras(cameras: List<TrafficCamera>) {
-        val persistent = cameras.filterNot {
-            it.source.equals(TrafficCameraRepository.DETECTOR_GPS_SOURCE, ignoreCase = true)
-        }
+        val persistent = cameras
+            .filterNot {
+                it.source.equals(TrafficCameraRepository.DETECTOR_GPS_SOURCE, ignoreCase = true) ||
+                    it.id.startsWith("idea01_rlc_")
+            }
+            .map { cam ->
+                if (cam.promotedFromRoadControlId != null) {
+                    cam.copy(mrcdVerified = false, promotedFromRoadControlId = null)
+                } else {
+                    cam
+                }
+            }
         _baseTrafficCameras = persistent
         publishMergedTrafficCameras()
         val counts = TrafficCameraDbStatus.countsFromCameras(persistent)
@@ -5740,6 +5781,25 @@ object RadarAppState {
         if (_activeCameraAlert.value == alert) return
         _activeCameraAlert.value = alert
         _activeCameraAlertLiveData.setOrPost(alert)
+    }
+
+    fun updatePromotedRlcCameras(cameras: List<TrafficCamera>) {
+        if (_promotedRlcCameras.value == cameras) return
+        _promotedRlcCameras.value = cameras
+        _promotedRlcCamerasLiveData.setOrPost(cameras)
+        publishMergedTrafficCameras()
+    }
+
+    fun updateDemotedRlcPromotions(entries: List<DemotedRlcPromotionEntry>) {
+        if (_demotedRlcPromotions.value == entries) return
+        _demotedRlcPromotions.value = entries
+        _demotedRlcPromotionsLiveData.setOrPost(entries)
+    }
+
+    fun updateCorroboratedRlcPillActive(active: Boolean) {
+        if (_corroboratedRlcPillActive.value == active) return
+        _corroboratedRlcPillActive.value = active
+        _corroboratedRlcPillActiveLiveData.setOrPost(active)
     }
 
     fun upsertPendingMrcdCameraSuggestion(suggestion: AutoMuteSuggestion) {
