@@ -1,7 +1,7 @@
 # RadarHUD Complete User Manual
 
 **Application:** RadarHUD (`com.aistudio.radarhud.v8k2m`)  
-**Version:** 108.11.20.6 • **Platforms:** Android (API 26+) & Android Auto  
+**Version:** 110.11.20.8 • **Platforms:** Android (API 26+) & Android Auto  
 **License:** GNU General Public License v3.0 (GPL-3.0)
 
 ---
@@ -333,7 +333,7 @@ The **Cockpit** is your real-time phone dashboard and monitoring hub:
 
 The **Map** tab delivers full interactive phone navigation with the exact same routing, map themes, and overlay engine as Android Auto:
 - **Search Sheet (`NavigateSearchSheet`):** Search addresses, businesses, or POIs; filter by quick categories; access **Recents** and **Favorites**; or start hands-free **Voice Search**.
-- **Favorite Entrance Pins:** When saving or editing a Favorite (such as a large shopping center, office park, or home driveway), you can fine-tune the exact **entrance pin** on the map so routing ends at the actual driveway rather than the building centroid.
+- **Favorite Entrance Pins & Separate Parking Pin:** When saving or editing a Favorite (such as a large shopping center, office park, or home driveway), you can fine-tune the exact **entrance pin** on the map so routing ends at the actual driveway rather than the building centroid. Indoor **Parking Pins** stay separate from Entrance Pins so your parked spot and altitude are preserved. An optional **Pin Zone Street Override** is available in the Entrance Pin editor—leaving it blank defaults to `"Unknown"` inside no-GPS garages with instant handoff to the real road name on the first outdoor fix.
 - **Interactive Route Overview:** Compare multiple routes side-by-side before tapping **Go**. On initial route plans longer than **5 miles**, **Enthusiast Driver's Route** (twisty routing) evaluates scenic/twisty alternatives within bounded detour caps and highlights them with updated badges and route pills.
 - **Live Map Overlays:** Renders your customized top-down Garage vehicle avatar (with dynamic headlights, brake lights, reactive halo, and weather-actuated convertible/sunroof), 7-day `#22D3EE` breadcrumbs (with turn-aware capture, continuous active-session retention, and per-segment gap/jump splitting across both Android Auto and Phone maps to eliminate diagonal chords), speed/red-light cameras, WzSabre alert pins, RainViewer precipitation radar, Orbis traffic flow, ADS-B aircraft orbits, and RF/SABRE heatmaps.
 - **Map Controls & Reliability:** Improved marker/label reuse, automatic pan recentering (**20 s** moving / **150 s** stationary), parked-pin cleanup when expired guest profiles are pruned, and improved audio cue, plugin IPC, and tunnel dead-reckoning stability. Android Auto vehicle identification is preserved alongside unwhitelisted Bluetooth accessories.
@@ -351,7 +351,7 @@ The **Heatmap** tab visualizes every historical radar hit and crowd-sourced spee
   - Promote a recurring false K/X cluster directly into a permanent **GPS Lockout**.
   - Review, edit, or delete existing manual and auto-learned lockouts.
   - Inspect **Auto-Mute Intelligence** suggestions (clusters that have triggered repeatedly at identical coordinates and frequencies).
-- **Share Intel Mode (0.25° × 0.25° Grid Packs):** Export and import regional intel packs with automatic privacy scrubbing, pre-apply export/import previews, and per-`packId` removal. Shared packs never lock out or suppress **Ka**, **Laser**, or **POP** alerts.
+- **Share Intel Mode (0.25° × 0.25° Grid Packs):** Export and import regional intel packs with automatic privacy scrubbing, pre-apply export/import previews, and 1-tap **Remove Imported Pack** (per-`packId`). Shared packs never lock out or suppress **Ka**, **Laser**, or **POP** alerts.
 - **Backup & Restore:** Export your entire Heatmap and Lockout database to a portable `.json` file, or import a backup when switching phones.
 
 ### 4.6 Performance Screen (Enthusiast Mode)

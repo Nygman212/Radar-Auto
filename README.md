@@ -10,17 +10,30 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Current Release: Build 108 (`108.11.20.6`)
+## Current Release: Build 110 (`110.11.20.8`)
 
-- **108.11.20.6 Release (Build 108):**
-  - **Build 108 Release Baseline:** Updated `versionCode = 108` / `versionName = "108.11.20.6"` signed release baseline with full Phase 11 feature parity—Share Intel Mode, Enthusiast Driver's Route, directional stop-sign auto-ignore, streamlined 10-accordion Settings with motion-lock safety and `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability improvements. See [`INSTALL_APK.md`](INSTALL_APK.md) for Android Auto sideload instructions.
+- **110.11.20.8 Release (Build 110 Hotfix — Tag `v110.11.20.8`):**
+  - **Separate Parking Pin vs. Entrance Pin:** Keeps the indoor parked-spot pin and altitude separate from the street-side navigation Entrance Pin so returning to your car preserves the exact parked location.
+  - **Pin Zone Street Override:** Optional street-name override in the Entrance Pin editor; leaving it blank defaults to `"Unknown"` inside no-GPS garages with instant real-road handoff on the first outdoor fix.
+  - **No-GPS Garage Exit Cold-Start DR:** Seeds dead-reckoning departures with barometer altitude and keeps indoor breadcrumbs bounded until crisp outdoor GPS returns.
+  - **Congested Motorway Guard:** Prevents residential street names and speed limits from bleeding onto the HUD during slow or stop-and-go highway traffic.
+  - **Free-Drive EV Economy Persistence:** Retains EV efficiency readouts in Free-Drive after trip completion instead of resetting prematurely.
+- **109.11.20.7 Release (Build 109 — Tag `v109.11.20.7`):**
+  - **Address Formatting, Routing & Street Lock:** Refines address display formatting, TomTom routing and exit extraction, speed-limit query throttling on street unlocks, and favorite street-lock resolution during departure.
+  - **Road Controls Sync Now Protection:** Manual **Sync Now** requests preempt in-flight background refreshes and protect cached road-control data from partial or interrupted overwrites.
+  - **Garage-Exit Street Freeze & Stationary Cross-Street Hold:** Holds the departure street name smoothly during garage exit with post-turn refresh, prevents cross-street jitter while stopped at intersections, and improves interchange target disambiguation.
+- **108.11.20.6 Release (Build 108 — Tag `v108.11.20.6`):**
+  - **Routing & GPS-Loss Improvements:** Introduces the Outdoor Multi-Route Upgrade gate, advanced cross-street handling and navigation formatters, improved detector GPS-loss handling in the foreground service, and updated `INSTALL_APK.md` sideload instructions.
 - **107.0.0 Release (Tag `v107.0.0`):**
   - **Build 107 Release Baseline:** Confirmed `versionCode = 107` / `versionName = "107.0.0"` release consolidating Phase 11 features—Share Intel Mode (`0.25° × 0.25°` privacy-scrubbed regional packs), Enthusiast Driver's Route (twisty routing on initial routes `> 5 mi`), directional stop-sign auto-ignore, streamlined 10-accordion Settings with motion-lock safety and `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability improvements.
-- **105.11.20.4 Release (Phase 11.20.4 — Phase 11 Complete):**
-  - **Share Intel Mode:** Regional `0.25° × 0.25°` grid-based community intel packs with automatic privacy scrubbing, export/import preview before applying, per-`packId` removal, and strict `Ka` / `Laser` / `POP` protection (never locked out or suppressed).
-  - **Enthusiast Driver's Route (Twisty Routing):** Automatically evaluates scenic/twisty routing options on initial route plans longer than `5 mi` with bounded detour caps and live badge/pill updates across route overviews.
-  - **Directional Stop-Sign Auto-Ignore & Settings Organization:** Directional stop-sign auto-ignore reduces non-relevant cross-street pins, **Settings** is streamlined into a 10-accordion / sub-accordion hierarchy with motion-lock safety gating, and offline map tile cache controls support selectable `250–750 MB` limits.
-  - **Routing, BLE & EV Stability:** Arrival and corridor-filtering polish, screen-off BLE scan recovery, and EV efficiency / EMA / baseline stability improvements.
+- **106.11.20.5 Release (Phase 11.20.5):**
+  - **Additive OSM Camera Sync & Sync Now Feedback:** OSM camera sync is now additive-by-default (fail-closed with an optional **Replace** mode), while Road Controls **Sync Now** bypasses throttling and shows live busy/completion feedback.
+  - **HUD & Layout Polish:** Adds an Altimeter/G-Meter migration guard, `HOTSPOT AHEAD` narrow-screen letter-spacing fit, and compact **About** & Help Guide layout polish.
+- **105.11.20.4 Release (Phase 11.20.4):**
+  - **Share Intel Mode:** Regional `0.25° × 0.25°` grid-based community intel packs with automatic privacy scrubbing, export/import preview before applying, 1-tap **Remove Imported Pack** (per-`packId`), and strict `Ka` / `Laser` / `POP` protection (never locked out or suppressed).
+  - **Enthusiast Driver's Route (Twisty Routing):** Automatically evaluates scenic/twisty routing options on initial route plans longer than `5 mi` with bounded detour caps and a live steering-wheel badge/pill across route overviews.
+  - **Directional Stop-Sign Auto-Ignore & Unified Settings:** Directional stop-sign auto-ignore reduces non-relevant cross-street pins, **Settings** is unified into 10 accordions with collapsed sub-accordions and non-destructive Custom/Standard toggles, Projection-Only Passenger Motion Lock gates edits above `5 mph`, and offline map tile cache controls support selectable `250–750 MB` limits.
+  - **Map, Routing, BLE & EV Stability:** RLC icons replace co-located traffic light icons, arrival and forward route-tail guards fail closed, screen-off BLE pairing/scan recovery is fixed, and EV efficiency displays smooth `Avg -.- • Ins -.-` placeholders before data arrives.
 - **104.11.20.3 Release (Phase 11.20.3):**
   - **Routing & Maneuver Accuracy:** Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain, split-junction maneuver progression checks turn alignment, entrance-pin origin snapping respects a 12 mph ceiling, reroutes preserve traversed route tails cleanly, and active-route traffic light icons cluster at ~50 m (stop signs at ~22 m) for display clarity.
   - **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate only when indoor GPS signal is degraded or lost (keeping indoor 15/17 mph exit thresholds and 2.5 s spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release after consecutive crisp outdoor fixes.

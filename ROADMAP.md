@@ -2,16 +2,22 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 108 (`108.11.20.6` — Phase 11 Complete)
-* **Build 108 (`108.11.20.6`):**
-  * **Release Baseline:** Confirmed `versionCode = 108` / `versionName = "108.11.20.6"` baseline consolidating Phase 11 capabilities and Android Auto sideload packaging (`INSTALL_APK.md`).
+## Current Baseline: Build 110 (`110.11.20.8` — Tag `v110.11.20.8`)
+* **Build 110 (`110.11.20.8` — Tag `v110.11.20.8`):**
+  * **Parking, Garage & Telemetry Hotfixes:** Separates **Parking Pin** from **Entrance Pin** (preserving indoor parked spot & altitude), adds an optional **Pin Zone Street Override** (blank defaults to `"Unknown"` in no-GPS garages with instant Tick-1 real-road handoff), adds No-GPS Garage Exit Cold-Start DR with barometer altitude seeding & bounded indoor breadcrumbs, introduces a congested motorway guard (preventing residential street/speed-limit bleed in slow highway traffic), and preserves Free-Drive EV economy after trip completion.
+* **Build 109 (`109.11.20.7` — Tag `v109.11.20.7`):**
+  * **Drive-Home Hotfixes:** Refines address formatting, TomTom routing and exit extraction, speed-limit query throttling on street unlocks, and favorite street-lock resolution; adds Road Controls **Sync Now** preemption and cache protection, garage-exit street freeze with post-turn refresh, stationary cross-street hold, and interchange target disambiguation.
+* **Build 108 (`108.11.20.6` — Tag `v108.11.20.6`):**
+  * **Routing & GPS-Loss Improvements:** Introduces the Outdoor Multi-Route Upgrade gate, advanced cross-street handling and navigation formatters, improved detector GPS-loss handling, and `INSTALL_APK.md` sideload instructions.
 * **Build 107 (`107.0.0` — Tag `v107.0.0`):**
-  * **Release Baseline:** Confirmed `versionCode = 107` / `versionName = "107.0.0"` baseline consolidating Phase 11 capabilities (Share Intel Mode, Enthusiast Driver's Route, directional stop-sign auto-ignore, streamlined 10-accordion Settings, `250–750 MB` offline map tile cache controls, and routing, BLE, and EV stability).
+  * **Release Baseline:** Confirmed `versionCode = 107` / `versionName = "107.0.0"` baseline consolidating Phase 11 capabilities.
+* **Build 106 (`106.11.20.5` — Phase 11.20.5):**
+  * **OSM Sync & UI Polish:** Additive-by-default OSM camera sync (fail-closed with optional Replace), Road Controls **Sync Now** throttle bypass & live busy/completion feedback, Altimeter/G-Meter migration guard, `HOTSPOT AHEAD` narrow-screen fit, and compact **About** & Help Guide polish.
 * **Build 105 (`105.11.20.4` — Phase 11.20.4):**
-  * **Share Intel Mode:** Regional `0.25° × 0.25°` grid intel packs with privacy scrubbing, export/import preview before merge, `packId` removal, and non-negotiable `Ka` / `Laser` / `POP` protection.
-  * **Enthusiast Driver's Route (Twisty Routing):** Evaluates twisty/scenic route candidates on initial plans `> 5 mi` with bounded detour caps and updated route badges/pills.
-  * **Directional Stop-Sign Auto-Ignore & Settings Cleanup:** Directional stop-sign auto-ignore, 10-accordion / sub-accordion **Settings** organization with motion-lock safety, and `250–750 MB` offline map tile cache controls.
-  * **Routing, BLE & EV Stability:** Routing arrival/corridor polish, screen-off BLE scan recovery, and EV efficiency / EMA / baseline stability.
+  * **Share Intel Mode:** Regional `0.25° × 0.25°` grid intel packs with privacy scrubbing, export/import preview before merge, 1-tap **Remove Imported Pack** (`packId`), and non-negotiable `Ka` / `Laser` / `POP` protection.
+  * **Enthusiast Driver's Route (Twisty Routing):** Evaluates twisty/scenic route candidates on initial plans `> 5 mi` with bounded detour caps and steering-wheel badge/pill updates.
+  * **Directional Stop-Sign Auto-Ignore & Unified Settings:** Directional stop-sign auto-ignore, unified 10-accordion / collapsed sub-accordion **Settings** with non-destructive Custom/Standard toggles, Projection-Only Passenger Motion Lock (`> 5 mph`), and `250–750 MB` offline map tile cache controls.
+  * **Map, Routing, BLE & EV Stability:** RLC icon replacing co-located traffic light icon, fail-closed arrival & forward route-tail guards, screen-off BLE pairing fix, and EV `Avg -.- • Ins -.-` efficiency placeholder/smoothing.
 * **Build 104 (`104.11.20.3` — Phase 11.20.3):**
   * **Routing & Maneuver Accuracy:** Along-route arrival and final-approach house-number guards prevent premature arrival when turns remain, split-junction maneuver progression checks turn alignment, entrance-pin origin snapping respects a 12 mph ceiling, reroutes preserve traversed route tails cleanly, and active-route traffic light icons cluster at ~50 m (stop signs at ~22 m) for display clarity.
   * **GPS-Loss-Only Garage Mode:** Saved garage mute zones activate only when indoor GPS signal is degraded or lost (keeping indoor 15/17 mph exit thresholds and 2.5 s spike-hold protection), remain unmuted under crisp outdoor GPS, and auto-release after consecutive crisp outdoor fixes.
@@ -39,8 +45,10 @@ This document outlines the current baseline, upcoming release phases, future fea
 
 ---
 
-## Phase 11.20B: Share Intel Mode (Complete — Build 105 / `105.11.20.4`)
-* **Phase 11 Complete:** Shipped **Share Intel Mode** (`0.25° × 0.25°` grid, privacy scrubbing, pack export/import preview, `packId` removal, and `Ka`/`Laser`/`POP` protection), Enthusiast Driver's Route (`> 5 mi` twisty routing with detour caps and badge/pill updates), directional stop-sign auto-ignore, 10-accordion **Settings** organization with motion-lock safety and `250–750 MB` map tile cache controls, and routing/BLE/EV stability polish. Queued next: **Phase 12 (OBD-II & Vehicle Telemetry)** and **Phase 13 (Google Play Store Release)**.
+## Phase 11.21 (`111.11.21.1` – `113.11.21.3` — Queued)
+* **Build 111 (`111.11.21.1`):** Universal Road Formatter / Shields / Crossings, and Session Band Pills zero-count dash.
+* **Build 112 (`112.11.21.2`):** Unified Intersection Precedence, Traffic Light + Confirmed MRCD → RLC promotion, and Share Intel privacy hardening.
+* **Build 113 (`113.11.21.3`):** Compact Trip Pill ("Thin Nav"), Quick Reroute Delta Badge, and Driving Voice Commands.
 
 ---
 
