@@ -38,6 +38,7 @@ import com.example.phone.RouteDeltaPillModel
 import com.example.phone.RouteOverviewGeometry
 import com.example.phone.RouteOverviewMarkerDrawables
 import com.example.sabre.AheadFilter
+import com.example.sabre.RouteProjectionCache
 import com.example.service.AddressDisplayFormatter
 import com.example.service.MapsConfig
 import com.example.service.SpeedAutoZoomController
@@ -412,6 +413,7 @@ internal class RadarNavSurfaceController(
         private const val CAR_LOC_BEARING_MAX_ACCURACY_METERS = 25.0f
 
         internal const val POSE_FRAME_INTERVAL_MS: Long = PoseInterpolator.FRAME_INTERVAL_MS
+        internal const val SABRE_SURFACE_UPDATE_MIN_INTERVAL_MS: Long = 250L
         internal const val OVERLAY_REBUILD_MIN_INTERVAL_MS: Long = 1_000L
         internal const val OVERLAY_REBUILD_MIN_DISPLACEMENT_METERS: Double = 20.0
         internal const val GARAGE_EXIT_FOLLOW_RESUME_SPEED_MPH: Double = 8.0
@@ -419,6 +421,33 @@ internal class RadarNavSurfaceController(
         internal const val MOVING_PAN_AUTO_RECENTER_TIMEOUT_MS: Long = 20_000L
         internal const val MAX_POOLED_SABRE_MARKERS: Int = 96
         internal const val MAX_POOLED_INCIDENT_MARKERS: Int = 48
+
+        internal fun computeCoalescedSabreDelayMs(
+            nowUptimeMs: Long,
+            lastRunUptimeMs: Long,
+            minIntervalMs: Long = SABRE_SURFACE_UPDATE_MIN_INTERVAL_MS
+        ): Long {
+            if (lastRunUptimeMs <= 0L) return 0L
+            val elapsed = nowUptimeMs - lastRunUptimeMs
+            if (elapsed < 0L || elapsed >= minIntervalMs) return 0L
+            return (minIntervalMs - elapsed).coerceAtMost(minIntervalMs)
+        }
+
+        internal fun shouldRunPoseFrameLoop(
+            hasOsmMapView: Boolean,
+            isOsmMapPaused: Boolean,
+            isPresentationShowing: Boolean,
+            hasVirtualDisplay: Boolean,
+            hasCompletedTripSummary: Boolean,
+            isRouteOverviewMode: Boolean
+        ): Boolean {
+            return hasOsmMapView &&
+                !isOsmMapPaused &&
+                isPresentationShowing &&
+                hasVirtualDisplay &&
+                !hasCompletedTripSummary &&
+                !isRouteOverviewMode
+        }
 
         internal enum class LiveTailAnchorDecision {
             RETAIN,
@@ -868,7 +897,15 @@ internal class RadarNavSurfaceController(
     private var lastAppliedHighwayFollowZoomMode: HighwayFollowZoomMode? = null
     private val poseInterpolator = PoseInterpolator()
     private var isPoseLoopRunning: Boolean = false
+    private var isPoseFrameCallbackScheduled: Boolean = false
+    private var scheduledPoseDecorViewRef: WeakReference<View>? = null
     private var lastPoseFrameSpeedMph: Double = 0.0
+    internal var activeRouteProjectionCache: RouteProjectionCache? = null
+        private set
+    private var activeRouteProjectionSignature: Long = 0L
+    private val pendingLiveSabreAlertsById = LinkedHashMap<String, RoadAlert>(64)
+    private var isSabreCoalescedUpdateScheduled: Boolean = false
+    private var lastSabreCoalescedUpdateUptimeMs: Long = 0L
     private var lastOverlayRebuildAtMs: Long = 0L
     private var lastOverlayRebuildPoint: LatLngPoint? = null
     private var lastLocationOverlayDataSig: Long = 0L
@@ -887,47 +924,74 @@ internal class RadarNavSurfaceController(
     private var lastObservedBreadcrumbSessionStartedAtMs: Long = 0L
     private var lastLoggedAutoMapThemeMessage: String? = null
 
+    private fun canRunPoseFrameLoop(): Boolean = shouldRunPoseFrameLoop(
+        hasOsmMapView = screen.osmMapView != null,
+        isOsmMapPaused = screen.isOsmMapPaused,
+        isPresentationShowing = screen.presentation?.isShowing == true,
+        hasVirtualDisplay = screen.virtualDisplay != null,
+        hasCompletedTripSummary = screen.completedTripSummary != null,
+        isRouteOverviewMode = screen.isRouteOverviewMode
+    )
+
+    private fun cancelPendingPoseFrameCallbacks() {
+        surfaceHandler.removeCallbacks(poseFrameRunnable)
+        scheduledPoseDecorViewRef?.get()?.removeCallbacks(poseFrameRunnable)
+        screen.presentation?.window?.decorView?.removeCallbacks(poseFrameRunnable)
+        scheduledPoseDecorViewRef = null
+    }
+
+    private fun scheduleNextPoseFrame() {
+        if (isPoseFrameCallbackScheduled) return
+        cancelPendingPoseFrameCallbacks()
+        isPoseFrameCallbackScheduled = true
+        val decorView = screen.presentation?.window?.decorView
+        if (decorView != null && decorView.isAttachedToWindow) {
+            scheduledPoseDecorViewRef = WeakReference(decorView)
+            decorView.postOnAnimation(poseFrameRunnable)
+        } else {
+            scheduledPoseDecorViewRef = null
+            surfaceHandler.postDelayed(poseFrameRunnable, POSE_FRAME_INTERVAL_MS)
+        }
+    }
+
     private val poseFrameRunnable = object : Runnable {
         override fun run() {
-            val map = screen.osmMapView
-            if (map == null ||
-                screen.isOsmMapPaused ||
-                screen.completedTripSummary != null ||
-                screen.isRouteOverviewMode
-            ) {
-                isPoseLoopRunning = false
+            isPoseFrameCallbackScheduled = false
+            scheduledPoseDecorViewRef = null
+            if (!isPoseLoopRunning || !canRunPoseFrameLoop()) {
+                stopPoseFrameLoop()
+                return
+            }
+            val map = screen.osmMapView ?: run {
+                stopPoseFrameLoop()
                 return
             }
             val nowUptimeMs = SystemClock.uptimeMillis()
             val pose = poseInterpolator.sample(nowUptimeMs)
             if (pose == null) {
-                isPoseLoopRunning = false
+                stopPoseFrameLoop()
                 return
             }
             applyRenderedPoseToMap(map = map, pose = pose, invalidateMap = true)
             val finished = poseInterpolator.isComplete(nowUptimeMs)
             val isStationary = lastPoseFrameSpeedMph < HEADING_LOCK_MIN_SPEED_MPH
-            if (finished || (isStationary && !poseInterpolator.hasSignificantPositionDelta())) {
-                isPoseLoopRunning = false
+            if (finished || (isStationary && !poseInterpolator.hasSignificantPositionDelta()) || !canRunPoseFrameLoop()) {
+                stopPoseFrameLoop()
             } else {
                 isPoseLoopRunning = true
-                surfaceHandler.postDelayed(this, POSE_FRAME_INTERVAL_MS)
+                scheduleNextPoseFrame()
             }
         }
     }
 
     private fun stopPoseFrameLoop() {
         isPoseLoopRunning = false
-        surfaceHandler.removeCallbacks(poseFrameRunnable)
+        isPoseFrameCallbackScheduled = false
+        cancelPendingPoseFrameCallbacks()
     }
 
     private fun startPoseFrameLoopIfNeeded(nowUptimeMs: Long) {
-        if (screen.osmMapView == null ||
-            screen.isOsmMapPaused ||
-            screen.completedTripSummary != null ||
-            screen.isRouteOverviewMode ||
-            poseInterpolator.isComplete(nowUptimeMs)
-        ) {
+        if (!canRunPoseFrameLoop() || poseInterpolator.isComplete(nowUptimeMs)) {
             stopPoseFrameLoop()
             return
         }
@@ -936,10 +1000,73 @@ internal class RadarNavSurfaceController(
             stopPoseFrameLoop()
             return
         }
-        if (!isPoseLoopRunning) {
-            isPoseLoopRunning = true
-            surfaceHandler.removeCallbacks(poseFrameRunnable)
-            surfaceHandler.postDelayed(poseFrameRunnable, POSE_FRAME_INTERVAL_MS)
+        isPoseLoopRunning = true
+        if (!isPoseFrameCallbackScheduled) {
+            scheduleNextPoseFrame()
+        }
+    }
+
+    internal fun syncActiveRouteProjectionCache(
+        routePoints: List<LatLngPoint> = screen.routePoints
+    ): RouteProjectionCache? {
+        if (routePoints.size < 2) {
+            activeRouteProjectionCache = null
+            activeRouteProjectionSignature = 0L
+            return null
+        }
+        val sig = RouteProjectionCache.computeRouteSignature(routePoints)
+        val current = activeRouteProjectionCache
+        if (current != null && activeRouteProjectionSignature == sig) {
+            return current
+        }
+        return RouteProjectionCache(route = routePoints, routeSignature = sig).also {
+            activeRouteProjectionCache = it
+            activeRouteProjectionSignature = sig
+        }
+    }
+
+    private val coalescedSabreUpdateRunnable = Runnable {
+        val batch: List<RoadAlert>
+        synchronized(pendingLiveSabreAlertsById) {
+            isSabreCoalescedUpdateScheduled = false
+            lastSabreCoalescedUpdateUptimeMs = SystemClock.uptimeMillis()
+            batch = if (pendingLiveSabreAlertsById.isEmpty()) {
+                emptyList()
+            } else {
+                ArrayList(pendingLiveSabreAlertsById.values).also {
+                    pendingLiveSabreAlertsById.clear()
+                }
+            }
+        }
+        if (batch.isNotEmpty()) {
+            appendLiveSabreAlertsToHeatmap(batch)
+        }
+        renderSabreMarkers()
+    }
+
+    internal fun scheduleCoalescedSabreSurfaceUpdate(alerts: List<RoadAlert>) {
+        val delayMs: Long
+        synchronized(pendingLiveSabreAlertsById) {
+            for (i in alerts.indices) {
+                val alert = alerts[i]
+                pendingLiveSabreAlertsById[alert.id] = alert
+            }
+            while (pendingLiveSabreAlertsById.size > 512) {
+                val eldestKey = pendingLiveSabreAlertsById.keys.firstOrNull() ?: break
+                pendingLiveSabreAlertsById.remove(eldestKey)
+            }
+            if (isSabreCoalescedUpdateScheduled) return
+            isSabreCoalescedUpdateScheduled = true
+            delayMs = computeCoalescedSabreDelayMs(
+                nowUptimeMs = SystemClock.uptimeMillis(),
+                lastRunUptimeMs = lastSabreCoalescedUpdateUptimeMs
+            )
+        }
+        surfaceHandler.removeCallbacks(coalescedSabreUpdateRunnable)
+        if (delayMs <= 0L) {
+            surfaceHandler.post(coalescedSabreUpdateRunnable)
+        } else {
+            surfaceHandler.postDelayed(coalescedSabreUpdateRunnable, delayMs)
         }
     }
 
@@ -2097,14 +2224,13 @@ internal class RadarNavSurfaceController(
                 )
             }
         }
-        updateLiveBreadcrumbTailForPoint(map, smoothPoint)
-        screen.overlayRenderer.renderDeadReckoningPreview(
+        val tailChanged = updateLiveBreadcrumbTailForPoint(map, smoothPoint)
+        val drPreviewChanged = screen.overlayRenderer.renderDeadReckoningPreview(
             map = map,
             previewPoints = screen.deadReckoningPreviewPath,
             isDeadReckoningActive = screen.completedTripSummary == null && screen.deadReckoningState.isActive,
             density = screen.carContext.resources.displayMetrics.density
         )
-        screen.bringVehicleToFront(map, marker)
         val isStationaryNow = screen.viewportMetrics.isStationarySpeedMph(effectiveMph)
         if (screen.lastCameraStationaryState != isStationaryNow) {
             screen.hudBinder.syncHudSafeZones()
@@ -2155,9 +2281,7 @@ internal class RadarNavSurfaceController(
         }
 
         applyRenderedPoseToMap(map = map, pose = renderedPose, invalidateMap = false)
-        if (screen.isOsmMapPaused ||
-            screen.completedTripSummary != null ||
-            screen.isRouteOverviewMode ||
+        if (!canRunPoseFrameLoop() ||
             poseInterpolator.isComplete(nowUptimeMs) ||
             (isStationaryPoseSpeed && !poseInterpolator.hasSignificantPositionDelta())
         ) {
@@ -2183,6 +2307,7 @@ internal class RadarNavSurfaceController(
 
         val overlayDataSig = computeLocationOverlayDataSignature()
         val overlayDataOrStyleChanged = stepIndexTransitioned || overlayDataSig != lastLocationOverlayDataSig
+        var didRebuildOverlays = false
         if (shouldRebuildLocationOverlays(
                 nowMs = nowMs,
                 lastRebuildAtMs = lastOverlayRebuildAtMs,
@@ -2193,17 +2318,26 @@ internal class RadarNavSurfaceController(
                 dataOrStyleChanged = overlayDataOrStyleChanged
             )
         ) {
+            didRebuildOverlays = true
             lastOverlayRebuildAtMs = nowMs
             lastOverlayRebuildPoint = locPt
             lastLocationOverlayDataSig = overlayDataSig
             if (screen.routePoints.size >= 2 && !screen.isRouteOverviewMode && screen.completedTripSummary == null) {
-                renderRouteCorridor()
+                renderRouteCorridor(enforceLayerOrder = false)
             }
-            renderSabreMarkers(forceRefresh = overlayDataOrStyleChanged)
-            renderIncidentMarkers(forceRefresh = overlayDataOrStyleChanged)
-            renderTrafficCameras()
+            renderSabreMarkers(forceRefresh = overlayDataOrStyleChanged, enforceLayerOrder = false)
+            renderIncidentMarkers(forceRefresh = overlayDataOrStyleChanged, enforceLayerOrder = false)
+            renderTrafficCameras(enforceLayerOrder = false)
             screen.heatmapOverlay.notifyViewportOrLocationMoved(map)
             screen.sabreHeatmapOverlay.notifyViewportOrLocationMoved(map)
+        }
+        val heatmapsAttached = ensurePersistentHeatmapLayersAttached(
+            mapOverride = map,
+            notifyViewportMoved = false,
+            enforceLayerOrder = false
+        )
+        if (didRebuildOverlays || tailChanged || drPreviewChanged || heatmapsAttached || !map.overlays.contains(marker)) {
+            screen.enforceOverlayLayerStack(map, marker)
         }
 
         screen.hudBinder.updateTopCornerBadges()
@@ -2216,10 +2350,11 @@ internal class RadarNavSurfaceController(
 
     internal fun ensurePersistentHeatmapLayersAttached(
         mapOverride: MapView? = null,
-        notifyViewportMoved: Boolean = false
-    ) {
-        val map = mapOverride ?: screen.osmMapView ?: return
-        if (screen.completedTripSummary != null) return
+        notifyViewportMoved: Boolean = false,
+        enforceLayerOrder: Boolean = true
+    ): Boolean {
+        val map = mapOverride ?: screen.osmMapView ?: return false
+        if (screen.completedTripSummary != null) return false
         val settings = RadarAppState.settings.value
         var reordered = false
         if (settings.showHeatmapLayer && screen.heatmapTileProvider.hasData()) {
@@ -2242,10 +2377,11 @@ internal class RadarNavSurfaceController(
                 screen.sabreHeatmapOverlay.notifyViewportOrLocationMoved(map)
             }
         }
-        if (reordered) {
+        if (reordered && enforceLayerOrder) {
             screen.enforceOverlayLayerStack(map, screen.vehicleMarker)
             map.postInvalidate()
         }
+        return reordered
     }
 
     /**
@@ -2800,6 +2936,14 @@ internal class RadarNavSurfaceController(
         lastMapPanAtMs = 0L
         stationarySinceAtMs = 0L
         surfaceHandler.removeCallbacks(heatmapSettleFlushRunnable)
+        surfaceHandler.removeCallbacks(coalescedSabreUpdateRunnable)
+        synchronized(pendingLiveSabreAlertsById) {
+            isSabreCoalescedUpdateScheduled = false
+            lastSabreCoalescedUpdateUptimeMs = 0L
+            pendingLiveSabreAlertsById.clear()
+        }
+        activeRouteProjectionCache = null
+        activeRouteProjectionSignature = 0L
         lastRouteCorridorWasActive = false
         detectorGpsPoisObserverJob?.cancel()
         detectorGpsPoisObserverJob = null
@@ -2845,8 +2989,6 @@ internal class RadarNavSurfaceController(
         synchronized(enlargedRoutePillBitmapCache) {
             enlargedRoutePillBitmapCache.clear()
         }
-        MachEVehicleDrawable.clearCache()
-        WzSabreMarkerDrawables.clearCache()
         screen.clusterPolygons.clear()
         screen.sabreZonePolygons.clear()
         screen.lockoutZonePolygons.clear()
@@ -2998,7 +3140,7 @@ internal class RadarNavSurfaceController(
         }
     }
 
-    internal fun renderTrafficCameras() {
+    internal fun renderTrafficCameras(enforceLayerOrder: Boolean = true) {
         val map = screen.osmMapView ?: return
         val currentSettings = RadarAppState.settings.value
         val activeCameras = if (screen.completedTripSummary != null) emptyList() else screen.trafficCameras
@@ -3032,8 +3174,10 @@ internal class RadarNavSurfaceController(
             }
         )
         val nextRenderedRlcSig = screen.overlayRenderer.computeActiveRenderedRlcSignature()
-        if (prevRenderedRlcSig != nextRenderedRlcSig) {
-            renderRoadControlMarkers()
+        val roadControlsChanged = if (prevRenderedRlcSig != nextRenderedRlcSig) {
+            renderRoadControlMarkers(enforceLayerOrder = false)
+        } else {
+            false
         }
         val userMarksChanged = screen.overlayRenderer.renderDetectorUserMarks(
             map = map,
@@ -3042,13 +3186,13 @@ internal class RadarNavSurfaceController(
             density = density,
             carPoint = carPt
         )
-        if (camerasChanged || userMarksChanged) {
+        if (enforceLayerOrder && (camerasChanged || userMarksChanged || roadControlsChanged)) {
             screen.bringVehicleToFront(map)
             map.invalidate()
         }
     }
 
-    internal fun renderRouteCorridor() {
+    internal fun renderRouteCorridor(enforceLayerOrder: Boolean = true) {
         val map = screen.osmMapView ?: return
         val arrivalSummary = screen.completedTripSummary
         if (arrivalSummary != null) {
@@ -3061,8 +3205,10 @@ internal class RadarNavSurfaceController(
                 summary = arrivalSummary,
                 density = density
             )
-            screen.bringVehicleToFront(map)
-            map.invalidate()
+            if (enforceLayerOrder) {
+                screen.bringVehicleToFront(map)
+                map.invalidate()
+            }
             return
         }
         screen.arrivalDebriefController.clearArrivalOverlays(map)
@@ -3073,6 +3219,7 @@ internal class RadarNavSurfaceController(
         }
         clearRouteOverviewMapOverlays()
         checkAndRecordPolylineSwap()
+        syncActiveRouteProjectionCache(screen.routePoints)
         val carLoc = RadarAppState.currentLocation.value
         val carPt = screen.interpolatedAvatarPoint
             ?: carLoc?.let { LatLngPoint(it.latitude, it.longitude) }
@@ -3088,11 +3235,15 @@ internal class RadarNavSurfaceController(
                 carHeadingDeg = carHeadingDeg
             )
         ) {
-            screen.bringVehicleToFront(map)
+            if (enforceLayerOrder) {
+                screen.bringVehicleToFront(map)
+            }
             if (routeJustStarted) {
                 scheduleHeatmapTransitionFlush(immediateFlush = false)
             }
-            map.invalidate()
+            if (enforceLayerOrder) {
+                map.invalidate()
+            }
         } else if (routeJustStarted) {
             scheduleHeatmapTransitionFlush(immediateFlush = false)
         }
@@ -3115,8 +3266,8 @@ internal class RadarNavSurfaceController(
         }
     }
 
-    internal fun renderRoadControlMarkers() {
-        val map = screen.osmMapView ?: return
+    internal fun renderRoadControlMarkers(enforceLayerOrder: Boolean = true): Boolean {
+        val map = screen.osmMapView ?: return false
         val settings = RadarAppState.settings.value
         val showRoadControls = screen.completedTripSummary == null &&
             !screen.isRouteOverviewMode &&
@@ -3126,19 +3277,20 @@ internal class RadarNavSurfaceController(
         val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         val hazardScale = RadarAppState.activeVehicleProfile.value.effectiveHazardIconScale()
-        if (screen.overlayRenderer.renderRoadControlMarkers(
-                map = map,
-                showRoadControls = showRoadControls,
-                controls = RadarAppState.upcomingRoadControls.value,
-                hazardIconScale = hazardScale,
-                carPoint = carPt,
-                carHeadingDeg = carHeadingDeg,
-                activeRoutePoints = screen.routePoints
-            )
-        ) {
+        val changed = screen.overlayRenderer.renderRoadControlMarkers(
+            map = map,
+            showRoadControls = showRoadControls,
+            controls = RadarAppState.upcomingRoadControls.value,
+            hazardIconScale = hazardScale,
+            carPoint = carPt,
+            carHeadingDeg = carHeadingDeg,
+            activeRoutePoints = screen.routePoints
+        )
+        if (changed && enforceLayerOrder) {
             screen.bringVehicleToFront(map)
             map.invalidate()
         }
+        return changed
     }
 
     internal fun renderMapOverlays(
@@ -3314,15 +3466,18 @@ internal class RadarNavSurfaceController(
         val carPtForZones = carLocForZones?.let { LatLngPoint(it.latitude, it.longitude) }
         val carHeadingForZones = screen.smoothedHeadingDeg?.toDouble()
             ?: carLocForZones?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val routeProjectionForZones = syncActiveRouteProjectionCache(screen.routePoints)
         val activeSabreHeatZones = screen.sabreHeatZones.filterNot { zone ->
             ZoneLabelBadgeOverlay.isHazardAlertType(zone.dominantType) &&
-                WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = zone.centerLat,
                     eventLng = zone.centerLng,
                     carPoint = carPtForZones,
                     carHeadingDeg = carHeadingForZones,
-                    routePoints = screen.routePoints
-                )
+                    routePoints = screen.routePoints,
+                    routeProjection = routeProjectionForZones,
+                    eventKey = zone.id
+                ) <= 0f
         }
         val sabreZonesChanged = screen.lastRenderedSabreHeatmapEnabled != settings.showSabreHeatmapLayer ||
             (screen.lastRenderedSabreZones !== activeSabreHeatZones && screen.lastRenderedSabreZones != activeSabreHeatZones)
@@ -3479,7 +3634,10 @@ internal class RadarNavSurfaceController(
         )
     }
 
-    internal fun renderSabreMarkers(forceRefresh: Boolean = false) {
+    internal fun renderSabreMarkers(
+        forceRefresh: Boolean = false,
+        enforceLayerOrder: Boolean = true
+    ) {
         val map = screen.osmMapView ?: return
         if (lastSabreMapRef?.get() !== map) {
             sabreMarkerPool.clear()
@@ -3497,7 +3655,9 @@ internal class RadarNavSurfaceController(
                 screen.lastRenderedRawAlerts = null
                 screen.lastRenderedSabreHazardScale = null
                 screen.lastRenderedSabreFadeSig = null
-                map.invalidate()
+                if (enforceLayerOrder) {
+                    map.invalidate()
+                }
             }
             return
         }
@@ -3506,74 +3666,88 @@ internal class RadarNavSurfaceController(
         val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         val hazardScale = RadarAppState.activeVehicleProfile.value.effectiveHazardIconScale()
-
-        val activeAhead = screen.aheadAlerts.filterNot { alert ->
-            WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                eventLat = alert.lat,
-                eventLng = alert.lng,
-                carPoint = carPt,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = screen.routePoints
-            )
-        }
-        val activeRaw = screen.rawAlerts.filterNot { alert ->
-            WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                eventLat = alert.lat,
-                eventLng = alert.lng,
-                carPoint = carPt,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = screen.routePoints
-            )
-        }
-        val aheadIds = activeAhead.map { it.id }.toSet()
-        val activeOffCorridor = activeRaw.filterNot { it.id in aheadIds }
+        val routeProjection = syncActiveRouteProjectionCache(screen.routePoints)
         val dismissedIds = RadarAppState.dismissedSabreAlertIds.value
 
-        val desiredAlerts = ArrayList<RoadAlert>(activeAhead.size + activeOffCorridor.size)
-        val desiredOffCorridor = ArrayList<Boolean>(activeAhead.size + activeOffCorridor.size)
-        val desiredDismissed = ArrayList<Boolean>(activeAhead.size + activeOffCorridor.size)
-        val desiredAlphas = ArrayList<Float>(activeAhead.size + activeOffCorridor.size)
+        val aheadInput = screen.aheadAlerts
+        val rawInput = screen.rawAlerts
+        val activeAhead = ArrayList<RoadAlert>(aheadInput.size)
+        val activeAheadIds = HashSet<String>(aheadInput.size * 2 + 1)
+        val culledAheadIds = HashSet<String>(4)
+        val desiredAlerts = ArrayList<RoadAlert>(aheadInput.size + rawInput.size)
+        val desiredOffCorridor = ArrayList<Boolean>(aheadInput.size + rawInput.size)
+        val desiredDismissed = ArrayList<Boolean>(aheadInput.size + rawInput.size)
+        val desiredAlphas = ArrayList<Float>(aheadInput.size + rawInput.size)
+        val fadeSigBuilder = StringBuilder((aheadInput.size + rawInput.size) * 24)
 
-        val fadeSig = buildString {
-            activeAhead.forEach { alert ->
-                val isDismissed = alert.id in dismissedIds
-                val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                    eventLat = alert.lat,
-                    eventLng = alert.lng,
-                    carPoint = carPt,
-                    carHeadingDeg = carHeadingDeg,
-                    routePoints = screen.routePoints,
-                    baseAlpha = baseAlpha
-                )
-                append(alert.id).append(':').append((fadeAlpha * 100f).roundToInt()).append(':').append(if (isDismissed) 'D' else 'A').append('|')
-                if (fadeAlpha > 0f) {
-                    desiredAlerts.add(alert)
-                    desiredOffCorridor.add(false)
-                    desiredDismissed.add(isDismissed)
-                    desiredAlphas.add(fadeAlpha)
-                }
+        for (i in aheadInput.indices) {
+            val alert = aheadInput[i]
+            val isDismissed = alert.id in dismissedIds
+            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
+            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                eventLat = alert.lat,
+                eventLng = alert.lng,
+                carPoint = carPt,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = screen.routePoints,
+                baseAlpha = baseAlpha,
+                routeProjection = routeProjection,
+                eventKey = alert.id
+            )
+            if (fadeAlpha <= 0f) {
+                culledAheadIds.add(alert.id)
+                continue
             }
-            activeOffCorridor.forEach { alert ->
-                val isDismissed = alert.id in dismissedIds
-                val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 0.62f
-                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                    eventLat = alert.lat,
-                    eventLng = alert.lng,
-                    carPoint = carPt,
-                    carHeadingDeg = carHeadingDeg,
-                    routePoints = screen.routePoints,
-                    baseAlpha = baseAlpha
-                )
-                append(alert.id).append(':').append((fadeAlpha * 100f).roundToInt()).append(':').append(if (isDismissed) 'D' else 'A').append('|')
-                if (fadeAlpha > 0f) {
-                    desiredAlerts.add(alert)
-                    desiredOffCorridor.add(true)
-                    desiredDismissed.add(isDismissed)
-                    desiredAlphas.add(fadeAlpha)
-                }
-            }
+            activeAhead.add(alert)
+            activeAheadIds.add(alert.id)
+            fadeSigBuilder.append(alert.id)
+                .append(':')
+                .append((fadeAlpha * 100f).roundToInt())
+                .append(':')
+                .append(if (isDismissed) 'D' else 'A')
+                .append('|')
+            desiredAlerts.add(alert)
+            desiredOffCorridor.add(false)
+            desiredDismissed.add(isDismissed)
+            desiredAlphas.add(fadeAlpha)
         }
+
+        val activeRaw = ArrayList<RoadAlert>(rawInput.size)
+        for (i in rawInput.indices) {
+            val alert = rawInput[i]
+            if (alert.id in activeAheadIds) {
+                activeRaw.add(alert)
+                continue
+            }
+            if (alert.id in culledAheadIds) {
+                continue
+            }
+            val isDismissed = alert.id in dismissedIds
+            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 0.62f
+            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                eventLat = alert.lat,
+                eventLng = alert.lng,
+                carPoint = carPt,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = screen.routePoints,
+                baseAlpha = baseAlpha,
+                routeProjection = routeProjection,
+                eventKey = alert.id
+            )
+            if (fadeAlpha <= 0f) continue
+            activeRaw.add(alert)
+            fadeSigBuilder.append(alert.id)
+                .append(':')
+                .append((fadeAlpha * 100f).roundToInt())
+                .append(':')
+                .append(if (isDismissed) 'D' else 'A')
+                .append('|')
+            desiredAlerts.add(alert)
+            desiredOffCorridor.add(true)
+            desiredDismissed.add(isDismissed)
+            desiredAlphas.add(fadeAlpha)
+        }
+        val fadeSig = fadeSigBuilder.toString()
 
         val scaleChanged = screen.lastRenderedSabreHazardScale != hazardScale
         val fadeChanged = screen.lastRenderedSabreFadeSig != fadeSig
@@ -3665,11 +3839,16 @@ internal class RadarNavSurfaceController(
             }
             sabreMarkerPool.keys.retainAll(activeKeys)
         }
-        screen.bringVehicleToFront(map)
-        map.invalidate()
+        if (enforceLayerOrder) {
+            screen.bringVehicleToFront(map)
+            map.invalidate()
+        }
     }
 
-    internal fun renderIncidentMarkers(forceRefresh: Boolean = false) {
+    internal fun renderIncidentMarkers(
+        forceRefresh: Boolean = false,
+        enforceLayerOrder: Boolean = true
+    ) {
         val map = screen.osmMapView ?: return
         if (lastIncidentMapRef?.get() !== map) {
             incidentMarkerPool.clear()
@@ -3683,7 +3862,9 @@ internal class RadarNavSurfaceController(
                 screen.lastRenderedIncidents = null
                 screen.lastRenderedIncidentHazardScale = null
                 screen.lastRenderedIncidentFadeSig = null
-                map.invalidate()
+                if (enforceLayerOrder) {
+                    map.invalidate()
+                }
             }
             return
         }
@@ -3692,40 +3873,43 @@ internal class RadarNavSurfaceController(
         val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         val hazardScale = RadarAppState.activeVehicleProfile.value.effectiveHazardIconScale()
+        val routeProjection = syncActiveRouteProjectionCache(screen.routePoints)
         val dismissedIds = RadarAppState.dismissedSabreAlertIds.value
-        val visibleIncidents = screen.trafficIncidents.filterNot { incident ->
-            WzSabreMarkerDrawables.isEventCulledAfterPassing(
+        val incidentsInput = screen.trafficIncidents
+        val visibleIncidents = ArrayList<com.example.state.TrafficIncident>(incidentsInput.size)
+        val desiredIncidents = ArrayList<com.example.state.TrafficIncident>(12)
+        val desiredDismissed = ArrayList<Boolean>(12)
+        val desiredAlphas = ArrayList<Float>(12)
+        val fadeSigBuilder = StringBuilder(12 * 24)
+        for (i in incidentsInput.indices) {
+            val incident = incidentsInput[i]
+            val isDismissed = incident.id in dismissedIds
+            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
+            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                 eventLat = incident.lat,
                 eventLng = incident.lng,
                 carPoint = carPt,
                 carHeadingDeg = carHeadingDeg,
-                routePoints = screen.routePoints
+                routePoints = screen.routePoints,
+                baseAlpha = baseAlpha,
+                routeProjection = routeProjection,
+                eventKey = incident.id
             )
-        }
-        val cappedIncidents = visibleIncidents.take(12)
-        val desiredIncidents = ArrayList<com.example.state.TrafficIncident>(cappedIncidents.size)
-        val desiredDismissed = ArrayList<Boolean>(cappedIncidents.size)
-        val desiredAlphas = ArrayList<Float>(cappedIncidents.size)
-        val fadeSig = buildString {
-            cappedIncidents.forEach { incident ->
-                val isDismissed = incident.id in dismissedIds
-                val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                    eventLat = incident.lat,
-                    eventLng = incident.lng,
-                    carPoint = carPt,
-                    carHeadingDeg = carHeadingDeg,
-                    routePoints = screen.routePoints,
-                    baseAlpha = baseAlpha
-                )
-                append(incident.id).append(':').append((fadeAlpha * 100f).roundToInt()).append(':').append(if (isDismissed) 'D' else 'A').append('|')
-                if (fadeAlpha > 0f) {
-                    desiredIncidents.add(incident)
-                    desiredDismissed.add(isDismissed)
-                    desiredAlphas.add(fadeAlpha)
-                }
+            if (fadeAlpha <= 0f) continue
+            visibleIncidents.add(incident)
+            if (desiredIncidents.size < 12) {
+                fadeSigBuilder.append(incident.id)
+                    .append(':')
+                    .append((fadeAlpha * 100f).roundToInt())
+                    .append(':')
+                    .append(if (isDismissed) 'D' else 'A')
+                    .append('|')
+                desiredIncidents.add(incident)
+                desiredDismissed.add(isDismissed)
+                desiredAlphas.add(fadeAlpha)
             }
         }
+        val fadeSig = fadeSigBuilder.toString()
         val scaleChanged = screen.lastRenderedIncidentHazardScale != hazardScale
         val fadeChanged = screen.lastRenderedIncidentFadeSig != fadeSig
         if (!forceRefresh && !scaleChanged && !fadeChanged &&
@@ -3801,8 +3985,10 @@ internal class RadarNavSurfaceController(
             }
             incidentMarkerPool.keys.retainAll(activeKeys)
         }
-        screen.bringVehicleToFront(map)
-        map.invalidate()
+        if (enforceLayerOrder) {
+            screen.bringVehicleToFront(map)
+            map.invalidate()
+        }
     }
 
     internal fun renderPoiMarkers() {

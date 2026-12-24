@@ -34,6 +34,7 @@ import java.nio.file.StandardCopyOption
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -167,12 +168,30 @@ data class IgnoredStopSignEntry(
 }
 
 /**
- * Pure-JVM result emitted by [RoadControlLearningEngine.recordStopSignPassAndEvaluateAutoIgnore].
+ * Pure-JVM result emitted by [RoadControlLearningEngine.recordStopSignPassAndEvaluateAutoIgnore]
+ * and [RoadControlLearningEngine.evaluateTwoStopSignRuleTick].
  */
 data class StopSignPassEvaluationResult(
     val updatedEntries: List<IgnoredStopSignEntry>,
     val changed: Boolean,
     val newlyIgnoredNodeIds: List<String> = emptyList()
+)
+
+/**
+ * Pure-JVM in-flight directional stop-sign approach observation tracked by
+ * [RoadControlLearningEngine.evaluateTwoStopSignRuleTick] (`[BUG-06]` Two Stop Sign Rule).
+ */
+data class StopSignApproachObservation(
+    val nodeId: String,
+    val latitude: Double,
+    val longitude: Double,
+    val approachHeadingDeg: Double,
+    val armedBySurfacedAlert: Boolean = true,
+    val minSpeedMph: Double = Double.POSITIVE_INFINITY,
+    val minDistanceMeters: Double = Double.POSITIVE_INFINITY,
+    val stoppedValid: Boolean = false,
+    val armedAtMs: Long = 0L,
+    val lastUpdatedAtMs: Long = 0L
 )
 
 /**
@@ -242,6 +261,16 @@ class RoadControlLearningEngine(
         const val OSM_REFRESH_MIN_DISPLACEMENT_METERS: Double = 4_000.0
         const val OSM_REFRESH_TTL_MS: Long = 30L * 60L * 1_000L
         const val OSM_REFRESH_FAILURE_BACKOFF_MS: Long = 30_000L
+        const val OSM_REFRESH_MAX_FAILURE_BACKOFF_MS: Long = 30L * 60L * 1_000L
+
+        const val TWO_STOP_SIGN_ARM_RADIUS_METERS: Double = 80.0
+        const val TWO_STOP_SIGN_VALID_STOP_RADIUS_METERS: Double = 32.0
+        const val TWO_STOP_SIGN_VALID_STOP_MAX_SPEED_MPH: Double = 5.5
+        const val TWO_STOP_SIGN_PASS_GATE_RADIUS_METERS: Double = 18.0
+        const val TWO_STOP_SIGN_RECEDE_PAST_METERS: Double = 10.0
+        const val TWO_STOP_SIGN_TURN_AWAY_CANCEL_DEG: Double = 45.0
+        const val TWO_STOP_SIGN_OBSERVATION_TTL_MS: Long = 45_000L
+        const val TWO_STOP_SIGN_MIN_PASS_INTERVAL_MS: Long = 30_000L
 
         const val AUTO_IGNORE_MATCH_RADIUS_METERS: Double = 15.0
         const val AUTO_IGNORE_MIN_SPEED_MPH: Double = 20.0
@@ -1055,6 +1084,443 @@ class RoadControlLearningEngine(
         }
 
         /**
+         * Pure-JVM 2-strike behavioral stop-sign auto-hide tick evaluator (`[BUG-06]` Two Stop Sign Rule):
+         * - Strictly evaluates [RoadControlType.STOP_SIGN] only ([RoadControlType.TRAFFIC_LIGHT] is
+         *   never tracked or hidden).
+         * - `USER_LOCKED` and active local overrides within `25.0 m` ([MANUAL_OVERRIDE_MATCH_RADIUS_METERS])
+         *   are strictly immune.
+         * - Arms in both Free Drive (`routePoints.isEmpty()`) and Active Nav (including `< 20 mph`)
+         *   whenever a stop sign surfaces in [surfacedUpcomingControls] within `<= 80.0 m` and `±35.0°`
+         *   heading, while also preserving `>= highwayShortcutMinSpeedMph` (`20.0 mph`) on-corridor
+         *   external OSM stop-sign pass tracking.
+         * - Valid stop (`speedMph <= validStopMaxSpeedMph` within `<= 32.0 m`) marks `stoppedValid = true`
+         *   and removes/resets any pending unconfirmed directional strike (`passCount > 0 && !isConfirmedIgnored`)
+         *   back to `0`.
+         * - Discards an active observation with `0` strike change if the vehicle turns
+         *   `> turnAwayCancelDeltaDeg` (`45.0°`) away before `minDistanceMeters <= 18.0 m` or if the
+         *   observation expires (`> 45_000L`).
+         * - Once `minDistanceMeters <= 18.0 m`, vehicle heading stayed within `±35.0°` of
+         *   `approachHeadingDeg`, `stoppedValid == false`, and the vehicle recedes `>= 10.0 m` past
+         *   the node along `approachHeadingDeg` (honoring [minPassIntervalMs]), increments directional
+         *   `passCount` (`1 -> Strike 1`, `>= minStrikesToHide (2) -> ignored = true`).
+         */
+        fun evaluateTwoStopSignRuleTick(
+            existingEntries: List<IgnoredStopSignEntry>,
+            activeObservations: Map<String, StopSignApproachObservation>,
+            surfacedUpcomingControls: List<UpcomingRoadControl>,
+            externalNodes: List<ExternalRoadControlNode>,
+            localOverrides: List<LearnedRoadControlEntity>,
+            carPt: LatLngPoint,
+            carHeadingDeg: Double?,
+            speedMph: Double,
+            routePoints: List<LatLngPoint> = emptyList(),
+            nowMs: Long,
+            validStopMaxSpeedMph: Double = 5.5,
+            highwayShortcutMinSpeedMph: Double = AUTO_IGNORE_MIN_SPEED_MPH,
+            turnAwayCancelDeltaDeg: Double = 45.0,
+            minStrikesToHide: Int = AUTO_IGNORE_MIN_PASSES,
+            minPassIntervalMs: Long = 30_000L
+        ): Pair<StopSignPassEvaluationResult, Map<String, StopSignApproachObservation>> {
+            if (!carPt.lat.isFinite() || !carPt.lng.isFinite()) {
+                return StopSignPassEvaluationResult(existingEntries, changed = false) to activeObservations
+            }
+
+            val safeValidStopMaxSpeed = if (validStopMaxSpeedMph.isFinite()) {
+                validStopMaxSpeedMph.coerceAtLeast(0.0)
+            } else {
+                TWO_STOP_SIGN_VALID_STOP_MAX_SPEED_MPH
+            }
+            val safeHighwayMinSpeed = if (highwayShortcutMinSpeedMph.isFinite()) {
+                highwayShortcutMinSpeedMph.coerceAtLeast(0.0)
+            } else {
+                AUTO_IGNORE_MIN_SPEED_MPH
+            }
+            val safeTurnAwayCancelDeg = if (turnAwayCancelDeltaDeg.isFinite()) {
+                turnAwayCancelDeltaDeg.coerceIn(1.0, 180.0)
+            } else {
+                TWO_STOP_SIGN_TURN_AWAY_CANCEL_DEG
+            }
+            val safeMinStrikes = minStrikesToHide.coerceAtLeast(1)
+            val safeMinPassIntervalMs = minPassIntervalMs.coerceAtLeast(0L)
+            val validCarHeading = carHeadingDeg?.takeIf { it.isFinite() }?.let { normalizeHeadingDeg(it) }
+            val safeSpeedMph = if (speedMph.isFinite()) speedMph.coerceAtLeast(0.0) else Double.NaN
+
+            val protectedOverrides = partitionManualRoadControlOverrides(localOverrides).activeOverrides
+            fun isProtectedByLocalOverride(pt: LatLngPoint): Boolean {
+                for (idx in protectedOverrides.indices) {
+                    val override = protectedOverrides[idx]
+                    val dist = AheadFilter.haversineMeters(
+                        pt,
+                        LatLngPoint(override.latitude, override.longitude)
+                    )
+                    if (dist.isFinite() && dist <= MANUAL_OVERRIDE_MATCH_RADIUS_METERS) {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            val nonStopExternalIds = HashSet<String>()
+            for (idx in externalNodes.indices) {
+                val ext = externalNodes[idx]
+                if (ext.controlType != RoadControlType.STOP_SIGN && ext.id.isNotBlank()) {
+                    nonStopExternalIds.add(ext.id)
+                }
+            }
+
+            val mutableEntries = ArrayList<IgnoredStopSignEntry>(existingEntries)
+            var entriesChanged = false
+            val newlyIgnoredNodeIds = ArrayList<String>()
+
+            fun resetPendingUnconfirmedStrike(nodeId: String, nodePt: LatLngPoint, headingDeg: Double) {
+                var idx = mutableEntries.lastIndex
+                while (idx >= 0) {
+                    val entry = mutableEntries[idx]
+                    if (!entry.isConfirmedIgnored &&
+                        entry.passCount > 0 &&
+                        entry.headingDeg.isFinite() &&
+                        angularDifferenceDeg(headingDeg, entry.headingDeg) <= AUTO_IGNORE_HEADING_TOLERANCE_DEG
+                    ) {
+                        val sameNode = entry.nodeId == nodeId ||
+                            (entry.latitude.isFinite() && entry.longitude.isFinite() &&
+                                AheadFilter.haversineMeters(
+                                    nodePt,
+                                    LatLngPoint(entry.latitude, entry.longitude)
+                                ) <= AUTO_IGNORE_MATCH_RADIUS_METERS)
+                        if (sameNode) {
+                            mutableEntries.removeAt(idx)
+                            entriesChanged = true
+                        }
+                    }
+                    idx--
+                }
+            }
+
+            fun isAlreadyConfirmedIgnored(nodeId: String, nodePt: LatLngPoint, headingDeg: Double): Boolean {
+                for (idx in mutableEntries.indices) {
+                    val entry = mutableEntries[idx]
+                    if (!entry.isConfirmedIgnored || !entry.headingDeg.isFinite()) continue
+                    if (angularDifferenceDeg(headingDeg, entry.headingDeg) > AUTO_IGNORE_HEADING_TOLERANCE_DEG) {
+                        continue
+                    }
+                    if (entry.nodeId == nodeId) return true
+                    if (entry.latitude.isFinite() && entry.longitude.isFinite() &&
+                        AheadFilter.haversineMeters(
+                            nodePt,
+                            LatLngPoint(entry.latitude, entry.longitude)
+                        ) <= AUTO_IGNORE_MATCH_RADIUS_METERS
+                    ) {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            val nextObservations = LinkedHashMap<String, StopSignApproachObservation>()
+            val handledNodeIds = HashSet<String>(activeObservations.size + 4)
+
+            // 1. Advance, validate, cancel, stop-reset, or score active approach observations
+            for ((key, obs) in activeObservations) {
+                val cleanId = obs.nodeId.ifBlank { key }
+                if (cleanId.isBlank()) continue
+                handledNodeIds.add(cleanId)
+
+                if (cleanId in nonStopExternalIds) continue
+                if (!obs.latitude.isFinite() || !obs.longitude.isFinite() || !obs.approachHeadingDeg.isFinite()) {
+                    continue
+                }
+                val expired = (obs.armedAtMs > 0L && (nowMs - obs.armedAtMs) > TWO_STOP_SIGN_OBSERVATION_TTL_MS) ||
+                    (obs.lastUpdatedAtMs > 0L && (nowMs - obs.lastUpdatedAtMs) > TWO_STOP_SIGN_OBSERVATION_TTL_MS)
+                if (expired) continue
+
+                val nodePt = LatLngPoint(obs.latitude, obs.longitude)
+                if (isProtectedByLocalOverride(nodePt)) continue
+
+                val normalizedApproachHeading = normalizeHeadingDeg(obs.approachHeadingDeg)
+                if (isAlreadyConfirmedIgnored(cleanId, nodePt, normalizedApproachHeading)) continue
+
+                val dist = AheadFilter.haversineMeters(carPt, nodePt)
+                if (!dist.isFinite() || dist > 160.0) continue
+
+                val updatedMinDist = minOf(obs.minDistanceMeters, dist)
+                val updatedMinSpeed = if (safeSpeedMph.isFinite()) {
+                    minOf(obs.minSpeedMph, safeSpeedMph)
+                } else {
+                    obs.minSpeedMph
+                }
+
+                val headingDeltaDeg = if (validCarHeading != null) {
+                    angularDifferenceDeg(validCarHeading, normalizedApproachHeading)
+                } else {
+                    null
+                }
+
+                // Rule (e): turn-away cancellation before entering <= 18.0 m pass gate (0 strike change)
+                if (updatedMinDist > TWO_STOP_SIGN_PASS_GATE_RADIUS_METERS &&
+                    headingDeltaDeg != null &&
+                    headingDeltaDeg > safeTurnAwayCancelDeg
+                ) {
+                    continue
+                }
+
+                val isValidStopNow = dist <= TWO_STOP_SIGN_VALID_STOP_RADIUS_METERS &&
+                    safeSpeedMph.isFinite() &&
+                    safeSpeedMph <= safeValidStopMaxSpeed &&
+                    (headingDeltaDeg == null || headingDeltaDeg <= safeTurnAwayCancelDeg)
+                val updatedStoppedValid = obs.stoppedValid || isValidStopNow
+                if (isValidStopNow) {
+                    resetPendingUnconfirmedStrike(cleanId, nodePt, normalizedApproachHeading)
+                }
+
+                if (updatedMinDist > TWO_STOP_SIGN_PASS_GATE_RADIUS_METERS) {
+                    nextObservations[cleanId] = obs.copy(
+                        nodeId = cleanId,
+                        approachHeadingDeg = normalizedApproachHeading,
+                        minSpeedMph = updatedMinSpeed,
+                        minDistanceMeters = updatedMinDist,
+                        stoppedValid = updatedStoppedValid,
+                        lastUpdatedAtMs = nowMs
+                    )
+                    continue
+                }
+
+                // Inside or past the <= 18.0 m pass gate: heading must stay within +-35.0 deg
+                if (headingDeltaDeg != null && headingDeltaDeg > AUTO_IGNORE_HEADING_TOLERANCE_DEG) {
+                    continue
+                }
+
+                val signedPastMeters = if (dist < 0.05) {
+                    0.0
+                } else {
+                    val bearingFromNodeToCar = AheadFilter.bearingDegrees(nodePt, carPt)
+                    dist * cos(Math.toRadians(angularDifferenceDeg(bearingFromNodeToCar, normalizedApproachHeading)))
+                }
+
+                if (signedPastMeters >= TWO_STOP_SIGN_RECEDE_PAST_METERS) {
+                    if (!updatedStoppedValid && headingDeltaDeg != null) {
+                        val existingIdx = mutableEntries.indexOfFirst { entry ->
+                            entry.headingDeg.isFinite() &&
+                                angularDifferenceDeg(
+                                    normalizedApproachHeading,
+                                    entry.headingDeg
+                                ) <= AUTO_IGNORE_HEADING_TOLERANCE_DEG &&
+                                (entry.nodeId == cleanId ||
+                                    (entry.latitude.isFinite() && entry.longitude.isFinite() &&
+                                        AheadFilter.haversineMeters(
+                                            nodePt,
+                                            LatLngPoint(entry.latitude, entry.longitude)
+                                        ) <= AUTO_IGNORE_MATCH_RADIUS_METERS))
+                        }
+
+                        if (existingIdx < 0) {
+                            val nowIgnored = 1 >= safeMinStrikes
+                            mutableEntries.add(
+                                IgnoredStopSignEntry(
+                                    nodeId = cleanId,
+                                    latitude = obs.latitude,
+                                    longitude = obs.longitude,
+                                    headingDeg = normalizedApproachHeading,
+                                    passCount = 1,
+                                    firstPassAtMs = nowMs,
+                                    lastPassAtMs = nowMs,
+                                    ignored = nowIgnored
+                                )
+                            )
+                            entriesChanged = true
+                            if (nowIgnored) {
+                                newlyIgnoredNodeIds.add(cleanId)
+                            }
+                        } else {
+                            val prior = mutableEntries[existingIdx]
+                            if (!prior.isConfirmedIgnored) {
+                                val elapsedMs = nowMs - prior.lastPassAtMs
+                                if (prior.lastPassAtMs <= 0L || elapsedMs >= safeMinPassIntervalMs) {
+                                    val nextCount = prior.passCount + 1
+                                    val nowIgnored = nextCount >= safeMinStrikes
+                                    mutableEntries[existingIdx] = prior.copy(
+                                        passCount = nextCount,
+                                        lastPassAtMs = nowMs,
+                                        ignored = nowIgnored
+                                    )
+                                    entriesChanged = true
+                                    if (nowIgnored) {
+                                        newlyIgnoredNodeIds.add(prior.nodeId)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Completed pass (whether validly stopped or strike recorded) -> remove from active observations
+                    continue
+                }
+
+                nextObservations[cleanId] = obs.copy(
+                    nodeId = cleanId,
+                    approachHeadingDeg = normalizedApproachHeading,
+                    minSpeedMph = updatedMinSpeed,
+                    minDistanceMeters = updatedMinDist,
+                    stoppedValid = updatedStoppedValid,
+                    lastUpdatedAtMs = nowMs
+                )
+            }
+
+            // Direct valid-stop reset fallback if vehicle is already stopped within <= 32 m of a
+            // pending unconfirmed strike after the control dropped inside < 8 m lookahead
+            if (safeSpeedMph.isFinite() && safeSpeedMph <= safeValidStopMaxSpeed && validCarHeading != null) {
+                var idx = mutableEntries.lastIndex
+                while (idx >= 0) {
+                    val entry = mutableEntries[idx]
+                    if (!entry.isConfirmedIgnored &&
+                        entry.passCount > 0 &&
+                        entry.latitude.isFinite() &&
+                        entry.longitude.isFinite() &&
+                        entry.headingDeg.isFinite() &&
+                        angularDifferenceDeg(validCarHeading, entry.headingDeg) <= AUTO_IGNORE_HEADING_TOLERANCE_DEG
+                    ) {
+                        val entryPt = LatLngPoint(entry.latitude, entry.longitude)
+                        val dist = AheadFilter.haversineMeters(carPt, entryPt)
+                        if (dist.isFinite() &&
+                            dist <= TWO_STOP_SIGN_VALID_STOP_RADIUS_METERS &&
+                            !isProtectedByLocalOverride(entryPt)
+                        ) {
+                            mutableEntries.removeAt(idx)
+                            entriesChanged = true
+                        }
+                    }
+                    idx--
+                }
+            }
+
+            // 2. Arm new observations from surfaced upcoming STOP_SIGN controls (Free Drive & Active Nav, any speed)
+            if (validCarHeading != null) {
+                for (idx in surfacedUpcomingControls.indices) {
+                    val ctrl = surfacedUpcomingControls[idx]
+                    if (ctrl.controlType != RoadControlType.STOP_SIGN) continue
+                    if (ctrl.source == RoadControlSource.USER_LOCKED) continue
+                    if (ctrl.id.isBlank() || ctrl.id in handledNodeIds || ctrl.id in nextObservations) continue
+                    if (ctrl.id in nonStopExternalIds) continue
+                    if (!ctrl.latitude.isFinite() || !ctrl.longitude.isFinite()) continue
+
+                    val ctrlPt = LatLngPoint(ctrl.latitude, ctrl.longitude)
+                    if (isProtectedByLocalOverride(ctrlPt)) continue
+
+                    val dist = AheadFilter.haversineMeters(carPt, ctrlPt)
+                    if (!dist.isFinite() || dist > TWO_STOP_SIGN_ARM_RADIUS_METERS) continue
+
+                    val ctrlHeading = ctrl.headingDeg?.takeIf { it.isFinite() }
+                    if (ctrlHeading != null &&
+                        angularDifferenceDeg(validCarHeading, ctrlHeading) > AUTO_IGNORE_HEADING_TOLERANCE_DEG
+                    ) {
+                        continue
+                    }
+                    if (dist >= 0.05) {
+                        val bearingToCtrl = AheadFilter.bearingDegrees(carPt, ctrlPt)
+                        if (angularDifferenceDeg(validCarHeading, bearingToCtrl) > AUTO_IGNORE_HEADING_TOLERANCE_DEG) {
+                            continue
+                        }
+                    }
+
+                    if (isAlreadyConfirmedIgnored(ctrl.id, ctrlPt, validCarHeading)) continue
+
+                    val isStoppedAtArm = dist <= TWO_STOP_SIGN_VALID_STOP_RADIUS_METERS &&
+                        safeSpeedMph.isFinite() &&
+                        safeSpeedMph <= safeValidStopMaxSpeed
+                    if (isStoppedAtArm) {
+                        resetPendingUnconfirmedStrike(ctrl.id, ctrlPt, validCarHeading)
+                    }
+
+                    nextObservations[ctrl.id] = StopSignApproachObservation(
+                        nodeId = ctrl.id,
+                        latitude = ctrl.latitude,
+                        longitude = ctrl.longitude,
+                        approachHeadingDeg = validCarHeading,
+                        armedBySurfacedAlert = true,
+                        minSpeedMph = if (safeSpeedMph.isFinite()) safeSpeedMph else Double.POSITIVE_INFINITY,
+                        minDistanceMeters = dist,
+                        stoppedValid = isStoppedAtArm,
+                        armedAtMs = nowMs,
+                        lastUpdatedAtMs = nowMs
+                    )
+                    handledNodeIds.add(ctrl.id)
+                }
+
+                // 3. Preserve >= highwayShortcutMinSpeedMph on-corridor external STOP_SIGN pass tracking
+                if (routePoints.size >= 2 &&
+                    safeSpeedMph.isFinite() &&
+                    safeSpeedMph >= safeHighwayMinSpeed &&
+                    externalNodes.isNotEmpty()
+                ) {
+                    for (idx in externalNodes.indices) {
+                        val node = externalNodes[idx]
+                        if (node.controlType != RoadControlType.STOP_SIGN) continue
+                        if (node.id.isBlank() || node.id in handledNodeIds || node.id in nextObservations) continue
+                        if (!node.latitude.isFinite() || !node.longitude.isFinite()) continue
+
+                        val nodePt = LatLngPoint(node.latitude, node.longitude)
+                        val dist = AheadFilter.haversineMeters(carPt, nodePt)
+                        if (!dist.isFinite() || dist > TWO_STOP_SIGN_ARM_RADIUS_METERS) continue
+
+                        val distToRoute = distanceToRoutePolylineMeters(nodePt, routePoints)
+                        if (!distToRoute.isFinite() || distToRoute > AUTO_IGNORE_MATCH_RADIUS_METERS) continue
+
+                        val routeTangent = resolveNearestRouteTangentBearingDeg(nodePt, routePoints)
+                        if (routeTangent != null && routeTangent.isFinite() &&
+                            angularDifferenceDeg(validCarHeading, routeTangent) > AUTO_IGNORE_HEADING_TOLERANCE_DEG
+                        ) {
+                            continue
+                        }
+
+                        if (dist > TWO_STOP_SIGN_PASS_GATE_RADIUS_METERS) {
+                            val bearingToNode = AheadFilter.bearingDegrees(carPt, nodePt)
+                            if (angularDifferenceDeg(validCarHeading, bearingToNode) > AUTO_IGNORE_HEADING_TOLERANCE_DEG) {
+                                continue
+                            }
+                        } else if (dist >= 0.05) {
+                            val bearingFromNodeToCar = AheadFilter.bearingDegrees(nodePt, carPt)
+                            val signedPast = dist * cos(
+                                Math.toRadians(angularDifferenceDeg(bearingFromNodeToCar, validCarHeading))
+                            )
+                            if (signedPast >= TWO_STOP_SIGN_RECEDE_PAST_METERS) {
+                                continue
+                            }
+                        }
+
+                        if (isProtectedByLocalOverride(nodePt)) continue
+                        if (isAlreadyConfirmedIgnored(node.id, nodePt, validCarHeading)) continue
+
+                        nextObservations[node.id] = StopSignApproachObservation(
+                            nodeId = node.id,
+                            latitude = node.latitude,
+                            longitude = node.longitude,
+                            approachHeadingDeg = validCarHeading,
+                            armedBySurfacedAlert = false,
+                            minSpeedMph = safeSpeedMph,
+                            minDistanceMeters = dist,
+                            stoppedValid = false,
+                            armedAtMs = nowMs,
+                            lastUpdatedAtMs = nowMs
+                        )
+                        handledNodeIds.add(node.id)
+                    }
+                }
+            }
+
+            val evalResult = if (entriesChanged) {
+                StopSignPassEvaluationResult(
+                    updatedEntries = mutableEntries,
+                    changed = true,
+                    newlyIgnoredNodeIds = newlyIgnoredNodeIds
+                )
+            } else {
+                StopSignPassEvaluationResult(
+                    updatedEntries = existingEntries,
+                    changed = false
+                )
+            }
+            return evalResult to nextObservations
+        }
+
+        /**
          * Pure-JVM `O(N)` Add-Only / Replace merger for external road-control nodes (`AUD-10`):
          * - **Fail-closed:** Returns [existing] untouched whenever [incoming] is empty in both modes.
          * - **Replace (`replaceExisting = true`):** Returns [incoming] deduplicated via
@@ -1145,11 +1611,182 @@ class RoadControlLearningEngine(
         }
 
         /**
-         * Pure-JVM post-success throttle decision helper (`AUD-04`):
+         * Pure-JVM fast lat/lon bounding-box pre-filter (`[OPUS-03]`) keeping strictly
+         * [RoadControlType.TRAFFIC_LIGHT] external nodes within [maxRadiusMeters] of at least one
+         * [ConfirmedMrcdHotspotAnchor] so `IDEA-01` background promotion never resolves 50k+ metro
+         * stop signs or distant signals.
+         */
+        internal fun prefilterTrafficLightNodesNearMrcdHotspots(
+            externalNodes: List<ExternalRoadControlNode>,
+            hotspots: List<ConfirmedMrcdHotspotAnchor>,
+            maxRadiusMeters: Double = IDEA01_SIGNAL_MATCH_RADIUS_METERS + TOMBSTONE_SUPPRESSION_RADIUS_METERS + 35.0
+        ): List<ExternalRoadControlNode> {
+            if (externalNodes.isEmpty() || hotspots.isEmpty()) return emptyList()
+            val safeRadiusMeters = if (maxRadiusMeters.isFinite()) {
+                maxRadiusMeters.coerceAtLeast(0.0)
+            } else {
+                IDEA01_SIGNAL_MATCH_RADIUS_METERS + TOMBSTONE_SUPPRESSION_RADIUS_METERS + 35.0
+            }
+
+            val boxMinLats = DoubleArray(hotspots.size)
+            val boxMaxLats = DoubleArray(hotspots.size)
+            val boxMinLons = DoubleArray(hotspots.size)
+            val boxMaxLons = DoubleArray(hotspots.size)
+            val boxAnchorLats = DoubleArray(hotspots.size)
+            val boxAnchorLons = DoubleArray(hotspots.size)
+            var validBoxCount = 0
+            var globalMinLat = Double.POSITIVE_INFINITY
+            var globalMaxLat = Double.NEGATIVE_INFINITY
+            var globalMinLon = Double.POSITIVE_INFINITY
+            var globalMaxLon = Double.NEGATIVE_INFINITY
+            var maxAbsHotspotLat = 0.0
+
+            val paddedMeters = safeRadiusMeters * 1.01
+            val latDelta = paddedMeters / 111_320.0
+
+            for (hIdx in hotspots.indices) {
+                val hotspot = hotspots[hIdx]
+                val hLat = hotspot.anchorLat
+                val hLon = hotspot.anchorLon
+                if (!hLat.isFinite() || !hLon.isFinite() ||
+                    hLat !in -90.0..90.0 || hLon !in -180.0..180.0
+                ) {
+                    continue
+                }
+                val absLat = abs(hLat).coerceAtMost(85.0)
+                if (absLat > maxAbsHotspotLat) {
+                    maxAbsHotspotLat = absLat
+                }
+                val cosLat = cos(Math.toRadians(absLat)).coerceAtLeast(0.05)
+                val lonDelta = paddedMeters / (111_320.0 * cosLat)
+                val minLat = hLat - latDelta
+                val maxLat = hLat + latDelta
+                val minLon = hLon - lonDelta
+                val maxLon = hLon + lonDelta
+
+                boxMinLats[validBoxCount] = minLat
+                boxMaxLats[validBoxCount] = maxLat
+                boxMinLons[validBoxCount] = minLon
+                boxMaxLons[validBoxCount] = maxLon
+                boxAnchorLats[validBoxCount] = hLat
+                boxAnchorLons[validBoxCount] = hLon
+                validBoxCount++
+
+                if (minLat < globalMinLat) globalMinLat = minLat
+                if (maxLat > globalMaxLat) globalMaxLat = maxLat
+                if (minLon < globalMinLon) globalMinLon = minLon
+                if (maxLon > globalMaxLon) globalMaxLon = maxLon
+            }
+
+            if (validBoxCount == 0) return emptyList()
+
+            val filtered = ArrayList<ExternalRoadControlNode>()
+            if (validBoxCount <= 32) {
+                for (i in externalNodes.indices) {
+                    val node = externalNodes[i]
+                    if (node.controlType != RoadControlType.TRAFFIC_LIGHT) continue
+                    val nLat = node.latitude
+                    val nLon = node.longitude
+                    if (!nLat.isFinite() || !nLon.isFinite()) continue
+                    if (nLat !in globalMinLat..globalMaxLat || nLon !in globalMinLon..globalMaxLon) continue
+                    var matched = false
+                    for (bIdx in 0 until validBoxCount) {
+                        if (nLat in boxMinLats[bIdx]..boxMaxLats[bIdx] &&
+                            nLon in boxMinLons[bIdx]..boxMaxLons[bIdx]
+                        ) {
+                            matched = true
+                            break
+                        }
+                    }
+                    if (matched) {
+                        filtered.add(node)
+                    }
+                }
+                return filtered
+            }
+
+            val cosMaxLat = cos(Math.toRadians(maxAbsHotspotLat)).coerceAtLeast(0.05)
+            val latStepDeg = latDelta.coerceAtLeast(1e-6)
+            val lonStepDeg = (paddedMeters / (111_320.0 * cosMaxLat)).coerceAtLeast(1e-6)
+            val hotspotGrid = HashMap<Long, MutableList<Int>>(validBoxCount)
+            for (bIdx in 0 until validBoxCount) {
+                val cellKey = packEffectiveControlCellKey(
+                    floor(boxAnchorLats[bIdx] / latStepDeg).toInt(),
+                    floor(boxAnchorLons[bIdx] / lonStepDeg).toInt()
+                )
+                val bucket = hotspotGrid[cellKey]
+                if (bucket != null) {
+                    bucket.add(bIdx)
+                } else {
+                    hotspotGrid[cellKey] = mutableListOf(bIdx)
+                }
+            }
+
+            for (i in externalNodes.indices) {
+                val node = externalNodes[i]
+                if (node.controlType != RoadControlType.TRAFFIC_LIGHT) continue
+                val nLat = node.latitude
+                val nLon = node.longitude
+                if (!nLat.isFinite() || !nLon.isFinite() ||
+                    nLat !in -90.0..90.0 || nLon !in -180.0..180.0
+                ) {
+                    continue
+                }
+                if (nLat !in globalMinLat..globalMaxLat || nLon !in globalMinLon..globalMaxLon) continue
+                val latCell = floor(nLat / latStepDeg).toInt()
+                val lonCell = floor(nLon / lonStepDeg).toInt()
+                var matched = false
+                for (dLat in -1..1) {
+                    for (dLon in -1..1) {
+                        val bucket = hotspotGrid[packEffectiveControlCellKey(latCell + dLat, lonCell + dLon)]
+                            ?: continue
+                        for (bIdx in bucket) {
+                            if (nLat in boxMinLats[bIdx]..boxMaxLats[bIdx] &&
+                                nLon in boxMinLons[bIdx]..boxMaxLons[bIdx]
+                            ) {
+                                matched = true
+                                break
+                            }
+                        }
+                        if (matched) break
+                    }
+                    if (matched) break
+                }
+                if (matched) {
+                    filtered.add(node)
+                }
+            }
+            return filtered
+        }
+
+        /**
+         * Pure-JVM exponential Overpass failure backoff calculator (`[P0-FREEZE-5]`):
+         * Maps `<= 0 -> baseBackoffMs (30 s)`, `1 -> 120_000 ms (2 m)`, `2 -> 300_000 ms (5 m)`,
+         * `3 -> 900_000 ms (15 m)`, `>= 4 -> 1_800_000 ms (30 m)`, clamped to [maxBackoffMs].
+         */
+        fun computeOsmFailureBackoffMs(
+            consecutiveFailures: Int,
+            baseBackoffMs: Long = OSM_REFRESH_FAILURE_BACKOFF_MS,
+            maxBackoffMs: Long = 30L * 60L * 1_000L
+        ): Long {
+            val safeBaseMs = baseBackoffMs.coerceAtLeast(0L)
+            val safeMaxMs = maxBackoffMs.coerceAtLeast(0L)
+            val rawMs = when {
+                consecutiveFailures <= 0 -> safeBaseMs
+                consecutiveFailures == 1 -> maxOf(safeBaseMs, 120_000L)
+                consecutiveFailures == 2 -> maxOf(safeBaseMs, 300_000L)
+                consecutiveFailures == 3 -> maxOf(safeBaseMs, 900_000L)
+                else -> maxOf(safeBaseMs, 1_800_000L)
+            }
+            return rawMs.coerceAtMost(safeMaxMs)
+        }
+
+        /**
+         * Pure-JVM post-success throttle decision helper (`AUD-04` / `[P0-FREEZE-5]`):
          * - When [forceRefresh] is `true` and [currentPoint] has finite coordinates, returns `true`
          *   immediately, bypassing both [lastSuccess] (location/radius/TTL) and [lastFailureAtMs]
-         *   (30 s failure backoff) so repeat manual **Sync Now** taps always execute a fresh pull.
-         * - Otherwise suppresses retries during the [failureBackoffMs] window after a failed attempt,
+         *   (exponential failure backoff) so repeat manual **Sync Now** taps always execute a fresh pull.
+         * - Otherwise suppresses retries during the effective backoff window after a failed attempt,
          *   and triggers a refresh when no prior success exists, when [sanitizedRadiusMi] upgrades
          *   above [OsmRefreshThrottleSnapshot.radiusMi], when [ttlMs] has elapsed, or when
          *   Haversine displacement from [OsmRefreshThrottleSnapshot.anchor] reaches
@@ -1164,11 +1801,20 @@ class RoadControlLearningEngine(
             ttlMs: Long = OSM_REFRESH_TTL_MS,
             minDisplacementMeters: Double = OSM_REFRESH_MIN_DISPLACEMENT_METERS,
             failureBackoffMs: Long = OSM_REFRESH_FAILURE_BACKOFF_MS,
-            forceRefresh: Boolean = false
+            forceRefresh: Boolean = false,
+            consecutiveFailures: Int = 1
         ): Boolean {
             if (!currentPoint.lat.isFinite() || !currentPoint.lng.isFinite()) return false
             if (forceRefresh) return true
-            val safeBackoffMs = failureBackoffMs.coerceAtLeast(0L)
+            val effectiveBackoffMs = if (consecutiveFailures <= 0) {
+                failureBackoffMs
+            } else {
+                maxOf(
+                    failureBackoffMs,
+                    computeOsmFailureBackoffMs(consecutiveFailures, failureBackoffMs)
+                )
+            }
+            val safeBackoffMs = effectiveBackoffMs.coerceAtLeast(0L)
             if (lastFailureAtMs > 0L && nowMs >= lastFailureAtMs && (nowMs - lastFailureAtMs) < safeBackoffMs) {
                 return false
             }
@@ -1382,7 +2028,8 @@ class RoadControlLearningEngine(
             overrideMatchRadiusMeters: Double = MANUAL_OVERRIDE_MATCH_RADIUS_METERS,
             tombstoneRadiusMeters: Double = TOMBSTONE_SUPPRESSION_RADIUS_METERS,
             rlcCorroborationRadiusMeters: Double = RLC_CORROBORATION_RADIUS_METERS,
-            dedupeRadiusMeters: Double = EFFECTIVE_DEDUPE_RADIUS_METERS
+            dedupeRadiusMeters: Double = EFFECTIVE_DEDUPE_RADIUS_METERS,
+            isCancelled: () -> Boolean = { false }
         ): List<ResolvedRoadControl> {
             val safeOverrideRadius = if (overrideMatchRadiusMeters.isFinite()) {
                 overrideMatchRadiusMeters.coerceAtLeast(0.0)
@@ -1409,7 +2056,9 @@ class RoadControlLearningEngine(
             val merged = ArrayList<ResolvedRoadControl>(activeOverrides.size + externalNodes.size)
 
             // 1. Emit active local overrides first (highest precedence)
-            for (entity in activeOverrides) {
+            for (idx in activeOverrides.indices) {
+                if ((idx and 0x3FF) == 0 && isCancelled()) return emptyList()
+                val entity = activeOverrides[idx]
                 val base = ResolvedRoadControl(
                     id = entity.id,
                     controlType = RoadControlType.fromStorageName(entity.controlType),
@@ -1425,7 +2074,9 @@ class RoadControlLearningEngine(
             }
 
             // 2. Merge read-only external provider nodes after 25 m tombstone and override filtering
-            for (ext in externalNodes) {
+            for (idx in externalNodes.indices) {
+                if ((idx and 0x3FF) == 0 && isCancelled()) return emptyList()
+                val ext = externalNodes[idx]
                 if (!ext.latitude.isFinite() || !ext.longitude.isFinite()) continue
                 if (isSuppressedByTombstone(ext.latitude, ext.longitude, tombstones, safeTombstoneRadius)) {
                     continue
@@ -1457,19 +2108,72 @@ class RoadControlLearningEngine(
                 return merged
             }
 
-            // 3. Deduplicate closely spaced dual-carriageway nodes of the same type, preserving local overrides first
-            val deduped = ArrayList<ResolvedRoadControl>(merged.size)
-            for (item in merged) {
-                val itemPt = LatLngPoint(item.latitude, item.longitude)
-                val isDuplicate = deduped.any { existing ->
-                    existing.controlType == item.controlType &&
-                        AheadFilter.haversineMeters(
-                            itemPt,
-                            LatLngPoint(existing.latitude, existing.longitude)
-                        ) <= safeDedupeRadius
+            // 3. Order-preserving O(N) cos(maxAbsLat) spatial-grid 3x3 cell dedupe (USER_LOCKED -> LEARNED -> OSM first-wins)
+            var maxAbsLat = 0.0
+            for (idx in merged.indices) {
+                val lat = merged[idx].latitude
+                if (lat.isFinite() && lat in -90.0..90.0) {
+                    val absLat = abs(lat)
+                    if (absLat > maxAbsLat) {
+                        maxAbsLat = absLat
+                    }
                 }
-                if (!isDuplicate) {
+            }
+            val clampedMaxAbsLat = maxAbsLat.coerceAtMost(85.0)
+            val cosMaxLat = cos(Math.toRadians(clampedMaxAbsLat)).coerceAtLeast(0.05)
+            val stepMeters = safeDedupeRadius * 1.01
+            val latStepDeg = (stepMeters / 111_320.0).coerceAtLeast(1e-6)
+            val lonStepDeg = (stepMeters / (111_320.0 * cosMaxLat)).coerceAtLeast(1e-6)
+
+            val deduped = ArrayList<ResolvedRoadControl>(merged.size)
+            val spatialGrid = HashMap<Long, MutableList<Int>>(merged.size)
+
+            for (idx in merged.indices) {
+                if ((idx and 0x3FF) == 0 && isCancelled()) return emptyList()
+                val item = merged[idx]
+                if (!item.latitude.isFinite() || !item.longitude.isFinite() ||
+                    item.latitude !in -90.0..90.0 || item.longitude !in -180.0..180.0
+                ) {
                     deduped.add(item)
+                    continue
+                }
+
+                val latCell = floor(item.latitude / latStepDeg).toInt()
+                val lonCell = floor(item.longitude / lonStepDeg).toInt()
+                val itemPt = LatLngPoint(item.latitude, item.longitude)
+
+                var isDuplicate = false
+                for (dLat in -1..1) {
+                    for (dLon in -1..1) {
+                        val bucket = spatialGrid[packEffectiveControlCellKey(latCell + dLat, lonCell + dLon)]
+                            ?: continue
+                        for (existingIdx in bucket) {
+                            val existing = deduped[existingIdx]
+                            if (existing.controlType == item.controlType &&
+                                AheadFilter.haversineMeters(
+                                    itemPt,
+                                    LatLngPoint(existing.latitude, existing.longitude)
+                                ) <= safeDedupeRadius
+                            ) {
+                                isDuplicate = true
+                                break
+                            }
+                        }
+                        if (isDuplicate) break
+                    }
+                    if (isDuplicate) break
+                }
+
+                if (!isDuplicate) {
+                    val keptIdx = deduped.size
+                    deduped.add(item)
+                    val cellKey = packEffectiveControlCellKey(latCell, lonCell)
+                    val bucket = spatialGrid[cellKey]
+                    if (bucket != null) {
+                        bucket.add(keptIdx)
+                    } else {
+                        spatialGrid[cellKey] = mutableListOf(keptIdx)
+                    }
                 }
             }
             return deduped
@@ -2396,11 +3100,17 @@ class RoadControlLearningEngine(
          */
         fun clusterConfirmedMrcdHotspots(
             encounters: List<AlertEncounter>,
-            enabledAutoMuteZones: List<AutoMuteZoneEntity> = emptyList()
+            enabledAutoMuteZones: List<AutoMuteZoneEntity> = emptyList(),
+            isCancelled: () -> Boolean = { false }
         ): List<ConfirmedMrcdHotspotAnchor> {
             if (encounters.isEmpty()) return emptyList()
-            val eligible = encounters.filter { enc ->
-                isEligibleMrcdEncounterForRlcPromotion(enc, enabledAutoMuteZones)
+            val eligible = ArrayList<AlertEncounter>()
+            for (idx in encounters.indices) {
+                if ((idx and 0x3FF) == 0 && isCancelled()) return emptyList()
+                val enc = encounters[idx]
+                if (isEligibleMrcdEncounterForRlcPromotion(enc, enabledAutoMuteZones)) {
+                    eligible.add(enc)
+                }
             }
             if (eligible.isEmpty()) return emptyList()
 
@@ -2430,8 +3140,9 @@ class RoadControlLearningEngine(
             }
 
             val clusters = ArrayList<MutableMrcdCluster>()
-            for (i in sorted.indices) {
-                val enc = sorted[i]
+            for (idx in sorted.indices) {
+                if ((idx and 0x3FF) == 0 && isCancelled()) return emptyList()
+                val enc = sorted[idx]
                 val encPt = LatLngPoint(enc.lat, enc.lng)
                 val encBearing = enc.bearingDeg?.takeIf { it.isFinite() }
                 var bestIdx = -1
@@ -2466,6 +3177,7 @@ class RoadControlLearningEngine(
 
             val result = ArrayList<ConfirmedMrcdHotspotAnchor>(clusters.size)
             for (idx in clusters.indices) {
+                if ((idx and 0x3FF) == 0 && isCancelled()) return emptyList()
                 val cluster = clusters[idx]
                 val members = cluster.members
                 val centroidLat = cluster.centroidLat
@@ -2679,6 +3391,9 @@ class RoadControlLearningEngine(
             RoadControlSource.OSM -> 2
         }
 
+        private fun packEffectiveControlCellKey(latCell: Int, lonCell: Int): Long =
+            (latCell.toLong() shl 32) or (lonCell.toLong() and 0xFFFFFFFFL)
+
         private fun angularDifferenceDeg(a: Double, b: Double): Double {
             val diff = abs((a - b + 540.0) % 360.0 - 180.0)
             return diff.coerceIn(0.0, 180.0)
@@ -2691,9 +3406,11 @@ class RoadControlLearningEngine(
     @Volatile private var cachedLearnedEntities: List<LearnedRoadControlEntity> = emptyList()
     @Volatile private var cachedExternalNodes: List<ExternalRoadControlNode> = emptyList()
     @Volatile private var ignoredStopSigns: List<IgnoredStopSignEntry> = emptyList()
+    @Volatile private var lastSurfacedUpcomingControls: List<UpcomingRoadControl> = emptyList()
     @Volatile private var lastPublishedFilterHeadingDeg: Double? = null
     @Volatile private var lastOsmRefreshSuccess: OsmRefreshThrottleSnapshot? = null
     @Volatile private var lastOsmRefreshFailureAtMs: Long = 0L
+    @Volatile private var consecutiveOsmRefreshFailures: Int = 0
     @Volatile private var lastFetchResult: RoadControlFetchResult? = null
 
     fun currentProvider(): RoadControlSourceProvider = sourceProvider
@@ -2703,6 +3420,11 @@ class RoadControlLearningEngine(
     fun currentCachedExternalNodes(): List<ExternalRoadControlNode> = cachedExternalNodes
 
     fun currentIgnoredStopSigns(): List<IgnoredStopSignEntry> = ignoredStopSigns
+
+    internal fun currentConsecutiveOsmRefreshFailures(): Int = consecutiveOsmRefreshFailures
+
+    fun currentActiveStopSignObservations(): Map<String, StopSignApproachObservation> =
+        synchronized(externalCacheLock) { LinkedHashMap(activeStopSignObservations) }
 
     fun setIgnoredStopSigns(entries: List<IgnoredStopSignEntry>) {
         synchronized(externalCacheLock) {
@@ -2733,27 +3455,70 @@ class RoadControlLearningEngine(
     )
 
     private val stopSignApproachSpeedByNodeId = HashMap<String, StopSignApproachSpeedObservation>()
+    private val activeStopSignObservations = LinkedHashMap<String, StopSignApproachObservation>()
 
     fun clearIgnoredStopSignsInMemory() {
         synchronized(externalCacheLock) {
             ignoredStopSigns = emptyList()
             lastPublishedFilterHeadingDeg = null
             stopSignApproachSpeedByNodeId.clear()
+            activeStopSignObservations.clear()
         }
         publishVisibleOsmRoadControls(lastCruiseHeadingDeg)
     }
 
     /**
-     * Evaluates a live vehicle tick against cached external OSM `STOP_SIGN` nodes along the active
-     * route and updates in-memory directional auto-ignore entries when a sustained high-speed pass
-     * (`>= 20.0 mph`, no braking `< 15.0 mph` inside `60 m`, `±15 m`, `±35°`) is recorded or promoted.
-     * Returns the evaluation result so the caller can persist [StopSignPassEvaluationResult.updatedEntries]
-     * atomically on `Dispatchers.IO`.
+     * Pure-JVM coordinate instance wrapper around [evaluateTwoStopSignRuleTick] (`[BUG-06]`)
+     * holding [activeStopSignObservations] in memory, updating [ignoredStopSigns] on strike
+     * changes/resets, and republishing visible OSM controls when a stop sign reaches confirmed
+     * auto-hide (`ignored = true`).
      */
-    fun evaluateLiveStopSignPass(
+    fun evaluateLiveTwoStopSignRuleTick(
+        carPt: LatLngPoint,
+        carHeadingDeg: Double?,
+        speedMph: Double,
+        surfacedUpcomingControls: List<UpcomingRoadControl> = lastSurfacedUpcomingControls,
+        routePoints: List<LatLngPoint> = emptyList(),
+        nowMs: Long = System.currentTimeMillis()
+    ): StopSignPassEvaluationResult {
+        if (!carPt.lat.isFinite() || !carPt.lng.isFinite()) {
+            return StopSignPassEvaluationResult(ignoredStopSigns, changed = false)
+        }
+        val effectiveHeadingDeg = carHeadingDeg?.takeIf { it.isFinite() } ?: lastCruiseHeadingDeg
+        val result = synchronized(externalCacheLock) {
+            val (evalResult, nextObs) = evaluateTwoStopSignRuleTick(
+                existingEntries = ignoredStopSigns,
+                activeObservations = activeStopSignObservations,
+                surfacedUpcomingControls = surfacedUpcomingControls,
+                externalNodes = cachedExternalNodes,
+                localOverrides = cachedLearnedEntities,
+                carPt = carPt,
+                carHeadingDeg = effectiveHeadingDeg,
+                speedMph = speedMph,
+                routePoints = routePoints,
+                nowMs = nowMs
+            )
+            activeStopSignObservations.clear()
+            activeStopSignObservations.putAll(nextObs)
+            if (evalResult.changed) {
+                ignoredStopSigns = evalResult.updatedEntries
+            }
+            evalResult
+        }
+        if (result.newlyIgnoredNodeIds.isNotEmpty()) {
+            publishVisibleOsmRoadControls(effectiveHeadingDeg ?: lastCruiseHeadingDeg)
+        }
+        return result
+    }
+
+    /**
+     * Android [Location] instance wrapper around [evaluateTwoStopSignRuleTick] (`[BUG-06]`).
+     */
+    fun evaluateLiveTwoStopSignRuleTick(
         location: Location,
         speedMph: Double,
-        routePoints: List<LatLngPoint>,
+        surfacedUpcomingControls: List<UpcomingRoadControl> = lastSurfacedUpcomingControls,
+        routePoints: List<LatLngPoint> = emptyList(),
         nowMs: Long = System.currentTimeMillis()
     ): StopSignPassEvaluationResult {
         if (!location.latitude.isFinite() || !location.longitude.isFinite()) {
@@ -2764,63 +3529,35 @@ class RoadControlLearningEngine(
         } else {
             lastCruiseHeadingDeg
         }
-        val carPt = LatLngPoint(location.latitude, location.longitude)
-        val result = synchronized(externalCacheLock) {
-            if (stopSignApproachSpeedByNodeId.isNotEmpty()) {
-                val iter = stopSignApproachSpeedByNodeId.entries.iterator()
-                while (iter.hasNext()) {
-                    val entry = iter.next()
-                    if (nowMs - entry.value.lastUpdatedAtMs > AUTO_IGNORE_APPROACH_TTL_MS) {
-                        iter.remove()
-                    }
-                }
-            }
-            if (speedMph.isFinite() && routePoints.size >= 2) {
-                for (i in cachedExternalNodes.indices) {
-                    val node = cachedExternalNodes[i]
-                    if (node.controlType != RoadControlType.STOP_SIGN || node.id.isBlank()) continue
-                    if (!node.latitude.isFinite() || !node.longitude.isFinite()) continue
-                    val dist = AheadFilter.haversineMeters(carPt, LatLngPoint(node.latitude, node.longitude))
-                    if (dist.isFinite() && dist <= AUTO_IGNORE_APPROACH_WINDOW_METERS) {
-                        val prior = stopSignApproachSpeedByNodeId[node.id]
-                        val nextMin = if (prior != null && prior.minSpeedMph.isFinite()) {
-                            minOf(prior.minSpeedMph, speedMph)
-                        } else {
-                            speedMph
-                        }
-                        stopSignApproachSpeedByNodeId[node.id] = StopSignApproachSpeedObservation(
-                            minSpeedMph = nextMin,
-                            lastUpdatedAtMs = nowMs
-                        )
-                    }
-                }
-            }
-            val approachSnapshot = if (stopSignApproachSpeedByNodeId.isEmpty()) {
-                emptyMap()
-            } else {
-                stopSignApproachSpeedByNodeId.mapValues { it.value.minSpeedMph }
-            }
-            val evaluated = recordStopSignPassAndEvaluateAutoIgnore(
-                existingEntries = ignoredStopSigns,
-                externalNodes = cachedExternalNodes,
-                localOverrides = cachedLearnedEntities,
-                carPt = carPt,
-                carHeadingDeg = headingDeg,
-                speedMph = speedMph,
-                routePoints = routePoints,
-                nowMs = nowMs,
-                approachMinSpeedByNodeId = approachSnapshot
-            )
-            if (evaluated.changed) {
-                ignoredStopSigns = evaluated.updatedEntries
-            }
-            evaluated
-        }
-        if (result.newlyIgnoredNodeIds.isNotEmpty()) {
-            publishVisibleOsmRoadControls(headingDeg ?: lastCruiseHeadingDeg)
-        }
-        return result
+        return evaluateLiveTwoStopSignRuleTick(
+            carPt = LatLngPoint(location.latitude, location.longitude),
+            carHeadingDeg = headingDeg,
+            speedMph = speedMph,
+            surfacedUpcomingControls = surfacedUpcomingControls,
+            routePoints = routePoints,
+            nowMs = nowMs
+        )
     }
+
+    /**
+     * Evaluates a live vehicle tick against surfaced & cached external OSM `STOP_SIGN` nodes via
+     * [evaluateLiveTwoStopSignRuleTick] (`[BUG-06]` Two Stop Sign Rule) and returns the evaluation
+     * result so the caller can persist [StopSignPassEvaluationResult.updatedEntries] atomically on
+     * `Dispatchers.IO`.
+     */
+    fun evaluateLiveStopSignPass(
+        location: Location,
+        speedMph: Double,
+        routePoints: List<LatLngPoint>,
+        nowMs: Long = System.currentTimeMillis(),
+        surfacedUpcomingControls: List<UpcomingRoadControl> = lastSurfacedUpcomingControls
+    ): StopSignPassEvaluationResult = evaluateLiveTwoStopSignRuleTick(
+        location = location,
+        speedMph = speedMph,
+        surfacedUpcomingControls = surfacedUpcomingControls,
+        routePoints = routePoints,
+        nowMs = nowMs
+    )
 
     private fun publishVisibleOsmRoadControls(headingDeg: Double?) {
         val visible = synchronized(externalCacheLock) {
@@ -2837,6 +3574,7 @@ class RoadControlLearningEngine(
     fun resetOsmRefreshThrottle() {
         lastOsmRefreshSuccess = null
         lastOsmRefreshFailureAtMs = 0L
+        consecutiveOsmRefreshFailures = 0
     }
 
     fun updateCachedLearnedControls(entities: List<LearnedRoadControlEntity>) {
@@ -2915,6 +3653,7 @@ class RoadControlLearningEngine(
         }
 
         if (!settings.showRoadControlsEnabled) {
+            lastSurfacedUpcomingControls = emptyList()
             return emptyList()
         }
 
@@ -2946,6 +3685,9 @@ class RoadControlLearningEngine(
         replaceExisting: Boolean = false,
         isManualRetry: Boolean = false
     ): RoadControlFetchResult {
+        if (isManualRetry) {
+            consecutiveOsmRefreshFailures = 0
+        }
         val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
         val result = try {
             sourceProvider.fetchRoadControls(
@@ -2962,6 +3704,7 @@ class RoadControlLearningEngine(
             throw ce
         } catch (t: Throwable) {
             lastOsmRefreshFailureAtMs = nowMs
+            consecutiveOsmRefreshFailures = (consecutiveOsmRefreshFailures + 1).coerceAtMost(1_000_000)
             val failed = RoadControlFetchResult(
                 success = false,
                 nodes = emptyList(),
@@ -2993,8 +3736,10 @@ class RoadControlLearningEngine(
                 )
             }
             lastOsmRefreshFailureAtMs = 0L
+            consecutiveOsmRefreshFailures = 0
         } else {
             lastOsmRefreshFailureAtMs = nowMs
+            consecutiveOsmRefreshFailures = (consecutiveOsmRefreshFailures + 1).coerceAtMost(1_000_000)
         }
         return result
     }
@@ -3010,13 +3755,14 @@ class RoadControlLearningEngine(
         nowMs = nowMs,
         lastSuccess = lastOsmRefreshSuccess,
         lastFailureAtMs = lastOsmRefreshFailureAtMs,
-        forceRefresh = forceRefresh
+        forceRefresh = forceRefresh,
+        consecutiveFailures = consecutiveOsmRefreshFailures
     )
 
     /**
      * Lazily/opportunistically fetches nearby road controls via [sourceProvider] when
      * `showRoadControlsEnabled == true`, gated by [shouldRefreshOsmRoadControls] (distance `4 km`,
-     * TTL `30 min`, radius upgrades, and `30 s` failure backoff) unless [force] is `true`, without
+     * TTL `30 min`, radius upgrades, and exponential failure backoff) unless [force] is `true`, without
      * retaining mutable [Location] state.
      */
     suspend fun maybeRefreshOsmRoadControls(
@@ -3030,6 +3776,9 @@ class RoadControlLearningEngine(
         if (!settings.showRoadControlsEnabled && !force) return
         if (!location.latitude.isFinite() || !location.longitude.isFinite()) return
 
+        if (force) {
+            consecutiveOsmRefreshFailures = 0
+        }
         val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
         val currentPoint = LatLngPoint(location.latitude, location.longitude)
         if (!shouldRefreshOsmRoadControls(
@@ -3038,7 +3787,8 @@ class RoadControlLearningEngine(
                 nowMs = nowMs,
                 lastSuccess = lastOsmRefreshSuccess,
                 lastFailureAtMs = lastOsmRefreshFailureAtMs,
-                forceRefresh = force
+                forceRefresh = force,
+                consecutiveFailures = consecutiveOsmRefreshFailures
             )
         ) {
             return
@@ -3163,7 +3913,9 @@ class RoadControlLearningEngine(
             precedenceFiltered.sortedBy { it.distanceMeters }
         }
 
-        return displayControls.take(MAX_UPCOMING_CONTROLS)
+        val surfaced = displayControls.take(MAX_UPCOMING_CONTROLS)
+        lastSurfacedUpcomingControls = surfaced
+        return surfaced
     }
 
     private fun isAheadInCorridorOrCone(

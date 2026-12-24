@@ -12,6 +12,7 @@ import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import com.example.sabre.AheadFilter
+import com.example.sabre.RouteProjectionCache
 import com.example.service.VoiceAlertPolicy
 import com.example.state.LatLngPoint
 import com.example.state.RoadControlType
@@ -194,13 +195,21 @@ object WzSabreMarkerDrawables {
         eventLng: Double,
         carPoint: LatLngPoint?,
         carHeadingDeg: Double?,
-        routePoints: List<LatLngPoint> = emptyList()
+        routePoints: List<LatLngPoint> = emptyList(),
+        routeProjection: RouteProjectionCache? = null,
+        eventKey: String? = null
     ): Double {
         if (carPoint == null || !eventLat.isFinite() || !eventLng.isFinite()) return 0.0
         val eventPt = LatLngPoint(eventLat, eventLng)
 
-        if (routePoints.size >= 2) {
-            val signed = AheadFilter.signedRouteAheadMeters(carPoint, eventPt, routePoints)
+        if (routePoints.size >= 2 || (routeProjection != null && routeProjection.route.size >= 2)) {
+            val signed = AheadFilter.signedRouteAheadMeters(
+                carPt = carPoint,
+                targetPt = eventPt,
+                route = routePoints,
+                routeProjection = routeProjection,
+                targetKey = eventKey
+            )
             if (signed != null) {
                 val (aheadMeters, eventLateralMeters) = signed
                 if (eventLateralMeters <= ROUTE_CORRIDOR_LATERAL_MAX_METERS) {
@@ -236,7 +245,9 @@ object WzSabreMarkerDrawables {
         carPoint: LatLngPoint?,
         carHeadingDeg: Double?,
         routePoints: List<LatLngPoint> = emptyList(),
-        baseAlpha: Float = 1.0f
+        baseAlpha: Float = 1.0f,
+        routeProjection: RouteProjectionCache? = null,
+        eventKey: String? = null
     ): Float {
         val clampedBase = baseAlpha.coerceIn(0f, 1f)
         val behindFeet = computePassedBehindDistanceFeet(
@@ -244,7 +255,9 @@ object WzSabreMarkerDrawables {
             eventLng = eventLng,
             carPoint = carPoint,
             carHeadingDeg = carHeadingDeg,
-            routePoints = routePoints
+            routePoints = routePoints,
+            routeProjection = routeProjection,
+            eventKey = eventKey
         )
         if (behindFeet > PASSED_CULL_FEET) return 0f
         if (behindFeet <= PASSED_FADE_START_FEET) return clampedBase
@@ -263,26 +276,52 @@ object WzSabreMarkerDrawables {
         eventLng: Double,
         carPoint: LatLngPoint?,
         carHeadingDeg: Double?,
-        routePoints: List<LatLngPoint> = emptyList()
+        routePoints: List<LatLngPoint> = emptyList(),
+        routeProjection: RouteProjectionCache? = null,
+        eventKey: String? = null
     ): Boolean {
-        if (ProximityRingStyle.isEventPassedBeyondFeet(
-                eventLat = eventLat,
-                eventLng = eventLng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints,
-                thresholdFeet = PASSED_CULL_FEET
+        if (carPoint == null || !eventLat.isFinite() || !eventLng.isFinite()) return false
+        val thresholdMeters = PASSED_CULL_FEET.coerceAtLeast(0.0) * FEET_TO_METERS
+        val eventPt = LatLngPoint(eventLat, eventLng)
+
+        var onRouteCorridor = false
+        if (routePoints.size >= 2 || (routeProjection != null && routeProjection.route.size >= 2)) {
+            val signed = AheadFilter.signedRouteAheadMeters(
+                carPt = carPoint,
+                targetPt = eventPt,
+                route = routePoints,
+                routeProjection = routeProjection,
+                targetKey = eventKey
             )
-        ) {
-            return true
+            if (signed != null) {
+                val (aheadMeters, eventLateralMeters) = signed
+                if (eventLateralMeters <= ROUTE_CORRIDOR_LATERAL_MAX_METERS) {
+                    onRouteCorridor = true
+                    if (aheadMeters < -thresholdMeters ||
+                        (aheadMeters < 0.0 && (-aheadMeters / FEET_TO_METERS) > PASSED_CULL_FEET)
+                    ) {
+                        return true
+                    }
+                }
+            }
         }
-        return computePassedBehindDistanceFeet(
-            eventLat = eventLat,
-            eventLng = eventLng,
-            carPoint = carPoint,
-            carHeadingDeg = carHeadingDeg,
-            routePoints = routePoints
-        ) > PASSED_CULL_FEET
+
+        if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return false
+        val distMeters = AheadFilter.haversineMeters(carPoint, eventPt)
+        val distExceedsCull = if (onRouteCorridor) {
+            distMeters > thresholdMeters
+        } else {
+            distMeters > thresholdMeters || (distMeters / FEET_TO_METERS) > PASSED_CULL_FEET
+        }
+        if (!distExceedsCull) return false
+        val bearingToEvent = VoiceAlertPolicy.initialBearingDegrees(
+            carPoint.lat,
+            carPoint.lng,
+            eventLat,
+            eventLng
+        )
+        val deltaDeg = VoiceAlertPolicy.angularDeltaDegrees(carHeadingDeg, bearingToEvent)
+        return deltaDeg > PASSED_BEARING_DELTA_DEG
     }
 
     fun createMarkerDrawable(

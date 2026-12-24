@@ -59,6 +59,7 @@ import com.example.state.ThreatBanner
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.TimeDisplayFormatter
 import com.example.state.TrackedBogey
+import com.example.state.TrafficCameraType
 import com.example.state.TrafficIncident
 import com.example.state.UnidenConnectionState
 import com.example.state.UpcomingHotspotAlert
@@ -294,6 +295,46 @@ internal class RadarNavHudBinder(
             return false
         }
 
+        internal fun formatCameraTypeBadgeLabel(type: TrafficCameraType): String = when (type) {
+            TrafficCameraType.RED_LIGHT_CAMERA -> "RED LIGHT"
+            TrafficCameraType.SPEED_CAMERA -> "SPEED CAM"
+            TrafficCameraType.COMBINED -> "RLC + SPEED"
+        }
+
+        internal fun isStaticCameraBadgeLabel(badgeLabel: String?): Boolean {
+            val normalized = badgeLabel?.trim()?.uppercase(Locale.US) ?: return false
+            return normalized == "CAMERA" ||
+                normalized == "RED LIGHT" ||
+                normalized == "SPEED CAM" ||
+                normalized == "RLC + SPEED"
+        }
+
+        internal fun formatCameraSourceBadgeLabel(
+            rawSource: String?,
+            detectorShortName: String? = null
+        ): String {
+            val trimmed = rawSource?.trim().orEmpty()
+            if (trimmed.isEmpty()) return "OSM"
+            return when (trimmed.uppercase(Locale.US)) {
+                "DETECTOR_GPS",
+                "DETECTOR_GPS_LEARNED" -> {
+                    if (!detectorShortName.isNullOrBlank()) {
+                        "${detectorShortName.trim()} GPS"
+                    } else {
+                        "Detector GPS"
+                    }
+                }
+                "MRCD VERIFIED",
+                "MRCD_VERIFIED" -> "MRCD"
+                "WZSABRE",
+                "SABRE",
+                "WAZE" -> "Waze"
+                "OSM",
+                "OPENSTREETMAP" -> "OSM"
+                else -> trimmed.replace('_', ' ')
+            }
+        }
+
         /**
          * Pure-JVM synthesizer converting an unsuppressed `<= 650 m` [ActiveCameraAlert] into an
          * [ActiveThreatItem] for Android Auto's hazard/camera banner slot when the detector is silent.
@@ -302,26 +343,29 @@ internal class RadarNavHudBinder(
             cameraAlert: ActiveCameraAlert,
             speedMph: Double = 0.0,
             speedLimitMph: Int? = null,
-            settings: RadarHudSettings = RadarHudSettings()
+            settings: RadarHudSettings = RadarHudSettings(),
+            detectorShortName: String? = RadarAppState.activeDetectorCapabilities.value.shortName.takeIf { it.isNotBlank() }
         ): ActiveThreatItem {
             val cam = cameraAlert.camera
             val distMeters = cameraAlert.distanceMeters.toDouble().coerceAtLeast(0.0)
             val distFeet = ThreatDistanceFormatter.metersToFeet(distMeters)
             val formattedDist = cameraAlert.formattedDistance()
-            val primaryHeader = "${cam.type.label} • $formattedDist"
-            val limitPart = cam.speedLimitMph?.let { "Limit $it mph" }
-            val roadPart = cam.roadName.takeIf { it.isNotBlank() }
-            val lockoutPart = when {
-                cameraAlert.isSuppressedByLockout && cameraAlert.mrcdConfirmed -> "MRCD CONFIRMED · LOCKOUT"
-                cameraAlert.isSuppressedByLockout -> "MUTED · LOCKOUT"
+            val badgeLabel = formatCameraTypeBadgeLabel(cam.type)
+            val roadPart = cam.roadName.trim().takeIf { it.isNotBlank() }
+            val cleanSource = formatCameraSourceBadgeLabel(
+                rawSource = cam.source,
+                detectorShortName = detectorShortName
+            )
+            val primaryHeader = "$formattedDist • ${roadPart ?: cleanSource}"
+            val shortLockoutPart = when {
+                cameraAlert.isSuppressedByLockout && cameraAlert.mrcdConfirmed -> "MRCD · Muted"
+                cameraAlert.isSuppressedByLockout -> "Muted"
                 else -> null
             }
             val contextSubtitle = listOfNotNull(
-                cam.source.ifBlank { "OSM" },
-                limitPart,
-                roadPart,
-                lockoutPart
-            ).joinToString(" • ")
+                if (roadPart != null) cleanSource else null,
+                shortLockoutPart ?: cam.speedLimitMph?.let { "$it mph" }
+            ).take(2).joinToString(" • ")
             val effectiveLimit = cam.speedLimitMph ?: speedLimitMph
             val underLimitMuted = AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
                 settings = settings,
@@ -333,7 +377,7 @@ internal class RadarNavHudBinder(
             return ActiveThreatItem(
                 id = cam.id,
                 category = ActiveThreatCategory.POLICE,
-                badgeLabel = "CAMERA",
+                badgeLabel = badgeLabel,
                 shortLabel = cam.type.label,
                 primaryHeader = primaryHeader,
                 contextSubtitle = contextSubtitle,
@@ -3610,7 +3654,7 @@ internal class RadarNavHudBinder(
                 (shouldSuppressStaticCameraBannerForLiveMrcdRf(activeCameraAlert) &&
                     (previousHazard.alertId == activeCameraAlert?.camera?.id ||
                         "sabre_${previousHazard.alertId}" == activeCameraAlert?.camera?.id))
-            val clearedSyntheticStaticCamera = previousHazard.crowdThreat?.badgeLabel == "CAMERA" &&
+            val clearedSyntheticStaticCamera = isStaticCameraBadgeLabel(previousHazard.crowdThreat?.badgeLabel) &&
                 activeCameraAlert == null &&
                 prevRoad == null
             suppressedByMrcd || clearedSyntheticStaticCamera

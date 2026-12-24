@@ -76,6 +76,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,6 +95,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
 import com.example.auto.AutoViewportMetrics
@@ -115,6 +117,7 @@ import com.example.service.SelfModeReplayState
 import com.example.service.TelemetryGaugeTracker
 import com.example.service.TelemetryLogStorageStats
 import com.example.state.ActiveTripTelemetry
+import com.example.state.AiKeyTier
 import com.example.state.AiModelOverrides
 import com.example.state.AiTriageHealthState
 import com.example.state.DriverMode
@@ -123,6 +126,7 @@ import com.example.state.PollingModeState
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.RouteDestination
+import com.example.state.SettingsStore
 import com.example.state.TelemetryGaugeState
 import com.example.state.TelemetrySlotMode
 import com.example.state.TelemetryStats
@@ -151,6 +155,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 private const val WZSABRE_PACKAGE_NAME = "app.sabre.wzsabre"
 
@@ -2905,12 +2910,60 @@ data class DiagnosticsAiModelOption(
     val shortLabel: String
 )
 
-val DIAGNOSTICS_AI_MODEL_OPTIONS: List<DiagnosticsAiModelOption> = listOf(
-    DiagnosticsAiModelOption(modelId = "gemini-3.8-flash", shortLabel = "3.8 Flash"),
-    DiagnosticsAiModelOption(modelId = "gemini-3.5-flash-lite", shortLabel = "3.5 Flash-Lite"),
-    DiagnosticsAiModelOption(modelId = "gemini-4-hydrogen", shortLabel = "4 Hydrogen"),
-    DiagnosticsAiModelOption(modelId = "gemini-4-argon", shortLabel = "4 Argon")
+val DIAGNOSTICS_AI_COPILOT_MODEL_OPTIONS: List<DiagnosticsAiModelOption> = listOf(
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_4_HELIUM,
+        shortLabel = "4 Helium"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_4_HYDROGEN,
+        shortLabel = "4 Hydrogen"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_3_8_FLASH,
+        shortLabel = "3.8 Flash"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_3_5_FLASH_LITE,
+        shortLabel = "3.5 Flash-Lite"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_4_NEON,
+        shortLabel = "4 Neon"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_4_CARBON,
+        shortLabel = "4 Carbon"
+    )
 )
+
+val DIAGNOSTICS_AI_TAGGING_MODEL_OPTIONS: List<DiagnosticsAiModelOption> = listOf(
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_4_HYDROGEN,
+        shortLabel = "4 Hydrogen"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_4_HELIUM,
+        shortLabel = "4 Helium"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_3_8_FLASH,
+        shortLabel = "3.8 Flash"
+    ),
+    DiagnosticsAiModelOption(
+        modelId = AiModelOverrides.MODEL_GEMINI_3_5_FLASH_LITE,
+        shortLabel = "3.5 Flash-Lite"
+    )
+)
+
+val DIAGNOSTICS_AI_MODEL_OPTIONS: List<DiagnosticsAiModelOption> =
+    DIAGNOSTICS_AI_COPILOT_MODEL_OPTIONS
+
+internal fun diagnosticsAiKeyTierTestTag(tier: AiKeyTier): String = when (tier) {
+    AiKeyTier.AUTO -> "diagnostics_ai_key_tier_auto"
+    AiKeyTier.PAID -> "diagnostics_ai_key_tier_paid"
+    AiKeyTier.FREE -> "diagnostics_ai_key_tier_free"
+}
 
 @Composable
 fun DiagnosticsAiRuntimeModelsCard(
@@ -2921,21 +2974,33 @@ fun DiagnosticsAiRuntimeModelsCard(
     onResetToDefaults: () -> Unit,
     modifier: Modifier = Modifier,
     expanded: Boolean = false,
-    onToggleExpanded: () -> Unit = {}
+    onToggleExpanded: () -> Unit = {},
+    aiKeyTier: AiKeyTier = RadarAppState.aiModelOverrides.collectAsStateWithLifecycle().value.aiKeyTier,
+    onSelectAiKeyTier: ((AiKeyTier) -> Unit)? = null
 ) {
     val colors = RadarTheme.colors
     val secondaryTextColor = colors.textSecondary
-    val normalizedCopilotId = AiModelOverrides.normalizeModelId(
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val defaultCopilotForTier = AiModelOverrides.defaultCopilotModelForTier(aiKeyTier)
+    val defaultTaggingForTier = AiModelOverrides.defaultTaggingModelForTier(aiKeyTier)
+    val normalizedCopilotId = AiModelOverrides.normalizeCopilotModelId(
         aiCopilotModelId,
-        AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+        defaultCopilotForTier
     )
-    val normalizedTaggingId = AiModelOverrides.normalizeModelId(
+    val normalizedTaggingId = AiModelOverrides.normalizeTaggingModelId(
         aiTaggingModelId,
-        AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+        aiKeyTier
     )
+    val effectiveSelectAiKeyTier: (AiKeyTier) -> Unit = onSelectAiKeyTier ?: { tier ->
+        scope.launch {
+            SettingsStore(context).setAiKeyTier(tier)
+        }
+    }
     val isCustomOverride =
         normalizedCopilotId != AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID ||
-            normalizedTaggingId != AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+            normalizedTaggingId != AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID ||
+            aiKeyTier != AiKeyTier.AUTO
     val severity = if (isCustomOverride) {
         DiagnosticsRollupSeverity.WARN
     } else {
@@ -2951,7 +3016,7 @@ fun DiagnosticsAiRuntimeModelsCard(
 
     DiagnosticsAccordionCard(
         title = stringResource(R.string.diagnostics_ai_models_title),
-        summaryOneLine = "Co-Pilot: $normalizedCopilotId • Tag: $normalizedTaggingId",
+        summaryOneLine = "Tier: ${aiKeyTier.displayLabel} • Co-Pilot: $normalizedCopilotId • Tag: $normalizedTaggingId",
         expanded = expanded,
         onToggle = onToggleExpanded,
         testTag = "diagnostics_ai_models_card",
@@ -2966,6 +3031,15 @@ fun DiagnosticsAiRuntimeModelsCard(
             color = secondaryTextColor
         )
 
+        DiagnosticsAiKeyTierSelectorBlock(
+            activeTier = aiKeyTier,
+            accentColor = colors.onAccentContainer,
+            selectedContainerColor = colors.accentContainer,
+            onSelectTier = effectiveSelectAiKeyTier
+        )
+
+        HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val isWideLayout = maxWidth >= 600.dp
             if (isWideLayout) {
@@ -2977,7 +3051,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                     DiagnosticsAiRoleSelectorBlock(
                         roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
                         activeModelId = normalizedCopilotId,
-                        defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
+                        defaultModelId = defaultCopilotForTier,
+                        options = DIAGNOSTICS_AI_COPILOT_MODEL_OPTIONS,
                         useGridLayout = true,
                         accentColor = colors.onAccentContainer,
                         selectedContainerColor = colors.accentContainer,
@@ -2988,7 +3063,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                     DiagnosticsAiRoleSelectorBlock(
                         roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
                         activeModelId = normalizedTaggingId,
-                        defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
+                        defaultModelId = defaultTaggingForTier,
+                        options = DIAGNOSTICS_AI_TAGGING_MODEL_OPTIONS,
                         useGridLayout = true,
                         accentColor = colors.onAccentContainer,
                         selectedContainerColor = colors.accentContainer,
@@ -3005,7 +3081,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                     DiagnosticsAiRoleSelectorBlock(
                         roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
                         activeModelId = normalizedCopilotId,
-                        defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
+                        defaultModelId = defaultCopilotForTier,
+                        options = DIAGNOSTICS_AI_COPILOT_MODEL_OPTIONS,
                         useGridLayout = false,
                         accentColor = colors.onAccentContainer,
                         selectedContainerColor = colors.accentContainer,
@@ -3017,7 +3094,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                     DiagnosticsAiRoleSelectorBlock(
                         roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
                         activeModelId = normalizedTaggingId,
-                        defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
+                        defaultModelId = defaultTaggingForTier,
+                        options = DIAGNOSTICS_AI_TAGGING_MODEL_OPTIONS,
                         useGridLayout = false,
                         accentColor = colors.onAccentContainer,
                         selectedContainerColor = colors.accentContainer,
@@ -3057,10 +3135,108 @@ fun DiagnosticsAiRuntimeModelsCard(
 }
 
 @Composable
+private fun DiagnosticsAiKeyTierSelectorBlock(
+    activeTier: AiKeyTier,
+    accentColor: Color,
+    selectedContainerColor: Color,
+    onSelectTier: (AiKeyTier) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val isDefaultTier = activeTier == AiKeyTier.AUTO
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Gemini Key Tier",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            )
+            Surface(
+                color = if (isDefaultTier) colors.accentContainer else colors.warningBg,
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.testTag("diagnostics_ai_key_tier_active_badge")
+            ) {
+                Text(
+                    text = activeTier.displayLabel,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDefaultTier) colors.onAccentContainer else colors.onWarning,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AiKeyTier.entries.forEach { tier ->
+                val isSelected = activeTier == tier
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { onSelectTier(tier) },
+                    label = {
+                        Text(
+                            text = tier.displayLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = selectedContainerColor,
+                        selectedLabelColor = accentColor,
+                        containerColor = colors.cardElevated,
+                        labelColor = colors.textPrimary
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = isSelected,
+                        borderColor = colors.outline,
+                        selectedBorderColor = colors.accent.copy(alpha = 0.8f),
+                        borderWidth = 1.dp,
+                        selectedBorderWidth = 1.5.dp
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag(diagnosticsAiKeyTierTestTag(tier))
+                )
+            }
+        }
+        Text(
+            text = "Auto: 4 Helium/Hydrogen with automatic Free fallback • Paid: unlocks 4 Neon/Carbon • Free: 3.8 Flash / 3.5 Flash-Lite queue-safe mode",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
+    }
+}
+
+@Composable
 private fun DiagnosticsAiRoleSelectorBlock(
     roleTitle: String,
     activeModelId: String,
     defaultModelId: String,
+    options: List<DiagnosticsAiModelOption>,
     useGridLayout: Boolean,
     accentColor: Color,
     selectedContainerColor: Color,
@@ -3071,8 +3247,8 @@ private fun DiagnosticsAiRoleSelectorBlock(
     val colors = RadarTheme.colors
     val primaryTextColor = colors.textPrimary
     val isDefaultActive = activeModelId == defaultModelId
-    val isKnownOption = remember(activeModelId) {
-        DIAGNOSTICS_AI_MODEL_OPTIONS.any { it.modelId == activeModelId }
+    val isKnownOption = remember(activeModelId, options) {
+        options.any { it.modelId == activeModelId }
     }
 
     Column(
@@ -3119,7 +3295,7 @@ private fun DiagnosticsAiRoleSelectorBlock(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                DIAGNOSTICS_AI_MODEL_OPTIONS.chunked(2).forEach { rowOptions ->
+                options.chunked(2).forEach { rowOptions ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -3135,6 +3311,9 @@ private fun DiagnosticsAiRoleSelectorBlock(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        if (rowOptions.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
                     }
                 }
             }
@@ -3145,7 +3324,7 @@ private fun DiagnosticsAiRoleSelectorBlock(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                DIAGNOSTICS_AI_MODEL_OPTIONS.forEach { option ->
+                options.forEach { option ->
                     DiagnosticsAiModelOptionChip(
                         option = option,
                         isSelected = activeModelId == option.modelId,

@@ -2982,30 +2982,159 @@ data class AiTriageHealthState(
 )
 
 /**
+ * API key billing tier used to select tier-aware default Gemini models,
+ * queue-tolerant timeouts, and session-pinned fallback behavior.
+ */
+enum class AiKeyTier(
+    val storageKey: String,
+    val displayLabel: String
+) {
+    AUTO("AUTO", "Auto"),
+    PAID("PAID", "Paid"),
+    FREE("FREE", "Free");
+
+    companion object {
+        fun fromStorageName(raw: String?): AiKeyTier {
+            val normalized = raw?.trim().orEmpty()
+            if (normalized.isEmpty()) return AUTO
+            return entries.firstOrNull {
+                it.storageKey.equals(normalized, ignoreCase = true) ||
+                    it.name.equals(normalized, ignoreCase = true) ||
+                    it.displayLabel.equals(normalized, ignoreCase = true)
+            } ?: AUTO
+        }
+    }
+}
+
+/**
  * Global AI model overrides persisted independently from DriverModeSilo
  * (Standard / Enthusiast profile switches never overwrite these fields).
  */
 data class AiModelOverrides(
     val aiCopilotModelId: String = DEFAULT_AI_COPILOT_MODEL_ID,
-    val aiTaggingModelId: String = DEFAULT_AI_TAGGING_MODEL_ID
+    val aiTaggingModelId: String = DEFAULT_AI_TAGGING_MODEL_ID,
+    val aiKeyTier: AiKeyTier = AiKeyTier.AUTO
 ) {
     val normalizedCopilotModelId: String
-        get() = normalizeModelId(aiCopilotModelId, DEFAULT_AI_COPILOT_MODEL_ID)
+        get() = normalizeCopilotModelId(aiCopilotModelId, defaultCopilotModelForTier(aiKeyTier))
 
     val normalizedTaggingModelId: String
-        get() = normalizeModelId(aiTaggingModelId, DEFAULT_AI_TAGGING_MODEL_ID)
+        get() = normalizeTaggingModelId(aiTaggingModelId, aiKeyTier)
 
     fun normalized(): AiModelOverrides = AiModelOverrides(
         aiCopilotModelId = normalizedCopilotModelId,
-        aiTaggingModelId = normalizedTaggingModelId
+        aiTaggingModelId = normalizedTaggingModelId,
+        aiKeyTier = aiKeyTier
     )
 
+    fun effectiveCopilotModelIdForTier(): String =
+        effectiveCopilotModelIdForTier(normalizedCopilotModelId, aiKeyTier)
+
+    fun effectiveTaggingModelIdForTier(): String =
+        effectiveTaggingModelIdForTier(normalizedTaggingModelId, aiKeyTier)
+
     companion object {
-        const val DEFAULT_AI_COPILOT_MODEL_ID: String = "gemini-3.8-flash"
-        const val DEFAULT_AI_TAGGING_MODEL_ID: String = "gemini-3.5-flash-lite"
+        const val MODEL_GEMINI_4_HELIUM: String = "gemini-4-helium"
+        const val MODEL_GEMINI_4_HYDROGEN: String = "gemini-4-hydrogen"
+        const val MODEL_GEMINI_3_8_FLASH: String = "gemini-3.8-flash"
+        const val MODEL_GEMINI_3_5_FLASH_LITE: String = "gemini-3.5-flash-lite"
+        const val MODEL_GEMINI_4_NEON: String = "gemini-4-neon"
+        const val MODEL_GEMINI_4_CARBON: String = "gemini-4-carbon"
+        const val DEPRECATED_MODEL_GEMINI_4_ARGON: String = "gemini-4-argon"
+
+        const val DEFAULT_AI_COPILOT_MODEL_ID: String = MODEL_GEMINI_4_HELIUM
+        const val DEFAULT_AI_TAGGING_MODEL_ID: String = MODEL_GEMINI_4_HYDROGEN
+        const val FREE_DEFAULT_AI_COPILOT_MODEL_ID: String = MODEL_GEMINI_3_8_FLASH
+        const val FREE_DEFAULT_AI_TAGGING_MODEL_ID: String = MODEL_GEMINI_3_5_FLASH_LITE
+
+        val COPILOT_ALLOWED_MODEL_IDS: List<String> = listOf(
+            MODEL_GEMINI_4_HELIUM,
+            MODEL_GEMINI_4_HYDROGEN,
+            MODEL_GEMINI_3_8_FLASH,
+            MODEL_GEMINI_3_5_FLASH_LITE,
+            MODEL_GEMINI_4_NEON,
+            MODEL_GEMINI_4_CARBON
+        )
+
+        val TAGGING_ALLOWED_MODEL_IDS: List<String> = listOf(
+            MODEL_GEMINI_4_HYDROGEN,
+            MODEL_GEMINI_4_HELIUM,
+            MODEL_GEMINI_3_8_FLASH,
+            MODEL_GEMINI_3_5_FLASH_LITE
+        )
+
+        fun defaultCopilotModelForTier(tier: AiKeyTier = AiKeyTier.AUTO): String =
+            if (tier == AiKeyTier.FREE) FREE_DEFAULT_AI_COPILOT_MODEL_ID else DEFAULT_AI_COPILOT_MODEL_ID
+
+        fun defaultTaggingModelForTier(tier: AiKeyTier = AiKeyTier.AUTO): String =
+            if (tier == AiKeyTier.FREE) FREE_DEFAULT_AI_TAGGING_MODEL_ID else DEFAULT_AI_TAGGING_MODEL_ID
 
         fun normalizeModelId(raw: String?, fallback: String): String =
             raw?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+
+        fun normalizeCopilotModelId(
+            raw: String?,
+            fallback: String = DEFAULT_AI_COPILOT_MODEL_ID
+        ): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return fallback
+            if (trimmed.equals(DEPRECATED_MODEL_GEMINI_4_ARGON, ignoreCase = true)) {
+                return MODEL_GEMINI_4_HELIUM
+            }
+            return trimmed
+        }
+
+        fun normalizeTaggingModelId(
+            raw: String?,
+            tier: AiKeyTier = AiKeyTier.AUTO
+        ): String {
+            val fallback = defaultTaggingModelForTier(tier)
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return fallback
+            if (
+                trimmed.equals(DEPRECATED_MODEL_GEMINI_4_ARGON, ignoreCase = true) ||
+                trimmed.equals(MODEL_GEMINI_4_NEON, ignoreCase = true) ||
+                trimmed.equals(MODEL_GEMINI_4_CARBON, ignoreCase = true)
+            ) {
+                return fallback
+            }
+            return trimmed
+        }
+
+        fun effectiveCopilotModelIdForTier(
+            modelId: String?,
+            tier: AiKeyTier
+        ): String {
+            val normalized = normalizeCopilotModelId(modelId, defaultCopilotModelForTier(tier))
+            if (tier != AiKeyTier.FREE) return normalized
+            return if (
+                normalized.equals(MODEL_GEMINI_4_NEON, ignoreCase = true) ||
+                normalized.equals(MODEL_GEMINI_4_CARBON, ignoreCase = true) ||
+                normalized.equals(MODEL_GEMINI_4_HELIUM, ignoreCase = true)
+            ) {
+                FREE_DEFAULT_AI_COPILOT_MODEL_ID
+            } else {
+                normalized
+            }
+        }
+
+        fun effectiveTaggingModelIdForTier(
+            modelId: String?,
+            tier: AiKeyTier
+        ): String {
+            val normalized = normalizeTaggingModelId(modelId, tier)
+            if (tier != AiKeyTier.FREE) return normalized
+            return if (
+                normalized.equals(MODEL_GEMINI_4_NEON, ignoreCase = true) ||
+                normalized.equals(MODEL_GEMINI_4_CARBON, ignoreCase = true) ||
+                normalized.equals(MODEL_GEMINI_4_HELIUM, ignoreCase = true) ||
+                normalized.equals(MODEL_GEMINI_4_HYDROGEN, ignoreCase = true)
+            ) {
+                FREE_DEFAULT_AI_TAGGING_MODEL_ID
+            } else {
+                normalized
+            }
+        }
     }
 }
 

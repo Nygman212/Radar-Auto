@@ -11,6 +11,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.location.Location
+import android.os.SystemClock
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -40,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -94,6 +96,7 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
+import kotlinx.coroutines.delay
 import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.events.MapListener
 import org.osmdroid.events.ScrollEvent
@@ -280,13 +283,35 @@ internal fun GroupedAlertHeatmapCard(
     val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
     val appCarSessionActive by RadarAppState.carSessionActive.collectAsStateWithLifecycle()
     val isAndroidAutoProjecting = carSessionActive || appCarSessionActive
+    val latestIsAndroidAutoProjecting by rememberUpdatedState(isAndroidAutoProjecting)
     var isLifecycleResumed by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    var lastPhoneMapInteractionAtMs by remember { mutableLongStateOf(0L) }
+    var phoneMapInteractionClockMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(lastPhoneMapInteractionAtMs, isAndroidAutoProjecting) {
+        if (!isAndroidAutoProjecting || lastPhoneMapInteractionAtMs <= 0L) return@LaunchedEffect
+        val currentClockMs = maxOf(SystemClock.elapsedRealtime(), phoneMapInteractionClockMs)
+        val elapsedMs = (currentClockMs - lastPhoneMapInteractionAtMs).coerceAtLeast(0L)
+        val remainingMs = (PHONE_MAP_AA_INTERACTION_GRACE_MS - elapsedMs).coerceAtLeast(0L)
+        delay(remainingMs + 250L)
+        phoneMapInteractionClockMs = maxOf(
+            SystemClock.elapsedRealtime(),
+            lastPhoneMapInteractionAtMs + PHONE_MAP_AA_INTERACTION_GRACE_MS + 250L
+        )
+    }
+    val effectivePhoneMapNowMs = if (lastPhoneMapInteractionAtMs > 0L) {
+        maxOf(phoneMapInteractionClockMs, SystemClock.elapsedRealtime().coerceAtLeast(1L))
+    } else {
+        0L
     }
     val shouldKeepMapActive = shouldKeepPhoneMapActive(
         isLifecycleResumed = isLifecycleResumed,
         isMapTabActive = isMapTabActive,
-        carSessionActive = isAndroidAutoProjecting
+        carSessionActive = isAndroidAutoProjecting,
+        lastPhoneMapInteractionAtMs = lastPhoneMapInteractionAtMs,
+        nowMs = effectivePhoneMapNowMs,
+        interactionGraceMs = PHONE_MAP_AA_INTERACTION_GRACE_MS
     )
     val latestShouldKeepMapActive by rememberUpdatedState(shouldKeepMapActive)
     val latestOnSpatialClusterTapped by rememberUpdatedState(onSpatialClusterTapped)
@@ -585,14 +610,25 @@ internal fun GroupedAlertHeatmapCard(
                 latestOnMapViewportSettled(center.latitude, center.longitude)
             }
         }
+        fun refreshAwakeInteractionWindow() {
+            if (latestIsAndroidAutoProjecting && latestShouldKeepMapActive) {
+                val now = maxOf(SystemClock.elapsedRealtime(), phoneMapInteractionClockMs).coerceAtLeast(1L)
+                if (now - lastPhoneMapInteractionAtMs >= 1_000L) {
+                    lastPhoneMapInteractionAtMs = now
+                    phoneMapInteractionClockMs = now
+                }
+            }
+        }
         val panSettleListener = object : MapListener {
             override fun onScroll(event: ScrollEvent?): Boolean {
+                refreshAwakeInteractionWindow()
                 mapView.removeCallbacks(settleRunnable)
                 mapView.postDelayed(settleRunnable, HEATMAP_PAN_SETTLE_DEBOUNCE_MS)
                 return false
             }
 
             override fun onZoom(event: ZoomEvent?): Boolean {
+                refreshAwakeInteractionWindow()
                 mapView.removeCallbacks(settleRunnable)
                 mapView.postDelayed(settleRunnable, HEATMAP_PAN_SETTLE_DEBOUNCE_MS)
                 return false
@@ -1122,6 +1158,27 @@ internal fun GroupedAlertHeatmapCard(
                     .fillMaxSize()
                     .clipToBounds()
             )
+
+            if (isLifecycleResumed && isMapTabActive && isAndroidAutoProjecting && !shouldKeepMapActive) {
+                PhoneMapAaPausedWakePill(
+                    onWakeMap = {
+                        val wakeNowMs = maxOf(
+                            SystemClock.elapsedRealtime(),
+                            phoneMapInteractionClockMs + 1L
+                        ).coerceAtLeast(1L)
+                        lastPhoneMapInteractionAtMs = wakeNowMs
+                        phoneMapInteractionClockMs = wakeNowMs
+                        runCatching {
+                            mapView.setUseDataConnection(true)
+                            mapView.onResume()
+                            mapView.invalidate()
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(start = 12.dp, top = 66.dp, end = 12.dp, bottom = 56.dp)
+                )
+            }
 
             // Top-left status pill (end clearance prevents collision with top-right 48dp recenter button on 360dp widths)
             val totalClusterCount = spatialClusters.size + sabreGroups.size

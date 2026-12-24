@@ -25,6 +25,7 @@ import com.example.service.DrivingEnvironmentMode
 import com.example.service.EtaStabilizer
 import com.example.service.FormattedRoadDisplay
 import com.example.service.RoadRenderToken
+import com.example.service.TomTomRoutingClient
 import com.example.service.UniversalRoadFormatter
 import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
@@ -1401,7 +1402,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         textView.ellipsize = TextUtils.TruncateAt.END
         val textSizePx = textView.textSize.coerceAtLeast(12f)
         val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${textSizePx.roundToInt()}"
-        if (renderKey != lastKey || (textView.text.isEmpty() && formatted.plainText.isNotEmpty())) {
+        if (renderKey != lastKey ||
+            (textView.text.isEmpty() && formatted.plainText.isNotEmpty()) ||
+            (formatted.badges.isNotEmpty() && textView.text !is Spanned)
+        ) {
             val rendered: CharSequence = if (formatted.badges.isNotEmpty()) {
                 RouteShieldDrawableFactory.buildAaSpannable(
                     context = context,
@@ -1677,11 +1681,21 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             basePreview
         }
+        val reconciledPrimaryRoadName = AddressDisplayFormatter.reconcileContinuationStepRoadCardinal(
+            stepRoadRaw = activeStepPreview.roadName,
+            maneuverDirection = activeStepPreview.maneuverDirection,
+            outgoingBearingDeg = bearingDeg
+        )
+        val reconciledStepPreview = if (reconciledPrimaryRoadName != activeStepPreview.roadName) {
+            activeStepPreview.copy(roadName = reconciledPrimaryRoadName)
+        } else {
+            activeStepPreview
+        }
         val rawCurrentRoad = fallbackCurrentRoadName?.takeIf {
             it.isNotBlank() && AddressDisplayFormatter.isOnFinalApproachDestinationStreet(it, navState)
         } ?: navState.currentRoad.ifBlank {
             fallbackCurrentRoadName?.takeIf { it.isNotBlank() }
-                ?: activeStepPreview.roadName.ifBlank { activeStepPreview.instruction }
+                ?: reconciledStepPreview.roadName.ifBlank { reconciledStepPreview.instruction }
         }
         val isFinalApproachHouseRoad = AddressDisplayFormatter.isOnFinalApproachDestinationStreet(
             currentRoadRaw = rawCurrentRoad,
@@ -1689,10 +1703,12 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         )
         val formattedCurrentRoad = AddressDisplayFormatter.formatCurrentRoadForDisplay(
             currentRoadRaw = rawCurrentRoad,
-            activeNavState = navState
+            activeNavState = navState,
+            bearingDeg = bearingDeg,
+            isWithinLockedFavoriteOrArrivalZone = isFinalApproachHouseRoad
         )
         updateManeuver(
-            step = activeStepPreview,
+            step = reconciledStepPreview,
             isNight = isNight,
             bearingDeg = bearingDeg,
             currentRoadName = formattedCurrentRoad,
@@ -1907,9 +1923,16 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             applyEvHudTypography()
         }
 
+        val displayExitNumber = TomTomRoutingClient.resolveDisplayExitNumber(
+            strictExitNumber = step.exitNumber,
+            maneuverRaw = step.maneuverDirection.name,
+            message = step.instruction,
+            instruction = step.instruction,
+            roadName = step.roadName
+        )
         TurnManeuverArrowRenderer.bindExitShieldBadge(
             exitBadgeView = exitBadgeView,
-            rawExitNumber = step.exitNumber,
+            rawExitNumber = displayExitNumber,
             isRecalculating = step.isRecalculating,
             compactTopBarMode = compactTopBarMode,
             isCompactLowDpiMode = isCompactLowDpiMode,
@@ -1938,13 +1961,27 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 roadName = step.roadName,
                 instruction = step.instruction
             )
+            val exitStrippedPrimary = if (!displayExitNumber.isNullOrBlank()) {
+                stripLeadingExitPrefixForPrimaryRoad(primaryText)
+            } else {
+                primaryText
+            }
             val cleanedPrimaryRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
-                deduplicateRoadDisplay(primaryText)
-            ).ifBlank { primaryText.trim() }
-            lastRoadRawForShieldRebind = cleanedPrimaryRoad
+                deduplicateRoadDisplay(exitStrippedPrimary)
+            ).ifBlank {
+                AddressDisplayFormatter.stripDanglingManeuverPreposition(
+                    deduplicateRoadDisplay(primaryText)
+                ).ifBlank { primaryText.trim() }
+            }
+            val primaryRoadForShields = if (!displayExitNumber.isNullOrBlank()) {
+                stripLeadingExitPrefixForPrimaryRoad(cleanedPrimaryRoad)
+            } else {
+                cleanedPrimaryRoad
+            }
+            lastRoadRawForShieldRebind = primaryRoadForShields
             val (formattedPrimary, roadKey) = bindShieldedRoadTextView(
                 textView = roadView,
-                rawRoadText = cleanedPrimaryRoad,
+                rawRoadText = primaryRoadForShields,
                 preserveHouseNumber = false,
                 lastKey = lastRoadShieldRenderKey
             )
@@ -2330,4 +2367,16 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             )
         }
     }
+}
+
+private val PRIMARY_ROAD_LEADING_EXIT_PREFIX_REGEX = Regex(
+    """^(?:take\s+)?exit\s+\d+[A-Za-z]?(?:\s+(?:onto|toward|towards|to|for)(?=[\s:]|$))?(?:[\s:\-–—•,/]+|$)""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun stripLeadingExitPrefixForPrimaryRoad(rawRoadText: String): String {
+    val trimmed = rawRoadText.trim()
+    if (trimmed.isEmpty()) return ""
+    val stripped = trimmed.replaceFirst(PRIMARY_ROAD_LEADING_EXIT_PREFIX_REGEX, "").trim()
+    return stripped.ifBlank { trimmed }
 }

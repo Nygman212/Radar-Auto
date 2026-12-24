@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.location.Location
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.animation.AnimatedVisibility
@@ -46,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -59,6 +61,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -78,6 +81,7 @@ import com.example.overlays.MachEVehicleDrawable
 import com.example.overlays.WzSabreMarkerDrawables
 import com.example.overlays.ZoneLabelBadgeOverlay
 import com.example.sabre.AheadFilter
+import com.example.sabre.RouteProjectionCache
 import com.example.service.MapsConfig
 import com.example.service.RouteBreadcrumbRepository
 import com.example.service.TomTomRoadSnapper
@@ -145,17 +149,31 @@ internal fun shouldPausePhoneMap(
     isMapScreenActive: Boolean
 ): Boolean = carSessionActive && !isMapScreenActive
 
+internal const val PHONE_MAP_AA_INTERACTION_GRACE_MS: Long = 60_000L
+internal const val PHONE_MAP_AA_WAKE_PILL_TEST_TAG: String = "phone_map_aa_paused_wake_pill"
+internal const val PHONE_MAP_AA_WAKE_PILL_LABEL: String = "Android Auto Active • Tap to wake map (60s)"
+
 /**
  * Unified active gate for phone OSMDroid MapViews (Navigate & Heatmap).
- * Gates strictly on phone foreground lifecycle (`isLifecycleResumed`) and active Map tab
- * (`isMapTabActive`) so the Phone Map stays live during Android Auto drives.
- * [carSessionActive] is retained with a default value for source compatibility across callers.
+ * Auto-pauses the phone MapView during active Android Auto projection unless explicitly allowed
+ * or within [interactionGraceMs] (`60s`) of a user wake/interaction tap.
  */
 internal fun shouldKeepPhoneMapActive(
     isLifecycleResumed: Boolean,
     isMapTabActive: Boolean,
-    @Suppress("UNUSED_PARAMETER") carSessionActive: Boolean = false
-): Boolean = isLifecycleResumed && isMapTabActive
+    carSessionActive: Boolean = false,
+    allowPhoneMapDuringCarSession: Boolean = false,
+    lastPhoneMapInteractionAtMs: Long = 0L,
+    nowMs: Long = 0L,
+    interactionGraceMs: Long = 60_000L
+): Boolean =
+    isLifecycleResumed &&
+        isMapTabActive &&
+        (!carSessionActive ||
+            allowPhoneMapDuringCarSession ||
+            (lastPhoneMapInteractionAtMs > 0L &&
+                nowMs >= lastPhoneMapInteractionAtMs &&
+                (nowMs - lastPhoneMapInteractionAtMs) <= interactionGraceMs))
 
 /**
  * View-local phone NavigateMapCanvas filter that keeps the idle/arrived map clean and strips
@@ -222,9 +240,12 @@ internal object PhoneNavigateMapAlertFilter {
         carPoint: LatLngPoint?,
         carHeadingDeg: Double?,
         routePoints: List<LatLngPoint>,
-        nowEpochMs: Long
+        nowEpochMs: Long,
+        routeProjection: RouteProjectionCache? = null
     ): List<RoadAlert> {
         if (!isRouteInProgress || alerts.isEmpty()) return emptyList()
+        val effectiveProjection = routeProjection
+            ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
         return alerts.filter { alert ->
             if (!alert.lat.isFinite() || !alert.lng.isFinite()) return@filter false
             if (alert.lat == 0.0 && alert.lng == 0.0) return@filter false
@@ -236,7 +257,9 @@ internal object PhoneNavigateMapAlertFilter {
                     eventLng = alert.lng,
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
-                    routePoints = routePoints
+                    routePoints = routePoints,
+                    routeProjection = effectiveProjection,
+                    eventKey = alert.id
                 )
             ) {
                 return@filter false
@@ -262,7 +285,8 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
     carPoint: LatLngPoint? = null,
     carHeadingDeg: Double? = null,
     routePoints: List<LatLngPoint> = emptyList(),
-    promotedRlcCameras: List<TrafficCamera> = emptyList()
+    promotedRlcCameras: List<TrafficCamera> = emptyList(),
+    routeProjection: RouteProjectionCache? = null
 ): List<TrafficCamera> {
     if (!redLightCamEnabled) return emptyList()
     val inlinePromoted = trafficCameras.filter { cam ->
@@ -288,6 +312,8 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
         promotedRlcCameras = effectivePromoted
     )
     if (merged.isEmpty()) return emptyList()
+    val effectiveProjection = routeProjection
+        ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
     val activeRlc = ArrayList<TrafficCamera>(merged.size)
     for (i in 0 until merged.size) {
         val cam = merged[i]
@@ -301,7 +327,9 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
                 eventLng = cam.lng,
                 carPoint = carPoint,
                 carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints
+                routePoints = routePoints,
+                routeProjection = effectiveProjection,
+                eventKey = cam.id
             )
         ) {
             continue
@@ -311,7 +339,9 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
             eventLng = cam.lng,
             carPoint = carPoint,
             carHeadingDeg = carHeadingDeg,
-            routePoints = routePoints
+            routePoints = routePoints,
+            routeProjection = effectiveProjection,
+            eventKey = cam.id
         )
         if (fadeAlpha <= 0.01f) continue
         activeRlc.add(cam)
@@ -341,7 +371,8 @@ internal fun isPhoneCameraDuplicatedByLiveSabreMarker(
     carPoint: LatLngPoint? = null,
     carHeadingDeg: Double? = null,
     routePoints: List<LatLngPoint> = emptyList(),
-    dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS
+    dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
+    routeProjection: RouteProjectionCache? = null
 ): Boolean {
     if (cam.mrcdVerified) return false
     if (filteredSabreAlerts.isEmpty()) return false
@@ -351,6 +382,8 @@ internal fun isPhoneCameraDuplicatedByLiveSabreMarker(
     } else {
         PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS
     }
+    val effectiveProjection = routeProjection
+        ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
     val camPt = LatLngPoint(cam.lat, cam.lng)
     for (i in 0 until filteredSabreAlerts.size) {
         val alert = filteredSabreAlerts[i]
@@ -365,7 +398,9 @@ internal fun isPhoneCameraDuplicatedByLiveSabreMarker(
                 eventLng = alert.lng,
                 carPoint = carPoint,
                 carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints
+                routePoints = routePoints,
+                routeProjection = effectiveProjection,
+                eventKey = alert.id
             )
         ) {
             continue
@@ -375,7 +410,9 @@ internal fun isPhoneCameraDuplicatedByLiveSabreMarker(
                 eventLng = alert.lng,
                 carPoint = carPoint,
                 carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints
+                routePoints = routePoints,
+                routeProjection = effectiveProjection,
+                eventKey = alert.id
             ) <= 0.01f
         ) {
             continue
@@ -407,7 +444,8 @@ internal fun resolvePhoneRenderableTrafficCameras(
     carHeadingDeg: Double? = null,
     routePoints: List<LatLngPoint> = emptyList(),
     dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
-    maxCount: Int = MAX_PHONE_CAMERA_MARKER_POOL_SIZE
+    maxCount: Int = MAX_PHONE_CAMERA_MARKER_POOL_SIZE,
+    routeProjection: RouteProjectionCache? = null
 ): List<TrafficCamera> {
     if (!isRouteInProgress || (!speedCamEnabled && !redLightCamEnabled) || maxCount <= 0) {
         return emptyList()
@@ -470,6 +508,8 @@ internal fun resolvePhoneRenderableTrafficCameras(
     }
     if (combinedCandidates.isEmpty()) return emptyList()
 
+    val effectiveProjection = routeProjection
+        ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
     val eligible = ArrayList<TrafficCamera>(combinedCandidates.size)
     for (i in 0 until combinedCandidates.size) {
         val cam = combinedCandidates[i]
@@ -488,7 +528,8 @@ internal fun resolvePhoneRenderableTrafficCameras(
                 carPoint = carPoint,
                 carHeadingDeg = carHeadingDeg,
                 routePoints = routePoints,
-                dedupRadiusMeters = safeRadius
+                dedupRadiusMeters = safeRadius,
+                routeProjection = effectiveProjection
             )
         ) {
             continue
@@ -498,7 +539,9 @@ internal fun resolvePhoneRenderableTrafficCameras(
                 eventLng = cam.lng,
                 carPoint = carPoint,
                 carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints
+                routePoints = routePoints,
+                routeProjection = effectiveProjection,
+                eventKey = cam.id
             )
         ) {
             continue
@@ -508,7 +551,9 @@ internal fun resolvePhoneRenderableTrafficCameras(
             eventLng = cam.lng,
             carPoint = carPoint,
             carHeadingDeg = carHeadingDeg,
-            routePoints = routePoints
+            routePoints = routePoints,
+            routeProjection = effectiveProjection,
+            eventKey = cam.id
         )
         if (fadeAlpha <= 0.01f) continue
         eligible.add(cam)
@@ -710,6 +755,7 @@ internal class PooledRoadControlLayerState {
     fun acquireMarker(index: Int, mapView: MapView): Marker {
         if (index < pool.size) return pool[index]
         val created = Marker(mapView).apply {
+            setInfoWindow(null)
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             isFlat = false
             rotation = ProximityRingStyle.ICON_ROTATE_DEG
@@ -794,6 +840,7 @@ internal class PooledSabreLayerState {
     fun acquireMarker(index: Int, mapView: MapView): Marker {
         if (index < pool.size) return pool[index]
         val created = Marker(mapView).apply {
+            setInfoWindow(null)
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             isFlat = false
             rotation = ProximityRingStyle.ICON_ROTATE_DEG
@@ -889,6 +936,7 @@ internal class PooledPhoneCameraLayerState {
     fun acquireMarker(index: Int, mapView: MapView): Marker {
         if (index < pool.size) return pool[index]
         val created = Marker(mapView).apply {
+            setInfoWindow(null)
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             isFlat = false
             rotation = ProximityRingStyle.ICON_ROTATE_DEG
@@ -1131,14 +1179,36 @@ internal fun RouteOverviewMapCanvas(
 
     val appCarSessionActive by RadarAppState.carSessionActive.collectAsStateWithLifecycle()
     val isAndroidAutoProjecting = carSessionActive || appCarSessionActive
+    val latestIsAndroidAutoProjecting by rememberUpdatedState(isAndroidAutoProjecting)
 
     var isLifecycleResumed by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
     }
+    var lastPhoneMapInteractionAtMs by remember { mutableLongStateOf(0L) }
+    var phoneMapInteractionClockMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(lastPhoneMapInteractionAtMs, isAndroidAutoProjecting) {
+        if (!isAndroidAutoProjecting || lastPhoneMapInteractionAtMs <= 0L) return@LaunchedEffect
+        val currentClockMs = maxOf(SystemClock.elapsedRealtime(), phoneMapInteractionClockMs)
+        val elapsedMs = (currentClockMs - lastPhoneMapInteractionAtMs).coerceAtLeast(0L)
+        val remainingMs = (PHONE_MAP_AA_INTERACTION_GRACE_MS - elapsedMs).coerceAtLeast(0L)
+        delay(remainingMs + 250L)
+        phoneMapInteractionClockMs = maxOf(
+            SystemClock.elapsedRealtime(),
+            lastPhoneMapInteractionAtMs + PHONE_MAP_AA_INTERACTION_GRACE_MS + 250L
+        )
+    }
+    val effectivePhoneMapNowMs = if (lastPhoneMapInteractionAtMs > 0L) {
+        maxOf(phoneMapInteractionClockMs, SystemClock.elapsedRealtime().coerceAtLeast(1L))
+    } else {
+        0L
+    }
     val shouldKeepMapActive = shouldKeepPhoneMapActive(
         isLifecycleResumed = isLifecycleResumed,
         isMapTabActive = isMapTabActive,
-        carSessionActive = isAndroidAutoProjecting
+        carSessionActive = isAndroidAutoProjecting,
+        lastPhoneMapInteractionAtMs = lastPhoneMapInteractionAtMs,
+        nowMs = effectivePhoneMapNowMs,
+        interactionGraceMs = PHONE_MAP_AA_INTERACTION_GRACE_MS
     )
     val latestShouldKeepMapActive by rememberUpdatedState(shouldKeepMapActive)
     val latestCurrentLocation by rememberUpdatedState(currentLocation)
@@ -1269,10 +1339,20 @@ internal fun RouteOverviewMapCanvas(
 
     // Track user pan/zoom gestures so we only show "Fit Route / Recenter" when the user moves the map
     DisposableEffect(mapView) {
+        fun refreshAwakeInteractionWindow() {
+            if (latestIsAndroidAutoProjecting && latestShouldKeepMapActive) {
+                val now = maxOf(SystemClock.elapsedRealtime(), phoneMapInteractionClockMs).coerceAtLeast(1L)
+                if (now - lastPhoneMapInteractionAtMs >= 1_000L) {
+                    lastPhoneMapInteractionAtMs = now
+                    phoneMapInteractionClockMs = now
+                }
+            }
+        }
         val listener = object : MapListener {
             override fun onScroll(event: ScrollEvent?): Boolean {
                 if (!isProgrammaticCameraMove.get()) {
                     isUserPanned = true
+                    refreshAwakeInteractionWindow()
                 }
                 return false
             }
@@ -1285,6 +1365,7 @@ internal fun RouteOverviewMapCanvas(
                 }
                 if (!isProgrammaticCameraMove.get()) {
                     isUserPanned = true
+                    refreshAwakeInteractionWindow()
                 }
                 return false
             }
@@ -1465,12 +1546,30 @@ internal fun RouteOverviewMapCanvas(
     }
     val currentCarHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         ?: headingSession.currentHeadingDeg?.toDouble()
+    var cachedRouteProjection by remember { mutableStateOf<RouteProjectionCache?>(null) }
+    val routeProjection = remember(routePoints) {
+        if (routePoints.size < 2) {
+            cachedRouteProjection = null
+            null
+        } else {
+            val sig = RouteProjectionCache.computeRouteSignature(routePoints)
+            val existing = cachedRouteProjection
+            if (existing != null && existing.routeSignature == sig && existing.route.size == routePoints.size) {
+                existing
+            } else {
+                RouteProjectionCache(route = routePoints, routeSignature = sig).also {
+                    cachedRouteProjection = it
+                }
+            }
+        }
+    }
     val filteredPhoneMapAlerts = remember(
         isRouteInProgress,
         sabreAlerts,
         currentCarPoint,
         currentCarHeadingDeg,
         routePoints,
+        routeProjection,
         alertClockEpochMs
     ) {
         PhoneNavigateMapAlertFilter.filterActiveRouteAlerts(
@@ -1479,7 +1578,8 @@ internal fun RouteOverviewMapCanvas(
             carPoint = currentCarPoint,
             carHeadingDeg = currentCarHeadingDeg,
             routePoints = routePoints,
-            nowEpochMs = alertClockEpochMs
+            nowEpochMs = alertClockEpochMs,
+            routeProjection = routeProjection
         )
     }
     val activePhoneRlcCameras = remember(
@@ -1491,7 +1591,8 @@ internal fun RouteOverviewMapCanvas(
         filteredPhoneMapAlerts,
         currentCarPoint,
         currentCarHeadingDeg,
-        routePoints
+        routePoints,
+        routeProjection
     ) {
         if (!isRouteInProgress) {
             emptyList()
@@ -1504,7 +1605,8 @@ internal fun RouteOverviewMapCanvas(
                 carPoint = currentCarPoint,
                 carHeadingDeg = currentCarHeadingDeg,
                 routePoints = routePoints,
-                promotedRlcCameras = promotedRlcCameras
+                promotedRlcCameras = promotedRlcCameras,
+                routeProjection = routeProjection
             )
         }
     }
@@ -2009,6 +2111,7 @@ internal fun RouteOverviewMapCanvas(
                 isSatelliteOrHybrid = isSatelliteOrHybrid
             )
             val casingPoly = Polyline(mapView).apply {
+                setInfoWindow(null)
                 setPoints(geoPts)
                 outlinePaint.apply {
                     color = casingColorArgb
@@ -2039,6 +2142,7 @@ internal fun RouteOverviewMapCanvas(
                 isSatelliteOrHybrid = isSatelliteOrHybrid
             )
             val corePoly = Polyline(mapView).apply {
+                setInfoWindow(null)
                 setPoints(geoPts)
                 outlinePaint.apply {
                     color = colorArgb
@@ -2206,7 +2310,9 @@ internal fun RouteOverviewMapCanvas(
                         eventLng = rc.longitude,
                         carPoint = carPoint,
                         carHeadingDeg = carHeadingDeg,
-                        routePoints = routePoints
+                        routePoints = routePoints,
+                        routeProjection = routeProjection,
+                        eventKey = rc.id
                     )
                 ) {
                     continue
@@ -2217,7 +2323,9 @@ internal fun RouteOverviewMapCanvas(
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = routePoints,
-                    baseAlpha = 0.92f
+                    baseAlpha = 0.92f,
+                    routeProjection = routeProjection,
+                    eventKey = rc.id
                 )
                 if (fadeAlpha <= 0.01f) continue
                 val slotIdx = visibleControls.size
@@ -2407,7 +2515,9 @@ internal fun RouteOverviewMapCanvas(
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = routePoints,
-                    baseAlpha = baseAlpha
+                    baseAlpha = baseAlpha,
+                    routeProjection = routeProjection,
+                    eventKey = alert.id
                 )
                 if (fadeAlpha <= 0f) continue
                 val slotIdx = visibleAlerts.size
@@ -2620,7 +2730,8 @@ internal fun RouteOverviewMapCanvas(
             carHeadingDeg = carHeadingDeg,
             routePoints = routePoints,
             dedupRadiusMeters = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
-            maxCount = MAX_PHONE_CAMERA_MARKER_POOL_SIZE
+            maxCount = MAX_PHONE_CAMERA_MARKER_POOL_SIZE,
+            routeProjection = routeProjection
         )
 
         val visibleCameras = cameraPoolState.visibleCamerasScratch
@@ -2634,7 +2745,9 @@ internal fun RouteOverviewMapCanvas(
                 eventLng = cam.lng,
                 carPoint = carPoint,
                 carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints
+                routePoints = routePoints,
+                routeProjection = routeProjection,
+                eventKey = cam.id
             )
             if (fadeAlpha <= 0.01f) continue
             val slotIdx = visibleCameras.size
@@ -2847,6 +2960,7 @@ internal fun RouteOverviewMapCanvas(
                 val altGeoPts = cleanedAltPts.map { GeoPoint(it.lat, it.lng) }
 
                 val altCasing = Polyline(mapView).apply {
+                    setInfoWindow(null)
                     setPoints(altGeoPts)
                     outlinePaint.apply {
                         color = altOutlineArgb
@@ -2861,6 +2975,7 @@ internal fun RouteOverviewMapCanvas(
                     }
                 }
                 val altStroke = Polyline(mapView).apply {
+                    setInfoWindow(null)
                     setPoints(altGeoPts)
                     outlinePaint.apply {
                         color = altFillArgb
@@ -2883,6 +2998,7 @@ internal fun RouteOverviewMapCanvas(
         if (activePts.size >= 2) {
             val activeGeoPts = activePts.map { GeoPoint(it.lat, it.lng) }
             val activeCasing = Polyline(mapView).apply {
+                setInfoWindow(null)
                 setPoints(activeGeoPts)
                 outlinePaint.apply {
                     color = if (useDarkMap) {
@@ -2897,6 +3013,7 @@ internal fun RouteOverviewMapCanvas(
                 }
             }
             val activePrimary = Polyline(mapView).apply {
+                setInfoWindow(null)
                 setPoints(activeGeoPts)
                 outlinePaint.apply {
                     color = activeRouteColorArgb
@@ -2923,6 +3040,7 @@ internal fun RouteOverviewMapCanvas(
                     else -> AndroidColor.rgb(255, 196, 0)                         // Light-moderate amber
                 }
                 val trafficSegment = Polyline(mapView).apply {
+                    setInfoWindow(null)
                     setPoints(segmentGeoPts)
                     outlinePaint.apply {
                         color = trafficTintArgb
@@ -3156,6 +3274,27 @@ internal fun RouteOverviewMapCanvas(
         )
 
         // Compact unobtrusive Map View selector pill (Street / Satellite / Hybrid) below search bar
+        if (isLifecycleResumed && isMapTabActive && isAndroidAutoProjecting && !shouldKeepMapActive) {
+            PhoneMapAaPausedWakePill(
+                onWakeMap = {
+                    val wakeNowMs = maxOf(
+                        SystemClock.elapsedRealtime(),
+                        phoneMapInteractionClockMs + 1L
+                    ).coerceAtLeast(1L)
+                    lastPhoneMapInteractionAtMs = wakeNowMs
+                    phoneMapInteractionClockMs = wakeNowMs
+                    runCatching {
+                        mapView.setUseDataConnection(true)
+                        mapView.onResume()
+                        mapView.invalidate()
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(start = 16.dp, top = 122.dp, end = 16.dp, bottom = 88.dp)
+            )
+        }
+
         if (onMapViewThemeChange != null) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -3429,6 +3568,40 @@ private fun syncLabelTileOverlay(
     }
     mapView.overlays.add(0, overlay)
     onUpdated(overlay)
+}
+
+@Composable
+internal fun PhoneMapAaPausedWakePill(
+    onWakeMap: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    Surface(
+        onClick = onWakeMap,
+        shape = RoundedCornerShape(24.dp),
+        color = tc.cardElevated.copy(alpha = 0.90f),
+        border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.65f)),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .testTag(PHONE_MAP_AA_WAKE_PILL_TEST_TAG)
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = PHONE_MAP_AA_WAKE_PILL_LABEL,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = tc.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
 }
 
 @Composable

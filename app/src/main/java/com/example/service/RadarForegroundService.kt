@@ -36,6 +36,7 @@ import com.example.heatmap.HeatmapClusterEngine
 import com.example.lockout.LockoutEngine
 import com.example.overlays.MachEHeadlightController
 import com.example.sabre.AheadFilter
+import com.example.sabre.RouteProjectionCache
 import com.example.sabre.SabreClient
 import com.example.state.ActiveCameraAlert
 import com.example.state.AlertEncounter
@@ -90,6 +91,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
@@ -147,6 +149,11 @@ class RadarForegroundService : Service() {
         const val COLD_START_PIN_HOLD_RADIUS_METERS: Double = 65.0
         const val GARAGE_MUTE_BLE_TX_COOLDOWN_MS: Long = 8_000L
         private const val GARAGE_MUTE_HOLDOFF_LOG_INTERVAL_MS: Long = 15_000L
+        internal const val MAX_GARAGE_MUTE_DIAGNOSTIC_KEYS: Int = 32
+        internal const val IDEA01_RECOMPUTE_MIN_INTERVAL_MS: Long = 2_000L
+        internal const val STATIC_CAMERA_ANNOUNCE_COOLDOWN_MS: Long = 35_000L
+        internal const val ARRIVAL_NUMBERED_STREET_HOLD_MAX_SPEED_MPH: Double = 25.0
+        internal const val ARRIVAL_NUMBERED_STREET_HOLD_RADIUS_METERS: Double = 75.0
         internal const val FAVORITE_DRIVEWAY_CORRIDOR_MAX_METERS: Double = 250.0
         private const val GARAGE_ZONE_STREET_LOCK_ID: String = "__garage_mute_zone__"
         private const val FAVORITE_STREET_LOCK_BEARING_TOLERANCE_DEG: Double = 45.0
@@ -766,18 +773,15 @@ class RadarForegroundService : Service() {
                                 nextState = FavoriteStreetLockState()
                             )
                         }
-                        val pinnedStreet = if (!inSavedGarageFootprint &&
-                            cleanedCandidate != null &&
-                            candidateIsConfirmedStreet &&
-                            candidateKey.isNotEmpty() &&
-                            candidateKey == garageKey &&
-                            AddressDisplayFormatter.hasLeadingHouseNumber(cleanedCandidate) &&
-                            !AddressDisplayFormatter.hasLeadingHouseNumber(garageStreet)
-                        ) {
-                            cleanedCandidate
-                        } else {
-                            garageStreet
-                        }
+                        val pinnedStreet = resolveLatchedFavoritePinnedStreet(
+                            favoriteStreet = garageStreet,
+                            cleanedCandidate = cleanedCandidate.takeIf { candidateIsConfirmedStreet },
+                            previousLockedStreet = previousState.lockedStreet.takeIf {
+                                previousState.lockedFavoriteId == GARAGE_ZONE_STREET_LOCK_ID
+                            },
+                            inSavedGarageFootprint = inSavedGarageFootprint,
+                            lockStillHeld = true
+                        )
                         return FavoriteStreetLockResolution(
                             resolvedStreet = pinnedStreet,
                             isLocked = true,
@@ -851,15 +855,15 @@ class RadarForegroundService : Service() {
             }
 
             if (!isDifferentStreet) {
-                val pinnedStreet = if (!inSavedGarageFootprint &&
-                    cleanedCandidate != null &&
-                    AddressDisplayFormatter.hasLeadingHouseNumber(cleanedCandidate) &&
-                    !AddressDisplayFormatter.hasLeadingHouseNumber(favoriteStreet)
-                ) {
-                    cleanedCandidate
-                } else {
-                    favoriteStreet
-                }
+                val pinnedStreet = resolveLatchedFavoritePinnedStreet(
+                    favoriteStreet = favoriteStreet,
+                    cleanedCandidate = cleanedCandidate,
+                    previousLockedStreet = previousState.lockedStreet.takeIf {
+                        previousState.lockedFavoriteId == favId
+                    },
+                    inSavedGarageFootprint = inSavedGarageFootprint,
+                    lockStillHeld = true
+                )
                 return FavoriteStreetLockResolution(
                     resolvedStreet = pinnedStreet,
                     isLocked = true,
@@ -876,14 +880,23 @@ class RadarForegroundService : Service() {
             // is active, latch strictly to the Favorite street and block perimeter cross-street flips
             // (e.g., 117 S State St / 707 Washington Blvd) until exiting the zone with outdoor lock.
             if (inSavedGarageFootprint || !isMovingAboveReleaseSpeed) {
+                val pinnedStreet = resolveLatchedFavoritePinnedStreet(
+                    favoriteStreet = favoriteStreet,
+                    cleanedCandidate = cleanedCandidate,
+                    previousLockedStreet = previousState.lockedStreet.takeIf {
+                        previousState.lockedFavoriteId == favId
+                    },
+                    inSavedGarageFootprint = inSavedGarageFootprint,
+                    lockStillHeld = true
+                )
                 return FavoriteStreetLockResolution(
-                    resolvedStreet = favoriteStreet,
+                    resolvedStreet = pinnedStreet,
                     isLocked = true,
                     lockedFavoriteId = favId,
                     lockedFavoriteStreet = favoriteStreet,
                     nextState = FavoriteStreetLockState(
                         lockedFavoriteId = favId,
-                        lockedStreet = favoriteStreet
+                        lockedStreet = pinnedStreet
                     )
                 )
             }
@@ -945,6 +958,47 @@ class RadarForegroundService : Service() {
                     crossStreetAnchorBearingDeg = validBearing
                 )
             )
+        }
+
+        /**
+         * Pure-JVM arrival house-number latch helper (`[BUG-04]`):
+         * When [lockStillHeld] && `![inSavedGarageFootprint]`, upgrades to [cleanedCandidate] if it
+         * carries a leading house number on the same normalized street as [favoriteStreet]; otherwise
+         * preserves [previousLockedStreet] (e.g., `"18 Vermont Ave"`) if it already carries a leading
+         * house number on the same normalized street rather than downgrading to an unnumbered
+         * [favoriteStreet] (e.g., `"Vermont Avenue"`).
+         */
+        internal fun resolveLatchedFavoritePinnedStreet(
+            favoriteStreet: String,
+            cleanedCandidate: String?,
+            previousLockedStreet: String? = null,
+            inSavedGarageFootprint: Boolean = false,
+            lockStillHeld: Boolean = true
+        ): String {
+            val cleanFavorite = AddressDisplayFormatter.stripLeadingBareStatePrefix(favoriteStreet)
+                .takeIf { it.isNotBlank() } ?: favoriteStreet.trim()
+            if (!lockStillHeld || inSavedGarageFootprint || cleanFavorite.isEmpty()) {
+                return cleanFavorite
+            }
+            val cleanCand = AddressDisplayFormatter.stripLeadingBareStatePrefix(cleanedCandidate)
+                .takeIf { it.isNotBlank() }
+            if (cleanCand != null &&
+                !AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleanCand) &&
+                AddressDisplayFormatter.hasLeadingHouseNumber(cleanCand) &&
+                AddressDisplayFormatter.doStreetNamesMatch(cleanCand, cleanFavorite)
+            ) {
+                return cleanCand
+            }
+            val cleanPrev = AddressDisplayFormatter.stripLeadingBareStatePrefix(previousLockedStreet)
+                .takeIf { it.isNotBlank() }
+            if (cleanPrev != null &&
+                !AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleanPrev) &&
+                AddressDisplayFormatter.hasLeadingHouseNumber(cleanPrev) &&
+                AddressDisplayFormatter.doStreetNamesMatch(cleanPrev, cleanFavorite)
+            ) {
+                return cleanPrev
+            }
+            return cleanFavorite
         }
 
         internal data class AutoLockoutPassMovementRecord(
@@ -2099,6 +2153,173 @@ class RadarForegroundService : Service() {
         }
 
         /**
+         * Pure-JVM route-projection cache refresher (`[OPUS-01]`) reusing [currentCache] while
+         * [RouteProjectionCache.computeRouteSignature] and polyline point count remain unchanged,
+         * and clearing to `null` whenever [routePoints] has fewer than 2 points.
+         */
+        internal fun resolveOrRefreshRouteProjectionCache(
+            currentCache: RouteProjectionCache?,
+            routePoints: List<LatLngPoint>
+        ): RouteProjectionCache? {
+            if (routePoints.size < 2) return null
+            val sig = RouteProjectionCache.computeRouteSignature(routePoints)
+            if (currentCache != null &&
+                currentCache.routeSignature == sig &&
+                currentCache.route.size == routePoints.size
+            ) {
+                return currentCache
+            }
+            return RouteProjectionCache(route = routePoints, routeSignature = sig)
+        }
+
+        /**
+         * Pure-JVM coalescing gate (`[OPUS-03]`) preventing back-to-back `IDEA-01` background
+         * recomputations from cancelling/restarting faster than [minIntervalMs] or overlapping
+         * while a recompute is [inFlight].
+         */
+        internal fun shouldStartIdea01Recompute(
+            lastStartedAtMs: Long,
+            nowMs: Long,
+            inFlight: Boolean,
+            minIntervalMs: Long = IDEA01_RECOMPUTE_MIN_INTERVAL_MS
+        ): Boolean {
+            if (inFlight) return false
+            if (lastStartedAtMs <= 0L || minIntervalMs <= 0L) return true
+            val elapsedMs = nowMs - lastStartedAtMs
+            return elapsedMs < 0L || elapsedMs >= minIntervalMs
+        }
+
+        /**
+         * Pure-JVM static-camera callout dedupe gate (`[OPUS-02]`) ensuring a given [cameraId]
+         * cannot emit duplicate TTS/chime announcements within [cooldownMs].
+         */
+        internal fun shouldAnnounceStaticCamera(
+            lastAnnouncedId: String?,
+            lastAnnouncedAtMs: Long,
+            cameraId: String,
+            nowMs: Long,
+            cooldownMs: Long = STATIC_CAMERA_ANNOUNCE_COOLDOWN_MS
+        ): Boolean {
+            if (cameraId.isBlank()) return false
+            if (lastAnnouncedId.isNullOrBlank() || lastAnnouncedId != cameraId) return true
+            if (lastAnnouncedAtMs <= 0L || cooldownMs <= 0L) return true
+            val elapsedMs = nowMs - lastAnnouncedAtMs
+            return elapsedMs < 0L || elapsedMs >= cooldownMs
+        }
+
+        /**
+         * Pure-JVM road-name publish gate (`[BUG-02a]`):
+         * Returns `false` when [candidateRoad] is blank/placeholder, matches [staleGarageStreet]
+         * ([AddressDisplayFormatter.doStreetNamesMatch]), or when `isActiveNav && isActiveNavHighwayStep`
+         * and [candidateRoad] is a non-highway surface cross-street while [currentPublishedRoad]
+         * or the active step is a highway; otherwise returns `true` (including during Active Nav
+         * surface-street turns).
+         */
+        internal fun shouldPublishCurrentRoadNameUpdate(
+            currentPublishedRoad: String?,
+            candidateRoad: String?,
+            isActiveNav: Boolean = false,
+            isActiveNavHighwayStep: Boolean = false,
+            staleGarageStreet: String? = null
+        ): Boolean {
+            val cleanedCandidate = AddressDisplayFormatter.stripLeadingBareStatePrefix(candidateRoad).trim()
+            if (cleanedCandidate.isEmpty() ||
+                AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleanedCandidate)
+            ) {
+                return false
+            }
+            val cleanedStaleGarage = staleGarageStreet?.trim()?.takeIf {
+                it.isNotEmpty() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
+            }
+            if (cleanedStaleGarage != null &&
+                AddressDisplayFormatter.doStreetNamesMatch(cleanedCandidate, cleanedStaleGarage)
+            ) {
+                return false
+            }
+            if (isActiveNav && isActiveNavHighwayStep) {
+                val candidateIsHighway = LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                    roadName = cleanedCandidate,
+                    roadUseTags = emptyList()
+                )
+                val currentIsHighway = LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                    roadName = currentPublishedRoad,
+                    roadUseTags = emptyList()
+                )
+                if (!candidateIsHighway && (isActiveNavHighwayStep || currentIsHighway)) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        /**
+         * Pure-JVM `[GARAGE MUTE]` diagnostic log rate-limiter (`[BUG-02b]`) suppressing both
+         * consecutive repeats AND A-B-A flapping repeats for any key emitted within
+         * [minRepeatIntervalMs] (`15_000L` ms).
+         */
+        internal fun shouldEmitGarageMuteDiagnosticLog(
+            previousKey: String?,
+            previousLoggedAtMs: Long,
+            nextKey: String,
+            nowMs: Long,
+            minRepeatIntervalMs: Long = GARAGE_MUTE_HOLDOFF_LOG_INTERVAL_MS,
+            perKeyLastEmitAtMs: Map<String, Long> = emptyMap()
+        ): Boolean {
+            if (nextKey.isBlank()) return false
+            if (minRepeatIntervalMs <= 0L) return true
+            val mapLastAtMs = perKeyLastEmitAtMs[nextKey]?.takeIf { it > 0L }
+            val prevMatchAtMs = previousLoggedAtMs.takeIf { it > 0L && previousKey == nextKey }
+            val effectiveLastAtMs = when {
+                mapLastAtMs != null && prevMatchAtMs != null -> maxOf(mapLastAtMs, prevMatchAtMs)
+                mapLastAtMs != null -> mapLastAtMs
+                else -> prevMatchAtMs
+            } ?: return true
+            val elapsedMs = nowMs - effectiveLastAtMs
+            return elapsedMs < 0L || elapsedMs >= minRepeatIntervalMs
+        }
+
+        /**
+         * Pure-JVM arrival house-number hold guard (`[BUG-04]`) returning `true` when an
+         * unnumbered same-street snapper result (e.g., `"Vermont Avenue"`) must NOT overwrite an
+         * existing house-numbered [currentRoadName] (e.g., `"18 Vermont Ave"`) while
+         * `speedMph < 25.0`, while [lockedFavoriteId] is held, or while within `<= 75.0 m` of
+         * the active or just-arrived destination.
+         */
+        internal fun shouldPreserveNumberedRoadOverUnnumberedSnap(
+            currentRoadName: String?,
+            candidateRoadName: String?,
+            speedMph: Double,
+            lockedFavoriteId: String? = null,
+            distanceToDestinationMeters: Double? = null,
+            isExplicitHighway: Boolean = false
+        ): Boolean {
+            if (isExplicitHighway) return false
+            val cleanCurrent = AddressDisplayFormatter.stripLeadingBareStatePrefix(currentRoadName).trim()
+            val cleanCandidate = AddressDisplayFormatter.stripLeadingBareStatePrefix(candidateRoadName).trim()
+            if (cleanCurrent.isEmpty() || cleanCandidate.isEmpty()) return false
+            if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleanCurrent) ||
+                AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleanCandidate)
+            ) {
+                return false
+            }
+            if (!AddressDisplayFormatter.hasLeadingHouseNumber(cleanCurrent) ||
+                AddressDisplayFormatter.hasLeadingHouseNumber(cleanCandidate)
+            ) {
+                return false
+            }
+            if (!AddressDisplayFormatter.doStreetNamesMatch(cleanCurrent, cleanCandidate)) {
+                return false
+            }
+            val lowSpeedHold = speedMph.isFinite() && speedMph < ARRIVAL_NUMBERED_STREET_HOLD_MAX_SPEED_MPH
+            val favoriteLockHeld = !lockedFavoriteId.isNullOrBlank()
+            val nearDestination = distanceToDestinationMeters != null &&
+                distanceToDestinationMeters.isFinite() &&
+                distanceToDestinationMeters >= 0.0 &&
+                distanceToDestinationMeters <= ARRIVAL_NUMBERED_STREET_HOLD_RADIUS_METERS
+            return lowSpeedHold || favoriteLockHeld || nearDestination
+        }
+
+        /**
          * Pure-JVM reactive `IDEA-01` promoted Red-Light Camera computer combining confirmed
          * MRCD/GATSO hotspot anchors, resolved non-tombstoned `TRAFFIC_LIGHT` controls, enabled
          * `AutoMuteZoneEntity` filters, and explicit user demotions, stabilizing `updatedAtMs`
@@ -2111,29 +2332,49 @@ class RadarForegroundService : Service() {
             autoMuteZones: List<AutoMuteZoneEntity>,
             demotedEntries: List<DemotedRlcPromotionEntry>,
             existingPromoted: List<TrafficCamera> = emptyList(),
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            isCancelled: () -> Boolean = { false }
         ): List<TrafficCamera> {
-            if (encounters.isEmpty() || (externalNodes.isEmpty() && learnedControls.isEmpty())) {
+            if (isCancelled() || encounters.isEmpty() || (externalNodes.isEmpty() && learnedControls.isEmpty())) {
                 return emptyList()
             }
+            val mrcdCandidateEncounters = ArrayList<AlertEncounter>()
+            for (idx in encounters.indices) {
+                if ((idx and 0x3FF) == 0 && isCancelled()) return emptyList()
+                val enc = encounters[idx]
+                if (LockoutEngine.isMrcdOrGatsoBand(enc.band)) {
+                    mrcdCandidateEncounters.add(enc)
+                }
+            }
+            if (mrcdCandidateEncounters.isEmpty()) return emptyList()
             val enabledMuteZones = autoMuteZones.filter { it.enabled }
             val hotspots = RoadControlLearningEngine.clusterConfirmedMrcdHotspots(
-                encounters = encounters,
-                enabledAutoMuteZones = enabledMuteZones
+                encounters = mrcdCandidateEncounters,
+                enabledAutoMuteZones = enabledMuteZones,
+                isCancelled = isCancelled
             )
-            if (hotspots.isEmpty()) return emptyList()
-            val resolvedControls = RoadControlLearningEngine.resolveEffectiveRoadControls(
+            if (hotspots.isEmpty() || isCancelled()) return emptyList()
+            val prefilteredExternalNodes = RoadControlLearningEngine.prefilterTrafficLightNodesNearMrcdHotspots(
                 externalNodes = externalNodes,
-                localOverrides = learnedControls,
-                trafficCameras = emptyList()
+                hotspots = hotspots
             )
-            if (resolvedControls.isEmpty()) return emptyList()
+            if (prefilteredExternalNodes.isEmpty() && learnedControls.isEmpty()) {
+                return emptyList()
+            }
+            val resolvedControls = RoadControlLearningEngine.resolveEffectiveRoadControls(
+                externalNodes = prefilteredExternalNodes,
+                localOverrides = learnedControls,
+                trafficCameras = emptyList(),
+                isCancelled = isCancelled
+            )
+            if (resolvedControls.isEmpty() || isCancelled()) return emptyList()
             val rawPromoted = RoadControlLearningEngine.resolveIdea01PromotedRlcCameras(
                 resolvedControls = resolvedControls,
                 mrcdHotspots = hotspots,
                 demotedEntries = demotedEntries,
                 nowMs = nowMs
             )
+            if (isCancelled()) return emptyList()
             if (rawPromoted.isEmpty() || existingPromoted.isEmpty()) return rawPromoted
             val existingById = existingPromoted.associateBy { it.id }
             return rawPromoted.map { candidate ->
@@ -2289,8 +2530,13 @@ class RadarForegroundService : Service() {
     @Volatile private var explicitTripEndPending: Boolean = false
     private var lastHotspotAnnouncedId: String? = null
     private var lastHotspotAnnouncedAtMs: Long = 0L
+    private val cameraAnnounceLock = Any()
     private var lastCameraAnnouncedId: String? = null
     private var lastCameraAnnouncedAtMs: Long = 0L
+    private val serviceRouteProjectionLock = Any()
+    @Volatile private var activeServiceRouteProjectionCache: RouteProjectionCache? = null
+    @Volatile private var lastActiveOrArrivedDestinationPoint: LatLngPoint? = null
+    private val ignoredStopSignsIoLock = Any()
     @Volatile private var lastLiveMrcdRfSeenAtMs: Long = 0L
     @Volatile private var lastLiveMrcdRfPoint: LatLngPoint? = null
     private var lastSpatialEvalAtMs: Long = 0L
@@ -2319,6 +2565,8 @@ class RadarForegroundService : Service() {
     @Volatile private var detectorGpsLostSinceMs: Long = 0L
     @Volatile private var lastGarageMuteHoldoffLogAtMs: Long = 0L
     @Volatile private var lastGarageMuteHoldoffReasonKey: String = ""
+    private val garageMuteDiagnosticLogLock = Any()
+    private val garageMuteDiagnosticLastEmitByKey = LinkedHashMap<String, Long>(16, 0.75f, true)
     @Volatile private var gnssStatusRegistered: Boolean = false
     @Volatile private var lastGnssSatellitesUsedInFix: Int = 0
     @Volatile private var lastGnssStatusAtMs: Long = 0L
@@ -2383,6 +2631,11 @@ class RadarForegroundService : Service() {
     private var roadControlTickJob: Job? = null
     private var roadControlRecomputeJob: Job? = null
     private var idea01PromotionRecomputeJob: Job? = null
+    private var idea01TrailingDelayJob: Job? = null
+    private val idea01RecomputeLock = Any()
+    private var idea01RecomputeLastStartedAtMs: Long = 0L
+    private var idea01RecomputeInFlight: Boolean = false
+    private var idea01RecomputePendingTrailing: Boolean = false
     private var roadControlOsmRefreshJob: Job? = null
     @Volatile private var roadControlOsmRefreshIsManual: Boolean = false
     @Volatile private var lastWeeklyRoadControlAttemptAtMs: Long = 0L
@@ -2437,7 +2690,14 @@ class RadarForegroundService : Service() {
             onRefreshEnforcementRisk = { refreshEnforcementRiskState() },
             onRefreshThreatSegments = { refreshThreatSegmentsIfNeeded() },
             onRoadLimitResolved = { resolved -> handleTomTomRoadLimitResolved(resolved) },
-            onAnnounceAerialPatrol = { target -> audioManager.speakAerialPatrolAlert(target) }
+            onAnnounceAerialPatrol = { target -> audioManager.speakAerialPatrolAlert(target) },
+            lockedFavoriteIdProvider = { favoriteStreetLockState.lockedFavoriteId },
+            lastDestinationPointProvider = { resolveActiveOrRecentArrivalDestinationPoint() },
+            staleGarageStreetProvider = {
+                garageLockedRoadName?.takeIf {
+                    it.isNotBlank() && favoriteStreetLockState.lockedStreet.isNullOrBlank()
+                }
+            }
         )
 
         serviceScope.launch(Dispatchers.IO) {
@@ -2754,6 +3014,13 @@ class RadarForegroundService : Service() {
         serviceScope.launch {
             RadarAppState.navStepPreview.collect { step ->
                 notificationHelper.updateNavigationNotification(step)
+            }
+        }
+        serviceScope.launch {
+            RadarAppState.activeDestination.collect { dest ->
+                if (dest != null && dest.lat.isFinite() && dest.lng.isFinite()) {
+                    lastActiveOrArrivedDestinationPoint = LatLngPoint(dest.lat, dest.lng)
+                }
             }
         }
         serviceScope.launch(Dispatchers.IO) {
@@ -5670,6 +5937,28 @@ class RadarForegroundService : Service() {
             ) != null
     }
 
+    private fun tryConsumeGarageMuteDiagnosticLogSlot(logKey: String, nowMs: Long): Boolean {
+        synchronized(garageMuteDiagnosticLogLock) {
+            val allowed = shouldEmitGarageMuteDiagnosticLog(
+                previousKey = lastGarageMuteHoldoffReasonKey.takeIf { it.isNotEmpty() },
+                previousLoggedAtMs = lastGarageMuteHoldoffLogAtMs,
+                nextKey = logKey,
+                nowMs = nowMs,
+                minRepeatIntervalMs = GARAGE_MUTE_HOLDOFF_LOG_INTERVAL_MS,
+                perKeyLastEmitAtMs = garageMuteDiagnosticLastEmitByKey
+            )
+            if (!allowed) return false
+            lastGarageMuteHoldoffReasonKey = logKey
+            lastGarageMuteHoldoffLogAtMs = nowMs
+            garageMuteDiagnosticLastEmitByKey[logKey] = nowMs
+            while (garageMuteDiagnosticLastEmitByKey.size > MAX_GARAGE_MUTE_DIAGNOSTIC_KEYS) {
+                val eldestKey = garageMuteDiagnosticLastEmitByKey.entries.iterator().next().key
+                garageMuteDiagnosticLastEmitByKey.remove(eldestKey)
+            }
+            return true
+        }
+    }
+
     private fun maybeLogGarageMuteHoldoffDiagnostic(
         effectiveSpeedMph: Double?,
         fallbackLat: Double?,
@@ -5682,7 +5971,6 @@ class RadarForegroundService : Service() {
         val supportsGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
         val r8Lost = isConnected && supportsGps && RadarAppState.detectorGpsLocked.value == false
         if (!r8Lost || currentLoss.isMutedForGpsLoss) {
-            lastGarageMuteHoldoffReasonKey = ""
             return
         }
         val lostDurationMs = resolveDetectorGpsLostDurationMs(nowMs)
@@ -5721,11 +6009,8 @@ class RadarForegroundService : Service() {
             }
             else -> return
         }
-        val intervalElapsed = lastGarageMuteHoldoffLogAtMs <= 0L ||
-            (nowMs - lastGarageMuteHoldoffLogAtMs) >= GARAGE_MUTE_HOLDOFF_LOG_INTERVAL_MS
-        if (reasonKey != lastGarageMuteHoldoffReasonKey || intervalElapsed) {
-            lastGarageMuteHoldoffReasonKey = reasonKey
-            lastGarageMuteHoldoffLogAtMs = nowMs
+        val holdoffLogKey = "HOLDOFF:$reasonKey:${matchedZone?.id ?: "none"}"
+        if (tryConsumeGarageMuteDiagnosticLogSlot(holdoffLogKey, nowMs)) {
             RadarAppState.appendLog("GARAGE MUTE", "Hold-off while R8w GPS:LOST: $reasonDetail")
         }
     }
@@ -6093,15 +6378,21 @@ class RadarForegroundService : Service() {
                 }
             }
             if (GpsSignalLossMonitor.isSavedGarageMuteActive(effectiveState)) {
-                RadarAppState.appendLog(
-                    "GARAGE MUTE",
-                    "GPS lost/degraded in saved garage zone '$zoneLabel' (<= ${GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH.toInt()} mph) — radar alerts muted"
-                )
+                val entryKey = "GARAGE_ENTER:${matchedZone?.id ?: effectiveState.matchedZoneId ?: zoneLabel}"
+                if (tryConsumeGarageMuteDiagnosticLogSlot(entryKey, nowMs)) {
+                    RadarAppState.appendLog(
+                        "GARAGE MUTE",
+                        "GPS lost/degraded in saved garage zone '$zoneLabel' (<= ${GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH.toInt()} mph) — radar alerts muted"
+                    )
+                }
             } else {
-                RadarAppState.appendLog(
-                    "GPS-LOSS MUTE",
-                    "GPS lost in $zoneLabel — all radar alerts muted until GPS lock recovers"
-                )
+                val gpsLossEntryKey = "GPS_LOSS_ENTER:$zoneLabel"
+                if (tryConsumeGarageMuteDiagnosticLogSlot(gpsLossEntryKey, nowMs)) {
+                    RadarAppState.appendLog(
+                        "GPS-LOSS MUTE",
+                        "GPS lost in $zoneLabel — all radar alerts muted until GPS lock recovers"
+                    )
+                }
             }
             val garageStreetOnEntry = extractFormattedGarageZoneStreet(zoneLabel)
             if (!garageStreetOnEntry.isNullOrBlank() &&
@@ -6144,19 +6435,29 @@ class RadarForegroundService : Service() {
                     }
                 }
             }
-            RadarAppState.appendLog(
-                if (wasSavedGarage) "GARAGE MUTE" else "GPS-LOSS MUTE",
-                when {
-                    wasTwoSecondSolidLockRelease ->
-                        "2s solid GPS lock confirmed — garage mute auto-released, radar alerts restored"
-                    wasSavedGarage && wasCrispLockRelease ->
-                        "Crisp outdoor GPS lock confirmed — garage mute auto-released, radar alerts restored"
-                    wasSavedGarage ->
-                        "Exited garage mute zone / GPS lock recovered — radar alerts restored"
-                    else ->
-                        "GPS lock recovered — radar alerts restored"
-                }
-            )
+            val exitReasonCode = when {
+                wasTwoSecondSolidLockRelease -> "2S_SOLID_LOCK"
+                wasSavedGarage && wasCrispLockRelease -> "CRISP_LOCK"
+                wasSavedGarage -> "GARAGE_EXIT"
+                else -> "GPS_RECOVERED"
+            }
+            val exitZoneTag = prevState.matchedZoneId ?: prevState.matchedZoneLabel ?: "road"
+            val exitLogKey = "${if (wasSavedGarage) "GARAGE_EXIT" else "GPS_LOSS_EXIT"}:$exitReasonCode:$exitZoneTag"
+            if (tryConsumeGarageMuteDiagnosticLogSlot(exitLogKey, nowMs)) {
+                RadarAppState.appendLog(
+                    if (wasSavedGarage) "GARAGE MUTE" else "GPS-LOSS MUTE",
+                    when {
+                        wasTwoSecondSolidLockRelease ->
+                            "2s solid GPS lock confirmed — garage mute auto-released, radar alerts restored"
+                        wasSavedGarage && wasCrispLockRelease ->
+                            "Crisp outdoor GPS lock confirmed — garage mute auto-released, radar alerts restored"
+                        wasSavedGarage ->
+                            "Exited garage mute zone / GPS lock recovered — radar alerts restored"
+                        else ->
+                            "GPS lock recovered — radar alerts restored"
+                    }
+                )
+            }
         }
     }
 
@@ -6440,12 +6741,24 @@ class RadarForegroundService : Service() {
                     }
                 } else if (!isBareLocalityOrCityName(debouncedStreet, resolved.city ?: lastKnownCity)) {
                     val acceptedCandidate = AddressDisplayFormatter.doStreetNamesMatch(debouncedStreet, crossCheckedStreet)
+                    val destDistMeters = resolveDistanceToActiveOrRecentDestinationMeters(currentLoc)
+                    val existingNumberedRoad = listOf(
+                        RadarAppState.currentRoadName.value,
+                        lastKnownStreet
+                    ).firstOrNull { existingRoad ->
+                        shouldPreserveNumberedRoadOverUnnumberedSnap(
+                            currentRoadName = existingRoad,
+                            candidateRoadName = debouncedStreet,
+                            speedMph = arbitrated.speedMph,
+                            lockedFavoriteId = favoriteStreetLockState.lockedFavoriteId,
+                            distanceToDestinationMeters = destDistMeters,
+                            isExplicitHighway = isExplicitHighway
+                        )
+                    }
                     val sameAsCurrent = AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
-                    val keepExistingNumberedStreet = sameAsCurrent &&
-                        !isExplicitHighway &&
-                        AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
-                        !AddressDisplayFormatter.hasLeadingHouseNumber(debouncedStreet)
-                    if (!keepExistingNumberedStreet) {
+                    if (existingNumberedRoad != null) {
+                        lastKnownStreet = existingNumberedRoad
+                    } else {
                         lastKnownStreet = debouncedStreet
                     }
                     if (acceptedCandidate) {
@@ -6462,8 +6775,9 @@ class RadarForegroundService : Service() {
                                 committedStreetBearingDeg = liveBearing
                             }
                         }
-                        if (RadarAppState.currentRoadName.value != debouncedStreet) {
-                            RadarAppState.updateCurrentRoadName(debouncedStreet)
+                        val targetRoadToPublish = existingNumberedRoad ?: debouncedStreet
+                        if (RadarAppState.currentRoadName.value != targetRoadToPublish) {
+                            RadarAppState.updateCurrentRoadName(targetRoadToPublish)
                         }
                     } else {
                         val rejectedKey = AddressDisplayFormatter.normalizeStreetNameForComparison(
@@ -6509,6 +6823,40 @@ class RadarForegroundService : Service() {
             if (!resolved.state.isNullOrBlank()) lastKnownState = resolved.state
         }
         publishFreeDriveLocationInfo(nowMs)
+    }
+
+    private fun resolveActiveOrRecentArrivalDestinationPoint(): LatLngPoint? {
+        val navDest = RadarAppState.activeNavigationState.value.destination
+        if (navDest != null && navDest.lat.isFinite() && navDest.lng.isFinite()) {
+            return LatLngPoint(navDest.lat, navDest.lng).also {
+                lastActiveOrArrivedDestinationPoint = it
+            }
+        }
+        val activeDest = RadarAppState.activeDestination.value
+        if (activeDest != null && activeDest.lat.isFinite() && activeDest.lng.isFinite()) {
+            return LatLngPoint(activeDest.lat, activeDest.lng).also {
+                lastActiveOrArrivedDestinationPoint = it
+            }
+        }
+        val summaryDest = RadarAppState.completedTripSummary.value?.destinationPoint
+        if (summaryDest != null && summaryDest.lat.isFinite() && summaryDest.lng.isFinite()) {
+            return summaryDest
+        }
+        if (RadarAppState.tripCompleted.value || breadcrumbRepository.isAwaitingArrivalCutoff()) {
+            return lastActiveOrArrivedDestinationPoint
+        }
+        return null
+    }
+
+    private fun resolveDistanceToActiveOrRecentDestinationMeters(location: Location?): Double? {
+        if (location == null || !location.latitude.isFinite() || !location.longitude.isFinite()) {
+            return null
+        }
+        val destPt = resolveActiveOrRecentArrivalDestinationPoint() ?: return null
+        return AheadFilter.haversineMeters(
+            LatLngPoint(location.latitude, location.longitude),
+            destPt
+        ).takeIf { it.isFinite() }
     }
 
     private fun computeDistanceFromLockedFavoriteMeters(
@@ -7004,9 +7352,10 @@ class RadarForegroundService : Service() {
         val holdNoGpsUnknownLock = isNoGpsParkingZone &&
             favResolution.isLocked &&
             AddressDisplayFormatter.isUncommittedPlaceholderStreet(favResolution.resolvedStreet)
+        val garageLockedSnapshot = garageLockedRoadName
         val shouldClearGarageLock = !holdNoGpsUnknownLock &&
             shouldEvictLatchedGarageOrFavoriteStreet(
-                previousLockedStreet = prevLockedStreet ?: garageLockedRoadName,
+                previousLockedStreet = prevLockedStreet ?: garageLockedSnapshot,
                 favResolutionIsLocked = favResolution.isLocked,
                 speedMph = speedMph,
                 distanceFromAnchorMeters = computeDistanceFromLockedFavoriteMeters(location, prevLockedFavId),
@@ -7015,7 +7364,7 @@ class RadarForegroundService : Service() {
                 isGarageMuteActive = activeLossState.isMutedForGpsLoss
             )
         if (shouldClearGarageLock) {
-            val staleRoad = prevLockedStreet ?: garageLockedRoadName
+            val staleRoad = prevLockedStreet ?: garageLockedSnapshot
             clearStaleGarageLockedStreet(
                 nowMs = nowMs,
                 releasedFavoriteId = favResolution.nextState.releasedFavoriteId ?: prevLockedFavId
@@ -7089,9 +7438,40 @@ class RadarForegroundService : Service() {
                 lastActiveSnappedStreetKey = activeStreetKey
                 committedStreetChanged = true
                 liveBearingNow?.let { committedStreetBearingDeg = it }
-                if (lastKnownStreet.isBlank() ||
-                    !AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
+                val sameAsLastKnown = lastKnownStreet.isNotBlank() &&
+                    AddressDisplayFormatter.doStreetNamesMatch(lastKnownStreet, debouncedStreet)
+                val preserveNumberedLastKnown = sameAsLastKnown &&
+                    AddressDisplayFormatter.hasLeadingHouseNumber(lastKnownStreet) &&
+                    !AddressDisplayFormatter.hasLeadingHouseNumber(debouncedStreet)
+                val candidateToPublish = if (preserveNumberedLastKnown) lastKnownStreet else debouncedStreet
+                val stepRoadForHighwayCheck = navStateForTurn.activeStep?.roadName?.takeIf { it.isNotBlank() }
+                    ?: RadarAppState.navStepPreview.value?.roadName?.takeIf { it.isNotBlank() }
+                    ?: navStateForTurn.currentRoad.takeIf { it.isNotBlank() }
+                val isActiveNavHighwayStepNow = navStateForTurn.isActive && (
+                    RadarAppState.navStepPreview.value?.isHighwayRoad == true ||
+                        LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                            roadName = stepRoadForHighwayCheck,
+                            roadUseTags = emptyList()
+                        )
+                    )
+                val staleGarageForPublish = if (shouldClearGarageLock) {
+                    prevLockedStreet ?: garageLockedSnapshot
+                } else {
+                    garageLockedRoadName?.takeIf { it.isNotBlank() }
+                }
+                if (shouldPublishCurrentRoadNameUpdate(
+                        currentPublishedRoad = RadarAppState.currentRoadName.value,
+                        candidateRoad = candidateToPublish,
+                        isActiveNav = navStateForTurn.isActive,
+                        isActiveNavHighwayStep = isActiveNavHighwayStepNow,
+                        staleGarageStreet = staleGarageForPublish
+                    )
                 ) {
+                    if (RadarAppState.currentRoadName.value != candidateToPublish) {
+                        RadarAppState.updateCurrentRoadName(candidateToPublish)
+                    }
+                }
+                if (!sameAsLastKnown) {
                     // Immediately evict stale previous-street house-number pin once street switch commits
                     lastKnownStreet = debouncedStreet
                     publishFreeDriveLocationInfo(nowMs)
@@ -7204,10 +7584,16 @@ class RadarForegroundService : Service() {
 
             val geocoderProvidedHouseNumber = !geocoderResult?.subThoroughfare.isNullOrBlank() &&
                 !crossCheckedGeocoderStreet.isNullOrBlank()
-            val isActiveNavHighwayStep = RadarAppState.navStepPreview.value?.isHighwayRoad == true ||
-                LocationDrivingModeClassifier.isExplicitHighwayMetadata(
-                    roadName = RadarAppState.activeNavigationState.value.currentRoad,
-                    roadUseTags = emptyList()
+            val navSnapshotForHighway = RadarAppState.activeNavigationState.value
+            val stepRoadForHighway = navSnapshotForHighway.activeStep?.roadName?.takeIf { it.isNotBlank() }
+                ?: RadarAppState.navStepPreview.value?.roadName?.takeIf { it.isNotBlank() }
+                ?: navSnapshotForHighway.currentRoad.takeIf { it.isNotBlank() }
+            val isActiveNavHighwayStep = navSnapshotForHighway.isActive && (
+                RadarAppState.navStepPreview.value?.isHighwayRoad == true ||
+                    LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                        roadName = stepRoadForHighway,
+                        roadUseTags = emptyList()
+                    )
                 )
             val isHighwayContext = shouldBlockResidentialFallbackOnMotorway(
                 isActiveNav = isActiveNavAtLaunch,
@@ -7313,8 +7699,29 @@ class RadarForegroundService : Service() {
             if (!preserveExistingHouseNum) {
                 lastKnownStreet = debouncedStreet
             }
-            if (!isActiveNavNow) {
-                val effectiveRoadName = if (preserveExistingHouseNum) lastKnownStreet else debouncedStreet
+            val effectiveRoadName = if (preserveExistingHouseNum) lastKnownStreet else debouncedStreet
+            val currentNavAfterGeocode = RadarAppState.activeNavigationState.value
+            val latestStepRoadForHighway = currentNavAfterGeocode.activeStep?.roadName?.takeIf { it.isNotBlank() }
+                ?: RadarAppState.navStepPreview.value?.roadName?.takeIf { it.isNotBlank() }
+                ?: currentNavAfterGeocode.currentRoad.takeIf { it.isNotBlank() }
+            val latestIsHighwayStep = currentNavAfterGeocode.isActive && (
+                RadarAppState.navStepPreview.value?.isHighwayRoad == true ||
+                    LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                        roadName = latestStepRoadForHighway,
+                        roadUseTags = emptyList()
+                    )
+                )
+            val staleGarageNow = garageLockedRoadName?.takeIf {
+                it.isNotBlank() && favoriteStreetLockState.lockedStreet.isNullOrBlank()
+            }
+            if (shouldPublishCurrentRoadNameUpdate(
+                    currentPublishedRoad = RadarAppState.currentRoadName.value,
+                    candidateRoad = effectiveRoadName,
+                    isActiveNav = currentNavAfterGeocode.isActive,
+                    isActiveNavHighwayStep = latestIsHighwayStep,
+                    staleGarageStreet = staleGarageNow
+                )
+            ) {
                 if (RadarAppState.currentRoadName.value != effectiveRoadName) {
                     RadarAppState.updateCurrentRoadName(effectiveRoadName)
                 }
@@ -7888,6 +8295,40 @@ class RadarForegroundService : Service() {
     }
 
     private fun scheduleIdea01PromotedRlcRecompute() {
+        if (isShuttingDown) return
+        val nowMs = System.currentTimeMillis()
+        val shouldStartNow = synchronized(idea01RecomputeLock) {
+            if (shouldStartIdea01Recompute(
+                    lastStartedAtMs = idea01RecomputeLastStartedAtMs,
+                    nowMs = nowMs,
+                    inFlight = idea01RecomputeInFlight,
+                    minIntervalMs = IDEA01_RECOMPUTE_MIN_INTERVAL_MS
+                )
+            ) {
+                idea01RecomputeInFlight = true
+                idea01RecomputePendingTrailing = false
+                idea01RecomputeLastStartedAtMs = nowMs
+                idea01TrailingDelayJob?.cancel()
+                idea01TrailingDelayJob = null
+                true
+            } else {
+                if (idea01RecomputeInFlight) {
+                    idea01RecomputePendingTrailing = true
+                } else if (idea01TrailingDelayJob?.isActive != true) {
+                    val elapsedMs = (nowMs - idea01RecomputeLastStartedAtMs).coerceAtLeast(0L)
+                    val remainingMs = (IDEA01_RECOMPUTE_MIN_INTERVAL_MS - elapsedMs).coerceAtLeast(1L)
+                    idea01TrailingDelayJob = serviceScope.launch(Dispatchers.Default) {
+                        delay(remainingMs)
+                        if (!isShuttingDown) {
+                            scheduleIdea01PromotedRlcRecompute()
+                        }
+                    }
+                }
+                false
+            }
+        }
+        if (!shouldStartNow) return
+
         val externalNodes = roadControlLearningEngine.currentCachedExternalNodes().ifEmpty {
             RadarAppState.cachedOsmRoadControls.value.map { cached ->
                 ExternalRoadControlNode(
@@ -7904,10 +8345,9 @@ class RadarForegroundService : Service() {
         val autoMuteZones = cachedAutoMuteZones
         val demotedEntries = RadarAppState.demotedRlcPromotions.value
         val existingPromoted = RadarAppState.promotedRlcCameras.value
-        val evalNowMs = System.currentTimeMillis()
-        idea01PromotionRecomputeJob?.cancel()
         idea01PromotionRecomputeJob = serviceScope.launch(Dispatchers.Default) {
             try {
+                val recomputeContext = currentCoroutineContext()
                 val nextPromoted = computeIdea01PromotedRlcCamerasSnapshot(
                     externalNodes = externalNodes,
                     learnedControls = learnedControls,
@@ -7915,27 +8355,32 @@ class RadarForegroundService : Service() {
                     autoMuteZones = autoMuteZones,
                     demotedEntries = demotedEntries,
                     existingPromoted = existingPromoted,
-                    nowMs = evalNowMs
+                    nowMs = nowMs,
+                    isCancelled = { !recomputeContext.isActive }
                 )
-                if (nextPromoted != RadarAppState.promotedRlcCameras.value) {
-                    RadarAppState.updatePromotedRlcCameras(nextPromoted)
-                    recomputeUpcomingRoadControlsNow()
-                    val loc = RadarAppState.currentLocation.value
-                    if (loc != null && loc.latitude.isFinite() && loc.longitude.isFinite()) {
-                        evaluateTrafficCamerasAhead(
-                            location = loc,
-                            speedMph = RadarAppState.currentSpeedMph.value,
-                            settings = RadarAppState.settings.value,
-                            nowMs = System.currentTimeMillis()
-                        )
-                    } else {
-                        val activeAlertCamId = RadarAppState.activeCameraAlert.value?.camera?.id
-                        if (activeAlertCamId != null &&
-                            activeAlertCamId.startsWith("idea01_rlc_") &&
-                            nextPromoted.none { it.id == activeAlertCamId }
-                        ) {
-                            RadarAppState.updateCorroboratedRlcPillActive(false)
-                            RadarAppState.updateActiveCameraAlert(null)
+                if (!recomputeContext.isActive || isShuttingDown) return@launch
+                withContext(Dispatchers.Main.immediate) {
+                    if (isShuttingDown || !isActive) return@withContext
+                    if (nextPromoted != RadarAppState.promotedRlcCameras.value) {
+                        RadarAppState.updatePromotedRlcCameras(nextPromoted)
+                        recomputeUpcomingRoadControlsNow()
+                        val loc = RadarAppState.currentLocation.value
+                        if (loc != null && loc.latitude.isFinite() && loc.longitude.isFinite()) {
+                            evaluateTrafficCamerasAhead(
+                                location = loc,
+                                speedMph = RadarAppState.currentSpeedMph.value,
+                                settings = RadarAppState.settings.value,
+                                nowMs = System.currentTimeMillis()
+                            )
+                        } else {
+                            val activeAlertCamId = RadarAppState.activeCameraAlert.value?.camera?.id
+                            if (activeAlertCamId != null &&
+                                activeAlertCamId.startsWith("idea01_rlc_") &&
+                                nextPromoted.none { it.id == activeAlertCamId }
+                            ) {
+                                RadarAppState.updateCorroboratedRlcPillActive(false)
+                                RadarAppState.updateActiveCameraAlert(null)
+                            }
                         }
                     }
                 }
@@ -7943,6 +8388,36 @@ class RadarForegroundService : Service() {
                 throw ce
             } catch (_: Throwable) {
                 // Non-fatal IDEA-01 reactive promotion recompute guard
+            } finally {
+                var triggerImmediateTrailing = false
+                synchronized(idea01RecomputeLock) {
+                    idea01RecomputeInFlight = false
+                    if (!isShuttingDown && idea01RecomputePendingTrailing) {
+                        idea01RecomputePendingTrailing = false
+                        val finishNowMs = System.currentTimeMillis()
+                        if (shouldStartIdea01Recompute(
+                                lastStartedAtMs = idea01RecomputeLastStartedAtMs,
+                                nowMs = finishNowMs,
+                                inFlight = false,
+                                minIntervalMs = IDEA01_RECOMPUTE_MIN_INTERVAL_MS
+                            )
+                        ) {
+                            triggerImmediateTrailing = true
+                        } else if (idea01TrailingDelayJob?.isActive != true) {
+                            val elapsedMs = (finishNowMs - idea01RecomputeLastStartedAtMs).coerceAtLeast(0L)
+                            val remainingMs = (IDEA01_RECOMPUTE_MIN_INTERVAL_MS - elapsedMs).coerceAtLeast(1L)
+                            idea01TrailingDelayJob = serviceScope.launch(Dispatchers.Default) {
+                                delay(remainingMs)
+                                if (!isShuttingDown) {
+                                    scheduleIdea01PromotedRlcRecompute()
+                                }
+                            }
+                        }
+                    }
+                }
+                if (triggerImmediateTrailing && !isShuttingDown) {
+                    scheduleIdea01PromotedRlcRecompute()
+                }
             }
         }
     }
@@ -8401,6 +8876,7 @@ class RadarForegroundService : Service() {
         val favs = RadarAppState.favoriteDestinations.value
         val lossZones = cachedGpsLossZones
         val routePts = RadarAppState.routePoints.value
+        val surfacedUpcoming = RadarAppState.upcomingRoadControls.value
         val corridorWidth = settings.corridorWidthMeters.toDouble()
         val mergedCameras = TrafficCameraRepository.mergedCachedAndLiveCameras(
             cachedCameras = baseCachedCamerasForMerge(),
@@ -8412,17 +8888,25 @@ class RadarForegroundService : Service() {
         roadControlTickJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
                 RadarAppState.evaluatePassengerMotionLockStaleness(nowMs)
-                val passEval = roadControlLearningEngine.evaluateLiveStopSignPass(
+                val passEval = roadControlLearningEngine.evaluateLiveTwoStopSignRuleTick(
                     location = snapshotLoc,
                     speedMph = speedMph,
+                    surfacedUpcomingControls = surfacedUpcoming,
                     routePoints = routePts,
                     nowMs = nowMs
                 )
                 if (passEval.changed) {
-                    RoadControlLearningEngine.saveIgnoredStopSigns(
-                        ignoredStopSignsFile(),
-                        passEval.updatedEntries
-                    )
+                    val entriesToPersist = passEval.updatedEntries
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            synchronized(ignoredStopSignsIoLock) {
+                                RoadControlLearningEngine.saveIgnoredStopSigns(
+                                    ignoredStopSignsFile(),
+                                    entriesToPersist
+                                )
+                            }
+                        }
+                    }
                     if (passEval.newlyIgnoredNodeIds.isNotEmpty()) {
                         RadarAppState.appendLog(
                             "ROAD CTRL",
@@ -8446,6 +8930,13 @@ class RadarForegroundService : Service() {
                     trafficCameras = mergedCameras
                 )
                 RadarAppState.updateUpcomingRoadControls(upcoming)
+                if (passEval.changed && !isShuttingDown) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (!isShuttingDown) {
+                            recomputeUpcomingRoadControlsNow()
+                        }
+                    }
+                }
             }
         }
     }
@@ -8525,10 +9016,22 @@ class RadarForegroundService : Service() {
             return
         }
 
-        val cooldownElapsed = (nowMs - lastCameraAnnouncedAtMs) > 35_000L
-        if (cam.id != lastCameraAnnouncedId || cooldownElapsed) {
-            lastCameraAnnouncedId = cam.id
-            lastCameraAnnouncedAtMs = nowMs
+        val shouldAnnounceNow = synchronized(cameraAnnounceLock) {
+            if (shouldAnnounceStaticCamera(
+                    lastAnnouncedId = lastCameraAnnouncedId,
+                    lastAnnouncedAtMs = lastCameraAnnouncedAtMs,
+                    cameraId = cam.id,
+                    nowMs = nowMs
+                )
+            ) {
+                lastCameraAnnouncedId = cam.id
+                lastCameraAnnouncedAtMs = nowMs
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldAnnounceNow) {
             val distFeet = (activeCam.distanceMeters * 3.2808399).roundToInt()
             val distLabel = if (distFeet >= 1000) {
                 String.format(Locale.US, "%.1f mi ahead", activeCam.distanceMeters / 1609.344)
@@ -8670,6 +9173,14 @@ class RadarForegroundService : Service() {
         val settings = RadarAppState.settings.value
         val activeDriverMode = RadarAppState.driverMode.value
         val routePts = RadarAppState.routePoints.value
+        val routeProjectionCache = synchronized(serviceRouteProjectionLock) {
+            val refreshed = resolveOrRefreshRouteProjectionCache(
+                currentCache = activeServiceRouteProjectionCache,
+                routePoints = routePts
+            )
+            activeServiceRouteProjectionCache = refreshed
+            refreshed
+        }
         val locSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
         val arbitratedSpeedMph = RadarAppState.currentSpeedMph.value
         val speedMph = maxOf(locSpeedMps * 2.23693629, arbitratedSpeedMph)
@@ -8741,7 +9252,9 @@ class RadarForegroundService : Service() {
                     eventLng = rawAlert.lng,
                     carPoint = carPt,
                     carHeadingDeg = bearingDeg,
-                    routePoints = routePts
+                    routePoints = routePts,
+                    routeProjection = routeProjectionCache,
+                    eventKey = rawAlert.id
                 ))
             val isAhead = !passedByBearing && rawAlert.id in aheadIds &&
                 (bearingDeg == null || routePts.size >= 2 || VoiceAlertPolicy.isPointAheadOfVehicle(
@@ -9678,6 +10191,20 @@ class RadarForegroundService : Service() {
         roadControlRecomputeJob = null
         idea01PromotionRecomputeJob?.cancel()
         idea01PromotionRecomputeJob = null
+        idea01TrailingDelayJob?.cancel()
+        idea01TrailingDelayJob = null
+        synchronized(idea01RecomputeLock) {
+            idea01RecomputeInFlight = false
+            idea01RecomputePendingTrailing = false
+            idea01RecomputeLastStartedAtMs = 0L
+        }
+        synchronized(serviceRouteProjectionLock) {
+            activeServiceRouteProjectionCache = null
+        }
+        lastActiveOrArrivedDestinationPoint = null
+        synchronized(garageMuteDiagnosticLogLock) {
+            garageMuteDiagnosticLastEmitByKey.clear()
+        }
         roadControlOsmRefreshJob?.cancel()
         roadControlOsmRefreshJob = null
         roadControlOsmRefreshIsManual = false

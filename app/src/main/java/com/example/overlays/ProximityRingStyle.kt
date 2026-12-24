@@ -4,6 +4,7 @@ import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import com.example.sabre.AheadFilter
+import com.example.sabre.RouteProjectionCache
 import com.example.service.VoiceAlertPolicy
 import com.example.state.LatLngPoint
 import org.osmdroid.views.overlay.Polygon
@@ -72,14 +73,22 @@ object ProximityRingStyle {
         carPoint: LatLngPoint?,
         carHeadingDeg: Double?,
         routePoints: List<LatLngPoint> = emptyList(),
-        thresholdFeet: Double = PASSED_HAZARD_DISMISS_FEET
+        thresholdFeet: Double = PASSED_HAZARD_DISMISS_FEET,
+        routeProjection: RouteProjectionCache? = null,
+        eventKey: String? = null
     ): Boolean {
         if (carPoint == null || !eventLat.isFinite() || !eventLng.isFinite()) return false
         val thresholdMeters = thresholdFeet.coerceAtLeast(0.0) * 0.3048
         val eventPt = LatLngPoint(eventLat, eventLng)
 
-        if (routePoints.size >= 2) {
-            val signed = AheadFilter.signedRouteAheadMeters(carPoint, eventPt, routePoints)
+        if (routePoints.size >= 2 || (routeProjection != null && routeProjection.route.size >= 2)) {
+            val signed = AheadFilter.signedRouteAheadMeters(
+                carPt = carPoint,
+                targetPt = eventPt,
+                route = routePoints,
+                routeProjection = routeProjection,
+                targetKey = eventKey
+            )
             if (signed != null) {
                 val (aheadMeters, eventLateralMeters) = signed
                 if (eventLateralMeters <= ROUTE_CORRIDOR_LATERAL_MAX_METERS &&

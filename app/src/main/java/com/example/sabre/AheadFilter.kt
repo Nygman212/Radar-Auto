@@ -316,8 +316,21 @@ object AheadFilter {
     fun signedRouteAheadMeters(
         carPt: LatLngPoint,
         targetPt: LatLngPoint,
-        route: List<LatLngPoint>
+        route: List<LatLngPoint>,
+        routeProjection: RouteProjectionCache? = null,
+        targetKey: String? = null
     ): Pair<Double, Double>? {
+        if (routeProjection != null && routeProjection.route.size >= 2) {
+            val (carProgress, _) = routeProjection.projectCarWindowed(carPt) ?: return null
+            val (targetProgress, targetLateral) = (
+                if (!targetKey.isNullOrBlank()) {
+                    routeProjection.projectEventCached(targetKey, targetPt)
+                } else {
+                    routeProjection.projectUncached(targetPt)
+                }
+            ) ?: return null
+            return (targetProgress - carProgress) to targetLateral
+        }
         val (carProgress, _) = projectOntoRoute(carPt, route) ?: return null
         val (targetProgress, targetLateral) = projectOntoRoute(targetPt, route) ?: return null
         return (targetProgress - carProgress) to targetLateral
@@ -455,4 +468,160 @@ object AheadFilter {
     }
 
     private fun hypotDist(dx: Double, dy: Double): Double = sqrt(dx * dx + dy * dy)
+}
+
+/**
+ * Pure-JVM per-route spatial projection cache that precomputes [cumulativeMeters] once per route,
+ * memoizes static/quasi-static event projections by `(eventKey, latBits, lngBits)` in a bounded
+ * LRU [LinkedHashMap], and tracks the vehicle's active route segment with a windowed scan
+ * (`±windowSegments`) and automatic off-corridor full-scan fallback.
+ */
+class RouteProjectionCache(
+    val route: List<LatLngPoint>,
+    val routeSignature: Long = computeRouteSignature(route),
+    private val maxMemoEntries: Int = 512
+) {
+    val cumulativeMeters: DoubleArray = DoubleArray(route.size)
+
+    var projectionCount: Int = 0
+        private set
+
+    private var lastBestSegmentIndex: Int = -1
+    private val effectiveMaxMemoEntries: Int = maxMemoEntries.coerceAtLeast(0)
+
+    private data class MemoizedProjection(
+        val latBits: Long,
+        val lngBits: Long,
+        val result: Pair<Double, Double>
+    )
+
+    private data class SegmentScanResult(
+        val alongRouteMeters: Double,
+        val lateralMeters: Double,
+        val bestSegmentIndex: Int
+    )
+
+    private val eventMemo = LinkedHashMap<String, MemoizedProjection>(16, 0.75f, true)
+
+    init {
+        for (i in 1 until route.size) {
+            cumulativeMeters[i] =
+                cumulativeMeters[i - 1] + AheadFilter.haversineMeters(route[i - 1], route[i])
+        }
+    }
+
+    fun projectEventCached(eventKey: String, pt: LatLngPoint): Pair<Double, Double>? {
+        if (route.size < 2) return null
+        val latBits = pt.lat.toRawBits()
+        val lngBits = pt.lng.toRawBits()
+        return synchronized(this) {
+            if (effectiveMaxMemoEntries > 0) {
+                val cached = eventMemo[eventKey]
+                if (cached != null && cached.latBits == latBits && cached.lngBits == lngBits) {
+                    return@synchronized cached.result
+                }
+            }
+            val scanned = scanSegments(pt, 0, route.size - 2)
+            val result = scanned.alongRouteMeters to scanned.lateralMeters
+            if (effectiveMaxMemoEntries > 0) {
+                eventMemo[eventKey] = MemoizedProjection(
+                    latBits = latBits,
+                    lngBits = lngBits,
+                    result = result
+                )
+                while (eventMemo.size > effectiveMaxMemoEntries) {
+                    val eldestKey = eventMemo.entries.iterator().next().key
+                    eventMemo.remove(eldestKey)
+                }
+            }
+            result
+        }
+    }
+
+    fun projectCarWindowed(
+        pt: LatLngPoint,
+        windowSegments: Int = 60,
+        fullScanLateralFallbackMeters: Double = 50.0
+    ): Pair<Double, Double>? {
+        if (route.size < 2) return null
+        val maxSegmentIndex = route.size - 2
+        return synchronized(this) {
+            if (lastBestSegmentIndex < 0) {
+                val full = scanSegments(pt, 0, maxSegmentIndex)
+                lastBestSegmentIndex = full.bestSegmentIndex
+                return@synchronized full.alongRouteMeters to full.lateralMeters
+            }
+            val safeWindow = windowSegments.coerceAtLeast(0)
+            val startIdx = (lastBestSegmentIndex - safeWindow).coerceAtLeast(0)
+            val endIdx = (lastBestSegmentIndex + safeWindow).coerceAtMost(maxSegmentIndex)
+            val windowed = scanSegments(pt, startIdx, endIdx)
+            if (windowed.lateralMeters > fullScanLateralFallbackMeters) {
+                val full = scanSegments(pt, 0, maxSegmentIndex)
+                lastBestSegmentIndex = full.bestSegmentIndex
+                return@synchronized full.alongRouteMeters to full.lateralMeters
+            }
+            lastBestSegmentIndex = windowed.bestSegmentIndex
+            windowed.alongRouteMeters to windowed.lateralMeters
+        }
+    }
+
+    fun projectUncached(pt: LatLngPoint): Pair<Double, Double>? {
+        if (route.size < 2) return null
+        return synchronized(this) {
+            val scanned = scanSegments(pt, 0, route.size - 2)
+            scanned.alongRouteMeters to scanned.lateralMeters
+        }
+    }
+
+    private fun scanSegments(
+        pt: LatLngPoint,
+        startSegmentIndex: Int,
+        endSegmentIndexInclusive: Int
+    ): SegmentScanResult {
+        projectionCount += 1
+        var bestLateral = Double.MAX_VALUE
+        var bestProgress = 0.0
+        var bestIndex = startSegmentIndex
+        for (i in startSegmentIndex..endSegmentIndexInclusive) {
+            val segLen = cumulativeMeters[i + 1] - cumulativeMeters[i]
+            val (perpDist, t) = AheadFilter.pointToSegmentMeters(pt, route[i], route[i + 1])
+            if (perpDist < bestLateral) {
+                bestLateral = perpDist
+                bestProgress = cumulativeMeters[i] + t * segLen
+                bestIndex = i
+            }
+        }
+        return SegmentScanResult(
+            alongRouteMeters = bestProgress,
+            lateralMeters = bestLateral,
+            bestSegmentIndex = bestIndex
+        )
+    }
+
+    companion object {
+        fun computeRouteSignature(route: List<LatLngPoint>): Long {
+            val n = route.size
+            if (n == 0) return 0L
+            val lastIdx = n - 1
+            var h = mix64(0x517cc1b727220a95L, n.toLong())
+            h = foldPoint(h, route[0])
+            h = foldPoint(h, route[lastIdx / 4])
+            h = foldPoint(h, route[lastIdx / 2])
+            h = foldPoint(h, route[((lastIdx.toLong() * 3L) / 4L).toInt()])
+            h = foldPoint(h, route[lastIdx])
+            return h
+        }
+
+        private fun foldPoint(acc: Long, pt: LatLngPoint): Long {
+            val h1 = mix64(acc, pt.lat.toRawBits())
+            return mix64(h1, pt.lng.toRawBits())
+        }
+
+        private fun mix64(acc: Long, value: Long): Long {
+            var z = (acc xor value) * 0x517cc1b727220a95L
+            z = (z xor (z ushr 30)) * 0x2545f4914f6cdd1dL
+            z = (z xor (z ushr 27)) * 0x4cf5ad432745937fL
+            return z xor (z ushr 31)
+        }
+    }
 }

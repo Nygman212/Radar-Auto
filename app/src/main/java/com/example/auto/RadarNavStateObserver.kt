@@ -124,8 +124,7 @@ internal class RadarNavStateObserver(
             RadarAppState.rawSabreAlerts.collect { raw ->
                 screen.rawAlerts = raw
                 screen.hudBinder.onSabreFeedUpdated(raw)
-                screen.surfaceController.appendLiveSabreAlertsToHeatmap(raw)
-                screen.surfaceController.renderSabreMarkers()
+                screen.surfaceController.scheduleCoalescedSabreSurfaceUpdate(raw)
             }
         }
         screen.screenScope.launch {
@@ -625,8 +624,7 @@ internal class RadarNavStateObserver(
         }
         RadarAppState.filteredSabreAlertsLiveData.observe(screen) { alerts ->
             screen.aheadAlerts = alerts
-            screen.surfaceController.appendLiveSabreAlertsToHeatmap(alerts)
-            screen.surfaceController.renderSabreMarkers()
+            screen.surfaceController.scheduleCoalescedSabreSurfaceUpdate(alerts)
             screen.hudBinder.updateHudOverlay()
             screen.surfaceController.refreshVehicleMarkerHeadlights()
         }

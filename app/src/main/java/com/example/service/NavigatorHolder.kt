@@ -405,6 +405,9 @@ object NavigatorHolder {
     private var lastValidForwardHeadingDeg: Double? = null
 
     @Volatile
+    private var lastValidForwardHeadingAtMs: Long = 0L
+
+    @Volatile
     private var quickCycleNoticeDismissJob: Job? = null
 
     private val _isUsingCachedOfflineRoute = MutableStateFlow(false)
@@ -5579,6 +5582,68 @@ object NavigatorHolder {
         return true
     }
 
+    internal const val EFFECTIVE_VEHICLE_BEARING_FALLBACK_MAX_AGE_MS: Long = 3_000L
+    internal const val EFFECTIVE_VEHICLE_BEARING_FALLBACK_MIN_SPEED_MPH: Double = 4.0
+
+    /**
+     * Pure-JVM vehicle heading resolver (`[BUG-03]`):
+     * Prefers accurate live `location.bearing`, falling back to healthy `CAR_LOC` heading, and
+     * finally to `lastValidForwardHeadingDeg` while fresh (`<= 3_000L` ms) and moving (`>= 4.0 mph`).
+     */
+    internal fun resolveEffectiveVehicleBearingDeg(
+        liveBearingDeg: Double?,
+        liveBearingAccurate: Boolean,
+        healthyCarLocBearingDeg: Double?,
+        lastValidForwardHeadingDeg: Double?,
+        lastValidForwardHeadingAtMs: Long,
+        speedMph: Double,
+        nowMs: Long,
+        maxFallbackAgeMs: Long = EFFECTIVE_VEHICLE_BEARING_FALLBACK_MAX_AGE_MS,
+        minFallbackSpeedMph: Double = EFFECTIVE_VEHICLE_BEARING_FALLBACK_MIN_SPEED_MPH
+    ): Double? {
+        if (liveBearingAccurate && liveBearingDeg != null && liveBearingDeg.isFinite()) {
+            return ((liveBearingDeg % 360.0) + 360.0) % 360.0
+        }
+        if (healthyCarLocBearingDeg != null && healthyCarLocBearingDeg.isFinite()) {
+            return ((healthyCarLocBearingDeg % 360.0) + 360.0) % 360.0
+        }
+        val freshFallback = lastValidForwardHeadingDeg != null &&
+            lastValidForwardHeadingDeg.isFinite() &&
+            lastValidForwardHeadingAtMs > 0L &&
+            nowMs >= lastValidForwardHeadingAtMs &&
+            (nowMs - lastValidForwardHeadingAtMs) <= maxFallbackAgeMs.coerceAtLeast(0L) &&
+            speedMph.isFinite() &&
+            speedMph >= minFallbackSpeedMph
+        if (freshFallback) {
+            return ((lastValidForwardHeadingDeg!! % 360.0) + 360.0) % 360.0
+        }
+        return null
+    }
+
+    /**
+     * Pure-JVM perpendicular distance (meters) from [carPoint] to the outgoing maneuver segment
+     * `([stepTarget] -> [nextTarget])`, returning `null` for non-finite coordinates or degenerate
+     * `< 1.0 m` segments.
+     */
+    internal fun computeLateralDistanceToOutgoingLegMeters(
+        carPoint: LatLngPoint,
+        stepTarget: LatLngPoint,
+        nextTarget: LatLngPoint
+    ): Double? {
+        if (!carPoint.lat.isFinite() || !carPoint.lng.isFinite() ||
+            !stepTarget.lat.isFinite() || !stepTarget.lng.isFinite() ||
+            !nextTarget.lat.isFinite() || !nextTarget.lng.isFinite()
+        ) {
+            return null
+        }
+        val segLenMeters = AheadFilter.haversineMeters(stepTarget, nextTarget)
+        if (!segLenMeters.isFinite() || segLenMeters < 1.0) {
+            return null
+        }
+        val (perpMeters, _) = AheadFilter.pointToSegmentMeters(carPoint, stepTarget, nextTarget)
+        return perpMeters.takeIf { it.isFinite() }
+    }
+
     /**
      * Pure-JVM directional-turn & split-junction maneuver progression guard (Morning Drive #3 + Build 111.11.21.2a-1):
      * Prevents approaching or waiting inside a surface intersection / turn pocket from popping or
@@ -5587,8 +5652,8 @@ object NavigatorHolder {
      *    maneuvers or heading-aligned turns; `>= +30.0 m` / `~98 ft` for `>= 35°` directional turns
      *    whose heading has NOT yet rotated toward [nextLegBearingDeg]);
      * 2. Proximity within `STEP_ADVANCE_RADIUS_METERS` combined with confirmed post-turn heading
-     *    alignment onto [nextLegBearingDeg] (and strictly closer to [nextLegBearingDeg] than
-     *    [approachLegBearingDeg] on `>= 20°` turns); or
+     *    alignment onto [nextLegBearingDeg] (widening corner projection grace from `9.0 m` to `18.0 m`
+     *    only when `>= 15.0°` closer to [nextLegBearingDeg] and [lateralToNextLegMeters] `<= 8.0 m`); or
      * 3. Tight intersection-center fallback (`<= [blindFallbackRadiusMeters]`, `9.0 m`) ONLY when
      *    BOTH route projection AND heading telemetry are unavailable.
      */
@@ -5604,7 +5669,10 @@ object NavigatorHolder {
         pastAnchorBufferMeters: Double = SPLIT_JUNCTION_PAST_ANCHOR_METERS,
         postTurnHeadingMaxDeltaDeg: Double = SPLIT_JUNCTION_POST_TURN_HEADING_MAX_DELTA_DEG,
         blindFallbackRadiusMeters: Double = DIRECTIONAL_TURN_BLIND_FALLBACK_RADIUS_METERS,
-        unalignedDirectionalPastBufferMeters: Double = DIRECTIONAL_TURN_UNALIGNED_PAST_ANCHOR_METERS
+        unalignedDirectionalPastBufferMeters: Double = DIRECTIONAL_TURN_UNALIGNED_PAST_ANCHOR_METERS,
+        alignedCornerProjectionGraceMeters: Double = 18.0,
+        lateralToNextLegMeters: Double? = null,
+        maxLateralForWidenedGraceMeters: Double = 8.0
     ): Boolean {
         val safeRadius = if (stepAdvanceRadiusMeters.isFinite()) {
             stepAdvanceRadiusMeters.coerceAtLeast(1.0)
@@ -5620,6 +5688,16 @@ object NavigatorHolder {
             blindFallbackRadiusMeters.coerceIn(1.0, safeRadius)
         } else {
             DIRECTIONAL_TURN_BLIND_FALLBACK_RADIUS_METERS.coerceAtMost(safeRadius)
+        }
+        val safeAlignedCornerGrace = if (alignedCornerProjectionGraceMeters.isFinite()) {
+            maxOf(safeBlindRadius, alignedCornerProjectionGraceMeters)
+        } else {
+            maxOf(safeBlindRadius, 18.0)
+        }
+        val safeMaxLateralForWidenedGrace = if (maxLateralForWidenedGraceMeters.isFinite()) {
+            maxLateralForWidenedGraceMeters.coerceAtLeast(0.0)
+        } else {
+            8.0
         }
         val hasProjection = projectedProgressMeters != null &&
             projectedProgressMeters.isFinite() &&
@@ -5676,17 +5754,39 @@ object NavigatorHolder {
                 return false
             }
             val hasApproachBearing = approachLegBearingDeg != null && approachLegBearingDeg.isFinite()
+            val strictlyCloserToNextBy15Deg = !hasApproachBearing || run {
+                val diffToNext = AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg!!, nextLegBearingDeg!!)
+                val diffToApproach = AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, approachLegBearingDeg!!)
+                (diffToApproach - diffToNext) >= 15.0
+            }
+            val lateralWithinOutgoingLeg = lateralToNextLegMeters != null &&
+                lateralToNextLegMeters.isFinite() &&
+                lateralToNextLegMeters >= 0.0 &&
+                lateralToNextLegMeters <= safeMaxLateralForWidenedGrace
+            val canUseWidenedCornerGrace = strictlyCloserToNextBy15Deg &&
+                lateralWithinOutgoingLeg &&
+                nearManeuverByDist
             if (hasApproachBearing) {
                 val turnAngleDeg = AheadFilter.shortestCircularAngleDiffDeg(approachLegBearingDeg!!, nextLegBearingDeg!!)
                 if (turnAngleDeg >= SPLIT_JUNCTION_MIN_TURN_ANGLE_DEG) {
+                    val cornerGraceMeters = if (canUseWidenedCornerGrace) {
+                        maxOf(safeBlindRadius, safeAlignedCornerGrace)
+                    } else {
+                        safeBlindRadius
+                    }
                     val withinCornerTurnWindow = !hasProjection ||
-                        projectedProgressMeters!! >= (stepTargetOffsetMeters!! - safeBlindRadius)
+                        projectedProgressMeters!! >= (stepTargetOffsetMeters!! - cornerGraceMeters)
                     return withinCornerTurnWindow
                 }
                 if (hasProjection) {
                     return projectedProgressMeters!! >= stepTargetOffsetMeters!!
                 }
                 return distanceToManeuverMeters.isFinite() && distanceToManeuverMeters <= safeBlindRadius
+            }
+            if (canUseWidenedCornerGrace) {
+                val cornerGraceMeters = maxOf(safeBlindRadius, safeAlignedCornerGrace)
+                return !hasProjection ||
+                    projectedProgressMeters!! >= (stepTargetOffsetMeters!! - cornerGraceMeters)
             }
             if (hasProjection) {
                 return projectedProgressMeters!! >= stepTargetOffsetMeters!!
@@ -5777,6 +5877,7 @@ object NavigatorHolder {
                         }
                     if (forwardHeading != null) {
                         lastValidForwardHeadingDeg = forwardHeading
+                        lastValidForwardHeadingAtMs = nowMs
                     }
                 }
                 pruneRejectedCorridors(nowMs = nowMs, currentOrigin = carPt)
@@ -5846,7 +5947,20 @@ object NavigatorHolder {
 
         val destPt = LatLngPoint(plan.destination.lat, plan.destination.lng)
         val distToDestMeters = AheadFilter.haversineMeters(carPt, destPt)
-        val vehicleBearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
+        val liveBearingAccOk = !rawMultipathJump && (
+            !location.hasAccuracy() ||
+                (location.accuracy.isFinite() && location.accuracy > 0f && location.accuracy <= HEADING_MAX_ACCURACY_METERS)
+            )
+        val effectiveVehicleBearingDeg = resolveEffectiveVehicleBearingDeg(
+            liveBearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null,
+            liveBearingAccurate = liveBearingAccOk,
+            healthyCarLocBearingDeg = resolveHealthyCarLocBearingDeg(nowMs),
+            lastValidForwardHeadingDeg = lastValidForwardHeadingDeg,
+            lastValidForwardHeadingAtMs = lastValidForwardHeadingAtMs,
+            speedMph = speedMph,
+            nowMs = nowMs
+        )
+        val vehicleBearingDeg = effectiveVehicleBearingDeg
         val altitudeMeters = if (location.hasAltitude()) location.altitude else null
         val horizontalAccuracy = if (location.hasAccuracy()) location.accuracy else null
 
@@ -6152,6 +6266,13 @@ object NavigatorHolder {
                     previousManeuverPoint = prevStepPoint
                 )
                 val stepNextLegBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
+                val lateralToNextLegMeters = nextStep?.let { next ->
+                    computeLateralDistanceToOutgoingLegMeters(
+                        carPoint = carPt,
+                        stepTarget = stepTarget,
+                        nextTarget = LatLngPoint(next.maneuverLat, next.maneuverLng)
+                    )
+                }
                 if (shouldAdvanceActiveManeuverStep(
                         maneuverDirection = iterStep.maneuverDirection,
                         distanceToManeuverMeters = dStep,
@@ -6159,7 +6280,8 @@ object NavigatorHolder {
                         stepTargetOffsetMeters = stepTargetOffsetMeters,
                         vehicleBearingDeg = vehicleBearingDeg,
                         approachLegBearingDeg = stepApproachLegBearing,
-                        nextLegBearingDeg = stepNextLegBearing
+                        nextLegBearingDeg = stepNextLegBearing,
+                        lateralToNextLegMeters = lateralToNextLegMeters
                     )
                 ) {
                     idx++
@@ -6417,9 +6539,15 @@ object NavigatorHolder {
                         steps = steps,
                         stepIndex = idx + 1
                     )
+                    val followingOutgoingBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx + 1)
+                    val reconciledFollowingRoadName = AddressDisplayFormatter.reconcileContinuationStepRoadCardinal(
+                        stepRoadRaw = following.roadName,
+                        maneuverDirection = following.maneuverDirection,
+                        outgoingBearingDeg = followingOutgoingBearing
+                    )
                     NextNavStepPreview(
                         instruction = following.instruction,
-                        roadName = following.roadName,
+                        roadName = reconciledFollowingRoadName,
                         distanceMeters = fixedFollowingLegMeters,
                         maneuverDirection = following.maneuverDirection,
                         exitNumber = following.exitNumber,
@@ -6436,9 +6564,16 @@ object NavigatorHolder {
             } else {
                 currentStep.maneuverDirection
             }
+            val currentOutgoingBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
+                ?: vehicleBearingDeg
+            val reconciledCurrentStepRoadName = AddressDisplayFormatter.reconcileContinuationStepRoadCardinal(
+                stepRoadRaw = currentStep.roadName,
+                maneuverDirection = resolvedDirection,
+                outgoingBearingDeg = currentOutgoingBearing
+            )
             val stepPreview = NavStepPreview(
                 instruction = resolvedInstruction,
-                roadName = currentStep.roadName,
+                roadName = reconciledCurrentStepRoadName,
                 distanceMeters = stepDist,
                 remainingMeters = totalRemainingMeters,
                 remainingSeconds = etaSec,
@@ -6465,10 +6600,14 @@ object NavigatorHolder {
                     RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY)
             val rawCurrentRoadForNavState = resolveCurrentRoadForNavState(
                 currentRoadName = RadarAppState.currentRoadName.value,
-                activeStepRoadName = currentStep.roadName,
+                activeStepRoadName = reconciledCurrentStepRoadName,
                 isHighway = isCurrentSegmentOnHighway
             )
-            val guardedCurrentRoadForNavState = if (allowFinalApproachHouseNumber) {
+            val arrivalDestMatchesCurrentRoad = totalRemainingMeters in 1..75 && (
+                AddressDisplayFormatter.doStreetNamesMatch(rawCurrentRoadForNavState, plan.destination.address) ||
+                    AddressDisplayFormatter.doStreetNamesMatch(rawCurrentRoadForNavState, plan.destination.name)
+                )
+            val guardedCurrentRoadForNavState = if (allowFinalApproachHouseNumber || arrivalDestMatchesCurrentRoad) {
                 rawCurrentRoadForNavState
             } else {
                 AddressDisplayFormatter.stripHouseNumber(rawCurrentRoadForNavState)
@@ -6575,6 +6714,7 @@ object NavigatorHolder {
         clearAlternativeCycleTracking()
         clearPreservedTraversedRouteTail()
         lastValidForwardHeadingDeg = null
+        lastValidForwardHeadingAtMs = 0L
         rerouteInFlight = false
         offRouteStrikeCount = 0
         fastOffCourseConsecutiveTicks = 0
@@ -6611,6 +6751,7 @@ object NavigatorHolder {
         clearRejectedCorridors()
         clearAlternativeCycleTracking()
         lastValidForwardHeadingDeg = null
+        lastValidForwardHeadingAtMs = 0L
         activeStepIndex = 0
         trackedStepIndex = -1
         currentStepInitialDistanceMeters = 0

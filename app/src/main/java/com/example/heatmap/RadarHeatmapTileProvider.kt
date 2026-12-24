@@ -9,10 +9,14 @@ import android.os.SystemClock
 import android.util.LruCache
 import com.example.state.AlertEncounter
 import com.example.state.SabreHistoricalAlert
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.osmdroid.util.BoundingBox
@@ -24,7 +28,10 @@ import java.util.Arrays
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.ln
@@ -34,6 +41,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sinh
+import kotlin.math.sqrt
 
 data class HeatmapTileData(
     val width: Int,
@@ -103,6 +111,7 @@ class RadarHeatmapTileProvider(
     }
 
     private val dataLock = Any()
+    private var mutationSeq: Long = 0L
     private val historicalEncounters = LinkedHashMap<String, AlertEncounter>()
     private val liveAppendedEncounters = LinkedHashMap<String, AlertEncounter>()
     private val historicalSabreAlerts = LinkedHashMap<String, SabreHistoricalAlert>()
@@ -348,6 +357,56 @@ class RadarHeatmapTileProvider(
             }
         }
 
+        private const val EARTH_RADIUS_METERS = 6_371_000.0
+
+        private fun haversineDistanceMeters(
+            lat1: Double,
+            lng1: Double,
+            lat2: Double,
+            lng2: Double
+        ): Double {
+            val dLat = Math.toRadians(lat2 - lat1)
+            val dLng = Math.toRadians(lng2 - lng1)
+            val sinHalfLat = sin(dLat * 0.5)
+            val sinHalfLng = sin(dLng * 0.5)
+            val a = sinHalfLat * sinHalfLat +
+                cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sinHalfLng * sinHalfLng
+            val clampedA = a.coerceIn(0.0, 1.0)
+            return 2.0 * EARTH_RADIUS_METERS * atan2(sqrt(clampedA), sqrt(1.0 - clampedA))
+        }
+
+        internal fun shouldRefreshLiveSabreHeatmapEntry(
+            previous: SabreHistoricalAlert?,
+            candidate: SabreHistoricalAlert,
+            positionToleranceMeters: Double = 8.0
+        ): Boolean {
+            if (previous == null) return true
+            if (previous.type != candidate.type) return true
+            if (previous.hitCount != candidate.hitCount) return true
+            if (!previous.lat.isFinite() || !previous.lng.isFinite() ||
+                !candidate.lat.isFinite() || !candidate.lng.isFinite()
+            ) {
+                return previous.lat.toBits() != candidate.lat.toBits() ||
+                    previous.lng.toBits() != candidate.lng.toBits()
+            }
+            val tolerance = if (positionToleranceMeters.isFinite()) {
+                positionToleranceMeters.coerceAtLeast(0.0)
+            } else {
+                0.0
+            }
+            if (previous.lat.toBits() == candidate.lat.toBits() &&
+                previous.lng.toBits() == candidate.lng.toBits()
+            ) {
+                return false
+            }
+            return haversineDistanceMeters(
+                lat1 = previous.lat,
+                lng1 = previous.lng,
+                lat2 = candidate.lat,
+                lng2 = candidate.lng
+            ) > tolerance
+        }
+
         private fun computeSabreSignature(alerts: List<SabreHistoricalAlert>): Int {
             var hash = alerts.size
             for (i in alerts.indices) {
@@ -357,7 +416,6 @@ class RadarHeatmapTileProvider(
                 hash = 31 * hash + a.lng.toBits().hashCode()
                 hash = 31 * hash + a.hitCount
                 hash = 31 * hash + a.type.ordinal
-                hash = 31 * hash + a.lastSeenMs.hashCode()
             }
             return hash
         }
@@ -457,13 +515,17 @@ class RadarHeatmapTileProvider(
      * when [updated] is empty (unless [allowClear] is explicitly true) and merging any live
      * telemetry encounters that were appended prior to Room persistence.
      */
-    fun updateEncounters(updated: List<AlertEncounter>, allowClear: Boolean = false): Boolean =
+    fun updateEncounters(updated: List<AlertEncounter>, allowClear: Boolean = false): Boolean {
+        val merged: List<AlertEncounter>
+        val newSig: Int
+        val seq: Long
         synchronized(dataLock) {
             if (updated.isEmpty()) {
                 if (!allowClear && (projectedPoints.isNotEmpty() || historicalEncounters.isNotEmpty() || liveAppendedEncounters.isNotEmpty())) {
                     return false
                 }
                 val hadData = projectedPoints.isNotEmpty() || historicalEncounters.isNotEmpty() || liveAppendedEncounters.isNotEmpty()
+                mutationSeq++
                 historicalEncounters.clear()
                 liveAppendedEncounters.clear()
                 projectedPoints = emptyArray()
@@ -483,14 +545,22 @@ class RadarHeatmapTileProvider(
                 }
                 liveAppendedEncounters.remove(enc.id)
             }
-            val merged = buildMergedEncountersLocked()
-            val newSig = computeSignature(merged)
+            merged = buildMergedEncountersLocked()
+            newSig = computeSignature(merged)
             if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
                 return false
             }
-            val nextProjected = projectAndSort(merged)
+            seq = ++mutationSeq
+        }
+
+        val nextProjected = projectAndSort(merged)
+
+        return synchronized(dataLock) {
+            if (seq != mutationSeq) {
+                return@synchronized false
+            }
             if (nextProjected.isEmpty() && !allowClear && projectedPoints.isNotEmpty()) {
-                return false
+                return@synchronized false
             }
             projectedPoints = nextProjected
             lastDatasetSignature = newSig
@@ -498,14 +568,18 @@ class RadarHeatmapTileProvider(
             datasetGeneration.incrementAndGet()
             true
         }
+    }
 
     /**
      * Appends live Uniden R8 telemetry encounters onto the retained historical dataset without
      * overwriting or dropping previously loaded Room history.
      */
-    fun appendLiveEncounters(live: List<AlertEncounter>): Boolean =
+    fun appendLiveEncounters(live: List<AlertEncounter>): Boolean {
+        if (live.isEmpty()) return false
+        val merged: List<AlertEncounter>
+        val newSig: Int
+        val seq: Long
         synchronized(dataLock) {
-            if (live.isEmpty()) return false
             var anyAdded = false
             for (i in live.indices) {
                 val enc = live[i]
@@ -527,30 +601,44 @@ class RadarHeatmapTileProvider(
                 val oldestKey = liveAppendedEncounters.keys.firstOrNull() ?: break
                 liveAppendedEncounters.remove(oldestKey)
             }
-            val merged = buildMergedEncountersLocked()
-            val newSig = computeSignature(merged)
+            merged = buildMergedEncountersLocked()
+            newSig = computeSignature(merged)
             if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
                 return false
             }
-            projectedPoints = projectAndSort(merged)
+            seq = ++mutationSeq
+        }
+
+        val nextProjected = projectAndSort(merged)
+
+        return synchronized(dataLock) {
+            if (seq != mutationSeq) {
+                return@synchronized false
+            }
+            projectedPoints = nextProjected
             lastDatasetSignature = newSig
             lastInputCount = merged.size
             datasetGeneration.incrementAndGet()
             true
         }
+    }
 
     /**
      * Updates the historical WzSabre alert dataset while preserving last-known-good state
      * when [updated] is empty (unless [allowClear] is explicitly true) and merging any live
      * SABRE alerts appended prior to Room persistence.
      */
-    fun updateSabreAlerts(updated: List<SabreHistoricalAlert>, allowClear: Boolean = false): Boolean =
+    fun updateSabreAlerts(updated: List<SabreHistoricalAlert>, allowClear: Boolean = false): Boolean {
+        val merged: List<SabreHistoricalAlert>
+        val newSig: Int
+        val seq: Long
         synchronized(dataLock) {
             if (updated.isEmpty()) {
                 if (!allowClear && (projectedPoints.isNotEmpty() || historicalSabreAlerts.isNotEmpty() || liveAppendedSabreAlerts.isNotEmpty())) {
                     return false
                 }
                 val hadData = projectedPoints.isNotEmpty() || historicalSabreAlerts.isNotEmpty() || liveAppendedSabreAlerts.isNotEmpty()
+                mutationSeq++
                 historicalSabreAlerts.clear()
                 liveAppendedSabreAlerts.clear()
                 projectedPoints = emptyArray()
@@ -568,14 +656,22 @@ class RadarHeatmapTileProvider(
                 historicalSabreAlerts[alert.id] = alert
                 liveAppendedSabreAlerts.remove(alert.id)
             }
-            val merged = buildMergedSabreLocked()
-            val newSig = computeSabreSignature(merged)
+            merged = buildMergedSabreLocked()
+            newSig = computeSabreSignature(merged)
             if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
                 return false
             }
-            val nextProjected = projectSabreAndSort(merged)
+            seq = ++mutationSeq
+        }
+
+        val nextProjected = projectSabreAndSort(merged)
+
+        return synchronized(dataLock) {
+            if (seq != mutationSeq) {
+                return@synchronized false
+            }
             if (nextProjected.isEmpty() && !allowClear && projectedPoints.isNotEmpty()) {
-                return false
+                return@synchronized false
             }
             projectedPoints = nextProjected
             lastDatasetSignature = newSig
@@ -583,14 +679,18 @@ class RadarHeatmapTileProvider(
             datasetGeneration.incrementAndGet()
             true
         }
+    }
 
     /**
      * Appends live WzSabre trap alerts onto the retained historical dataset without overwriting
      * or wiping previously loaded historical trap zones.
      */
-    fun appendLiveSabreAlerts(live: List<SabreHistoricalAlert>): Boolean =
+    fun appendLiveSabreAlerts(live: List<SabreHistoricalAlert>): Boolean {
+        if (live.isEmpty()) return false
+        val merged: List<SabreHistoricalAlert>
+        val newSig: Int
+        val seq: Long
         synchronized(dataLock) {
-            if (live.isEmpty()) return false
             var anyAdded = false
             for (i in live.indices) {
                 val alert = live[i]
@@ -600,7 +700,7 @@ class RadarHeatmapTileProvider(
                     continue
                 }
                 val prev = liveAppendedSabreAlerts[alert.id] ?: historicalSabreAlerts[alert.id]
-                if (prev != alert) {
+                if (shouldRefreshLiveSabreHeatmapEntry(previous = prev, candidate = alert)) {
                     liveAppendedSabreAlerts[alert.id] = alert
                     anyAdded = true
                 }
@@ -610,19 +710,30 @@ class RadarHeatmapTileProvider(
                 val oldestKey = liveAppendedSabreAlerts.keys.firstOrNull() ?: break
                 liveAppendedSabreAlerts.remove(oldestKey)
             }
-            val merged = buildMergedSabreLocked()
-            val newSig = computeSabreSignature(merged)
+            merged = buildMergedSabreLocked()
+            newSig = computeSabreSignature(merged)
             if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
                 return false
             }
-            projectedPoints = projectSabreAndSort(merged)
+            seq = ++mutationSeq
+        }
+
+        val nextProjected = projectSabreAndSort(merged)
+
+        return synchronized(dataLock) {
+            if (seq != mutationSeq) {
+                return@synchronized false
+            }
+            projectedPoints = nextProjected
             lastDatasetSignature = newSig
             lastInputCount = merged.size
             datasetGeneration.incrementAndGet()
             true
         }
+    }
 
     fun clearData(): Boolean = synchronized(dataLock) {
+        mutationSeq++
         val hadData = projectedPoints.isNotEmpty() ||
             historicalEncounters.isNotEmpty() ||
             liveAppendedEncounters.isNotEmpty() ||
@@ -970,8 +1081,16 @@ class HeatmapOsmdroidOverlay(
     }
 
     private val scopeLock = Any()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val tileRasterDispatcher = Dispatchers.Default.limitedParallelism(2)
     @Volatile
-    private var renderScope: CoroutineScope = createRenderScope()
+    private var renderParentJob: CompletableJob = SupervisorJob()
+    @Volatile
+    private var generationJob: CompletableJob = SupervisorJob(renderParentJob)
+    @Volatile
+    private var renderScope: CoroutineScope = CoroutineScope(generationJob + tileRasterDispatcher)
+    internal val activeGenerationJob: Job
+        get() = generationJob
     private val generation = AtomicInteger(0)
     private val lastObservedProviderGeneration = AtomicInteger(tileProvider.cacheGeneration)
     private val bitmapCache = LruCache<Long, Bitmap>(160)
@@ -1031,8 +1150,18 @@ class HeatmapOsmdroidOverlay(
         }
     }
 
-    private fun createRenderScope(): CoroutineScope =
-        CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private fun rotateGenerationScopeLocked(): CoroutineScope {
+        generationJob.cancelChildren()
+        generationJob.cancel()
+        val parent = if (renderParentJob.isActive) {
+            renderParentJob
+        } else {
+            SupervisorJob().also { renderParentJob = it }
+        }
+        val nextGenJob = SupervisorJob(parent)
+        generationJob = nextGenJob
+        return CoroutineScope(nextGenJob + tileRasterDispatcher).also { renderScope = it }
+    }
 
     internal fun ensureRenderScope(): CoroutineScope {
         val current = renderScope
@@ -1042,7 +1171,7 @@ class HeatmapOsmdroidOverlay(
             if (recheck.isActive) {
                 recheck
             } else {
-                createRenderScope().also { renderScope = it }
+                rotateGenerationScopeLocked()
             }
         }
     }
@@ -1093,6 +1222,9 @@ class HeatmapOsmdroidOverlay(
     fun invalidateTiles(mapView: MapView?) {
         lastObservedProviderGeneration.set(tileProvider.cacheGeneration)
         generation.incrementAndGet()
+        synchronized(scopeLock) {
+            rotateGenerationScopeLocked()
+        }
         bitmapCache.evictAll()
         emptyKeys.clear()
         inFlightKeys.clear()
@@ -1135,13 +1267,17 @@ class HeatmapOsmdroidOverlay(
 
     override fun onDetach(mapView: MapView?) {
         generation.incrementAndGet()
+        synchronized(scopeLock) {
+            generationJob.cancelChildren()
+            generationJob.cancel()
+            renderParentJob.cancelChildren()
+            renderParentJob.cancel()
+            renderScope.cancel()
+        }
         bitmapCache.evictAll()
         emptyKeys.clear()
         inFlightKeys.clear()
         lastDrawnZoom = -1
-        synchronized(scopeLock) {
-            renderScope.cancel()
-        }
         super.onDetach(mapView)
     }
 
@@ -1153,10 +1289,9 @@ class HeatmapOsmdroidOverlay(
         resolveEffectiveTileGridInto(mapView.zoomLevelDouble, bbox, gridBoundsScratch)
         val zoom = gridBoundsScratch.zoom
         val prevZoom = lastDrawnZoom
-        if (prevZoom >= 0 && kotlin.math.abs(zoom - prevZoom) >= TRANSITION_ZOOM_JUMP_THRESHOLD) {
-            // Abrupt multi-level zoom jump (e.g., Route Overview -> active street zoom): bump
-            // generation and clear stale zoomed-out tiles immediately to prevent color-block seams.
-            tileProvider.bumpCacheGeneration()
+        if (prevZoom >= 0 && abs(zoom - prevZoom) >= TRANSITION_ZOOM_JUMP_THRESHOLD) {
+            // Abrupt multi-level zoom jump (e.g., Route Overview -> active street zoom): clear
+            // stale zoomed-out tiles locally one-shot without bumping shared provider generation.
             invalidateTiles(mapView)
         }
         lastDrawnZoom = zoom
@@ -1192,8 +1327,11 @@ class HeatmapOsmdroidOverlay(
                     if (inFlightKeys.add(key)) {
                         activeScope.launch {
                             try {
+                                if (!isActive || gen != generation.get() || providerGen != tileProvider.cacheGeneration) {
+                                    return@launch
+                                }
                                 val bmp = tileProvider.getTileBitmap(tx, ty, zoom)
-                                if (gen != generation.get() || providerGen != tileProvider.cacheGeneration) {
+                                if (!isActive || gen != generation.get() || providerGen != tileProvider.cacheGeneration) {
                                     bmp?.recycle()
                                     return@launch
                                 }

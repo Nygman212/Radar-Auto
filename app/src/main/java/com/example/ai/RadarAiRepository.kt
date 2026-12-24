@@ -7,6 +7,7 @@ import com.example.service.ApiKeyVault
 import com.example.service.MapsConfig
 import com.example.service.SharedHttpClient
 import com.example.state.ActiveThreatUiState
+import com.example.state.AiKeyTier
 import com.example.state.AiModelOverrides
 import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
@@ -22,7 +23,10 @@ import com.example.state.SettingsStore
 import com.example.state.TrackedBogey
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -34,7 +38,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class DriveThreatBrief(
     val riskLevel: String,
@@ -49,6 +55,16 @@ data class EncounterTagResult(
     val tags: List<AlertClassTag>,
     val confidence: Double,
     val explanation: String
+)
+
+internal data class AiTierExecutionPolicy(
+    val effectiveTier: AiKeyTier,
+    val connectTimeoutSec: Long,
+    val readTimeoutSec: Long,
+    val callTimeoutSec: Long,
+    val maxOutputTokens: Int,
+    val thinkingBudgetTokens: Int?,
+    val allowFreeTierFallback: Boolean
 )
 
 /**
@@ -81,10 +97,10 @@ sealed interface GeminiApiResult<out T> {
 /**
  * Direct Gemini REST client routed through [SharedHttpClient] (OkHttp) to
  * `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`:
- * 1) Structured JSON threat & corridor briefing (`aiCopilotModelId`, default `gemini-3.8-flash`).
+ * 1) Structured JSON threat & corridor briefing (`aiCopilotModelId`, default `gemini-4-helium`, Free default `gemini-3.8-flash`).
  * 2) Co-Pilot Q&A grounded in live multi-bogey R8 + SABRE + route telemetry (`aiCopilotModelId`).
  * 3) R8 threat summary for TTS cockpit alerts (`aiCopilotModelId`).
- * 4) Structured JSON encounter class-tagging for radar heat maps (`aiTaggingModelId`, default `gemini-3.5-flash-lite`).
+ * 4) Structured JSON encounter class-tagging for radar heat maps (`aiTaggingModelId`, default `gemini-4-hydrogen`, Free default `gemini-3.5-flash-lite`).
  *
  * Authenticates strictly via the `x-goog-api-key` HTTP header (never query parameters or logs),
  * resolving keys via [ApiKeyVault.effectiveGeminiApiKey] (in-app vault first, then sanitized
@@ -96,6 +112,21 @@ object RadarAiRepository {
     internal const val GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val tagByName = AlertClassTag.entries.associateBy { it.name }
+
+    private val sessionPinLock = Any()
+    private var lastPinnedApiKeyHash: String? = null
+    private var lastPinnedTier: AiKeyTier? = null
+    private val sessionPinnedFallbacks = mutableMapOf<String, String>()
+
+    private data class InFlightTaggingCall(
+        val batchIds: Set<String>,
+        val hasBlankIds: Boolean,
+        val modelKey: String,
+        val deferred: CompletableDeferred<GeminiApiResult<List<EncounterTagResult>>>
+    )
+
+    private val taggingCoalesceLock = Any()
+    private var inFlightTaggingCall: InFlightTaggingCall? = null
 
     private val httpClient: OkHttpClient by lazy {
         SharedHttpClient.clientWithTimeouts(
@@ -266,6 +297,238 @@ object RadarAiRepository {
         put("required", JSONArray(listOf("classifications")))
     }
 
+    private fun canonicalPolicyModelId(modelId: String): String {
+        val cleaned = modelId.trim().removePrefix("models/").lowercase(Locale.US)
+        return if (cleaned == AiModelOverrides.DEPRECATED_MODEL_GEMINI_4_ARGON) {
+            AiModelOverrides.MODEL_GEMINI_4_HELIUM
+        } else {
+            cleaned
+        }
+    }
+
+    internal fun resolveAiTierExecutionPolicy(
+        configuredTier: AiKeyTier,
+        modelId: String,
+        isStructuredJsonTask: Boolean = true,
+        isBackgroundTagging: Boolean = false
+    ): AiTierExecutionPolicy {
+        val cleanModel = canonicalPolicyModelId(modelId)
+        val allowFallback = configuredTier != AiKeyTier.PAID
+        val isFreeFallbackModel =
+            cleanModel == AiModelOverrides.MODEL_GEMINI_3_8_FLASH ||
+                cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_3_8_FLASH}-") ||
+                cleanModel == AiModelOverrides.MODEL_GEMINI_3_5_FLASH_LITE ||
+                cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_3_5_FLASH_LITE}-")
+
+        if (configuredTier == AiKeyTier.FREE || isFreeFallbackModel) {
+            return AiTierExecutionPolicy(
+                effectiveTier = if (configuredTier == AiKeyTier.PAID) AiKeyTier.PAID else AiKeyTier.FREE,
+                connectTimeoutSec = 8L,
+                readTimeoutSec = if (isBackgroundTagging) 22L else 28L,
+                callTimeoutSec = if (isBackgroundTagging) 28L else 34L,
+                maxOutputTokens = if (isStructuredJsonTask) 320 else 512,
+                thinkingBudgetTokens = 0,
+                allowFreeTierFallback = allowFallback
+            )
+        }
+
+        if (
+            cleanModel == AiModelOverrides.MODEL_GEMINI_4_CARBON ||
+            cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_CARBON}-")
+        ) {
+            return AiTierExecutionPolicy(
+                effectiveTier = configuredTier,
+                connectTimeoutSec = 10L,
+                readTimeoutSec = 90L,
+                callTimeoutSec = 105L,
+                maxOutputTokens = if (isStructuredJsonTask) 768 else 1280,
+                thinkingBudgetTokens = 512,
+                allowFreeTierFallback = allowFallback
+            )
+        }
+
+        if (
+            cleanModel == AiModelOverrides.MODEL_GEMINI_4_NEON ||
+            cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_NEON}-")
+        ) {
+            return AiTierExecutionPolicy(
+                effectiveTier = configuredTier,
+                connectTimeoutSec = 10L,
+                readTimeoutSec = 65L,
+                callTimeoutSec = 75L,
+                maxOutputTokens = if (isStructuredJsonTask) 768 else 1024,
+                thinkingBudgetTokens = 256,
+                allowFreeTierFallback = allowFallback
+            )
+        }
+
+        if (
+            cleanModel == AiModelOverrides.MODEL_GEMINI_4_HELIUM ||
+            cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_HELIUM}-") ||
+            cleanModel == AiModelOverrides.MODEL_GEMINI_4_HYDROGEN ||
+            cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_HYDROGEN}-")
+        ) {
+            return AiTierExecutionPolicy(
+                effectiveTier = configuredTier,
+                connectTimeoutSec = 8L,
+                readTimeoutSec = if (isBackgroundTagging) 16L else 20L,
+                callTimeoutSec = if (isBackgroundTagging) 20L else 25L,
+                maxOutputTokens = if (isStructuredJsonTask) 384 else 640,
+                thinkingBudgetTokens = 0,
+                allowFreeTierFallback = allowFallback
+            )
+        }
+
+        return AiTierExecutionPolicy(
+            effectiveTier = configuredTier,
+            connectTimeoutSec = 8L,
+            readTimeoutSec = if (isBackgroundTagging) 22L else 28L,
+            callTimeoutSec = if (isBackgroundTagging) 28L else 34L,
+            maxOutputTokens = if (isStructuredJsonTask) 320 else 512,
+            thinkingBudgetTokens = 0,
+            allowFreeTierFallback = allowFallback
+        )
+    }
+
+    private fun lookupPinnedFallback(
+        modelId: String,
+        sessionPinnedFallbacks: Map<String, String>
+    ): String? {
+        if (sessionPinnedFallbacks.isEmpty()) return null
+        val visited = mutableSetOf<String>()
+        var current = modelId.trim()
+        var pinned: String? = null
+        while (visited.add(current.lowercase(Locale.US))) {
+            val next = sessionPinnedFallbacks[current]
+                ?: sessionPinnedFallbacks[current.lowercase(Locale.US)]
+                ?: sessionPinnedFallbacks.entries.firstOrNull {
+                    it.key.trim().equals(current, ignoreCase = true)
+                }?.value
+            val trimmedNext = next?.trim().orEmpty()
+            if (trimmedNext.isEmpty() || trimmedNext.equals(current, ignoreCase = true)) {
+                break
+            }
+            pinned = trimmedNext
+            current = trimmedNext
+        }
+        return pinned
+    }
+
+    internal fun resolveSessionFallbackModelChain(
+        requestedModelId: String,
+        tier: AiKeyTier,
+        isBackgroundTagging: Boolean = false,
+        sessionPinnedFallbacks: Map<String, String> = emptyMap()
+    ): List<String> {
+        val effectiveStart = if (isBackgroundTagging) {
+            AiModelOverrides.effectiveTaggingModelIdForTier(requestedModelId, tier)
+        } else {
+            AiModelOverrides.effectiveCopilotModelIdForTier(requestedModelId, tier)
+        }
+        val startModel = lookupPinnedFallback(effectiveStart, sessionPinnedFallbacks) ?: effectiveStart
+        val ladder = if (tier == AiKeyTier.FREE) {
+            listOf(
+                AiModelOverrides.MODEL_GEMINI_3_8_FLASH,
+                AiModelOverrides.MODEL_GEMINI_3_5_FLASH_LITE
+            )
+        } else {
+            listOf(
+                AiModelOverrides.MODEL_GEMINI_4_HYDROGEN,
+                AiModelOverrides.MODEL_GEMINI_3_8_FLASH,
+                AiModelOverrides.MODEL_GEMINI_3_5_FLASH_LITE
+            )
+        }
+
+        val ladderIndex = ladder.indexOfFirst { it.equals(startModel, ignoreCase = true) }
+        val candidates = if (ladderIndex >= 0) {
+            listOf(startModel) + ladder.drop(ladderIndex + 1)
+        } else {
+            listOf(startModel) + ladder
+        }
+
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<String>(candidates.size)
+        for (candidate in candidates) {
+            val trimmed = candidate.trim()
+            if (trimmed.isNotEmpty() && seen.add(trimmed.lowercase(Locale.US))) {
+                result.add(trimmed)
+            }
+        }
+        return result
+    }
+
+    internal fun resolveThreatSummaryServiceTimeoutMs(
+        tier: AiKeyTier,
+        modelId: String
+    ): Long {
+        if (tier == AiKeyTier.FREE) return 38_000L
+        val cleanModel = canonicalPolicyModelId(modelId)
+        return when {
+            cleanModel == AiModelOverrides.MODEL_GEMINI_4_CARBON ||
+                cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_CARBON}-") -> 110_000L
+            cleanModel == AiModelOverrides.MODEL_GEMINI_4_NEON ||
+                cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_NEON}-") -> 80_000L
+            cleanModel == AiModelOverrides.MODEL_GEMINI_4_HELIUM ||
+                cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_HELIUM}-") ||
+                cleanModel == AiModelOverrides.MODEL_GEMINI_4_HYDROGEN ||
+                cleanModel.startsWith("${AiModelOverrides.MODEL_GEMINI_4_HYDROGEN}-") -> 30_000L
+            else -> 38_000L
+        }
+    }
+
+    internal fun clearSessionFallbackPins() {
+        synchronized(sessionPinLock) {
+            sessionPinnedFallbacks.clear()
+            lastPinnedApiKeyHash = null
+            lastPinnedTier = null
+        }
+    }
+
+    private fun sha256Hex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format(Locale.US, "%02x", b))
+        }
+        return sb.toString()
+    }
+
+    private fun snapshotSessionPinsForScope(
+        apiKeyHash: String,
+        tier: AiKeyTier
+    ): Map<String, String> = synchronized(sessionPinLock) {
+        if (lastPinnedApiKeyHash != apiKeyHash || lastPinnedTier != tier) {
+            sessionPinnedFallbacks.clear()
+            lastPinnedApiKeyHash = apiKeyHash
+            lastPinnedTier = tier
+        }
+        sessionPinnedFallbacks.toMap()
+    }
+
+    private fun recordSessionFallbackPins(
+        apiKeyHash: String,
+        tier: AiKeyTier,
+        failedModels: Collection<String>,
+        workingModel: String
+    ) {
+        val cleanWorking = workingModel.trim()
+        if (cleanWorking.isEmpty() || failedModels.isEmpty()) return
+        synchronized(sessionPinLock) {
+            if (lastPinnedApiKeyHash != apiKeyHash || lastPinnedTier != tier) {
+                sessionPinnedFallbacks.clear()
+                lastPinnedApiKeyHash = apiKeyHash
+                lastPinnedTier = tier
+            }
+            for (failed in failedModels) {
+                val key = failed.trim().lowercase(Locale.US)
+                if (key.isNotEmpty() && !key.equals(cleanWorking, ignoreCase = true)) {
+                    sessionPinnedFallbacks[key] = cleanWorking
+                }
+            }
+        }
+    }
+
     internal fun buildGenerateContentUrl(modelId: String): String {
         val cleanModel = modelId.trim().removePrefix("models/")
         return "$GEMINI_API_BASE_URL/${Uri.encode(cleanModel)}:generateContent"
@@ -276,7 +539,9 @@ object RadarAiRepository {
         userPrompt: String,
         temperature: Double? = null,
         responseMimeType: String? = null,
-        responseSchema: JSONObject? = null
+        responseSchema: JSONObject? = null,
+        maxOutputTokens: Int? = null,
+        thinkingBudgetTokens: Int? = null
     ): String {
         val root = JSONObject()
         root.put(
@@ -298,6 +563,15 @@ object RadarAiRepository {
         if (temperature != null) genConfig.put("temperature", temperature)
         if (!responseMimeType.isNullOrBlank()) genConfig.put("responseMimeType", responseMimeType)
         if (responseSchema != null) genConfig.put("responseSchema", responseSchema)
+        if (maxOutputTokens != null && maxOutputTokens > 0) {
+            genConfig.put("maxOutputTokens", maxOutputTokens)
+        }
+        if (thinkingBudgetTokens != null && thinkingBudgetTokens >= 0) {
+            genConfig.put(
+                "thinkingConfig",
+                JSONObject().put("thinkingBudget", thinkingBudgetTokens)
+            )
+        }
         if (genConfig.length() > 0) {
             root.put("generationConfig", genConfig)
         }
@@ -331,25 +605,27 @@ object RadarAiRepository {
         return withoutStart.removeSuffix("```").trim()
     }
 
-    private suspend fun executeGenerateContent(
+    private fun executeSingleGenerateContentRequest(
+        client: OkHttpClient,
+        apiKey: String,
         modelId: String,
         systemInstruction: String,
         userPrompt: String,
-        temperature: Double? = null,
-        responseMimeType: String? = null,
-        responseSchema: JSONObject? = null,
-        apiKeyOverride: String? = null
-    ): GeminiApiResult<String> = withContext(Dispatchers.IO) {
-        val apiKey = ApiKeyVault.sanitizeApiKey(apiKeyOverride ?: ApiKeyVault.effectiveGeminiApiKey())
-            ?: return@withContext GeminiApiResult.MissingKey()
-
+        temperature: Double?,
+        responseMimeType: String?,
+        responseSchema: JSONObject?,
+        maxOutputTokens: Int?,
+        thinkingBudgetTokens: Int?
+    ): GeminiApiResult<String> {
         val url = buildGenerateContentUrl(modelId)
         val bodyJson = buildGenerateContentRequestBody(
             systemInstruction = systemInstruction,
             userPrompt = userPrompt,
             temperature = temperature,
             responseMimeType = responseMimeType,
-            responseSchema = responseSchema
+            responseSchema = responseSchema,
+            maxOutputTokens = maxOutputTokens,
+            thinkingBudgetTokens = thinkingBudgetTokens
         )
         val request = Request.Builder()
             .url(url)
@@ -360,8 +636,8 @@ object RadarAiRepository {
             .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        try {
-            httpClient.newCall(request).execute().use { response ->
+        return try {
+            client.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val apiErr = runCatching {
@@ -375,11 +651,11 @@ object RadarAiRepository {
                     }
                     val redacted = ApiKeyVault.redactSecrets(friendly)
                     Log.w(TAG, "Gemini REST HTTP ${response.code} for model=$modelId: $redacted")
-                    return@withContext GeminiApiResult.Error(message = redacted, httpCode = response.code)
+                    return GeminiApiResult.Error(message = redacted, httpCode = response.code)
                 }
                 val text = extractTextFromGeminiRestResponse(rawBody)
                 if (text.isBlank()) {
-                    return@withContext GeminiApiResult.Error(
+                    return GeminiApiResult.Error(
                         message = "Gemini returned an empty response.",
                         httpCode = response.code
                     )
@@ -397,38 +673,155 @@ object RadarAiRepository {
         }
     }
 
-    private suspend fun resolveCopilotModelId(
-        overrideModelId: String? = null,
-        context: Context? = null
-    ): String {
-        overrideModelId?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-        if (!RadarAppState.isAiModelOverridesHydrated() && context != null) {
-            runCatching { SettingsStore(context.applicationContext ?: context).getAiCopilotModelId() }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { return it }
+    private suspend fun executeGenerateContent(
+        modelId: String,
+        systemInstruction: String,
+        userPrompt: String,
+        temperature: Double? = null,
+        responseMimeType: String? = null,
+        responseSchema: JSONObject? = null,
+        apiKeyOverride: String? = null,
+        tier: AiKeyTier = RadarAppState.aiModelOverrides.value.aiKeyTier,
+        isStructuredJsonTask: Boolean = !responseMimeType.isNullOrBlank() || responseSchema != null,
+        isBackgroundTagging: Boolean = false
+    ): GeminiApiResult<String> = withContext(Dispatchers.IO) {
+        val apiKey = ApiKeyVault.sanitizeApiKey(apiKeyOverride ?: ApiKeyVault.effectiveGeminiApiKey())
+            ?: return@withContext GeminiApiResult.MissingKey()
+
+        val apiKeyHash = sha256Hex(apiKey)
+        val pinnedSnapshot = snapshotSessionPinsForScope(apiKeyHash, tier)
+        val effectiveRequested = if (isBackgroundTagging) {
+            AiModelOverrides.effectiveTaggingModelIdForTier(modelId, tier)
+        } else {
+            AiModelOverrides.effectiveCopilotModelIdForTier(modelId, tier)
         }
-        return AiModelOverrides.normalizeModelId(
-            RadarAppState.aiCopilotModelId.value,
-            AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+        val modelChain = resolveSessionFallbackModelChain(
+            requestedModelId = modelId,
+            tier = tier,
+            isBackgroundTagging = isBackgroundTagging,
+            sessionPinnedFallbacks = pinnedSnapshot
         )
+
+        val failedModels = mutableListOf<String>()
+        var lastError: GeminiApiResult.Error? = null
+
+        for ((index, candidateModelId) in modelChain.withIndex()) {
+            val policy = resolveAiTierExecutionPolicy(
+                configuredTier = tier,
+                modelId = candidateModelId,
+                isStructuredJsonTask = isStructuredJsonTask,
+                isBackgroundTagging = isBackgroundTagging
+            )
+            val callClient = httpClient.newBuilder()
+                .connectTimeout(policy.connectTimeoutSec, TimeUnit.SECONDS)
+                .readTimeout(policy.readTimeoutSec, TimeUnit.SECONDS)
+                .callTimeout(policy.callTimeoutSec, TimeUnit.SECONDS)
+                .build()
+
+            var attemptResult = executeSingleGenerateContentRequest(
+                client = callClient,
+                apiKey = apiKey,
+                modelId = candidateModelId,
+                systemInstruction = systemInstruction,
+                userPrompt = userPrompt,
+                temperature = temperature,
+                responseMimeType = responseMimeType,
+                responseSchema = responseSchema,
+                maxOutputTokens = policy.maxOutputTokens,
+                thinkingBudgetTokens = policy.thinkingBudgetTokens
+            )
+
+            if (
+                attemptResult is GeminiApiResult.Error &&
+                attemptResult.httpCode == 400 &&
+                policy.thinkingBudgetTokens != null
+            ) {
+                Log.w(
+                    TAG,
+                    "Gemini REST HTTP 400 with thinkingConfig on model=$candidateModelId; retrying once without thinkingConfig"
+                )
+                attemptResult = executeSingleGenerateContentRequest(
+                    client = callClient,
+                    apiKey = apiKey,
+                    modelId = candidateModelId,
+                    systemInstruction = systemInstruction,
+                    userPrompt = userPrompt,
+                    temperature = temperature,
+                    responseMimeType = responseMimeType,
+                    responseSchema = responseSchema,
+                    maxOutputTokens = policy.maxOutputTokens,
+                    thinkingBudgetTokens = null
+                )
+            }
+
+            when (attemptResult) {
+                is GeminiApiResult.Success -> {
+                    if (failedModels.isNotEmpty()) {
+                        val toPin = LinkedHashSet<String>(failedModels.size + 1)
+                        toPin.add(effectiveRequested)
+                        toPin.addAll(failedModels)
+                        recordSessionFallbackPins(
+                            apiKeyHash = apiKeyHash,
+                            tier = tier,
+                            failedModels = toPin,
+                            workingModel = candidateModelId
+                        )
+                    }
+                    return@withContext attemptResult
+                }
+                is GeminiApiResult.MissingKey -> return@withContext attemptResult
+                is GeminiApiResult.Error -> {
+                    lastError = attemptResult
+                    val code = attemptResult.httpCode
+                    val shouldCascade = when {
+                        code == null -> false
+                        policy.allowFreeTierFallback -> code == 403 || code == 404 || code == 429
+                        else -> code == 404
+                    }
+                    if (!shouldCascade || index == modelChain.lastIndex) {
+                        return@withContext attemptResult
+                    }
+                    failedModels.add(candidateModelId)
+                    Log.w(
+                        TAG,
+                        "Gemini REST HTTP $code on model=$candidateModelId (tier=$tier); cascading to fallback=${modelChain[index + 1]}"
+                    )
+                }
+            }
+        }
+
+        lastError ?: GeminiApiResult.Error(message = "Gemini API request failed.")
     }
 
-    private suspend fun resolveTaggingModelId(
+    private suspend fun resolveAiModelOverrides(context: Context? = null): AiModelOverrides {
+        if (!RadarAppState.isAiModelOverridesHydrated() && context != null) {
+            runCatching {
+                SettingsStore(context.applicationContext ?: context).getAiModelOverrides()
+            }.getOrNull()?.let { return it.normalized() }
+        }
+        return RadarAppState.aiModelOverrides.value.normalized()
+    }
+
+    private suspend fun resolveCopilotSelection(
         overrideModelId: String? = null,
         context: Context? = null
-    ): String {
-        overrideModelId?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-        if (!RadarAppState.isAiModelOverridesHydrated() && context != null) {
-            runCatching { SettingsStore(context.applicationContext ?: context).getAiTaggingModelId() }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { return it }
-        }
-        return AiModelOverrides.normalizeModelId(
-            RadarAppState.aiTaggingModelId.value,
-            AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
-        )
+    ): Pair<String, AiKeyTier> {
+        val overrides = resolveAiModelOverrides(context)
+        val tier = overrides.aiKeyTier
+        val rawModel = overrideModelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: overrides.normalizedCopilotModelId
+        return AiModelOverrides.effectiveCopilotModelIdForTier(rawModel, tier) to tier
+    }
+
+    private suspend fun resolveTaggingSelection(
+        overrideModelId: String? = null,
+        context: Context? = null
+    ): Pair<String, AiKeyTier> {
+        val overrides = resolveAiModelOverrides(context)
+        val tier = overrides.aiKeyTier
+        val rawModel = overrideModelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: overrides.normalizedTaggingModelId
+        return AiModelOverrides.effectiveTaggingModelIdForTier(rawModel, tier) to tier
     }
 
     suspend fun generateDriveBriefResult(
@@ -444,7 +837,10 @@ object RadarAiRepository {
         activeThreatUiState: ActiveThreatUiState = RadarAppState.activeThreatUiState.value,
         rfSuppressionReason: String? = RadarAppState.activeAlertSuppressionReason.value
     ): GeminiApiResult<DriveThreatBrief> {
-        val activeModelId = resolveCopilotModelId(overrideModelId = modelId, context = context)
+        val (activeModelId, activeTier) = resolveCopilotSelection(
+            overrideModelId = modelId,
+            context = context
+        )
         val telemetryPrompt = buildTelemetryContext(
             speedMph = speedMph,
             destination = destination,
@@ -468,7 +864,10 @@ object RadarAiRepository {
                 userPrompt = prompt,
                 temperature = 0.3,
                 responseMimeType = "application/json",
-                responseSchema = buildBriefResponseSchema()
+                responseSchema = buildBriefResponseSchema(),
+                tier = activeTier,
+                isStructuredJsonTask = true,
+                isBackgroundTagging = false
             )
         ) {
             is GeminiApiResult.MissingKey -> res
@@ -561,13 +960,19 @@ object RadarAiRepository {
         """.trimIndent()
 
         return flow {
-            val activeModelId = resolveCopilotModelId(overrideModelId = modelId, context = context)
+            val (activeModelId, activeTier) = resolveCopilotSelection(
+                overrideModelId = modelId,
+                context = context
+            )
             when (
                 val res = executeGenerateContent(
                     modelId = activeModelId,
                     systemInstruction = COPILOT_SYSTEM_INSTRUCTION,
                     userPrompt = fullPrompt,
-                    temperature = 0.4
+                    temperature = 0.4,
+                    tier = activeTier,
+                    isStructuredJsonTask = false,
+                    isBackgroundTagging = false
                 )
             ) {
                 is GeminiApiResult.Success -> emit(res.value)
@@ -585,27 +990,114 @@ object RadarAiRepository {
     ): GeminiApiResult<List<EncounterTagResult>> {
         if (encounters.isEmpty()) return GeminiApiResult.Success(emptyList())
         val batch = encounters.take(12)
-        val prompt = buildEncounterTaggingPrompt(batch, allHistoricalEncounters)
-        val activeModelId = resolveTaggingModelId(overrideModelId = modelId, context = context)
-        return when (
-            val res = executeGenerateContent(
-                modelId = activeModelId,
-                systemInstruction = ENCOUNTER_TAG_SYSTEM_INSTRUCTION,
-                userPrompt = prompt,
-                temperature = 0.2,
-                responseMimeType = "application/json",
-                responseSchema = buildEncounterTagResponseSchema()
-            )
-        ) {
-            is GeminiApiResult.MissingKey -> res
-            is GeminiApiResult.Error -> res
-            is GeminiApiResult.Success -> runCatching {
-                GeminiApiResult.Success(parseEncounterTagsJson(stripMarkdownJsonFence(res.value)))
-            }.getOrElse { err ->
-                GeminiApiResult.Error(
-                    message = ApiKeyVault.redactSecrets(err.localizedMessage ?: "Failed to parse encounter tags JSON."),
-                    cause = err
+        val batchIds = batch.map { it.id }.toSet()
+        val hasBlankIds = batchIds.any { it.isBlank() }
+        val modelKey = modelId?.trim()?.lowercase(Locale.US).orEmpty()
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            var ownedDeferred: CompletableDeferred<GeminiApiResult<List<EncounterTagResult>>>? = null
+            var joinCall: InFlightTaggingCall? = null
+            var waitDeferred: CompletableDeferred<GeminiApiResult<List<EncounterTagResult>>>? = null
+
+            synchronized(taggingCoalesceLock) {
+                val active = inFlightTaggingCall
+                when {
+                    active == null -> {
+                        val deferred = CompletableDeferred<GeminiApiResult<List<EncounterTagResult>>>()
+                        inFlightTaggingCall = InFlightTaggingCall(
+                            batchIds = batchIds,
+                            hasBlankIds = hasBlankIds,
+                            modelKey = modelKey,
+                            deferred = deferred
+                        )
+                        ownedDeferred = deferred
+                    }
+                    !hasBlankIds &&
+                        !active.hasBlankIds &&
+                        active.modelKey == modelKey &&
+                        batchIds.all { it in active.batchIds } -> {
+                        joinCall = active
+                    }
+                    else -> {
+                        waitDeferred = active.deferred
+                    }
+                }
+            }
+
+            if (joinCall != null) {
+                val target = joinCall!!
+                val awaited = runCatching { target.deferred.await() }
+                currentCoroutineContext().ensureActive()
+                val coalesced = awaited.getOrNull()
+                if (coalesced != null) {
+                    return when (coalesced) {
+                        is GeminiApiResult.Success -> {
+                            if (batchIds == target.batchIds) {
+                                coalesced
+                            } else {
+                                GeminiApiResult.Success(
+                                    coalesced.value.filter { it.encounterId in batchIds }
+                                )
+                            }
+                        }
+                        is GeminiApiResult.MissingKey -> coalesced
+                        is GeminiApiResult.Error -> coalesced
+                    }
+                }
+                continue
+            }
+
+            if (waitDeferred != null) {
+                runCatching { waitDeferred!!.await() }
+                currentCoroutineContext().ensureActive()
+                continue
+            }
+
+            val activeDeferred = ownedDeferred!!
+            try {
+                val prompt = buildEncounterTaggingPrompt(batch, allHistoricalEncounters)
+                val (activeModelId, activeTier) = resolveTaggingSelection(
+                    overrideModelId = modelId,
+                    context = context
                 )
+                val result = when (
+                    val res = executeGenerateContent(
+                        modelId = activeModelId,
+                        systemInstruction = ENCOUNTER_TAG_SYSTEM_INSTRUCTION,
+                        userPrompt = prompt,
+                        temperature = 0.2,
+                        responseMimeType = "application/json",
+                        responseSchema = buildEncounterTagResponseSchema(),
+                        tier = activeTier,
+                        isStructuredJsonTask = true,
+                        isBackgroundTagging = true
+                    )
+                ) {
+                    is GeminiApiResult.MissingKey -> res
+                    is GeminiApiResult.Error -> res
+                    is GeminiApiResult.Success -> runCatching {
+                        GeminiApiResult.Success(parseEncounterTagsJson(stripMarkdownJsonFence(res.value)))
+                    }.getOrElse { err ->
+                        GeminiApiResult.Error(
+                            message = ApiKeyVault.redactSecrets(
+                                err.localizedMessage ?: "Failed to parse encounter tags JSON."
+                            ),
+                            cause = err
+                        )
+                    }
+                }
+                activeDeferred.complete(result)
+                return result
+            } catch (err: Throwable) {
+                activeDeferred.completeExceptionally(err)
+                throw err
+            } finally {
+                synchronized(taggingCoalesceLock) {
+                    if (inFlightTaggingCall?.deferred === activeDeferred) {
+                        inFlightTaggingCall = null
+                    }
+                }
             }
         }
     }
@@ -853,7 +1345,10 @@ object RadarAiRepository {
         primaryMuteReason: RadarMuteReason? = RadarAppState.activeThreatUiState.value.primaryRadarMuteReason,
         rfSuppressionReason: String? = RadarAppState.activeAlertSuppressionReason.value
     ): GeminiApiResult<R8ThreatSummary> {
-        val activeModelId = resolveCopilotModelId(overrideModelId = modelId, context = context)
+        val (activeModelId, activeTier) = resolveCopilotSelection(
+            overrideModelId = modelId,
+            context = context
+        )
         val telemetryPrompt = buildR8TelemetryPrompt(
             records = records,
             r8State = r8State,
@@ -871,7 +1366,10 @@ object RadarAiRepository {
                 userPrompt = telemetryPrompt,
                 temperature = 0.25,
                 responseMimeType = "application/json",
-                responseSchema = buildR8ThreatResponseSchema()
+                responseSchema = buildR8ThreatResponseSchema(),
+                tier = activeTier,
+                isStructuredJsonTask = true,
+                isBackgroundTagging = false
             )
         ) {
             is GeminiApiResult.MissingKey -> res

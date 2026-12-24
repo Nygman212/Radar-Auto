@@ -1068,6 +1068,31 @@ object TomTomRoutingClient {
         return normalizeExitNumber(match.groupValues[1])
     }
 
+    private val DISPLAY_EXIT_NUMBER_REGEX = Regex(
+        pattern = """\b(?:take\s+)?exit\s+(\d+[A-Za-z]?)\b""",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    internal fun resolveDisplayExitNumber(
+        strictExitNumber: String?,
+        maneuverRaw: String,
+        message: String,
+        instruction: String? = null,
+        roadName: String? = null
+    ): String? {
+        if (!strictExitNumber.isNullOrBlank()) return strictExitNumber.trim()
+        if (maneuverRaw.contains("ROUNDABOUT", ignoreCase = true)) return null
+        val candidates = listOf(message, instruction, roadName)
+        for (candidate in candidates) {
+            if (candidate.isNullOrBlank()) continue
+            val match = DISPLAY_EXIT_NUMBER_REGEX.find(candidate)
+            if (match != null) {
+                return normalizeExitNumber(match.groupValues[1])
+            }
+        }
+        return null
+    }
+
     private fun normalizeExitNumber(raw: String): String {
         val cleaned = raw.trim().removePrefix("Exit").removePrefix("EXIT").removePrefix("exit").trim()
         return cleaned.uppercase(Locale.US)

@@ -15,6 +15,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
@@ -144,6 +145,7 @@ class OverpassRoadControlProvider(
         const val PROVIDER_ID: String = "osm_overpass"
         const val DISPLAY_NAME: String = "OpenStreetMap Overpass"
         const val DEFAULT_QUERY_TIMEOUT_SEC: Int = 25
+        const val OPPORTUNISTIC_QUERY_TIMEOUT_SEC: Int = 15
         const val DUPLICATE_NODE_TOLERANCE_METERS: Double = 8.0
         const val MAX_FETCH_ATTEMPTS: Int = 5
 
@@ -160,6 +162,7 @@ class OverpassRoadControlProvider(
         private const val MILES_TO_METERS: Double = 1609.344
         private const val OVERPASS_CONNECT_TIMEOUT_SEC: Long = 10L
         private const val OVERPASS_READ_TIMEOUT_SEC: Long = 35L
+        const val OPPORTUNISTIC_READ_TIMEOUT_SEC: Long = 20L
 
         val DEFAULT_MIRRORS: List<String> = listOf(
             OverpassCameraClient.PRIMARY_OVERPASS_URL,
@@ -195,6 +198,26 @@ class OverpassRoadControlProvider(
 
         internal fun isRetryableHttpStatus(statusCode: Int): Boolean =
             statusCode == 408 || statusCode == 429 || statusCode in 500..599
+
+        /**
+         * Pure-JVM pass-level mirror exclusion predicate (`[P0-FREEZE-5]`):
+         * - Returns `false` when [isManualRetry] is `true` so explicit manual retries retain full
+         *   mirror round-robin retry budget.
+         * - Returns `true` during opportunistic background driving syncs (`!isManualRetry`) when
+         *   a mirror times out, emits an Overpass runtime remark error, or returns HTTP
+         *   `408`, `429`, `406`, or `500..599` so that mirror is never re-hammered in the same pass.
+         */
+        internal fun shouldExcludeEndpointForPass(
+            httpCode: Int?,
+            isTimeout: Boolean,
+            isOverpassRemark: Boolean,
+            isManualRetry: Boolean = false
+        ): Boolean {
+            if (isManualRetry) return false
+            return isTimeout ||
+                isOverpassRemark ||
+                (httpCode != null && (httpCode == 408 || httpCode == 429 || httpCode == 406 || httpCode in 500..599))
+        }
 
         /**
          * Pure-JVM helper resolving the ordered endpoint list for a road-control fetch:
@@ -570,11 +593,23 @@ class OverpassRoadControlProvider(
             }
 
             val safeRadiusMi = sanitizeRoadControlRadiusMi(request.radiusMiles)
+            val effectiveQueryTimeoutSec = if (request.isManualRetry) {
+                request.queryTimeoutSec
+            } else {
+                minOf(request.queryTimeoutSec, OPPORTUNISTIC_QUERY_TIMEOUT_SEC)
+            }
+            val effectiveHttpClient = if (request.isManualRetry) {
+                httpClient
+            } else {
+                httpClient.newBuilder()
+                    .readTimeout(OPPORTUNISTIC_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    .build()
+            }
             val query = buildOverpassRoadControlsQuery(
                 centerLat = request.centerLat,
                 centerLon = request.centerLon,
                 radiusMiles = safeRadiusMi,
-                timeoutSec = request.queryTimeoutSec
+                timeoutSec = effectiveQueryTimeoutSec
             )
             val maxDistanceMeters = safeRadiusMi * MILES_TO_METERS
             val centerPt = LatLngPoint(request.centerLat, request.centerLon)
@@ -661,7 +696,7 @@ class OverpassRoadControlProvider(
                     if (cleanApiKey != null) {
                         reqBuilder.header("Authorization", "Bearer $cleanApiKey")
                     }
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    effectiveHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         val code = resp.code
                         val contentType = resp.header("Content-Type")
                         val respNowMs = System.currentTimeMillis()
@@ -765,11 +800,13 @@ class OverpassRoadControlProvider(
                 val err = attemptError
                 val httpCode = (err as? OverpassHttpException)?.statusCode
                 val remark = (err as? OverpassRemarkException)?.remark
+                val isTimeout = err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException
+                val isOverpassRemark = remark != null
                 val safeErrMsg = ApiKeyVault.redactSecrets(err?.localizedMessage.orEmpty())
                 val reason = when {
                     httpCode != null -> "HTTP $httpCode"
                     remark != null -> "Overpass Remark"
-                    err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException -> "Timeout"
+                    isTimeout -> "Timeout"
                     err is java.net.UnknownHostException -> "DNS Error"
                     err is java.net.ConnectException -> "Connect Failed"
                     err is javax.net.ssl.SSLException -> "TLS Error"
@@ -798,7 +835,18 @@ class OverpassRoadControlProvider(
                     )
                 }
 
-                if (httpCode != null && !isRetryableHttpStatus(httpCode)) {
+                if (shouldExcludeEndpointForPass(
+                        httpCode = httpCode,
+                        isTimeout = isTimeout,
+                        isOverpassRemark = isOverpassRemark,
+                        isManualRetry = request.isManualRetry
+                    )
+                ) {
+                    nonTransientFailedEndpoints.add(endpointIndex)
+                    if (isCustomEndpoint) {
+                        break
+                    }
+                } else if (httpCode != null && !isRetryableHttpStatus(httpCode)) {
                     nonTransientFailedEndpoints.add(endpointIndex)
                     if (isCustomEndpoint) {
                         break

@@ -2,6 +2,7 @@ package com.example.service
 
 import android.location.Location
 import com.example.overlays.MapOverlaysRepository
+import com.example.sabre.AheadFilter
 import com.example.state.LatLngPoint
 import com.example.state.PoiCategory
 import com.example.state.PollingModeState
@@ -30,8 +31,63 @@ internal class BackgroundPollingCoordinator(
     private val onRoadLimitResolved: (ResolvedRoadLimit) -> Unit = { resolved ->
         RadarAppState.updateSpeedLimitMph(resolved.limitMph)
     },
-    private val onAnnounceAerialPatrol: (com.example.state.AircraftTarget) -> Unit = {}
+    private val onAnnounceAerialPatrol: (com.example.state.AircraftTarget) -> Unit = {},
+    private val lockedFavoriteIdProvider: () -> String? = { null },
+    private val lastDestinationPointProvider: () -> LatLngPoint? = { null },
+    private val staleGarageStreetProvider: () -> String? = { null }
 ) {
+    companion object {
+        /**
+         * Pure-JVM guard (`[BUG-04]` / `[BUG-02a]`) ensuring background TomTom speed-limit polling
+         * never overwrites an existing house-numbered `RadarAppState.currentRoadName` (e.g.,
+         * `"18 Vermont Ave"`) with an unnumbered same-street road-snapper label (`"Vermont Avenue"`)
+         * while `speedMph < 25.0`, while a Favorite/Garage street lock is held, or while within
+         * `<= 75.0 m` of the active or just-arrived destination.
+         */
+        internal fun shouldAllowPolledRoadNameOverwrite(
+            currentRoadName: String?,
+            candidateRoadName: String?,
+            speedMph: Double,
+            lockedFavoriteId: String? = null,
+            distanceToDestinationMeters: Double? = null,
+            isExplicitHighway: Boolean = false,
+            isActiveNav: Boolean = false,
+            isActiveNavHighwayStep: Boolean = false,
+            staleGarageStreet: String? = null
+        ): Boolean {
+            val cleanCandidate = AddressDisplayFormatter.stripLeadingBareStatePrefix(candidateRoadName).trim()
+            if (!RadarForegroundService.shouldPublishCurrentRoadNameUpdate(
+                    currentPublishedRoad = currentRoadName,
+                    candidateRoad = cleanCandidate,
+                    isActiveNav = isActiveNav,
+                    isActiveNavHighwayStep = isActiveNavHighwayStep,
+                    staleGarageStreet = staleGarageStreet
+                )
+            ) {
+                return false
+            }
+            if (!lockedFavoriteId.isNullOrBlank() &&
+                !currentRoadName.isNullOrBlank() &&
+                !AddressDisplayFormatter.isUncommittedPlaceholderStreet(currentRoadName)
+            ) {
+                return AddressDisplayFormatter.hasLeadingHouseNumber(cleanCandidate) &&
+                    !AddressDisplayFormatter.hasLeadingHouseNumber(currentRoadName) &&
+                    AddressDisplayFormatter.doStreetNamesMatch(cleanCandidate, currentRoadName)
+            }
+            if (RadarForegroundService.shouldPreserveNumberedRoadOverUnnumberedSnap(
+                    currentRoadName = currentRoadName,
+                    candidateRoadName = cleanCandidate,
+                    speedMph = speedMph,
+                    lockedFavoriteId = lockedFavoriteId,
+                    distanceToDestinationMeters = distanceToDestinationMeters,
+                    isExplicitHighway = isExplicitHighway
+                )
+            ) {
+                return false
+            }
+            return true
+        }
+    }
     private val pollingWakeSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
 
     private var sabrePollingJob: Job? = null
@@ -103,7 +159,59 @@ internal class BackgroundPollingCoordinator(
                 .onSuccess { resolved ->
                     onRoadLimitResolved(resolved)
                     if (!resolved.roadName.isNullOrBlank()) {
-                        RadarAppState.updateCurrentRoadName(resolved.roadName)
+                        val currentRoad = RadarAppState.currentRoadName.value
+                        val speedMph = if (location.hasSpeed() && location.speed.isFinite()) {
+                            maxOf(location.speed.toDouble() * 2.23693629, RadarAppState.currentSpeedMph.value)
+                        } else {
+                            RadarAppState.currentSpeedMph.value
+                        }
+                        val navSnapshot = RadarAppState.activeNavigationState.value
+                        val stepRoadForHighway = navSnapshot.activeStep?.roadName?.takeIf { it.isNotBlank() }
+                            ?: RadarAppState.navStepPreview.value?.roadName?.takeIf { it.isNotBlank() }
+                            ?: navSnapshot.currentRoad.takeIf { it.isNotBlank() }
+                        val isActiveNavHighwayStep = navSnapshot.isActive && (
+                            RadarAppState.navStepPreview.value?.isHighwayRoad == true ||
+                                LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                                    roadName = stepRoadForHighway,
+                                    roadUseTags = emptyList()
+                                )
+                            )
+                        val isHighway = LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                            roadName = resolved.roadName,
+                            roadUseTags = resolved.roadUseTags
+                        )
+                        val carPt = if (location.latitude.isFinite() && location.longitude.isFinite()) {
+                            LatLngPoint(location.latitude, location.longitude)
+                        } else {
+                            null
+                        }
+                        val destPt = navSnapshot.destination?.let { d ->
+                            LatLngPoint(d.lat, d.lng).takeIf { it.lat.isFinite() && it.lng.isFinite() }
+                        } ?: RadarAppState.activeDestination.value?.let { d ->
+                            LatLngPoint(d.lat, d.lng).takeIf { it.lat.isFinite() && it.lng.isFinite() }
+                        } ?: RadarAppState.completedTripSummary.value?.destinationPoint?.takeIf {
+                            it.lat.isFinite() && it.lng.isFinite()
+                        } ?: lastDestinationPointProvider()
+                        val distToDestMeters = if (carPt != null && destPt != null) {
+                            AheadFilter.haversineMeters(carPt, destPt).takeIf { it.isFinite() }
+                        } else {
+                            null
+                        }
+                        if (shouldAllowPolledRoadNameOverwrite(
+                                currentRoadName = currentRoad,
+                                candidateRoadName = resolved.roadName,
+                                speedMph = speedMph,
+                                lockedFavoriteId = lockedFavoriteIdProvider(),
+                                distanceToDestinationMeters = distToDestMeters,
+                                isExplicitHighway = isHighway,
+                                isActiveNav = navSnapshot.isActive,
+                                isActiveNavHighwayStep = isActiveNavHighwayStep,
+                                staleGarageStreet = staleGarageStreetProvider()
+                            ) &&
+                            RadarAppState.currentRoadName.value != resolved.roadName
+                        ) {
+                            RadarAppState.updateCurrentRoadName(resolved.roadName)
+                        }
                     }
                     if (resolved.roadUseTags.isNotEmpty()) {
                         RadarAppState.updateCurrentRoadUseTags(resolved.roadUseTags)

@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +34,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -67,12 +70,24 @@ import com.example.service.ApiKeyVault
 import com.example.service.ApiKeyVerificationState
 import com.example.service.ApiKeyVerificationStatus
 import com.example.service.CustomApiKeyEntry
+import com.example.state.AiKeyTier
+import com.example.state.RadarAppState
+import com.example.state.SettingsStore
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import kotlinx.coroutines.launch
 
 private const val GEMINI_PORTAL_URL = "https://aistudio.google.com/apikey"
 private const val TOMTOM_PORTAL_URL = "https://developer.tomtom.com"
+
+internal const val GEMINI_KEY_TIER_HELPER_CAPTION: String =
+    "Auto: 4 Helium/Hydrogen with automatic Free fallback • Paid: unlocks 4 Neon/Carbon • Free: 3.8 Flash / 3.5 Flash-Lite queue-safe mode"
+
+internal fun geminiApiKeyTierTestTag(tier: AiKeyTier): String = when (tier) {
+    AiKeyTier.AUTO -> "gemini_api_key_tier_auto"
+    AiKeyTier.PAID -> "gemini_api_key_tier_paid"
+    AiKeyTier.FREE -> "gemini_api_key_tier_free"
+}
 
 internal data class ApiKeyStatusPillModel(
     val label: String,
@@ -150,6 +165,7 @@ internal fun SettingsApiKeysContent(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val vaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
+    val aiOverrides by RadarAppState.aiModelOverrides.collectAsStateWithLifecycle()
 
     var geminiExpanded by rememberSaveable { mutableStateOf(false) }
     var geminiInput by remember { mutableStateOf("") }
@@ -284,8 +300,8 @@ internal fun SettingsApiKeysContent(
                     feedbackMessage = geminiFeedback,
                     feedbackIsError = geminiFeedbackIsError,
                     guideSteps = "1. Open https://aistudio.google.com/apikey and sign in with your Google account.\n" +
-                        "2. Tap \"Create API key\" (Gemini Flash & Flash-Lite include a free tier for Co-Pilot & Threat Briefs).\n" +
-                        "3. Paste your key above and tap Test & Save. Stored encrypted on-device via Android Keystore.",
+                        "2. Tap \"Create API key\" — RadarHUD supports Auto, Paid, and Free Gemini keys (Auto uses 4 Helium/Hydrogen with automatic Free fallback; Paid unlocks 4 Neon/Carbon; Free runs 3.8 Flash & 3.5 Flash-Lite in queue-safe mode).\n" +
+                        "3. Paste your key above, choose Auto / Paid / Free tier if desired, and tap Test & Save. Stored encrypted on-device via Android Keystore.",
                     portalLabel = "Get Free Key at aistudio.google.com/apikey",
                     onOpenPortal = { launchBrowserUrl(context, GEMINI_PORTAL_URL) },
                     testTagPrefix = "gemini_api_key",
@@ -337,6 +353,18 @@ internal fun SettingsApiKeysContent(
                                 "Cleared in-app Gemini key."
                             }
                         }
+                    },
+                    extraContent = {
+                        GeminiKeyTierSelectorBlock(
+                            activeTier = aiOverrides.aiKeyTier,
+                            onSelectTier = { tier ->
+                                guardMotionLock {
+                                    scope.launch {
+                                        SettingsStore(context).setAiKeyTier(tier)
+                                    }
+                                }
+                            }
+                        )
                     }
                 )
 
@@ -649,7 +677,8 @@ private fun BuiltInApiKeyBlock(
     testTagPrefix: String,
     onTestAndSave: () -> Unit,
     onTestActive: () -> Unit,
-    onClearKey: () -> Unit
+    onClearKey: () -> Unit,
+    extraContent: (@Composable ColumnScope.() -> Unit)? = null
 ) {
     val colors = RadarTheme.colors
     val statusPill = resolveApiKeyStatusPill(source = source, verification = verification)
@@ -813,6 +842,8 @@ private fun BuiltInApiKeyBlock(
             )
         }
 
+        extraContent?.invoke(this)
+
         // Collapsible "How to get a free key" accordion
         Surface(
             shape = RoundedCornerShape(12.dp),
@@ -895,6 +926,93 @@ private fun BuiltInApiKeyBlock(
                 }
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun GeminiKeyTierSelectorBlock(
+    activeTier: AiKeyTier,
+    onSelectTier: (AiKeyTier) -> Unit
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = colors.cardElevated,
+        border = BorderStroke(1.dp, colors.outline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Gemini Key Tier",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = activeTier.displayLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.accent
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AiKeyTier.entries.forEach { tier ->
+                    val isSelected = activeTier == tier
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onSelectTier(tier) },
+                        label = {
+                            Text(
+                                text = tier.displayLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = colors.accentContainer,
+                            selectedLabelColor = colors.onAccentContainer,
+                            containerColor = colors.card,
+                            labelColor = colors.textPrimary
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = colors.outline,
+                            selectedBorderColor = colors.accent.copy(alpha = 0.8f),
+                            borderWidth = 1.dp,
+                            selectedBorderWidth = 1.5.dp
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag(geminiApiKeyTierTestTag(tier))
+                    )
+                }
+            }
+            Text(
+                text = GEMINI_KEY_TIER_HELPER_CAPTION,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
         }
     }
 }

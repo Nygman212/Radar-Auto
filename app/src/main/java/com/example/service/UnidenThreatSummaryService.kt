@@ -10,6 +10,7 @@ import com.example.ai.MissingGeminiApiKeyException
 import com.example.ai.RadarAiRepository
 import com.example.ai.formatAiErrorMessage
 import com.example.audio.AlertAudioManager
+import com.example.state.AiModelOverrides
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarHudSettings
@@ -39,9 +40,11 @@ class UnidenThreatSummaryService : Service() {
 
     companion object {
         private const val TAG = "UnidenThreatService"
-        private const val AI_TIMEOUT_MS = 45_000L
         private const val TTS_WAIT_TIMEOUT_MS = 15_000L
         private const val AUTO_SUMMARY_COOLDOWN_MS = 60_000L
+
+        internal fun formatThreatSummaryTimeoutMessage(timeoutMs: Long): String =
+            "Threat summary timed out after ${timeoutMs / 1000L} seconds."
 
         const val ACTION_SUMMARIZE_AND_SPEAK = "com.example.service.ACTION_SUMMARIZE_R8_THREAT"
         const val EXTRA_SPEAK_RESULT = "extra_speak_result"
@@ -116,14 +119,27 @@ class UnidenThreatSummaryService : Service() {
         )
         RadarAppState.recordAiTriageAnalyzing(true)
         val startedMs = SystemClock.elapsedRealtime()
+        val aiKeyTier = runCatching {
+            SettingsStore(applicationContext).getAiKeyTier()
+        }.getOrElse {
+            RadarAppState.aiModelOverrides.value.aiKeyTier
+        }
+        val rawCopilotModelId = runCatching {
+            SettingsStore(applicationContext).getAiCopilotModelId()
+        }.getOrElse {
+            RadarAppState.aiCopilotModelId.value
+        }
+        val activeCopilotModelId = AiModelOverrides.effectiveCopilotModelIdForTier(
+            modelId = rawCopilotModelId,
+            tier = aiKeyTier
+        )
+        val timeoutMs = RadarAiRepository.resolveThreatSummaryServiceTimeoutMs(
+            aiKeyTier,
+            activeCopilotModelId
+        )
 
         try {
-            val activeCopilotModelId = runCatching {
-                SettingsStore(applicationContext).getAiCopilotModelId()
-            }.getOrElse {
-                RadarAppState.aiCopilotModelId.value
-            }
-            val summary = withTimeout(AI_TIMEOUT_MS) {
+            val summary = withTimeout(timeoutMs) {
                 RadarAiRepository.generateR8ThreatSummary(
                     records = records,
                     r8State = RadarAppState.unidenConnectionState.value,
@@ -158,8 +174,12 @@ class UnidenThreatSummaryService : Service() {
             RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Error(msg))
             RadarAppState.appendLog("R8 AI", msg, isWarning = true)
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini R8 threat summary timed out", e)
-            val msg = "Threat summary timed out after 45 seconds."
+            Log.e(
+                TAG,
+                "Gemini R8 threat summary timed out after ${timeoutMs}ms (tier=${aiKeyTier.storageKey}, model=$activeCopilotModelId)",
+                e
+            )
+            val msg = formatThreatSummaryTimeoutMessage(timeoutMs)
             RadarAppState.recordAiTriageResult(
                 latencyMs = SystemClock.elapsedRealtime() - startedMs,
                 errorMessage = "Timeout"

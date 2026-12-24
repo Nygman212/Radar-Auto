@@ -164,6 +164,7 @@ class SettingsStore(private val context: Context) {
         val UNIDEN_DETECTOR_MODEL = stringPreferencesKey("uniden_detector_model")
         val AI_COPILOT_MODEL_ID = stringPreferencesKey("ai_copilot_model_id")
         val AI_TAGGING_MODEL_ID = stringPreferencesKey("ai_tagging_model_id")
+        val AI_KEY_TIER = stringPreferencesKey("ai_key_tier")
         val BANDIT_MODE_ENABLED = booleanPreferencesKey("bandit_mode_enabled")
         val BANDIT_CAR_AVATAR_ENABLED = booleanPreferencesKey("bandit_car_avatar_enabled")
         val BANDIT_ALERT_FLASHES_ENABLED = booleanPreferencesKey("bandit_alert_flashes_enabled")
@@ -632,15 +633,17 @@ class SettingsStore(private val context: Context) {
     }
 
     private fun parseAiModelOverridesFromPreferences(prefs: Preferences): AiModelOverrides {
+        val tier = AiKeyTier.fromStorageName(prefs[Keys.AI_KEY_TIER])
         return AiModelOverrides(
-            aiCopilotModelId = AiModelOverrides.normalizeModelId(
+            aiCopilotModelId = AiModelOverrides.normalizeCopilotModelId(
                 prefs[Keys.AI_COPILOT_MODEL_ID],
-                AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+                AiModelOverrides.defaultCopilotModelForTier(tier)
             ),
-            aiTaggingModelId = AiModelOverrides.normalizeModelId(
+            aiTaggingModelId = AiModelOverrides.normalizeTaggingModelId(
                 prefs[Keys.AI_TAGGING_MODEL_ID],
-                AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
-            )
+                tier
+            ),
+            aiKeyTier = tier
         )
     }
 
@@ -651,6 +654,8 @@ class SettingsStore(private val context: Context) {
     val aiCopilotModelIdFlow: Flow<String> = aiModelOverridesFlow.map { it.normalizedCopilotModelId }
 
     val aiTaggingModelIdFlow: Flow<String> = aiModelOverridesFlow.map { it.normalizedTaggingModelId }
+
+    val aiKeyTierFlow: Flow<AiKeyTier> = aiModelOverridesFlow.map { it.aiKeyTier }
 
     private fun parseBanditModePreferencesFromPreferences(prefs: Preferences): BanditModePreferences {
         return BanditModePreferences(
@@ -2100,45 +2105,80 @@ class SettingsStore(private val context: Context) {
         return getAiModelOverrides().normalizedTaggingModelId
     }
 
-    suspend fun saveAiCopilotModelId(modelId: String): String {
-        val normalized = AiModelOverrides.normalizeModelId(
-            modelId,
-            AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
-        )
-        var updated = RadarAppState.aiModelOverrides.value.copy(aiCopilotModelId = normalized).normalized()
+    suspend fun getAiKeyTier(): AiKeyTier {
+        return getAiModelOverrides().aiKeyTier
+    }
+
+    suspend fun setAiKeyTier(tier: AiKeyTier): AiKeyTier {
+        var updated = RadarAppState.aiModelOverrides.value.copy(aiKeyTier = tier).normalized()
         context.radarSettingsDataStore.edit { prefs ->
-            prefs[Keys.AI_COPILOT_MODEL_ID] = normalized
+            prefs[Keys.AI_KEY_TIER] = tier.storageKey
             updated = parseAiModelOverridesFromPreferences(prefs)
         }
         RadarAppState.updateAiModelOverrides(updated)
-        return normalized
+        return updated.aiKeyTier
+    }
+
+    suspend fun saveAiCopilotModelId(modelId: String): String {
+        val currentTier = RadarAppState.aiModelOverrides.value.aiKeyTier
+        val fallbackNormalized = AiModelOverrides.normalizeCopilotModelId(
+            modelId,
+            AiModelOverrides.defaultCopilotModelForTier(currentTier)
+        )
+        var updated = RadarAppState.aiModelOverrides.value.copy(
+            aiCopilotModelId = fallbackNormalized
+        ).normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            val tier = AiKeyTier.fromStorageName(prefs[Keys.AI_KEY_TIER])
+            val normalized = AiModelOverrides.normalizeCopilotModelId(
+                modelId,
+                AiModelOverrides.defaultCopilotModelForTier(tier)
+            )
+            prefs[Keys.AI_COPILOT_MODEL_ID] = normalized
+            prefs[Keys.AI_KEY_TIER] = tier.storageKey
+            updated = parseAiModelOverridesFromPreferences(prefs)
+        }
+        RadarAppState.updateAiModelOverrides(updated)
+        return updated.normalizedCopilotModelId
     }
 
     suspend fun saveAiTaggingModelId(modelId: String): String {
-        val normalized = AiModelOverrides.normalizeModelId(
-            modelId,
-            AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
-        )
-        var updated = RadarAppState.aiModelOverrides.value.copy(aiTaggingModelId = normalized).normalized()
+        val currentTier = RadarAppState.aiModelOverrides.value.aiKeyTier
+        val fallbackNormalized = AiModelOverrides.normalizeTaggingModelId(modelId, currentTier)
+        var updated = RadarAppState.aiModelOverrides.value.copy(
+            aiTaggingModelId = fallbackNormalized
+        ).normalized()
         context.radarSettingsDataStore.edit { prefs ->
+            val tier = AiKeyTier.fromStorageName(prefs[Keys.AI_KEY_TIER])
+            val normalized = AiModelOverrides.normalizeTaggingModelId(modelId, tier)
             prefs[Keys.AI_TAGGING_MODEL_ID] = normalized
+            prefs[Keys.AI_KEY_TIER] = tier.storageKey
             updated = parseAiModelOverridesFromPreferences(prefs)
         }
         RadarAppState.updateAiModelOverrides(updated)
-        return normalized
+        return updated.normalizedTaggingModelId
     }
 
     suspend fun saveAiModelOverrides(
         aiCopilotModelId: String,
-        aiTaggingModelId: String
+        aiTaggingModelId: String,
+        aiKeyTier: AiKeyTier? = null
     ): AiModelOverrides {
-        val normalized = AiModelOverrides(
+        var normalized = AiModelOverrides(
             aiCopilotModelId = aiCopilotModelId,
-            aiTaggingModelId = aiTaggingModelId
+            aiTaggingModelId = aiTaggingModelId,
+            aiKeyTier = aiKeyTier ?: RadarAppState.aiModelOverrides.value.aiKeyTier
         ).normalized()
         context.radarSettingsDataStore.edit { prefs ->
+            val resolvedTier = aiKeyTier ?: AiKeyTier.fromStorageName(prefs[Keys.AI_KEY_TIER])
+            normalized = AiModelOverrides(
+                aiCopilotModelId = aiCopilotModelId,
+                aiTaggingModelId = aiTaggingModelId,
+                aiKeyTier = resolvedTier
+            ).normalized()
             prefs[Keys.AI_COPILOT_MODEL_ID] = normalized.aiCopilotModelId
             prefs[Keys.AI_TAGGING_MODEL_ID] = normalized.aiTaggingModelId
+            prefs[Keys.AI_KEY_TIER] = normalized.aiKeyTier.storageKey
         }
         RadarAppState.updateAiModelOverrides(normalized)
         return normalized
@@ -2149,6 +2189,7 @@ class SettingsStore(private val context: Context) {
         context.radarSettingsDataStore.edit { prefs ->
             prefs[Keys.AI_COPILOT_MODEL_ID] = defaults.aiCopilotModelId
             prefs[Keys.AI_TAGGING_MODEL_ID] = defaults.aiTaggingModelId
+            prefs[Keys.AI_KEY_TIER] = defaults.aiKeyTier.storageKey
         }
         RadarAppState.updateAiModelOverrides(defaults)
         return defaults

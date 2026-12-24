@@ -851,24 +851,67 @@ object AddressDisplayFormatter {
 
     /**
      * Formats [currentRoadRaw] for live HUD display:
-     * - During final approach onto the destination street ([isOnFinalApproachDestinationStreet] == `true`),
-     *   preserves live passing house numbers (e.g., `"14 Vermont Ave"`, `"16 Vermont Ave"`, `"18 Vermont Ave"`).
+     * - Preserves leading house numbers (e.g., `"14 Vermont Ave"`, `"18 Vermont Ave"`) whenever
+     *   [isWithinLockedFavoriteOrArrivalZone] is `true`, [isOnFinalApproachDestinationStreet] is
+     *   `true`, OR active navigation is within `1..75 m` on a matching destination street
+     *   regardless of a trailing driveway stub step (`[BUG-04]`).
      * - Everywhere else during en-route navigation and Free-Drive, strips house numbers from every
      *   `•`-separated segment via [stripHouseNumber].
+     * - When [bearingDeg] is non-null and finite, aligns trailing opposite-hemisphere cardinals
+     *   (`>= 135.0°` via [alignTrailingCardinalWithBearing]) and reconciles highway-shield
+     *   cardinals against `activeNavState.activeStep?.roadName` when matching the travel bearing
+     *   (`[BUG-05d]`), while leaving `bearingDeg = null` calls untouched.
      */
     fun formatCurrentRoadForDisplay(
         currentRoadRaw: String?,
-        activeNavState: com.example.state.ActiveNavigationState
+        activeNavState: com.example.state.ActiveNavigationState,
+        bearingDeg: Double? = null,
+        isWithinLockedFavoriteOrArrivalZone: Boolean = false
     ): String {
         val cleaned = stripLeadingBareStatePrefix(currentRoadRaw)
         if (cleaned.isEmpty()) return ""
-        if (!isOnFinalApproachDestinationStreet(cleaned, activeNavState)) {
-            return stripHouseNumber(cleaned)
+        val destinationCandidates = extractDestinationStreetCandidates(activeNavState)
+        val matchesDestinationStreet = destinationCandidates.isNotEmpty() &&
+            cleaned.split('•').any { seg ->
+                val stripped = stripHouseNumberSingleSegment(seg)
+                matchesAnyDestinationStreet(stripped, destinationCandidates)
+            }
+        val withinArrivalStubWindowOnDestStreet = activeNavState.isActive &&
+            activeNavState.destinationRemainingMeters in 1..75 &&
+            matchesDestinationStreet
+        val preserveHouseNumber = isWithinLockedFavoriteOrArrivalZone ||
+            isOnFinalApproachDestinationStreet(cleaned, activeNavState) ||
+            withinArrivalStubWindowOnDestStreet
+
+        val hasFiniteBearing = bearingDeg != null && bearingDeg.isFinite()
+        val activeStepShields = if (hasFiniteBearing) {
+            extractActiveStepRouteShields(activeNavState)
+        } else {
+            emptyList()
+        }
+
+        if (!preserveHouseNumber) {
+            val stripped = stripHouseNumber(cleaned)
+            if (!hasFiniteBearing || stripped.isEmpty() || isUncommittedPlaceholderStreet(stripped)) {
+                return stripped
+            }
+            val strippedSegments = stripped.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+            if (strippedSegments.isEmpty()) return stripped
+            val seenKeys = LinkedHashSet<String>(strippedSegments.size)
+            val alignedSegments = ArrayList<String>(strippedSegments.size)
+            for (seg in strippedSegments) {
+                val aligned = reconcileSegmentCardinalWithBearingAndActiveStep(seg, bearingDeg, activeStepShields)
+                if (aligned.isEmpty()) continue
+                val key = aligned.lowercase()
+                if (seenKeys.add(key)) {
+                    alignedSegments.add(aligned)
+                }
+            }
+            return deduplicateHighwayShieldSegments(alignedSegments.joinToString(" • "))
         }
 
         val segments = cleaned.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
         if (segments.isEmpty()) return ""
-        val destinationCandidates = extractDestinationStreetCandidates(activeNavState)
 
         // If a multi-segment label contains the destination street with a live house number,
         // surface that clean house-numbered street (e.g., "16 Vermont Ave").
@@ -889,12 +932,136 @@ object AddressDisplayFormatter {
         for (seg in segments) {
             val formatted = formatStreetSegmentPreservingHouseNumber(seg)
             if (formatted.isEmpty()) continue
-            val key = formatted.lowercase()
+            val aligned = if (hasFiniteBearing) {
+                reconcileSegmentCardinalWithBearingAndActiveStep(formatted, bearingDeg, activeStepShields)
+            } else {
+                formatted
+            }
+            val key = aligned.lowercase()
             if (seenKeys.add(key)) {
-                formattedSegments.add(formatted)
+                formattedSegments.add(aligned)
             }
         }
         return deduplicateHighwayShieldSegments(formattedSegments.joinToString(" • "))
+    }
+
+    /**
+     * Pure-JVM continuation-step cardinal reconciler (`[BUG-05d]`):
+     * For non-reversing continuation maneuvers ONLY (`STRAIGHT`, `SLIGHT_LEFT`, `SLIGHT_RIGHT`,
+     * `FORK_LEFT` ["Keep Left"], `FORK_RIGHT` ["Keep Right"]), aligns trailing opposite-hemisphere
+     * cardinals (`>= 135.0°` delta via [alignTrailingCardinalWithBearing]) across `•`-separated
+     * route segments against [outgoingBearingDeg] so opposite-carriageway TomTom continuation
+     * labels like `"US-9W S"` while continuing northbound (`~5°`) reconcile to `"US-9W N"`,
+     * leaving turns, ramps, merges, roundabouts, and U-turns untouched.
+     */
+    fun reconcileContinuationStepRoadCardinal(
+        stepRoadRaw: String?,
+        maneuverDirection: com.example.state.ManeuverDirection,
+        outgoingBearingDeg: Double?
+    ): String {
+        val cleaned = normalizeWhitespace(stepRoadRaw)
+        if (cleaned.isEmpty() || isUncommittedPlaceholderStreet(cleaned)) return cleaned
+        val isContinuationManeuver = when (maneuverDirection) {
+            com.example.state.ManeuverDirection.STRAIGHT,
+            com.example.state.ManeuverDirection.SLIGHT_LEFT,
+            com.example.state.ManeuverDirection.SLIGHT_RIGHT,
+            com.example.state.ManeuverDirection.FORK_LEFT,
+            com.example.state.ManeuverDirection.FORK_RIGHT -> true
+            else -> false
+        }
+        if (!isContinuationManeuver || outgoingBearingDeg == null || !outgoingBearingDeg.isFinite()) {
+            return cleaned
+        }
+        val strippedState = stripLeadingBareStatePrefix(cleaned)
+        if (strippedState.isEmpty()) return cleaned
+        val segments = strippedState.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return cleaned
+        val seenKeys = LinkedHashSet<String>(segments.size)
+        val alignedSegments = ArrayList<String>(segments.size)
+        for (seg in segments) {
+            val normalized = normalizeTriStateRoadName(seg).ifBlank { seg }
+            val aligned = alignTrailingCardinalWithBearing(normalized, outgoingBearingDeg)
+            if (aligned.isEmpty()) continue
+            val key = aligned.lowercase()
+            if (seenKeys.add(key)) {
+                alignedSegments.add(aligned)
+            }
+        }
+        return deduplicateHighwayShieldSegments(alignedSegments.joinToString(" • "))
+    }
+
+    private fun cardinalDirectionDegrees(dir: String): Double? = when (dir.uppercase()) {
+        "N" -> 0.0
+        "E" -> 90.0
+        "S" -> 180.0
+        "W" -> 270.0
+        else -> null
+    }
+
+    private fun shortestBearingDeltaDeg(aDeg: Double, bDeg: Double): Double {
+        val normA = ((aDeg % 360.0) + 360.0) % 360.0
+        val normB = ((bDeg % 360.0) + 360.0) % 360.0
+        val raw = kotlin.math.abs(normA - normB)
+        return if (raw > 180.0) 360.0 - raw else raw
+    }
+
+    private fun extractActiveStepRouteShields(
+        activeNavState: com.example.state.ActiveNavigationState
+    ): List<RouteShieldSignature> {
+        if (!activeNavState.isActive) return emptyList()
+        val rawStepRoad = stripLeadingBareStatePrefix(activeNavState.activeStep?.roadName)
+        if (rawStepRoad.isEmpty()) return emptyList()
+        val result = ArrayList<RouteShieldSignature>(2)
+        for (seg in rawStepRoad.split('•')) {
+            val normalized = normalizeTriStateRoadName(seg)
+            if (normalized.isEmpty()) continue
+            parsePureRouteShieldSignature(normalized)?.let { result.add(it) }
+        }
+        return result
+    }
+
+    private fun reconcileSegmentCardinalWithBearingAndActiveStep(
+        segment: String,
+        bearingDeg: Double?,
+        activeStepShields: List<RouteShieldSignature>
+    ): String {
+        if (bearingDeg == null || !bearingDeg.isFinite()) return segment
+        if (LEADING_HOUSE_NUMBER_REGEX.matches(segment)) return segment
+        val aligned = alignTrailingCardinalWithBearing(segment, bearingDeg)
+        if (activeStepShields.isEmpty()) return aligned
+        val segSig = parsePureRouteShieldSignature(aligned) ?: return aligned
+        val matchingStepSig = activeStepShields.firstOrNull { stepSig ->
+            stepSig.direction != null &&
+                stepSig.routeClass == segSig.routeClass &&
+                stepSig.number.equals(segSig.number, ignoreCase = true) &&
+                (stepSig.routeClass != "STATE" ||
+                    stepSig.stateCode == null ||
+                    segSig.stateCode == null ||
+                    stepSig.stateCode.equals(segSig.stateCode, ignoreCase = true))
+        } ?: return aligned
+        val stepDir = matchingStepSig.direction ?: return aligned
+        val stepDirDeg = cardinalDirectionDegrees(stepDir) ?: return aligned
+        val stepDelta = shortestBearingDeltaDeg(bearingDeg, stepDirDeg)
+        if (stepDelta >= 90.0) return aligned
+        val segDir = segSig.direction
+        if (segDir != null && segDir.equals(stepDir, ignoreCase = true)) {
+            return aligned
+        }
+        val shouldAdoptStepDir = if (segDir == null) {
+            stepDelta <= 75.0
+        } else {
+            val segDirDeg = cardinalDirectionDegrees(segDir)
+            segDirDeg != null &&
+                shortestBearingDeltaDeg(bearingDeg, segDirDeg) >= 90.0 &&
+                stepDelta + 15.0 < shortestBearingDeltaDeg(bearingDeg, segDirDeg)
+        }
+        if (!shouldAdoptStepDir) return aligned
+        val trailingMatch = TRAILING_SHORT_CARDINAL_REGEX.matchEntire(aligned)
+        return if (trailingMatch != null) {
+            "${trailingMatch.groupValues[1].trim()} $stepDir"
+        } else {
+            "$aligned $stepDir"
+        }
     }
 
     private val FREE_DRIVE_CONTROLLED_HIGHWAY_REGEX = Regex(

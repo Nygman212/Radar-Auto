@@ -565,7 +565,7 @@ object UniversalRoadFormatter {
     )
 
     private val COUNTY_ROUTE_REGEX = Regex(
-        """^(?:(?:(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)\s+)?(?:C[RH][\s-]+|County\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+)|Clark\s+County\s+|CC[\s-]+)(\d{1,4}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
+        """^(?:(?:(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)[\s-]+)?(?:C[RH][\s-]+|County\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+)|Clark\s+County\s+|CC[\s-]+)(\d{1,4}[A-Za-z]?)$OPTIONAL_TRAILING_DIR_GROUP$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -870,15 +870,38 @@ object UniversalRoadFormatter {
             !BARE_ROUTE_NUMBER_SEGMENT_REGEX.matches(seg) &&
                 parseSegment(seg, preserveHouseNumber = false)?.tier == SegmentTier.COMMON_STREET
         }
+        val coSignedRouteSiblingNumbers = if (rawSegments.size > 1) {
+            rawSegments.mapNotNull { seg ->
+                if (BARE_ROUTE_NUMBER_SEGMENT_REGEX.matches(seg)) {
+                    null
+                } else {
+                    parseSegment(seg, preserveHouseNumber = false)
+                        ?.badge
+                        ?.takeIf {
+                            it.kind == RouteBadgeKind.US_HIGHWAY ||
+                                it.kind == RouteBadgeKind.STATE_ROUTE
+                        }
+                        ?.routeNumber
+                        ?.trim()
+                        ?.uppercase(Locale.US)
+                        ?.takeIf { it.isNotEmpty() }
+                }
+            }.toSet()
+        } else {
+            emptySet()
+        }
 
         val parsed = ArrayList<ParsedSegment>(rawSegments.size)
         for (seg in rawSegments) {
-            val candidate = if (hasRealNamedStreetSibling) {
-                BARE_ROUTE_NUMBER_SEGMENT_REGEX.matchEntire(seg)?.let { m ->
-                    val routeNum = m.groupValues[1].uppercase(Locale.US)
-                    val dir = abbreviateDirection(m.groupValues[2])
+            val bareMatch = BARE_ROUTE_NUMBER_SEGMENT_REGEX.matchEntire(seg)
+            val candidate = if (bareMatch != null) {
+                val routeNum = bareMatch.groupValues[1].uppercase(Locale.US)
+                if (hasRealNamedStreetSibling || routeNum in coSignedRouteSiblingNumbers) {
+                    val dir = abbreviateDirection(bareMatch.groupValues[2])
                     buildStateRouteSegment(stateCode = null, routeNum = routeNum, dir = dir)
-                } ?: parseSegment(seg, preserveHouseNumber)
+                } else {
+                    parseSegment(seg, preserveHouseNumber)
+                }
             } else {
                 parseSegment(seg, preserveHouseNumber)
             } ?: continue
@@ -1320,6 +1343,30 @@ object UniversalRoadFormatter {
         }
     }
 
+    internal fun areCoSignedEquivalentRouteBadges(
+        first: RouteBadgeToken,
+        second: RouteBadgeToken
+    ): Boolean {
+        val (usBadge, stateBadge) = when {
+            first.kind == RouteBadgeKind.US_HIGHWAY && second.kind == RouteBadgeKind.STATE_ROUTE -> first to second
+            first.kind == RouteBadgeKind.STATE_ROUTE && second.kind == RouteBadgeKind.US_HIGHWAY -> second to first
+            else -> return false
+        }
+        val usNum = usBadge.routeNumber?.trim()?.uppercase(Locale.US).orEmpty()
+        val stateNum = stateBadge.routeNumber?.trim()?.uppercase(Locale.US).orEmpty()
+        if (usNum.isEmpty() || usNum != stateNum) return false
+
+        val usDir = usBadge.direction?.trim()?.takeIf { it.isNotEmpty() }
+        val stateDir = stateBadge.direction?.trim()?.takeIf { it.isNotEmpty() }
+        if (usDir != null && stateDir != null && !usDir.equals(stateDir, ignoreCase = true)) {
+            return false
+        }
+
+        val isGenericStateBadge = stateBadge.jurisdictionCode.isNullOrBlank()
+        val hasAlphaBranchSuffix = usNum.any { it.isDigit() } && usNum.last().isLetter()
+        return isGenericStateBadge || hasAlphaBranchSuffix
+    }
+
     private fun mergeOrAppendSegment(list: MutableList<ParsedSegment>, candidate: ParsedSegment) {
         val existingIdx = list.indexOfFirst { existing ->
             isEquivalentSegment(existing, candidate)
@@ -1332,6 +1379,45 @@ object UniversalRoadFormatter {
         val existingBadge = existing.badge
         val candidateBadge = candidate.badge
         if (existingBadge == null || candidateBadge == null) {
+            return
+        }
+        if (areCoSignedEquivalentRouteBadges(existingBadge, candidateBadge)) {
+            val usSegment = if (existingBadge.kind == RouteBadgeKind.US_HIGHWAY) existing else candidate
+            val usBadge = usSegment.badge!!
+            val otherBadge = if (usSegment === existing) candidateBadge else existingBadge
+            var mergedDir = usBadge.direction?.trim()?.takeIf { it.isNotEmpty() }
+                ?: otherBadge.direction?.trim()?.takeIf { it.isNotEmpty() }
+            val normalizedNum = (usBadge.routeNumber ?: otherBadge.routeNumber)
+                ?.trim()
+                ?.uppercase(Locale.US)
+                .orEmpty()
+            var mergedBadge = usBadge.copy(
+                badgeId = "US_HIGHWAY",
+                kind = RouteBadgeKind.US_HIGHWAY,
+                jurisdictionCode = "US",
+                routeNumber = normalizedNum,
+                direction = mergedDir,
+                plainPrefix = "US"
+            )
+            val iter = list.listIterator(existingIdx + 1)
+            while (iter.hasNext()) {
+                val extraBadge = iter.next().badge
+                if (extraBadge != null && areCoSignedEquivalentRouteBadges(mergedBadge, extraBadge)) {
+                    if (mergedDir == null) {
+                        val extraDir = extraBadge.direction?.trim()?.takeIf { it.isNotEmpty() }
+                        if (extraDir != null) {
+                            mergedDir = extraDir
+                            mergedBadge = mergedBadge.copy(direction = mergedDir)
+                        }
+                    }
+                    iter.remove()
+                }
+            }
+            val usBase = usSegment.copy(
+                tier = SegmentTier.US_HIGHWAY,
+                dedupeKey = "route:US_HIGHWAY:$normalizedNum"
+            )
+            list[existingIdx] = rebuildSegmentFromBadge(usBase, mergedBadge)
             return
         }
         // Merge jurisdiction & direction preferring the more specific shield
@@ -1360,9 +1446,12 @@ object UniversalRoadFormatter {
     }
 
     private fun isEquivalentSegment(a: ParsedSegment, b: ParsedSegment): Boolean {
-        if (a.dedupeKey != b.dedupeKey) return false
         val ba = a.badge
         val bb = b.badge
+        if (ba != null && bb != null && areCoSignedEquivalentRouteBadges(ba, bb)) {
+            return true
+        }
+        if (a.dedupeKey != b.dedupeKey) return false
         if (ba != null && bb != null) {
             if (ba.kind == RouteBadgeKind.STATE_ROUTE &&
                 ba.jurisdictionCode != null &&
