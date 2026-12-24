@@ -294,17 +294,23 @@ class RadarHeatmapTileProvider(
             return COLOR_LUT[lutIdx]
         }
 
+        private fun packArgb(alpha: Int, red: Int, green: Int, blue: Int): Int =
+            ((alpha and 0xFF) shl 24) or
+                ((red and 0xFF) shl 16) or
+                ((green and 0xFF) shl 8) or
+                (blue and 0xFF)
+
         private fun computeGradientColor(t: Float): Int {
             if (t < 0.04f) return Color.TRANSPARENT
             val alpha = (t.pow(0.68f) * 212f).toInt().coerceIn(0, 224)
             return when {
                 t < 0.33f -> {
                     val local = t / 0.33f
-                    Color.argb(alpha, 0, (185 + 45 * local).toInt().coerceIn(0, 255), 255)
+                    packArgb(alpha, 0, (185 + 45 * local).toInt().coerceIn(0, 255), 255)
                 }
                 t < 0.66f -> {
                     val local = (t - 0.33f) / 0.33f
-                    Color.argb(
+                    packArgb(
                         alpha,
                         (252 * local).toInt().coerceIn(0, 255),
                         220,
@@ -313,7 +319,7 @@ class RadarHeatmapTileProvider(
                 }
                 else -> {
                     val local = (t - 0.66f) / 0.34f
-                    Color.argb(
+                    packArgb(
                         alpha,
                         255,
                         (182 * (1f - local)).toInt().coerceIn(0, 255),
@@ -329,7 +335,7 @@ class RadarHeatmapTileProvider(
             return when {
                 t < 0.35f -> {
                     val local = t / 0.35f
-                    Color.argb(
+                    packArgb(
                         alpha,
                         (115 + 65 * local).toInt().coerceIn(0, 255),
                         (80 * (1f - local)).toInt().coerceIn(0, 255),
@@ -338,7 +344,7 @@ class RadarHeatmapTileProvider(
                 }
                 t < 0.70f -> {
                     val local = (t - 0.35f) / 0.35f
-                    Color.argb(
+                    packArgb(
                         alpha,
                         255,
                         (90 + 115 * local).toInt().coerceIn(0, 255),
@@ -347,7 +353,7 @@ class RadarHeatmapTileProvider(
                 }
                 else -> {
                     val local = (t - 0.70f) / 0.30f
-                    Color.argb(
+                    packArgb(
                         alpha,
                         255,
                         (195 * (1f - local)).toInt().coerceIn(0, 255),

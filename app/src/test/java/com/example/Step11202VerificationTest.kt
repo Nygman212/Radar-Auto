@@ -765,7 +765,7 @@ class Step11202VerificationTest {
 
     @Test
     fun phoneMapActiveGateOverviewScaleFitBoundsAndCoverChromeFormatters() {
-        assertTrue(shouldKeepPhoneMapActive(isLifecycleResumed = true, isMapTabActive = true, carSessionActive = true))
+        assertTrue(shouldKeepPhoneMapActive(isLifecycleResumed = true, isMapTabActive = true, carSessionActive = true, allowPhoneMapDuringCarSession = true))
         assertFalse(shouldKeepPhoneMapActive(isLifecycleResumed = false, isMapTabActive = true, carSessionActive = true))
 
         assertEquals(0.75f, resolvePhoneCarOverviewScale(12.9), 0.001f)
