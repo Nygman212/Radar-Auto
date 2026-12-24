@@ -4,7 +4,7 @@
 
 RadarHUD brings your Bluetooth radar detector, laser jammer status, turn-by-turn navigation, traffic-camera and road-control awareness, and vehicle telemetry into one glanceable screen. It was built to go beyond basic low-speed muting—silencing routine false-alert clutter while fusing live RF hardware, crowd alerts, and intersection intelligence so real threats and driving decisions stand out.
 
-**Current Release:** `v113.11.21.3` (Build 113) • **Platforms:** Android 8.0+ & Android Auto • **License:** [GPL-3.0](LICENSE)
+**Current Release:** `v114.11.21.4` (Build 114) • **Platforms:** Android 8.0+ & Android Auto • **License:** [GPL-3.0](LICENSE)
 
 > **Public Beta Status:** RadarHUD is actively road-tested every day—primarily on **Ford SYNC 4A** (15.5") paired with a **Uniden R8w**, alongside compact **800×480 SYNC 3** head-unit layouts. Head units, vehicles, and detector setups vary widely, so real-world drive feedback, bug reports, and hardware compatibility notes are always welcome!
 
@@ -32,7 +32,7 @@ cp .env.example .env
 
 ---
 
-## What's Live in `v113.11.21.3`
+## What's Live in `v114.11.21.4`
 
 ### Supported Hardware & Companion Feeds
 - **Uniden Bluetooth Detectors (`R4`, `R8`, `R9`, and `R4w` / `R8w` / `R9w`):** Native BLE telemetry with live band, GHz frequency, signal bars, directional arrows (with automatic 360° omnidirectional styling on `R4`/`R4w`), two-way mute synchronization, hardware lockouts, remote User Marks, and **1-tap one-way laser jammer disarm** (displays `JAMMING`, `DISARMED`, or `RECEIVE ONLY` plus LIDAR Gun IDs; re-arming stays strictly on the physical detector).
@@ -48,9 +48,10 @@ cp .env.example .env
 - **Fail-Open Safety Guarantees:** **`Ka`, `Laser`, and `POP` are permanently protected**—they can never be locked out on the road, silenced by timed auto-mutes, muted by unplanned road GPS loss, or suppressed by imported community packs. Brief Instant-On Ka hits hold a configurable ghost tail so quick trigger pulls don't vanish before you glance over.
 
 ### Road-Smart Navigation & Verified Intersection Intel
-- **Turn-by-Turn Navigation & Route Shields:** Clean Interstate-first and street-first US/Canada route shields, cascading `NEXT` / `THEN` maneuver previews, 1-tap **Quick Reroute** around unexpected traffic or closures, and an Enthusiast **Twisty / Driver's Route** option on trips over 5 miles.
-- **Traffic Lights & Stop Signs Ahead:** OpenStreetMap-backed road controls within 0.5 miles with smart intersection priority (suppressing cluttered cross-street stop signs next to traffic lights or cameras) and directional stop-sign auto-ignore.
+- **Turn-by-Turn Navigation & Route Shields:** Live surface-street current-road tracking during active navigation, steady house-number display on Home/Favorite arrival, deduplicated co-signed US/State highway shields (such as `US-9W`), parkway `[EXIT]` badges, street-first county route shields, cascading `NEXT` / `THEN` maneuver previews, 1-tap **Quick Reroute** around unexpected traffic or closures, and an Enthusiast **Twisty / Driver's Route** option on trips over 5 miles.
+- **Traffic Lights, Stop Signs & Compact Camera Cards:** OpenStreetMap-backed road controls within 0.5 miles with smart intersection priority (suppressing cluttered cross-street stop signs next to traffic lights or cameras), compact **`RED LIGHT`** / **`SPEED CAM`** alert cards, and two-pass behavioral stop-sign auto-hide (stop-sign alerts passed twice without stopping above `5.5 mph` automatically hide for that approach direction, resetting after a valid stop and keeping manually locked pins protected).
 - **MRCD-Verified Red-Light Cameras:** Repeated confirmed MRCD radar passes at a signalized intersection promote it to a verified Red-Light Camera with a verified map ring. Live MRCD radar wins with a crisp crimson **`RLC`** HUD badge instead of double-chiming, and you can tap **"Not a Camera"** (or **"Restore Camera"**) while parked if an intersection only uses a standard radar traffic sensor.
+- **Smooth Long-Drive Maps & Phone Thermal Saver:** Tuned Android Auto map and heatmap smoothness for long drives, plus an automatic phone-map thermal saver during active Android Auto projection with a 1-tap **60-second wake** button whenever you want to glance at the phone map.
 - **Tunnel & Underground Garage Exits:** Barometer-seeded dead reckoning, separate indoor **Parking Pin** vs. street-side **Entrance Pin**, and steady street-name latching keep exits smooth until crisp outdoor GPS returns.
 
 ### EV Telemetry, Gauges & Multi-Car Garage
@@ -62,7 +63,7 @@ cp .env.example .env
 
 ### Local-First Privacy, Zero-Key Core & Share Intel
 - **Zero-Key Core:** Works out of the box with OpenStreetMap/CARTO tiles (21-day offline cache, configurable `250–750 MB`), OSRM routing, Photon/Nominatim search, Open-Meteo weather, RainViewer radar, and ADS-B aerial patrol tracking—with zero developer servers, zero accounts, and zero ads.
-- **Optional Encrypted BYOK Keys:** Add your own free-tier **TomTom** key (live traffic, Satellite/Hybrid maps, Matrix ETAs) or **Google Gemini** key (interactive AI Co-Pilot & drive briefs) under **Settings → API Keys & Services**. Keys are encrypted on-device with Android Keystore AES-256-GCM and automatically fall back to free services if a daily quota is reached.
+- **Optional Encrypted BYOK Keys:** Add your own free-tier **TomTom** key (live traffic, Satellite/Hybrid maps, Matrix ETAs) or **Google Gemini** key (interactive AI Co-Pilot & drive briefs, with an **`Auto | Paid | Free`** API Key Tier selector, updated Gemini 4 Helium / Hydrogen defaults, automatic Free-tier fallback, and queue-safe timeouts) under **Settings → API Keys & Services**. Keys are encrypted on-device with Android Keystore AES-256-GCM and automatically fall back to free services if a daily quota is reached.
 - **Privacy-Scrubbed Share Intel Packs:** Export and import regional `0.25°` Intel Packs with blurred coordinates, grouped hit counts, stripped neighborhood street names, 3-way road filters (`All Roads`, `Thin Surface`, `Highways Only`), a Home/Work overlap warning with 1-tap tile drop, Import Preview, and 1-tap pack removal.
 
 ---
@@ -71,7 +72,7 @@ cp .env.example .env
 
 See [**`ROADMAP.md`**](ROADMAP.md) for the full release plan:
 
-- **Phase 11 Closeout (Build 114):** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` minute delta badges, and expanded push-to-talk driving voice commands (3-alert spoken recap & voice theme switching).
+- **Phase 11 Closeout (Build 115 — `v115.11.21.5`):** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands with a 5-minute Alert Recap.
 - **Phase 12 — OBD-II & Vehicle Telemetry:** Sleep-safe, plug-in-on-demand Bluetooth OBD-II support with VIN auto-ID, 4-corner TPMS, deeper EV battery PIDs, silent threshold watchdogs (no permanent gauge walls), and parked-only DTC scan/clear with archived CSV history.
 - **Phase 13 — Google Play Store Release:** Official Google Play Store launch alongside the open-source GitHub release track.
 
@@ -83,7 +84,7 @@ See [**`ROADMAP.md`**](ROADMAP.md) for the full release plan:
 | :--- | :--- |
 | [**`INSTALL_APK.md`**](INSTALL_APK.md) | Step-by-step Android Auto sideloading guide (KingInstaller, ADB, UnknownAuto) |
 | [**`manual.md`**](manual.md) | Complete owner's manual covering setup, hardware, HUD controls, lockouts, Share Intel, and troubleshooting |
-| [**`ROADMAP.md`**](ROADMAP.md) | Current baseline, Build 114 closeout, Phase 12 OBD-II plans, and Phase 13 Play Store release |
+| [**`ROADMAP.md`**](ROADMAP.md) | Current baseline, Build 115 closeout, Phase 12 OBD-II plans, and Phase 13 Play Store release |
 | [**`THEME_SPEC.md`**](THEME_SPEC.md) | Specification for building and importing custom `.zip` visual & audio theme packs |
 | [**`PRIVACY.md`**](PRIVACY.md) | Local-only storage policy, bounded log retention, and foreground-only location guarantees |
 | [**`CONTRIBUTING.md`**](CONTRIBUTING.md) | How to report bugs, share drive logs, and contribute pull requests |

@@ -2,7 +2,12 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 113 (`113.11.21.3` — Phase 11.21.3 — Tag `v113.11.21.3`)
+## Current Baseline: Build 114 (`114.11.21.4` — Phase 11.21.4 — Tag `v114.11.21.4`)
+* **Build 114 (`114.11.21.4` — Phase 11.21.4 — Tag `v114.11.21.4`):**
+  * **Long-Drive Map Smoothness & Thermal Saver:** Keeps Android Auto map and heatmap rendering smooth over long drives, while automatically pausing the phone map into a thermal-saving state during active Android Auto projection—with a 1-tap **60-second wake** button whenever you want to inspect the phone map.
+  * **Two-Pass Behavioral Stop Sign Auto-Hide:** Surfaced stop-sign alerts passed twice without stopping (`> 5.5 mph`) in either Free Drive or Active Navigation automatically hide for that approach direction, resetting if you make a valid stop and keeping manually locked pins protected.
+  * **Gemini BYOK API Key Tier Selector:** Adds an **`Auto | Paid | Free`** API Key Tier selector under **Settings → API Keys & Services** with updated **Gemini 4 Helium / Hydrogen** defaults, automatic Free-tier fallback, and queue-safe request timeouts.
+  * **Navigation & HUD Polish:** Live surface-street current-road tracking during active navigation, steady house-number display on Home/Favorite arrival, deduplicated co-signed US/State highway shields (such as `US-9W`), parkway `[EXIT]` badges, street-first county route shields, and compact **`RED LIGHT`** / **`SPEED CAM`** alert cards.
 * **Build 113 (`113.11.21.3` — Phase 11.21.3 — Tag `v113.11.21.3`):**
   * **Unified Intersection Intelligence (`RLC > Traffic Light > Cross-Street Stop Sign`):** Suppresses subordinate cross-street stop signs within 28 m of active signalized or red-light-camera intersections (while preserving `USER_LOCKED` pins), defers next-leg stop signs behind sharp `>= 45°` turns until approach, and passes active route road names immediately on road-control recomputes.
   * **MRCD-Verified Red-Light Camera Promotion & RF-Wins Alert De-Duplication:** Promotes traffic lights matched to confirmed MRCD hotspots (40 m / ±40° heading, 25 m headingless fallback, `>= 2` passes or immediate on `USER_LOCKED`), merges Overpass RLCs within 45 m into a single MRCD-ring verified icon across Android Auto, Phone Navigate, and Heatmap, adds 1-tap motion-locked `"Not a Camera"` demote / `"Restore Camera"` controls (auto-reverting if the MRCD hotspot is deleted, muted, or tagged false), and lets live MRCD RF win within 15 s / 150 m while attaching a non-clipping `"RLC"` badge on active MRCD HUD alerts.
@@ -58,7 +63,7 @@ This document outlines the current baseline, upcoming release phases, future fea
 ---
 
 ## Upcoming Queue
-* **Next (Phase 11.21.4 / Build 114 — `v114.11.21.4`):** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` Delta Badge, and Driving Voice Commands + Cheat Sheet.
+* **Next (Phase 11.21.5 / Build 115 — `v115.11.21.5`):** Phase 11 Closeout bundle — Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands & 5-minute Alert Recap.
 * **Phase 12:** OBD-II & Vehicle Telemetry (BLE/SPP on-demand adapter, VIN auto-ID, 4-corner TPMS, EV PIDs, 99.9 MPG decimal gas gauges, parked DTC scan/clear).
 * **Phase 13:** Google Play Store Release (`NavigationTemplate` compliance & Closed Testing).
 

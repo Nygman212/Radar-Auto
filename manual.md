@@ -1,6 +1,6 @@
 # RadarHUD Owner's Manual
 
-**Version:** 113.11.21.3 • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
+**Version:** 114.11.21.4 • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
 
 RadarHUD is an open-source driving cockpit for Android and Android Auto. It brings your radar detector, navigation, road-control alerts, speed and red-light cameras, and vehicle telemetry into one calm, glanceable screen—so real threats and driving decisions stand out while everyday false alarms stay quiet.
 
@@ -36,7 +36,7 @@ You do not need an account, a subscription, or any API keys to start driving. Ev
 | **Weather & Aerial Patrol** | Live weather, sunrise/sunset headlights, precipitation radar, and nearby aircraft orbit alerts | Included out of the box |
 | **AI Co-Pilot** | Off until you add a key | **Google Gemini Key:** Unlocks interactive Q&A, spoken drive briefs, and encounter tagging |
 
-If you ever want to add your own free-tier **TomTom** or **Google Gemini** key, open **Settings → API Keys & Services** while parked. Keys are encrypted on your phone, masked after saving, and never included in backups or shared logs. If a TomTom free-tier key hits its daily limit, RadarHUD automatically falls back to free maps and routing until midnight UTC so your drive is never interrupted.
+If you ever want to add your own free-tier **TomTom** or **Google Gemini** key, open **Settings → API Keys & Services** while parked. For Gemini, you can choose **`Auto | Paid | Free`** under the API Key Tier selector (with updated **Gemini 4 Helium / Hydrogen** defaults, automatic Free-tier fallback, and queue-safe timeouts). Keys are encrypted on your phone, masked after saving, and never included in backups or shared logs. If a TomTom free-tier key hits its daily limit, RadarHUD automatically falls back to free maps and routing until midnight UTC so your drive is never interrupted.
 
 ### First-Time Setup on Your Phone
 Before plugging into your car, open RadarHUD on your phone first so you can grant permissions cleanly:
@@ -114,7 +114,7 @@ RadarHUD supports two Android Auto layouts:
 | **Telemetry Pod** (Enthusiast Mode) | On mid-width screens set to `Both`, tap to swap between G-Force and Altimeter |
 
 ### Navigation, Route Shields & Quick Reroute
-- **Clear Street Names & Route Shields:** Interstates display shield-first (`I-287 E`), while US Highways, State Routes, and County Routes show the local street name alongside the shield (`Boston Post Rd • [US-1 N]`). Long street names in the **NEXT** and **THEN** preview pills trim cleanly instead of disappearing, and highway traffic slowdowns won't let nearby residential side streets bleed onto your HUD.
+- **Clear Street Names, Highway Shields & Parkway Exits:** Interstates display shield-first (`I-287 E`), while US Highways, State Routes, and County Routes show the local street name alongside the shield (`Boston Post Rd • [US-1 N]`, street-first county route shields). Co-signed US/State highway shields (such as `US-9W`) are deduplicated automatically, parkway maneuvers show crisp **`[EXIT]`** badges, active navigation tracks live surface-street names continuously, and arrival keeps your Home/Favorite house number steady. Long street names in the **NEXT** and **THEN** preview pills trim cleanly instead of disappearing, and highway traffic slowdowns won't let nearby residential side streets bleed onto your HUD.
 - **Route Overview & Quick Reroute:** Picking a destination shows route alternatives on the map so you can tap a route card or polyline before tapping **Go**. While driving, tap **Detour** on the right rail for a 1-tap **Quick Reroute** around unexpected traffic or closures.
 - **Driver's Route (Enthusiast Mode):** On initial route plans longer than **5 miles**, Enthusiast Mode can automatically look for a more engaging **Twisty / Driver's Route** within sensible detour limits and highlight it with a steering-wheel badge on the route overview.
 - **Speed Auto-Zoom & Auto-Recenter:** The map zooms in automatically for city turns and pulls back on the highway (choose **Tight** or **Wide** highway zoom in **Settings → Navigation & Map**). If you pan or zoom manually, the map automatically recenters after **20 seconds** while moving (or **150 seconds** while stopped).
@@ -144,7 +144,7 @@ You can also track **Live (L)**, **Trip 1**, and **Trip 2** peak G-force and ele
 - **Phones (`< 600 dp`):** 4-tab bottom bar (**Cockpit**, **Map**, **Heatmap**, **Settings**) plus a **More** sheet for **Performance** *(Enthusiast)*, **Garage**, **Devices**, **Co-Pilot**, and **About**.
 - **Foldables & Tablets (`>= 600 dp`):** Persistent left-side navigation rail with side-by-side two-column layouts.
 - **Cockpit Highlights:** Live multi-bogey radar cards with 1-tap **Mute** and **Lockout**, a floating **60-second Instant Mute** button, Favorite speed dials, nearby WzSabre alerts, and a **30-trip Saved Trips** history (pin up to **5 trips** to keep them permanently).
-- **Phone Map Highlights:** Same turn-by-turn engine as Android Auto, compact **Street / Satellite / Hybrid** toggle, 7-day electric-cyan **Breadcrumbs** toggle, and a floating speed/limit/radar pod.
+- **Phone Map Highlights & Thermal Saver:** Same turn-by-turn engine as Android Auto, compact **Street / Satellite / Hybrid** toggle, 7-day electric-cyan **Breadcrumbs** toggle, and a floating speed/limit/radar pod. During active Android Auto projection, the phone map automatically enters a thermal saver to keep long drives smooth and cool—tap the **60-second wake** button anytime you want to view the phone map directly.
 - **AI Co-Pilot (`More → Co-Pilot`):** Available when you add an optional Google Gemini API key in **Settings → API Keys & Services**. Ask questions about recent radar bands or local corridors, request a spoken drive brief, or auto-tag ambiguous encounters.
 
 ---
@@ -182,8 +182,8 @@ Parking inside a covered deck or home garage often causes detectors to pick up s
 
 ### Traffic Lights & Stop Signs Ahead
 Under **Settings → Road Controls**, turn on upcoming **Traffic Lights** and **Stop Signs** within 0.5 miles along your route or heading cone (powered by OpenStreetMap, refreshed additively on Wi-Fi every 7 days with a `10 / 15 / 25 mi` radius and a manual **Sync Now** button).
-- **Smart Intersection Priority:** When an intersection has a Red-Light Camera or Traffic Light, RadarHUD hides subordinate cross-street stop signs right next to it so the map stays clean, and waits to show stop signs around sharp turns until you actually make the turn.
-- **Directional Stop-Sign Auto-Ignore:** Automatically ignores irrelevant side-street stop signs while ensuring real neighborhood stops aren't hidden by slow rolling passes.
+- **Smart Intersection Priority & Compact Camera Cards:** When an intersection has a Red-Light Camera or Traffic Light, RadarHUD hides subordinate cross-street stop signs right next to it so the map stays clean, displays compact **`RED LIGHT`** and **`SPEED CAM`** alert cards, and waits to show stop signs around sharp turns until you actually make the turn.
+- **Two-Pass Behavioral Stop-Sign Auto-Hide:** In either Free Drive or Active Navigation, stop-sign alerts that you pass twice without stopping (above `5.5 mph`) automatically hide for that approach direction. Making a valid stop resets the count, and manually locked pins are always kept protected.
 
 ### MRCD-Verified Red-Light Cameras (No Double-Chiming)
 Many modern red-light cameras use **MRCD** radar. RadarHUD combines your detector's live MRCD hits with intersection data so you get higher-confidence alerts without stacked banners or double chimes:
