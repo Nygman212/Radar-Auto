@@ -9,6 +9,7 @@ import com.example.db.AutoMuteZoneEntity
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.phone.computePhoneRouteOverlaySignature
+import com.example.phone.resolvePhoneActiveRlcCamerasForRoadControlFilter
 import com.example.phone.resolvePhoneEventAlphaIfVisible
 import com.example.phone.resolvePhoneRenderableTrafficCameras
 import com.example.phone.shouldKeepPhoneMapActive
@@ -1017,6 +1018,40 @@ class Step11217OptVerificationTest {
             mrcdVerified = false
         )
         assertNull(alphaUnverified)
+
+        // Post-audit regression: MRCD-verified traffic cameras > 250 ft behind car along a
+        // northbound corridor must still be culled by BOTH phone camera resolvers.
+        val northboundRoute = listOf(
+            LatLngPoint(26.3600, -80.1289),
+            LatLngPoint(26.3683, -80.1289),
+            LatLngPoint(26.3760, -80.1289)
+        )
+        val northboundCar = LatLngPoint(26.3683, -80.1289)
+        val passedMrcdRlc = TrafficCamera(
+            id = "passed_mrcd_rlc",
+            type = TrafficCameraType.RED_LIGHT_CAMERA,
+            lat = 26.3670, // ~145 m (~475 ft) behind car along corridor
+            lng = -80.1289,
+            mrcdVerified = true
+        )
+        val renderedPassed = resolvePhoneRenderableTrafficCameras(
+            isRouteInProgress = true,
+            trafficCameras = listOf(passedMrcdRlc),
+            speedCamEnabled = true,
+            redLightCamEnabled = true,
+            carPoint = northboundCar,
+            carHeadingDeg = 0.0,
+            routePoints = northboundRoute
+        )
+        val activeRlcPassed = resolvePhoneActiveRlcCamerasForRoadControlFilter(
+            trafficCameras = listOf(passedMrcdRlc),
+            redLightCamEnabled = true,
+            carPoint = northboundCar,
+            carHeadingDeg = 0.0,
+            routePoints = northboundRoute
+        )
+        assertTrue(renderedPassed.isEmpty())
+        assertTrue(activeRlcPassed.isEmpty())
 
         assertFalse(shouldReorderCarMarkerToTargetSlot(overlayCount = 5, currentCarIdx = 2, firstRoutePillIdx = 3))
         assertTrue(shouldReorderCarMarkerToTargetSlot(overlayCount = 5, currentCarIdx = 1, firstRoutePillIdx = 3))

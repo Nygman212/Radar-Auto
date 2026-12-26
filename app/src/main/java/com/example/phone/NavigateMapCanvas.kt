@@ -737,7 +737,7 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
             routePoints = routePoints,
             routeProjection = effectiveProjection,
             eventKey = cam.id,
-            mrcdVerified = cam.mrcdVerified,
+            mrcdVerified = false,
             baseAlpha = 1.0f,
             minVisibleAlpha = 0.01f,
             precomputedCarRouteProgressMeters = carRouteProgressMeters
@@ -1116,7 +1116,7 @@ internal fun resolvePhoneRenderableTrafficCamerasInto(
             routePoints = routePoints,
             routeProjection = effectiveProjection,
             eventKey = cam.id,
-            mrcdVerified = cam.mrcdVerified,
+            mrcdVerified = false,
             baseAlpha = 1.0f,
             minVisibleAlpha = 0.01f,
             precomputedCarRouteProgressMeters = carRouteProgressMeters,
