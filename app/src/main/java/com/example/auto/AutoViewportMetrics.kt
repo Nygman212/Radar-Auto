@@ -1,6 +1,11 @@
 package com.example.auto
 
 import android.graphics.Rect
+import com.example.state.AaDisplayShapeClass
+import com.example.state.AaRightControlsLayout
+import com.example.state.AaSessionBarMode
+import com.example.state.AaVehicleDisplayConfig
+import com.example.state.ViewportBoundsPx
 import kotlin.math.roundToInt
 
 /**
@@ -90,7 +95,32 @@ data class AutoViewportMetrics(
     val topBoxWidthMultiplier: Float = 1.0f,
     val availableTopRowWidthPx: Int = topMergedBarMaxWidthPx,
     val minCenterGapPx: Int = topRowInterCardGapPx,
-    val isCompactHeightViewport: Boolean = isCompactLowDpi
+    val isCompactHeightViewport: Boolean = isCompactLowDpi,
+    val detectedShapeClass: AaDisplayShapeClass = AaDisplayShapeClass.STANDARD_RECT,
+    val effectiveShapeClass: AaDisplayShapeClass = AaDisplayShapeClass.STANDARD_RECT,
+    val effectiveSessionBarMode: AaSessionBarMode = AaSessionBarMode.STANDARD_TOP_RIGHT,
+    val effectiveRightControlsLayout: AaRightControlsLayout = AaRightControlsLayout.VERTICAL_RAIL,
+    val useRightWingOverhang: Boolean = false,
+    val useCompactLeftTuckedSession: Boolean = false,
+    val useCompactSessionWithAlertHide: Boolean = isCompactHeightViewport && !useCompactLeftTuckedSession,
+    val isHorizontalRightRail: Boolean = false,
+    val wingWidthPx: Int = 0,
+    val topCenterTransientRightMarginPx: Int = rightRailRightMarginPx + (64f * surfaceDensity).roundToInt(),
+    val topTrimPx: Int = 0,
+    val leftTrimPx: Int = 0,
+    val rightTrimPx: Int = 0,
+    val bottomTrimPx: Int = 0,
+    val dialogOffsetXPx: Int = 0,
+    val dialogOffsetYPx: Int = 0,
+    val leftOverhangRatio: Float = 0f,
+    val topOverhangRatio: Float = 0f,
+    val rightOverhangRatio: Float = 0f,
+    val bottomOverhangRatio: Float = 0f,
+    val persistentLeftOverhangDp: Float = 0f,
+    val persistentTopOverhangDp: Float = 0f,
+    val persistentRightOverhangDp: Float = 0f,
+    val persistentBottomOverhangDp: Float = 0f,
+    val appliedDisplayConfig: AaVehicleDisplayConfig = AaVehicleDisplayConfig.DEFAULT
 ) {
     /**
      * Computes the exact right margin from the surface right edge so right-side alert overlays
@@ -106,6 +136,7 @@ data class AutoViewportMetrics(
         viewDensity: Float = surfaceDensity,
         containerWidthPx: Int = surfaceWidthPx
     ): Int {
+        val effectiveVerticalRailActive = isRailVisible && !isHorizontalRightRail && !useRightWingOverhang
         val effectiveDensity = maxOf(surfaceDensity, viewDensity).coerceAtLeast(1f)
         val effectiveContainerW = containerWidthPx.takeIf { it > 0 } ?: surfaceWidthPx
         val gapPx = (RIGHT_ALERT_RAIL_GAP_DP * effectiveDensity).roundToInt()
@@ -119,12 +150,12 @@ data class AutoViewportMetrics(
             val expectedDp = if (isCompactLowDpi) COMPACT_RIGHT_RAIL_WIDTH_DP else RIGHT_RAIL_WIDTH_DP
             (expectedDp * effectiveDensity).roundToInt()
         }
-        val minRailClearanceMarginPx = if (isRailVisible) {
+        val minRailClearanceMarginPx = if (effectiveVerticalRailActive) {
             maxOf(rightRailRightMarginPx + expectedRailWidthPx + gapPx, mapActionStripLaneClearancePx)
         } else {
             maxOf(rightAlertRightMarginPx, mapActionStripLaneClearancePx)
         }
-        return if (isRailVisible && effectiveContainerW > 0 && actionRailLeftPx in 1 until effectiveContainerW) {
+        return if (effectiveVerticalRailActive && effectiveContainerW > 0 && actionRailLeftPx in 1 until effectiveContainerW) {
             maxOf(minRailClearanceMarginPx, (effectiveContainerW - actionRailLeftPx) + gapPx)
         } else {
             maxOf(rightAlertRightMarginPx, minRailClearanceMarginPx)
@@ -170,13 +201,16 @@ data class AutoViewportMetrics(
         actionRailLeftPx: Int = 0,
         actionRailWidthPx: Int = 0,
         viewDensity: Float = surfaceDensity,
-        containerWidthPx: Int = surfaceWidthPx
+        containerWidthPx: Int = surfaceWidthPx,
+        isRailVisible: Boolean = actionRailLeftPx > 0 || actionRailWidthPx > 0
     ): Int {
+        if (useCompactLeftTuckedSession) return 0
+        val effectiveVerticalRailActive = isRailVisible && !isHorizontalRightRail && !useRightWingOverhang
         val effectiveDensity = maxOf(surfaceDensity, viewDensity).coerceAtLeast(1f)
         val effectiveContainerW = containerWidthPx.takeIf { it > 0 } ?: surfaceWidthPx
         val gapPx = (RIGHT_ALERT_RAIL_GAP_DP * effectiveDensity).roundToInt()
         val defaultEndMarginPx = (rightAlertRightMarginPx - topContainerRightMarginPx).coerceAtLeast(0)
-        return if (effectiveContainerW > 0 && actionRailLeftPx in 1 until effectiveContainerW) {
+        return if (effectiveVerticalRailActive && effectiveContainerW > 0 && actionRailLeftPx in 1 until effectiveContainerW) {
             val containerRightPx = (effectiveContainerW - topContainerRightMarginPx).coerceAtLeast(0)
             maxOf(defaultEndMarginPx, (containerRightPx - (actionRailLeftPx - gapPx)).coerceAtLeast(0))
         } else {
@@ -363,7 +397,8 @@ data class AutoViewportMetrics(
             visibleAreaBottomPx: Int,
             stableAreaBottomPx: Int,
             density: Float,
-            hasNativeTravelEstimate: Boolean
+            hasNativeTravelEstimate: Boolean,
+            bottomTrimPx: Int = 0
         ): Int {
             val safeDensity = density.coerceAtLeast(1f)
             val minFloatPx = (MIN_BOTTOM_CLUSTER_FLOAT_DP * safeDensity).roundToInt()
@@ -388,7 +423,10 @@ data class AutoViewportMetrics(
             } else {
                 0
             }
-            return maxOf(bottomSafeInsetPx, nativeTravelEstimateHeightPx) + minFloatPx
+            val baseTotalMarginPx = maxOf(bottomSafeInsetPx, nativeTravelEstimateHeightPx) + minFloatPx
+            val minVisibleFloorPx = (surfaceHeightPx - effVisibleBottom).coerceAtLeast(0) +
+                (4f * safeDensity).roundToInt()
+            return (baseTotalMarginPx + bottomTrimPx).coerceAtLeast(minVisibleFloorPx)
         }
 
         fun compute(
@@ -399,7 +437,9 @@ data class AutoViewportMetrics(
             stableArea: Rect?,
             fallbackDensity: Float = 1.5f,
             topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE,
-            playCompliantModeEnabled: Boolean = false
+            playCompliantModeEnabled: Boolean = false,
+            aaDisplayConfig: AaVehicleDisplayConfig = AaVehicleDisplayConfig.DEFAULT,
+            shapeLatch: AaShapeLatch? = null
         ): AutoViewportMetrics {
             val safeW = surfaceWidthPx.coerceAtLeast(0)
             val safeH = surfaceHeightPx.coerceAtLeast(0)
@@ -477,6 +517,20 @@ data class AutoViewportMetrics(
             val actionStripClearance = dp(ACTION_STRIP_CLEARANCE_DP)
 
             val hasExplicitStableArea = stableArea != null && !stableArea.isEmpty
+            val normalizedDisplayConfig = aaDisplayConfig.normalized()
+            val visibleBoundsPx = effectiveVisible.toViewportBoundsPx()
+            val stableBoundsPx = if (hasExplicitStableArea) effectiveStable.toViewportBoundsPx() else null
+            val resolved = AaDisplayGeometryResolver.resolve(
+                surfaceWidthPx = safeW,
+                surfaceHeightPx = safeH,
+                density = density,
+                visibleBounds = visibleBoundsPx,
+                stableBounds = stableBoundsPx,
+                config = normalizedDisplayConfig,
+                playCompliantModeEnabled = playCompliantModeEnabled,
+                latch = shapeLatch
+            )
+
             // Persistent system left inset (excludes NavigationTemplate's transient top-left Layers ActionStrip)
             val trueLeftSafeInset = if (hasExplicitStableArea) {
                 stableLeftInset
@@ -494,7 +548,7 @@ data class AutoViewportMetrics(
             } else {
                 trueLeftSafeInset
             }
-            val topContainerLeftMargin = if (playCompliantModeEnabled) {
+            val baseTopContainerLeftMargin = if (playCompliantModeEnabled) {
                 visLeftInset + bezelPad
             } else {
                 layersButtonRightPx + if (templateLeftDeltaPx > 0) {
@@ -503,6 +557,8 @@ data class AutoViewportMetrics(
                     dp(LEFT_SAFE_MARGIN_DP)
                 }
             }
+            val topContainerLeftMargin = (baseTopContainerLeftMargin + resolved.leftTrimPx)
+                .coerceAtLeast(bezelPad)
 
             // Strictly anchor both TopLeftCascadingTurnStackView and DrivingSessionPanelView (SESSION)
             // flush to the true top safe inset (topInset + 8.dp) with zero duplicate vertical padding
@@ -524,8 +580,9 @@ data class AutoViewportMetrics(
                     else -> visTopInset
                 }
             }
-            val topContainerTopMargin = trueTopSafeInset + bezelPad
-            // Anchor top row container >= 8.dp inside the right safe edge
+            val topContainerTopMargin = (trueTopSafeInset + bezelPad + resolved.topTrimPx)
+                .coerceAtLeast(dp(4f))
+            // Anchor top row container >= 8.dp inside the right safe edge (never dragged into outer wing)
             val topContainerRightMargin = (if (playCompliantModeEnabled) visRightInset else safeRightInset) + bezelPad
             val topContainerWidth = (safeW - topContainerLeftMargin - topContainerRightMargin)
                 .coerceAtLeast(dp(220f))
@@ -551,7 +608,8 @@ data class AutoViewportMetrics(
             } else {
                 STANDARD_BOTTOM_FLOAT_DP
             }
-            val bottomSafeMargin = safeBottomInset + dp(bottomFloatDp)
+            val bottomSafeMargin = (safeBottomInset + dp(bottomFloatDp) + resolved.bottomTrimPx)
+                .coerceAtLeast(visBottomInset + dp(4f))
 
             // Explicit top offset & right margin for the decoupled vertical action rail aligned along safeRightInset + 8.dp
             val fixedTopRowClearance = dp(
@@ -570,23 +628,48 @@ data class AutoViewportMetrics(
             } else {
                 rawRightRailTopOffsetPx
             }
-            val rightRailRightMarginPx = (if (playCompliantModeEnabled) visRightInset else safeRightInset) + bezelPad
+            val wingSurfaceRightMarginPx = (dp(if (isCompactLowDpi) 16f else 18f) + resolved.rightTrimPx)
+                .coerceIn(bezelPad, (safeW - dp(220f)).coerceAtLeast(bezelPad))
+            val rightRailRightMarginPx = if (resolved.useRightWingOverhang) {
+                wingSurfaceRightMarginPx
+            } else {
+                val baseRightRailMargin = (if (playCompliantModeEnabled) visRightInset else safeRightInset) + bezelPad
+                (baseRightRailMargin + resolved.rightTrimPx).coerceAtLeast(bezelPad)
+            }
             val transientBannerTopMarginPx = rawRightRailTopOffsetPx
 
             // Right-side column (SESSION + Multi-Bogey Radar + Waze/Hotspot alerts): aligned clear
             // of BOTH AutoRightActionRailView (`right <= actionRail.left - 10.dp`) and the full
             // 68dp Android Auto MapActionStrip lane (`+`, `-`, recenter, Layers) + 10dp gap when
-            // surfaced on tap.
+            // surfaced on tap, while keeping alerts inside safeRightInset + bezelPad when wing overhang
+            // or horizontal-above-pod controls are active.
             val mapActionStripLaneClearancePx = maxOf(visRightInset, actionStripClearance) + dp(RIGHT_ALERT_RAIL_GAP_DP)
-            val rightAlertRightMarginPx = if (playCompliantModeEnabled) {
-                maxOf(topContainerRightMargin, mapActionStripLaneClearancePx)
-            } else {
-                maxOf(
-                    rightRailRightMarginPx + dp(RIGHT_RAIL_WIDTH_DP + RIGHT_ALERT_RAIL_GAP_DP),
-                    mapActionStripLaneClearancePx
-                )
+            val hasVerticalRightRailInMainPane = !playCompliantModeEnabled &&
+                !resolved.isHorizontalRightRail &&
+                !resolved.useRightWingOverhang
+            val rightAlertRightMarginPx = when {
+                playCompliantModeEnabled || resolved.useRightWingOverhang -> {
+                    maxOf(topContainerRightMargin, mapActionStripLaneClearancePx)
+                }
+                !hasVerticalRightRailInMainPane -> {
+                    maxOf(topContainerRightMargin, rightRailRightMarginPx, mapActionStripLaneClearancePx)
+                }
+                else -> {
+                    maxOf(
+                        topContainerRightMargin,
+                        rightRailRightMarginPx + dp(RIGHT_RAIL_WIDTH_DP + RIGHT_ALERT_RAIL_GAP_DP),
+                        mapActionStripLaneClearancePx
+                    )
+                }
             }
-            val sessionEndMarginFromRailPx = (rightAlertRightMarginPx - topContainerRightMargin).coerceAtLeast(0)
+            val sessionEndMarginFromRailPx = if (resolved.useCompactLeftTuckedSession) {
+                0
+            } else {
+                (rightAlertRightMarginPx - topContainerRightMargin).coerceAtLeast(0)
+            }
+            val topCenterTransientRightMarginPx =
+                (if (resolved.useRightWingOverhang) safeRightInset + bezelPad else rightRailRightMarginPx) +
+                    if (resolved.isHorizontalRightRail && !playCompliantModeEnabled) 0 else dp(64f)
 
             // Hard horizontal viewport budget inside stableArea:
             // topLeftTurnColumnMaxWidthPx + topRightSessionCardMaxWidthPx <= availableTopRowWidthPx - minCenterGapPx
@@ -635,19 +718,26 @@ data class AutoViewportMetrics(
             // - Bottom-Right SPEED / LIMIT / R8 pod reacts dynamically to onVisibleAreaChanged (visRightInset):
             //   sliding flush to the right edge (14dp margin, within 12–16dp) whenever the native +/- rail
             //   auto-hides, and shifting inboard only while the native +/- rail is tapped/visible.
-            val bottomLeftMargin = if (playCompliantModeEnabled) {
+            val baseBottomLeftMargin = if (playCompliantModeEnabled) {
                 dp(LEFT_SAFE_MARGIN_DP)
             } else {
                 safeLeftInset + dp(if (isCompactLowDpi) 16f else 22f)
             }
-            val bottomRightMargin = if (playCompliantModeEnabled) {
-                if (visRightInset > dp(PLAY_COMPLIANT_VISIBLE_RAIL_THRESHOLD_DP)) {
-                    visRightInset + dp(PLAY_COMPLIANT_VISIBLE_RAIL_GAP_DP)
-                } else {
-                    maxOf(visRightInset + bezelPad, dp(PLAY_COMPLIANT_FLUSH_RIGHT_MARGIN_DP))
-                }
+            val bottomLeftMargin = (baseBottomLeftMargin + resolved.leftTrimPx)
+                .coerceAtLeast(bezelPad)
+            val bottomRightMargin = if (resolved.useRightWingOverhang) {
+                wingSurfaceRightMarginPx
             } else {
-                maxOf(dp(if (isCompactLowDpi) 16f else 18f), safeRightInset + dp(cornerSidePadDp))
+                val baseBottomRightMargin = if (playCompliantModeEnabled) {
+                    if (visRightInset > dp(PLAY_COMPLIANT_VISIBLE_RAIL_THRESHOLD_DP)) {
+                        visRightInset + dp(PLAY_COMPLIANT_VISIBLE_RAIL_GAP_DP)
+                    } else {
+                        maxOf(visRightInset + bezelPad, dp(PLAY_COMPLIANT_FLUSH_RIGHT_MARGIN_DP))
+                    }
+                } else {
+                    maxOf(dp(if (isCompactLowDpi) 16f else 18f), safeRightInset + dp(cornerSidePadDp))
+                }
+                (baseBottomRightMargin + resolved.rightTrimPx).coerceAtLeast(bezelPad)
             }
 
             val innerBottomUsableWidth = (safeW - bottomLeftMargin - bottomRightMargin)
@@ -758,9 +848,37 @@ data class AutoViewportMetrics(
                 topBoxWidthMultiplier = topBoxWidthMultiplier,
                 availableTopRowWidthPx = availableTopRowWidthPx,
                 minCenterGapPx = minCenterGapPx,
-                isCompactHeightViewport = isCompactHeightViewport
+                isCompactHeightViewport = isCompactHeightViewport,
+                detectedShapeClass = resolved.classification.detectedShape,
+                effectiveShapeClass = resolved.effectiveShape,
+                effectiveSessionBarMode = resolved.effectiveSessionBarMode,
+                effectiveRightControlsLayout = resolved.effectiveRightControlsLayout,
+                useRightWingOverhang = resolved.useRightWingOverhang,
+                useCompactLeftTuckedSession = resolved.useCompactLeftTuckedSession,
+                useCompactSessionWithAlertHide = isCompactHeightViewport && !resolved.useCompactLeftTuckedSession,
+                isHorizontalRightRail = resolved.isHorizontalRightRail,
+                wingWidthPx = resolved.wingWidthPx,
+                topCenterTransientRightMarginPx = topCenterTransientRightMarginPx,
+                topTrimPx = resolved.topTrimPx,
+                leftTrimPx = resolved.leftTrimPx,
+                rightTrimPx = resolved.rightTrimPx,
+                bottomTrimPx = resolved.bottomTrimPx,
+                dialogOffsetXPx = resolved.dialogOffsetXPx,
+                dialogOffsetYPx = resolved.dialogOffsetYPx,
+                leftOverhangRatio = resolved.classification.leftOverhangRatio,
+                topOverhangRatio = resolved.classification.topOverhangRatio,
+                rightOverhangRatio = resolved.classification.rightOverhangRatio,
+                bottomOverhangRatio = resolved.classification.bottomOverhangRatio,
+                persistentLeftOverhangDp = resolved.classification.persistentLeftOverhangDp,
+                persistentTopOverhangDp = resolved.classification.persistentTopOverhangDp,
+                persistentRightOverhangDp = resolved.classification.persistentRightOverhangDp,
+                persistentBottomOverhangDp = resolved.classification.persistentBottomOverhangDp,
+                appliedDisplayConfig = normalizedDisplayConfig
             )
         }
+
+        private fun Rect.toViewportBoundsPx(): ViewportBoundsPx =
+            ViewportBoundsPx(left = left, top = top, right = right, bottom = bottom)
 
         private fun sanitizeAreaRect(candidate: Rect?, bounds: Rect): Rect {
             if (bounds.width() <= 0 || bounds.height() <= 0) return Rect(0, 0, 0, 0)

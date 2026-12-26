@@ -27,6 +27,8 @@ import com.example.service.RadarForegroundService
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.TrafficCameraAlertEngine
 import com.example.service.WzSabreBannerManager
+import com.example.state.AaDisplayShapeClass
+import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.ActiveCameraAlert
 import com.example.state.ActiveNavigationState
 import com.example.state.ActiveTelemetryGauge
@@ -63,13 +65,17 @@ import com.example.state.TrafficCameraType
 import com.example.state.TrafficIncident
 import com.example.state.UnidenConnectionState
 import com.example.state.UpcomingHotspotAlert
+import com.example.state.ViewportBoundsPx
+import com.example.state.buildAaActiveVehicleKey
 import com.example.state.resolveBandForFrequencyMhz
 import com.example.voice.VoiceListeningState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.coroutines.CoroutineContext
@@ -96,6 +102,7 @@ internal class RadarNavHudBinder(
         const val SESSION_ALERT_HIDE_CUSHION_MS: Long = 6_000L
         const val SECONDARY_ALERT_CLEAR_BUFFER_MS: Long = 2_500L
         private const val MAX_CUSTOM_FULLSCREEN_TOP_SYSTEM_BAR_DP = 32f
+        internal const val DIALOG_MIN_EDGE_PAD_DP: Float = 4f
 
         /**
          * Pure-JVM AA arrival clock formatter routed through [TimeDisplayFormatter] using
@@ -556,18 +563,26 @@ internal class RadarNavHudBinder(
          * Resolves a single clean top margin for the top HUD container:
          * - In Play-Compliant mode (`playCompliantModeEnabled == true`), preserves the top-right
          *   ActionStrip clearance computed in [AutoViewportMetrics.topContainerTopMarginPx].
-         * - In custom full-screen canvas mode (`!playCompliantModeEnabled`), filters out transient
-         *   pre-settle Coolwalk / NavigationTemplate top header insets (~68dp / 80-100px) so top HUD
-         *   cards anchor immediately to `cleanTopSafeInset + 8.dp` without dropping vertically on launch.
+         * - In custom full-screen canvas mode (`!playCompliantModeEnabled`), preserves persistent
+         *   non-rectangular top overhangs when `metrics.effectiveShapeClass != AaDisplayShapeClass.STANDARD_RECT`
+         *   (e.g. `CIRCULAR_OR_FOUR_CORNER`) while filtering out transient pre-settle Coolwalk /
+         *   NavigationTemplate top header insets (~68dp / 80-100px), adds `metrics.topTrimPx`, and
+         *   clamps within `[dp(4f) .. surfaceHeightPx / 3]`.
          */
         internal fun resolveTopHudTopMarginPx(
             metrics: AutoViewportMetrics,
             playCompliantModeEnabled: Boolean
         ): Int {
-            if (playCompliantModeEnabled) {
-                return metrics.topContainerTopMarginPx.coerceAtLeast(0)
-            }
             val density = metrics.surfaceDensity.coerceAtLeast(1f)
+            val minTopPx = (4f * density).roundToInt()
+            val maxTopPx = if (metrics.surfaceHeightPx > 0) {
+                maxOf(minTopPx, metrics.surfaceHeightPx / 3)
+            } else {
+                Int.MAX_VALUE
+            }
+            if (playCompliantModeEnabled) {
+                return metrics.topContainerTopMarginPx.coerceIn(minTopPx, maxTopPx)
+            }
             val bezelPad = computeLockedTopHudMarginsPx(density).top
             val visTop = metrics.visibleTopInsetPx.coerceAtLeast(0)
             val stableTop = metrics.stableRect.top.coerceAtLeast(0)
@@ -577,8 +592,17 @@ internal class RadarNavHudBinder(
                 else -> 0
             }
             val maxSystemTopBarPx = (MAX_CUSTOM_FULLSCREEN_TOP_SYSTEM_BAR_DP * density).roundToInt()
-            val cleanTopSafeInset = if (rawTopInset in 1..maxSystemTopBarPx) rawTopInset else 0
-            return cleanTopSafeInset + bezelPad
+            val persistentNonRectTopPx = maxOf(
+                (metrics.persistentTopOverhangDp * density).roundToInt(),
+                if (visTop > 0 && stableTop > 0) minOf(visTop, stableTop) else 0
+            )
+            val cleanTopSafeInset = when {
+                metrics.effectiveShapeClass != AaDisplayShapeClass.STANDARD_RECT && persistentNonRectTopPx > 0 ->
+                    persistentNonRectTopPx
+                rawTopInset in 1..maxSystemTopBarPx -> rawTopInset
+                else -> 0
+            }
+            return (cleanTopSafeInset + bezelPad + metrics.topTrimPx).coerceIn(minTopPx, maxTopPx)
         }
 
         internal fun computeTopHudActionStripClearancePx(density: Float): Int {
@@ -590,17 +614,29 @@ internal class RadarNavHudBinder(
             stableAreaBottom: Int,
             visibleAreaBottom: Int,
             density: Float,
-            playCompliantModeEnabled: Boolean = false
+            playCompliantModeEnabled: Boolean = false,
+            bottomTrimPx: Int = 0
         ): Int {
             val safeDensity = density.coerceAtLeast(1f)
+            val effVisibleBottom = if (surfaceHeight > 0 && visibleAreaBottom in 1..surfaceHeight) {
+                visibleAreaBottom
+            } else {
+                surfaceHeight
+            }
+            val minVisibleFloorPx = if (surfaceHeight > 0) {
+                (surfaceHeight - effVisibleBottom).coerceAtLeast(0) + (4f * safeDensity).roundToInt()
+            } else {
+                (4f * safeDensity).roundToInt()
+            }
             if (!playCompliantModeEnabled) {
                 return AutoViewportMetrics.computeBottomLeftClusterTotalMarginPx(
                     surfaceHeightPx = surfaceHeight,
                     visibleAreaBottomPx = visibleAreaBottom,
                     stableAreaBottomPx = stableAreaBottom,
                     density = safeDensity,
-                    hasNativeTravelEstimate = false
-                )
+                    hasNativeTravelEstimate = false,
+                    bottomTrimPx = bottomTrimPx
+                ).coerceAtLeast(minVisibleFloorPx)
             }
             val visibleInset = if (surfaceHeight > 0 && visibleAreaBottom in 1 until surfaceHeight) {
                 surfaceHeight - visibleAreaBottom
@@ -615,7 +651,12 @@ internal class RadarNavHudBinder(
             val floatMarginPx = kotlin.math.round(
                 maxOf(RadarNavScreen.BOTTOM_FLOAT_MARGIN_DP, AutoViewportMetrics.MIN_BOTTOM_CLUSTER_FLOAT_DP) * safeDensity
             ).toInt()
-            return systemBottomInset + floatMarginPx
+            val playMinFloorPx = if (surfaceHeight > 0 && visibleInset in 1..maxSystemBarPx) {
+                minVisibleFloorPx
+            } else {
+                (4f * safeDensity).roundToInt()
+            }
+            return (systemBottomInset + floatMarginPx + bottomTrimPx).coerceAtLeast(playMinFloorPx)
         }
 
         internal fun computeHudExclusionRects(
@@ -647,6 +688,435 @@ internal class RadarNavHudBinder(
             val rawShift = (topOccupiedPx.coerceAtLeast(0) - bottomOccupiedPx.coerceAtLeast(0)) / 2
             return rawShift.coerceIn(-maxShift, maxShift)
         }
+
+        /**
+         * Pure-JVM left-column tucked `SESSION` card width resolver (`Opus §A.2`), capping width
+         * to `minOf(topRightSessionCardMaxWidthPx, topLeftTurnColumnMaxWidthPx)` so the tucked pill
+         * never extends rightward under sloping upper bezels (e.g. Lucid Gravity).
+         */
+        internal fun resolveLeftTuckedSessionWidthPx(
+            topRightSessionCardMaxWidthPx: Int,
+            topLeftTurnColumnMaxWidthPx: Int
+        ): Int {
+            val clamped = minOf(topRightSessionCardMaxWidthPx, topLeftTurnColumnMaxWidthPx)
+            return if (clamped > 0) clamped else ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+
+        /**
+         * Pure-JVM top-clearance calculator backing [computeDynamicTopClearancePx].
+         *
+         * When [forRightRailOnly] is `true` and [useCompactLeftTuckedSession] is active
+         * (`!playCompliantModeEnabled`), returns [resolvedTopMarginPx] directly without adding
+         * [sessionHeightPx] or [topBarHeightPx], because `SESSION` is tucked in the left column
+         * rather than above the right alert/rail column. When [forRightRailOnly] is `false`,
+         * [topBarHeightPx] naturally includes the tucked `SESSION` child in `topBarStack`.
+         */
+        internal fun resolveDynamicTopClearanceFromMeasurementsPx(
+            resolvedTopMarginPx: Int,
+            adjustedBaselinePx: Int,
+            density: Float,
+            surfaceHeightPx: Int,
+            forRightRailOnly: Boolean,
+            useCompactLeftTuckedSession: Boolean,
+            playCompliantModeEnabled: Boolean,
+            isTopBarVisible: Boolean,
+            topBarHeightPx: Int,
+            topBarBottomPx: Int,
+            isSessionVisible: Boolean,
+            sessionHeightPx: Int
+        ): Int {
+            if (forRightRailOnly && !playCompliantModeEnabled && useCompactLeftTuckedSession) {
+                return resolvedTopMarginPx
+            }
+            val safeDensity = density.coerceAtLeast(1f)
+            val measuredBottom = if (
+                forRightRailOnly &&
+                isTopBarVisible &&
+                isSessionVisible &&
+                sessionHeightPx > 0
+            ) {
+                resolvedTopMarginPx + sessionHeightPx
+            } else {
+                when {
+                    isTopBarVisible && topBarHeightPx > 0 -> resolvedTopMarginPx + topBarHeightPx
+                    isTopBarVisible && topBarBottomPx > 0 -> topBarBottomPx
+                    else -> 0
+                }
+            }
+            val gapPx = (8f * safeDensity).roundToInt()
+            val desiredTop = if (measuredBottom > 0) {
+                maxOf(adjustedBaselinePx, measuredBottom + gapPx)
+            } else {
+                adjustedBaselinePx
+            }
+            val maxSafeTop = if (surfaceHeightPx > 0) {
+                (surfaceHeightPx - (140f * safeDensity).roundToInt()).coerceAtLeast(adjustedBaselinePx)
+            } else {
+                desiredTop
+            }
+            return desiredTop.coerceAtMost(maxSafeTop)
+        }
+
+        /**
+         * Pure-JVM predicate evaluating whether the right-side threat stack promotes directly to
+         * the top-right slot (`resolveTopHudTopMarginPx`), either because `SESSION` is permanently
+         * tucked in the left column ([useCompactLeftTuckedSession]) or because compact-session
+         * alert-hide is active during a live radar/laser bogey or restore cushion.
+         */
+        internal fun shouldPromoteRightAlertToTopSlot(
+            useCompactSessionWithAlertHide: Boolean,
+            useCompactLeftTuckedSession: Boolean,
+            playCompliantModeEnabled: Boolean,
+            hasLiveBogeys: Boolean,
+            isSessionHiddenForAlert: Boolean
+        ): Boolean =
+            (!playCompliantModeEnabled && useCompactLeftTuckedSession) ||
+                (useCompactSessionWithAlertHide && (hasLiveBogeys || isSessionHiddenForAlert))
+
+        /**
+         * Pure-JVM right-column vertical ceiling & available radar card height resolver.
+         *
+         * When [isHorizontalRightRail] is active inside the safe box (`!useRightWingOverhang ||
+         * wingFallbackToSafeBoxActive`), caps the lower boundary with
+         * `minOf(bottomPodTopPx, horizontalRailTopPx)` so multi-bogey radar cards never overlap
+         * the horizontal 3-button action rail docked above the bottom-right pod.
+         */
+        internal fun resolveRightColumnBottomCeilingPx(
+            bottomPodTopPx: Int,
+            horizontalRailTopPx: Int,
+            isHorizontalRightRail: Boolean,
+            useRightWingOverhang: Boolean,
+            wingFallbackToSafeBoxActive: Boolean,
+            playCompliantModeEnabled: Boolean
+        ): Int {
+            val capByHorizontalRail = !playCompliantModeEnabled &&
+                isHorizontalRightRail &&
+                (!useRightWingOverhang || wingFallbackToSafeBoxActive) &&
+                horizontalRailTopPx in 1 until Int.MAX_VALUE
+            return when {
+                capByHorizontalRail && bottomPodTopPx > 0 -> minOf(bottomPodTopPx, horizontalRailTopPx)
+                capByHorizontalRail -> horizontalRailTopPx
+                else -> bottomPodTopPx
+            }
+        }
+
+        internal fun resolveRightAlertAvailableHeightPx(
+            radarStackTopPx: Int,
+            bottomPodTopPx: Int,
+            horizontalRailTopPx: Int,
+            isHorizontalRightRail: Boolean,
+            useRightWingOverhang: Boolean,
+            wingFallbackToSafeBoxActive: Boolean,
+            playCompliantModeEnabled: Boolean,
+            density: Float
+        ): Int {
+            val safeDensity = density.coerceAtLeast(1f)
+            val ceilingPx = resolveRightColumnBottomCeilingPx(
+                bottomPodTopPx = bottomPodTopPx,
+                horizontalRailTopPx = horizontalRailTopPx,
+                isHorizontalRightRail = isHorizontalRightRail,
+                useRightWingOverhang = useRightWingOverhang,
+                wingFallbackToSafeBoxActive = wingFallbackToSafeBoxActive,
+                playCompliantModeEnabled = playCompliantModeEnabled
+            )
+            return if (ceilingPx > 0 && radarStackTopPx > 0) {
+                (ceilingPx - radarStackTopPx - (8f * safeDensity).roundToInt()).coerceAtLeast(0)
+            } else {
+                Int.MAX_VALUE
+            }
+        }
+
+        /**
+         * Pure-JVM extractor converting [AutoViewportMetrics] into [ViewportBoundsPx] without
+         * calling Android `Rect` methods (safe on bare JVM unit tests as well as live surfaces).
+         */
+        internal fun resolveVisibleBoundsPx(metrics: AutoViewportMetrics): ViewportBoundsPx {
+            val safeW = metrics.surfaceWidthPx.coerceAtLeast(0)
+            val safeH = metrics.surfaceHeightPx.coerceAtLeast(0)
+            val rectLeft = metrics.visibleRect.left
+            val rectTop = metrics.visibleRect.top
+            val rectRight = metrics.visibleRect.right
+            val rectBottom = metrics.visibleRect.bottom
+            if (safeW <= 0 || safeH <= 0) {
+                return ViewportBoundsPx(
+                    left = rectLeft,
+                    top = rectTop,
+                    right = rectRight,
+                    bottom = rectBottom
+                )
+            }
+            if (rectRight > rectLeft && rectBottom > rectTop) {
+                return ViewportBoundsPx(
+                    left = rectLeft.coerceIn(0, safeW),
+                    top = rectTop.coerceIn(0, safeH),
+                    right = rectRight.coerceIn(0, safeW),
+                    bottom = rectBottom.coerceIn(0, safeH)
+                )
+            }
+            val left = metrics.visibleLeftInsetPx.coerceIn(0, safeW)
+            val top = metrics.visibleTopInsetPx.coerceIn(0, safeH)
+            val right = (safeW - metrics.visibleRightInsetPx.coerceAtLeast(0)).coerceIn(left, safeW)
+            val bottom = (safeH - metrics.visibleBottomInsetPx.coerceAtLeast(0)).coerceIn(top, safeH)
+            return ViewportBoundsPx(
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom
+            )
+        }
+
+        /**
+         * Resolves clamp bounds for non-threat transient/modal overlays (`topCenterTransientStack`,
+         * `tripSummaryOverlay`, `routeOverviewOverlay`, `incidentReportOverlay`):
+         * - [visibleBoundsPx] whenever [playCompliantModeEnabled] is `true` or
+         *   `effectiveShapeClass != AaDisplayShapeClass.STANDARD_RECT`
+         * - Full-surface bounds (`0, 0, containerWidthPx, containerHeightPx`) otherwise.
+         */
+        internal fun resolveModalDialogClampBoundsPx(
+            containerWidthPx: Int,
+            containerHeightPx: Int,
+            visibleBoundsPx: ViewportBoundsPx,
+            playCompliantModeEnabled: Boolean,
+            effectiveShapeClass: AaDisplayShapeClass
+        ): ViewportBoundsPx {
+            if (playCompliantModeEnabled || effectiveShapeClass != AaDisplayShapeClass.STANDARD_RECT) {
+                return visibleBoundsPx
+            }
+            val safeW = containerWidthPx.coerceAtLeast(0)
+            val safeH = containerHeightPx.coerceAtLeast(0)
+            return if (safeW > 0 && safeH > 0) {
+                ViewportBoundsPx(left = 0, top = 0, right = safeW, bottom = safeH)
+            } else {
+                ViewportBoundsPx.EMPTY
+            }
+        }
+
+        /**
+         * P0 Threat-Card `visibleBounds` Guard: clamps `rightAlertStackContainer`
+         * ([DialogAnchorGravity.TOP_END]) strictly inside [visibleBoundsPx] **ALWAYS** (never
+         * full-surface bounds) so Ka/Laser threat cards stay on visible glass and cannot clip left
+         * or under a sloping upper-right teardrop bezel.
+         */
+        internal fun computeClampedRightAlertStackMarginsPx(
+            containerWidthPx: Int,
+            containerHeightPx: Int,
+            cardWidthPx: Int,
+            baseLeftMarginPx: Int,
+            baseTopMarginPx: Int,
+            baseRightMarginPx: Int,
+            offsetXPx: Int,
+            offsetYPx: Int,
+            density: Float,
+            isCompactLowDpi: Boolean,
+            visibleBoundsPx: ViewportBoundsPx
+        ): ClampedDialogMarginsPx {
+            val safeDensity = density.coerceAtLeast(1f)
+            val estHeightDp = if (isCompactLowDpi) 64f else 76f
+            return AaDisplayGeometryResolver.applyClampedDialogOffset(
+                anchorGravity = DialogAnchorGravity.TOP_END,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                cardWidthPx = cardWidthPx,
+                estimatedCardHeightPx = (estHeightDp * safeDensity).roundToInt(),
+                baseLeftMarginPx = baseLeftMarginPx,
+                baseTopMarginPx = baseTopMarginPx,
+                baseRightMarginPx = baseRightMarginPx,
+                baseBottomMarginPx = 0,
+                offsetXPx = offsetXPx,
+                offsetYPx = offsetYPx,
+                minEdgePadPx = (DIALOG_MIN_EDGE_PAD_DP * safeDensity).roundToInt(),
+                clampBounds = visibleBoundsPx
+            )
+        }
+
+        internal fun computeClampedTopCenterTransientMarginsPx(
+            containerWidthPx: Int,
+            containerHeightPx: Int,
+            cardWidthPx: Int,
+            baseLeftMarginPx: Int,
+            baseTopMarginPx: Int,
+            baseRightMarginPx: Int,
+            offsetXPx: Int,
+            offsetYPx: Int,
+            density: Float,
+            visibleBoundsPx: ViewportBoundsPx,
+            playCompliantModeEnabled: Boolean,
+            effectiveShapeClass: AaDisplayShapeClass
+        ): ClampedDialogMarginsPx {
+            val safeDensity = density.coerceAtLeast(1f)
+            val clampBounds = resolveModalDialogClampBoundsPx(
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                visibleBoundsPx = visibleBoundsPx,
+                playCompliantModeEnabled = playCompliantModeEnabled,
+                effectiveShapeClass = effectiveShapeClass
+            )
+            return AaDisplayGeometryResolver.applyClampedDialogOffset(
+                anchorGravity = DialogAnchorGravity.TOP_CENTER,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                cardWidthPx = cardWidthPx,
+                estimatedCardHeightPx = (56f * safeDensity).roundToInt(),
+                baseLeftMarginPx = baseLeftMarginPx,
+                baseTopMarginPx = baseTopMarginPx,
+                baseRightMarginPx = baseRightMarginPx,
+                baseBottomMarginPx = 0,
+                offsetXPx = offsetXPx,
+                offsetYPx = offsetYPx,
+                minEdgePadPx = (DIALOG_MIN_EDGE_PAD_DP * safeDensity).roundToInt(),
+                clampBounds = clampBounds
+            )
+        }
+
+        internal fun computeClampedTripSummaryMarginsPx(
+            containerWidthPx: Int,
+            containerHeightPx: Int,
+            cardWidthPx: Int,
+            baseLeftMarginPx: Int,
+            baseTopMarginPx: Int,
+            baseRightMarginPx: Int,
+            baseBottomMarginPx: Int,
+            offsetXPx: Int,
+            offsetYPx: Int,
+            density: Float,
+            isCompactLowDpi: Boolean,
+            visibleBoundsPx: ViewportBoundsPx,
+            playCompliantModeEnabled: Boolean,
+            effectiveShapeClass: AaDisplayShapeClass
+        ): ClampedDialogMarginsPx {
+            val safeDensity = density.coerceAtLeast(1f)
+            val estHeightDp = if (isCompactLowDpi) 180f else 210f
+            val clampBounds = resolveModalDialogClampBoundsPx(
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                visibleBoundsPx = visibleBoundsPx,
+                playCompliantModeEnabled = playCompliantModeEnabled,
+                effectiveShapeClass = effectiveShapeClass
+            )
+            return AaDisplayGeometryResolver.applyClampedDialogOffset(
+                anchorGravity = DialogAnchorGravity.BOTTOM_CENTER,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                cardWidthPx = cardWidthPx,
+                estimatedCardHeightPx = (estHeightDp * safeDensity).roundToInt(),
+                baseLeftMarginPx = baseLeftMarginPx,
+                baseTopMarginPx = baseTopMarginPx,
+                baseRightMarginPx = baseRightMarginPx,
+                baseBottomMarginPx = baseBottomMarginPx,
+                offsetXPx = offsetXPx,
+                offsetYPx = offsetYPx,
+                minEdgePadPx = (DIALOG_MIN_EDGE_PAD_DP * safeDensity).roundToInt(),
+                clampBounds = clampBounds
+            )
+        }
+
+        internal fun computeClampedRouteOverviewMarginsPx(
+            containerWidthPx: Int,
+            containerHeightPx: Int,
+            cardWidthPx: Int,
+            baseLeftMarginPx: Int,
+            baseTopMarginPx: Int,
+            baseRightMarginPx: Int,
+            baseBottomMarginPx: Int,
+            offsetXPx: Int,
+            offsetYPx: Int,
+            density: Float,
+            isCompactLowDpi: Boolean,
+            visibleBoundsPx: ViewportBoundsPx,
+            playCompliantModeEnabled: Boolean,
+            effectiveShapeClass: AaDisplayShapeClass
+        ): ClampedDialogMarginsPx {
+            val safeDensity = density.coerceAtLeast(1f)
+            val estHeightDp = if (isCompactLowDpi) 164f else 188f
+            val clampBounds = resolveModalDialogClampBoundsPx(
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                visibleBoundsPx = visibleBoundsPx,
+                playCompliantModeEnabled = playCompliantModeEnabled,
+                effectiveShapeClass = effectiveShapeClass
+            )
+            return AaDisplayGeometryResolver.applyClampedDialogOffset(
+                anchorGravity = DialogAnchorGravity.BOTTOM_START,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                cardWidthPx = cardWidthPx,
+                estimatedCardHeightPx = (estHeightDp * safeDensity).roundToInt(),
+                baseLeftMarginPx = baseLeftMarginPx,
+                baseTopMarginPx = baseTopMarginPx,
+                baseRightMarginPx = baseRightMarginPx,
+                baseBottomMarginPx = baseBottomMarginPx,
+                offsetXPx = offsetXPx,
+                offsetYPx = offsetYPx,
+                minEdgePadPx = (DIALOG_MIN_EDGE_PAD_DP * safeDensity).roundToInt(),
+                clampBounds = clampBounds
+            )
+        }
+
+        internal fun computeClampedIncidentReportMarginsPx(
+            containerWidthPx: Int,
+            containerHeightPx: Int,
+            cardWidthPx: Int,
+            baseLeftMarginPx: Int,
+            baseTopMarginPx: Int,
+            baseRightMarginPx: Int,
+            baseBottomMarginPx: Int,
+            offsetXPx: Int,
+            offsetYPx: Int,
+            density: Float,
+            isCompactLowDpi: Boolean,
+            visibleBoundsPx: ViewportBoundsPx,
+            playCompliantModeEnabled: Boolean,
+            effectiveShapeClass: AaDisplayShapeClass
+        ): ClampedDialogMarginsPx {
+            val safeDensity = density.coerceAtLeast(1f)
+            val estHeightDp = if (isCompactLowDpi) 196f else 220f
+            val clampBounds = resolveModalDialogClampBoundsPx(
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                visibleBoundsPx = visibleBoundsPx,
+                playCompliantModeEnabled = playCompliantModeEnabled,
+                effectiveShapeClass = effectiveShapeClass
+            )
+            return AaDisplayGeometryResolver.applyClampedDialogOffset(
+                anchorGravity = DialogAnchorGravity.BOTTOM_START,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                cardWidthPx = cardWidthPx,
+                estimatedCardHeightPx = (estHeightDp * safeDensity).roundToInt(),
+                baseLeftMarginPx = baseLeftMarginPx,
+                baseTopMarginPx = baseTopMarginPx,
+                baseRightMarginPx = baseRightMarginPx,
+                baseBottomMarginPx = baseBottomMarginPx,
+                offsetXPx = offsetXPx,
+                offsetYPx = offsetYPx,
+                minEdgePadPx = (DIALOG_MIN_EDGE_PAD_DP * safeDensity).roundToInt(),
+                clampBounds = clampBounds
+            )
+        }
+
+        internal fun hasFrameLayoutMarginsOrSizeChanged(
+            curWidth: Int,
+            curHeight: Int,
+            curGravity: Int,
+            curLeftMargin: Int,
+            curTopMargin: Int,
+            curRightMargin: Int,
+            curBottomMargin: Int,
+            desiredWidth: Int,
+            desiredHeight: Int,
+            desiredGravity: Int,
+            desiredLeftMargin: Int,
+            desiredTopMargin: Int,
+            desiredRightMargin: Int,
+            desiredBottomMargin: Int
+        ): Boolean =
+            curWidth != desiredWidth ||
+                curHeight != desiredHeight ||
+                curGravity != desiredGravity ||
+                curLeftMargin != desiredLeftMargin ||
+                curTopMargin != desiredTopMargin ||
+                curRightMargin != desiredRightMargin ||
+                curBottomMargin != desiredBottomMargin
     }
 
     internal val arrivalSummaryLayoutListener =
@@ -697,6 +1167,11 @@ internal class RadarNavHudBinder(
     private var laserJammerStateObserverJob: Job? = null
     private var rlcCameraAlertStateObserverJob: Job? = null
     private var evTelemetryStateObserverJob: Job? = null
+    private var aaDisplayConfigObserverJob: Job? = null
+    private var activeShapeLatch: AaShapeLatch? = null
+    private var lastLatchedStableRect: Rect? = null
+    private var lastLatchHadVisibleArea: Boolean = false
+    private var wingFallbackToSafeBoxActive: Boolean = false
     private var lastAppliedTopLeftEvExpanded: Boolean = false
     private var cachedRouteOverviewEvKey: String? = null
     private var cachedRouteOverviewEvEstimate: EvRangeEstimator.RouteEvUsageEstimate? = null
@@ -724,29 +1199,30 @@ internal class RadarNavHudBinder(
             hasExecutedPostSurfaceReanchor = true
             isSyncingHudSafeZones = true
             try {
-                recomputeViewportMetrics()
+                recomputeViewportMetrics(isStableAreaChange = true)
+                syncSessionPanelParentingAndLayoutParams()
+                applyCompactLowDpiToHudViews()
+                applyFrameLayoutParamsIfChanged(screen.bottomHudBarRow, buildBottomHudBarLayoutParams())
+                syncPlayCompliantBottomLeftClearance(
+                    playCompliantModeEnabled = RadarAppState.playCompliantAaLayoutEnabled.value,
+                    isActiveNavigation = RadarAppState.activeDestination.value != null
+                )
                 if (topStack.paddingTop != 0) {
                     topStack.setPadding(topStack.paddingLeft, 0, topStack.paddingRight, topStack.paddingBottom)
                 }
                 if (topStack.translationY != 0f) {
                     topStack.translationY = 0f
                 }
-                val curLp = topStack.layoutParams as? FrameLayout.LayoutParams
-                val desiredLp = buildTopRightStackLayoutParams()
-                if (curLp == null ||
-                    curLp.leftMargin != desiredLp.leftMargin ||
-                    curLp.topMargin != desiredLp.topMargin ||
-                    curLp.rightMargin != desiredLp.rightMargin ||
-                    curLp.bottomMargin != desiredLp.bottomMargin
-                ) {
-                    topStack.layoutParams = desiredLp
-                    topStack.requestLayout()
-                }
+                applyFrameLayoutParamsIfChanged(topStack, buildTopRightStackLayoutParams())
+                applyFrameLayoutParamsIfChanged(screen.tripSummaryOverlay, buildTripSummaryLayoutParams())
+                applyFrameLayoutParamsIfChanged(screen.routeOverviewOverlay, buildRouteOverviewOverlayLayoutParams())
+                applyFrameLayoutParamsIfChanged(screen.incidentReportOverlay, buildIncidentReportOverlayLayoutParams())
                 syncDynamicTopClearance()
                 syncCompactBottomTickerVisibility()
                 if (map.width > 0 && map.height > 0) {
                     syncHudSafeZonesInternal(allowDeferBottomLayout = true)
                 }
+                publishViewportDiagnosticsIfChanged()
             } finally {
                 isSyncingHudSafeZones = false
             }
@@ -960,7 +1436,7 @@ internal class RadarNavHudBinder(
 
         val sessionPanel = DrivingSessionPanelView(carContext).apply {
             setCompactTopBarMode(true)
-            setUltraCompactSingleRowMode(screen.viewportMetrics.isCompactHeightViewport)
+            setUltraCompactSingleRowMode(screen.viewportMetrics.useCompactSessionWithAlertHide)
             setSatelliteHaloEnabled(initialSatelliteHalo)
             visibility = View.VISIBLE
         }
@@ -971,10 +1447,13 @@ internal class RadarNavHudBinder(
         )
         topBarStack.addView(topMergedRow)
         screen.topRightContainer = topBarStack
+        syncSessionPanelParentingAndLayoutParams()
         persistentLayer.addView(topBarStack, buildTopRightStackLayoutParams())
 
-        // ── 1.2 Decoupled 3-Button Vertical Action Pill strictly pinned to stableArea right edge ──
+        // ── 1.2 Decoupled 3-Button Action Pill pinned to right edge or above bottom-right pod ──
         val actionRail = AutoRightActionRailView(carContext).apply {
+            setCompactLowDpiMode(screen.viewportMetrics.isCompactLowDpi)
+            setHorizontalMode(screen.viewportMetrics.isHorizontalRightRail)
             updateState(
                 isNight = initialIsDark,
                 isNavigating = RadarAppState.activeDestination.value != null
@@ -1034,6 +1513,19 @@ internal class RadarNavHudBinder(
                     }
                 }
             }
+        }
+        aaDisplayConfigObserverJob?.cancel()
+        aaDisplayConfigObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
+            RadarAppState.activeVehicleProfile
+                .map { it.toAaDisplayConfig() }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    refreshAllOverlayBounds()
+                    updateDrivingSessionOverlay()
+                    updateTopRightAlertOverlay(syncBottomTicker = false)
+                    updateRightActionRail()
+                }
         }
         val playCompliantWazeCard = TopLeftWazeHazardHudView(carContext).apply {
             useRightSlotWidth = true
@@ -1217,6 +1709,10 @@ internal class RadarNavHudBinder(
         }
         screen.bottomHudBarRow = unifiedBottomRow
         persistentLayer.addView(unifiedBottomRow, buildBottomHudBarLayoutParams())
+        syncPlayCompliantBottomLeftClearance(
+            playCompliantModeEnabled = RadarAppState.playCompliantAaLayoutEnabled.value,
+            isActiveNavigation = RadarAppState.activeDestination.value != null
+        )
 
         // ── 2.1 Independent Top-Center Transient Overlay Stack (Faster Route Prompt below top row) ──
         screen.topAlertSubStack = null
@@ -1300,6 +1796,9 @@ internal class RadarNavHudBinder(
     }
 
     internal fun syncInitialOverlaysAfterShow(root: FrameLayout) {
+        recomputeViewportMetrics()
+        syncSessionPanelParentingAndLayoutParams()
+        applyCompactLowDpiToHudViews()
         updateHudOverlay()
         updateTopCornerBadges()
         updateTurnManeuverOverlay()
@@ -1310,6 +1809,7 @@ internal class RadarNavHudBinder(
         updateFasterRoutePromptOverlay()
         updateTripSummaryOverlay()
         updateRouteOverviewOverlay()
+        publishViewportDiagnosticsIfChanged()
         root.post {
             syncDynamicTopClearance()
             syncCompactBottomTickerVisibility()
@@ -1321,28 +1821,139 @@ internal class RadarNavHudBinder(
         scheduleOneShotPostSurfaceReanchor()
     }
 
-    internal fun recomputeViewportMetrics(): AutoViewportMetrics {
+    internal fun recomputeViewportMetrics(isStableAreaChange: Boolean = false): AutoViewportMetrics {
+        val safeW = screen.surfaceWidth.coerceAtLeast(0)
+        val safeH = screen.surfaceHeight.coerceAtLeast(0)
+        val safeDpi = screen.surfaceDpi.coerceAtLeast(0)
+        val fallbackDensity = screen.carContext.resources.displayMetrics.density
+        val resolvedDensity = if (safeDpi > 0) {
+            (safeDpi / 160f).coerceIn(0.75f, 4.0f)
+        } else {
+            fallbackDensity.coerceIn(0.75f, 4.0f)
+        }
+        val currentVisible = screen.lastVisibleArea.takeIf { !it.isEmpty }
+        val currentStable = screen.lastStableArea.takeIf { !it.isEmpty }
+        val currentStableCopy = currentStable?.let { Rect(it) }
+        val hasVisibleArea = currentVisible != null
+        val becameVisibleForFirstTime = hasVisibleArea && !lastLatchHadVisibleArea
+        val effectiveIsStableChange = isStableAreaChange ||
+            lastLatchedStableRect != currentStableCopy ||
+            becameVisibleForFirstTime
+        lastLatchedStableRect = currentStableCopy
+        lastLatchHadVisibleArea = hasVisibleArea
+
+        val visibleBounds = currentVisible?.let {
+            ViewportBoundsPx(
+                left = it.left,
+                top = it.top,
+                right = it.right,
+                bottom = it.bottom
+            )
+        } ?: ViewportBoundsPx.EMPTY
+        val stableBounds = currentStable?.let {
+            ViewportBoundsPx(
+                left = it.left,
+                top = it.top,
+                right = it.right,
+                bottom = it.bottom
+            )
+        }
+        activeShapeLatch = AaDisplayGeometryResolver.resolveLatchedShape(
+            previous = activeShapeLatch,
+            surfaceWidthPx = safeW,
+            surfaceHeightPx = safeH,
+            surfaceDpi = safeDpi,
+            density = resolvedDensity,
+            visibleBounds = visibleBounds,
+            stableBounds = stableBounds,
+            isStableAreaChange = effectiveIsStableChange
+        )
+        val aaDisplayConfig = RadarAppState.activeVehicleProfile.value.toAaDisplayConfig()
         val computed = AutoViewportMetrics.compute(
             surfaceWidthPx = screen.surfaceWidth,
             surfaceHeightPx = screen.surfaceHeight,
             surfaceDpi = screen.surfaceDpi,
             visibleArea = screen.lastVisibleArea,
             stableArea = screen.lastStableArea,
-            fallbackDensity = screen.carContext.resources.displayMetrics.density,
+            fallbackDensity = fallbackDensity,
             topHudFontScale = RadarAppState.topHudFontScale.value,
-            playCompliantModeEnabled = RadarAppState.playCompliantAaLayoutEnabled.value
+            playCompliantModeEnabled = RadarAppState.playCompliantAaLayoutEnabled.value,
+            aaDisplayConfig = aaDisplayConfig,
+            shapeLatch = activeShapeLatch
         )
+        if (!computed.useRightWingOverhang) {
+            wingFallbackToSafeBoxActive = false
+        }
         screen.viewportMetrics = computed
         return computed
+    }
+
+    internal fun publishViewportDiagnosticsIfChanged() {
+        val metrics = screen.viewportMetrics
+        if (metrics.surfaceWidthPx <= 0 || metrics.surfaceHeightPx <= 0) return
+        val profile = RadarAppState.activeVehicleProfile.value
+        val visibleBounds = ViewportBoundsPx(
+            left = metrics.visibleRect.left,
+            top = metrics.visibleRect.top,
+            right = metrics.visibleRect.right,
+            bottom = metrics.visibleRect.bottom
+        )
+        val stableBounds = if (!screen.lastStableArea.isEmpty) {
+            ViewportBoundsPx(
+                left = metrics.stableRect.left,
+                top = metrics.stableRect.top,
+                right = metrics.stableRect.right,
+                bottom = metrics.stableRect.bottom
+            )
+        } else {
+            ViewportBoundsPx.EMPTY
+        }
+        val snap = AaViewportDiagnosticsSnapshot(
+            isLiveSession = true,
+            capturedAtMs = System.currentTimeMillis(),
+            surfaceWidthPx = metrics.surfaceWidthPx,
+            surfaceHeightPx = metrics.surfaceHeightPx,
+            surfaceDpi = metrics.surfaceDpi,
+            surfaceDensity = metrics.surfaceDensity,
+            visibleBounds = visibleBounds,
+            stableBounds = stableBounds,
+            leftOverhangRatio = metrics.leftOverhangRatio,
+            topOverhangRatio = metrics.topOverhangRatio,
+            rightOverhangRatio = metrics.rightOverhangRatio,
+            bottomOverhangRatio = metrics.bottomOverhangRatio,
+            persistentLeftOverhangDp = metrics.persistentLeftOverhangDp,
+            persistentTopOverhangDp = metrics.persistentTopOverhangDp,
+            persistentRightOverhangDp = metrics.persistentRightOverhangDp,
+            persistentBottomOverhangDp = metrics.persistentBottomOverhangDp,
+            detectedShape = metrics.detectedShapeClass,
+            effectiveShape = metrics.effectiveShapeClass,
+            effectiveSessionBarMode = metrics.effectiveSessionBarMode,
+            effectiveRightControlsLayout = metrics.effectiveRightControlsLayout,
+            useRightWingOverhang = metrics.useRightWingOverhang && !wingFallbackToSafeBoxActive,
+            isCompactLowDpi = metrics.isCompactLowDpi,
+            isCompactHeightViewport = metrics.isCompactHeightViewport,
+            playCompliantModeActive = RadarAppState.playCompliantAaLayoutEnabled.value,
+            activeVehicleKey = buildAaActiveVehicleKey(profile.avatarModel.name, profile.id),
+            activeDisplayConfig = metrics.appliedDisplayConfig
+        )
+        if (RadarAppState.publishLiveAaViewportDiagnostics(snap)) {
+            SettingsStore.persistLastSeenAaViewportAsync(
+                screen.carContext.applicationContext,
+                snap
+            )
+            CarHardwareSnoopLogger.recordViewportGeometry(snap)
+        }
     }
 
     internal fun applyCompactLowDpiToHudViews() {
         val lowDpi = screen.viewportMetrics.isCompactLowDpi
         val compactHeight = screen.viewportMetrics.isCompactHeightViewport
+        val compactSession = screen.viewportMetrics.useCompactSessionWithAlertHide
         val topFontScale = screen.viewportMetrics.topHudFontScale
         val density = screen.viewportMetrics.surfaceDensity
         screen.hudGaugeView?.setCompactLowDpiMode(lowDpi)
         screen.rightActionRailView?.setCompactLowDpiMode(lowDpi)
+        screen.rightActionRailView?.setHorizontalMode(screen.viewportMetrics.isHorizontalRightRail)
         screen.hudContainer?.let { container ->
             if (lowDpi) {
                 val hPad = (AutoHudTextFit.COMPACT_CARD_PADDING_DP * density).roundToInt()
@@ -1376,9 +1987,9 @@ internal class RadarNavHudBinder(
         screen.hotspotCountdownAlertView?.setCompactLowDpiMode(lowDpi)
         screen.hotspotCountdownAlertView?.setTopHudFontScale(topFontScale)
         screen.drivingSessionPanelView?.setCompactLowDpiMode(lowDpi)
-        screen.drivingSessionPanelView?.setUltraCompactSingleRowMode(compactHeight)
+        screen.drivingSessionPanelView?.setUltraCompactSingleRowMode(compactSession)
         screen.drivingSessionPanelView?.setTopHudFontScale(topFontScale)
-        if (!compactHeight && (screen.isSessionHiddenForAlert || screen.sessionAlertRestoreJob != null)) {
+        if (!compactSession && (screen.isSessionHiddenForAlert || screen.sessionAlertRestoreJob != null)) {
             syncSessionVisibilityForActiveAlert(isRadarOrLaserAlertVisible = false)
         }
         screen.topLeftTurnStackView?.setCompactLowDpiMode(lowDpi)
@@ -1398,17 +2009,125 @@ internal class RadarNavHudBinder(
         syncCompactBottomTickerVisibility()
     }
 
+    private fun applyFrameLayoutParamsIfChanged(
+        view: View?,
+        desiredLp: FrameLayout.LayoutParams
+    ): Boolean {
+        val target = view ?: return false
+        val curLp = target.layoutParams as? FrameLayout.LayoutParams
+        val changed = curLp == null || hasFrameLayoutMarginsOrSizeChanged(
+            curWidth = curLp.width,
+            curHeight = curLp.height,
+            curGravity = curLp.gravity,
+            curLeftMargin = curLp.leftMargin,
+            curTopMargin = curLp.topMargin,
+            curRightMargin = curLp.rightMargin,
+            curBottomMargin = curLp.bottomMargin,
+            desiredWidth = desiredLp.width,
+            desiredHeight = desiredLp.height,
+            desiredGravity = desiredLp.gravity,
+            desiredLeftMargin = desiredLp.leftMargin,
+            desiredTopMargin = desiredLp.topMargin,
+            desiredRightMargin = desiredLp.rightMargin,
+            desiredBottomMargin = desiredLp.bottomMargin
+        )
+        if (changed) {
+            target.layoutParams = desiredLp
+            target.requestLayout()
+        }
+        return changed
+    }
+
+    /**
+     * Idempotently parents [DrivingSessionPanelView] (`SESSION`) either:
+     * - Directly below `topMergedRow` inside `topBarStack` (left-aligned, `6dp` top margin, width
+     *   capped to `minOf(topRightSessionCardMaxWidthPx, topLeftTurnColumnMaxWidthPx)`) when
+     *   `metrics.useCompactLeftTuckedSession && !playCompliant` (`Opus §A.2` upper-bezel fix), or
+     * - Inside `topMergedRow` at index 2 (after the `weight = 1.0f` `topRowGapSpacer`) with
+     *   standard [buildTopRightSessionCardLayoutParams] otherwise.
+     */
+    internal fun syncSessionPanelParentingAndLayoutParams() {
+        val topBarStack = screen.topRightContainer ?: return
+        val topMergedRow = screen.topMergedRowView ?: return
+        val sessionPanel = screen.drivingSessionPanelView ?: return
+        val metrics = screen.viewportMetrics
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val tuckLeft = !playCompliant && metrics.useCompactLeftTuckedSession
+        if (tuckLeft) {
+            val desiredLp = LinearLayout.LayoutParams(
+                resolveLeftTuckedSessionWidthPx(
+                    topRightSessionCardMaxWidthPx = metrics.topRightSessionCardMaxWidthPx,
+                    topLeftTurnColumnMaxWidthPx = metrics.topLeftTurnColumnMaxWidthPx
+                ),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.START
+                topMargin = (6f * density).roundToInt()
+            }
+            if (sessionPanel.parent !== topBarStack) {
+                (sessionPanel.parent as? ViewGroup)?.removeView(sessionPanel)
+                val rowIdx = topBarStack.indexOfChild(topMergedRow)
+                val insertIdx = if (rowIdx >= 0) {
+                    (rowIdx + 1).coerceAtMost(topBarStack.childCount)
+                } else {
+                    topBarStack.childCount
+                }
+                topBarStack.addView(sessionPanel, insertIdx, desiredLp)
+            } else {
+                val curLp = sessionPanel.layoutParams as? LinearLayout.LayoutParams
+                if (curLp == null ||
+                    curLp.width != desiredLp.width ||
+                    curLp.height != desiredLp.height ||
+                    curLp.weight != desiredLp.weight ||
+                    curLp.gravity != desiredLp.gravity ||
+                    curLp.topMargin != desiredLp.topMargin ||
+                    curLp.leftMargin != desiredLp.leftMargin ||
+                    curLp.rightMargin != desiredLp.rightMargin ||
+                    curLp.bottomMargin != desiredLp.bottomMargin
+                ) {
+                    sessionPanel.layoutParams = desiredLp
+                }
+            }
+        } else {
+            val desiredLp = buildTopRightSessionCardLayoutParams()
+            if (sessionPanel.parent !== topMergedRow) {
+                (sessionPanel.parent as? ViewGroup)?.removeView(sessionPanel)
+                topMergedRow.addView(sessionPanel, minOf(2, topMergedRow.childCount), desiredLp)
+            } else {
+                val curIdx = topMergedRow.indexOfChild(sessionPanel)
+                if (curIdx != 2 && topMergedRow.childCount >= 3) {
+                    topMergedRow.removeView(sessionPanel)
+                    topMergedRow.addView(sessionPanel, minOf(2, topMergedRow.childCount), desiredLp)
+                } else {
+                    val curLp = sessionPanel.layoutParams as? LinearLayout.LayoutParams
+                    if (curLp == null ||
+                        curLp.width != desiredLp.width ||
+                        curLp.height != desiredLp.height ||
+                        curLp.weight != desiredLp.weight ||
+                        curLp.gravity != desiredLp.gravity ||
+                        curLp.topMargin != desiredLp.topMargin ||
+                        curLp.leftMargin != desiredLp.leftMargin ||
+                        curLp.rightMargin != desiredLp.rightMargin ||
+                        curLp.bottomMargin != desiredLp.bottomMargin
+                    ) {
+                        sessionPanel.layoutParams = desiredLp
+                    }
+                }
+            }
+        }
+    }
+
     internal fun refreshAllOverlayBounds() {
         recomputeViewportMetrics()
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val isActiveNavigation = RadarAppState.activeDestination.value != null
-        screen.bottomHudBarRow?.layoutParams = buildBottomHudBarLayoutParams()
+        applyCompactLowDpiToHudViews()
+        applyFrameLayoutParamsIfChanged(screen.bottomHudBarRow, buildBottomHudBarLayoutParams())
         syncPlayCompliantBottomLeftClearance(
             playCompliantModeEnabled = playCompliant,
             isActiveNavigation = isActiveNavigation
         )
-        applyCompactLowDpiToHudViews()
-        screen.bottomHudBarRow?.requestLayout()
         screen.topRightContainer?.let { topStack ->
             if (topStack.paddingTop != 0) {
                 topStack.setPadding(topStack.paddingLeft, 0, topStack.paddingRight, topStack.paddingBottom)
@@ -1424,7 +2143,7 @@ internal class RadarNavHudBinder(
             } else {
                 0
             }
-            topStack.layoutParams = newLp
+            applyFrameLayoutParamsIfChanged(topStack, newLp)
             if (marginDelta != 0) {
                 topStack.animate().cancel()
                 topStack.translationX = topStack.translationX + marginDelta.toFloat()
@@ -1441,7 +2160,7 @@ internal class RadarNavHudBinder(
         }
         screen.topMergedRowView?.let { row ->
             row.layoutParams = buildTopMergedRowLayoutParams()
-            if (row.childCount >= 3) {
+            if (row.childCount >= 2) {
                 val minTurnSessionGapPx = (AutoViewportMetrics.MIN_TURN_SESSION_CLEARANCE_DP *
                     screen.viewportMetrics.surfaceDensity.coerceAtLeast(1f)).roundToInt()
                 row.getChildAt(1)?.minimumWidth =
@@ -1461,22 +2180,17 @@ internal class RadarNavHudBinder(
             expandForEvTelemetry = expandLeftForEv,
             playCompliantClamp = playCompliantClamp
         )
-        screen.drivingSessionPanelView?.layoutParams = buildTopRightSessionCardLayoutParams()
+        syncSessionPanelParentingAndLayoutParams()
         screen.topRightContainer?.requestLayout()
-        screen.rightActionRailView?.layoutParams = buildRightActionRailLayoutParams()
-        screen.rightActionRailView?.requestLayout()
-        screen.rightAlertStackContainer?.layoutParams = buildRightAlertStackLayoutParams()
-        screen.rightAlertStackContainer?.requestLayout()
-        screen.topCenterTransientStack?.layoutParams = buildTopCenterTransientStackLayoutParams()
+        applyFrameLayoutParamsIfChanged(screen.rightActionRailView, buildRightActionRailLayoutParams())
+        applyFrameLayoutParamsIfChanged(screen.rightAlertStackContainer, buildRightAlertStackLayoutParams())
         screen.topAlertSubStack?.layoutParams = buildTopAlertSubStackLayoutParams()
         screen.fasterRoutePromptView?.layoutParams = buildFasterRoutePromptLayoutParams()
-        screen.topCenterTransientStack?.requestLayout()
-        screen.tripSummaryOverlay?.layoutParams = buildTripSummaryLayoutParams()
-        screen.tripSummaryOverlay?.requestLayout()
-        screen.routeOverviewOverlay?.layoutParams = buildRouteOverviewOverlayLayoutParams()
-        screen.routeOverviewOverlay?.requestLayout()
-        screen.incidentReportOverlay?.layoutParams = buildIncidentReportOverlayLayoutParams()
-        screen.incidentReportOverlay?.requestLayout()
+        applyFrameLayoutParamsIfChanged(screen.topCenterTransientStack, buildTopCenterTransientStackLayoutParams())
+        applyFrameLayoutParamsIfChanged(screen.tripSummaryOverlay, buildTripSummaryLayoutParams())
+        applyFrameLayoutParamsIfChanged(screen.routeOverviewOverlay, buildRouteOverviewOverlayLayoutParams())
+        applyFrameLayoutParamsIfChanged(screen.incidentReportOverlay, buildIncidentReportOverlayLayoutParams())
+        publishViewportDiagnosticsIfChanged()
         screen.osmMapView?.post {
             syncDynamicTopClearance()
             syncAutoTelemetrySlotLayout()
@@ -1497,40 +2211,56 @@ internal class RadarNavHudBinder(
         baselineTopPx: Int,
         forRightRailOnly: Boolean = false
     ): Int {
-        val density = metrics.surfaceDensity.coerceAtLeast(1f)
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val resolvedTopMarginPx = resolveTopHudTopMarginPx(metrics, playCompliant)
         val adjustedBaselinePx = resolveBaselineBelowTopHudPx(metrics, baselineTopPx)
         val topBar = screen.topRightContainer
         val sessionPanel = screen.drivingSessionPanelView
-        val measuredBottom = if (forRightRailOnly &&
-            topBar != null &&
-            topBar.visibility == View.VISIBLE &&
-            sessionPanel != null &&
-            sessionPanel.visibility == View.VISIBLE &&
-            sessionPanel.height > 0
-        ) {
-            resolvedTopMarginPx + sessionPanel.height
+        return resolveDynamicTopClearanceFromMeasurementsPx(
+            resolvedTopMarginPx = resolvedTopMarginPx,
+            adjustedBaselinePx = adjustedBaselinePx,
+            density = metrics.surfaceDensity,
+            surfaceHeightPx = screen.surfaceHeight.takeIf { it > 0 } ?: metrics.surfaceHeightPx,
+            forRightRailOnly = forRightRailOnly,
+            useCompactLeftTuckedSession = metrics.useCompactLeftTuckedSession,
+            playCompliantModeEnabled = playCompliant,
+            isTopBarVisible = topBar != null && topBar.visibility == View.VISIBLE,
+            topBarHeightPx = topBar?.height ?: 0,
+            topBarBottomPx = topBar?.bottom ?: 0,
+            isSessionVisible = sessionPanel != null && sessionPanel.visibility == View.VISIBLE,
+            sessionHeightPx = sessionPanel?.height ?: 0
+        )
+    }
+
+    private fun resolveEffectiveBottomRowStableBottomPx(metrics: AutoViewportMetrics): Int =
+        if (metrics.useRightWingOverhang && !wingFallbackToSafeBoxActive) {
+            metrics.visibleRect.bottom
         } else {
-            when {
-                topBar != null && topBar.visibility == View.VISIBLE && topBar.height > 0 ->
-                    resolvedTopMarginPx + topBar.height
-                topBar != null && topBar.visibility == View.VISIBLE && topBar.bottom > 0 -> topBar.bottom
-                else -> 0
+            metrics.stableRect.bottom
+        }
+
+    private fun resolveEffectiveBottomRightMarginPx(metrics: AutoViewportMetrics): Int {
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        return if (metrics.useRightWingOverhang && wingFallbackToSafeBoxActive) {
+            val cornerPadDp = if (metrics.isCompactLowDpi) 10f else 18f
+            metrics.safeRightInsetPx + (cornerPadDp * density).roundToInt()
+        } else {
+            metrics.bottomRightMarginPx
+        }
+    }
+
+    private fun resolveEffectiveRightActionRailRightMarginPx(metrics: AutoViewportMetrics): Int {
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        return if (metrics.useRightWingOverhang && wingFallbackToSafeBoxActive) {
+            val cornerPadDp = if (metrics.isHorizontalRightRail) {
+                if (metrics.isCompactLowDpi) 10f else 18f
+            } else {
+                8f
             }
-        }
-        val gapPx = (8f * density).roundToInt()
-        val desiredTop = if (measuredBottom > 0) {
-            maxOf(adjustedBaselinePx, measuredBottom + gapPx)
+            metrics.safeRightInsetPx + (cornerPadDp * density).roundToInt()
         } else {
-            adjustedBaselinePx
+            metrics.rightRailRightMarginPx
         }
-        val maxSafeTop = if (screen.surfaceHeight > 0) {
-            (screen.surfaceHeight - (140f * density).roundToInt()).coerceAtLeast(adjustedBaselinePx)
-        } else {
-            desiredTop
-        }
-        return desiredTop.coerceAtMost(maxSafeTop)
     }
 
     internal fun resolveBottomRightPodTopPx(metrics: AutoViewportMetrics): Int {
@@ -1538,16 +2268,18 @@ internal class RadarNavHudBinder(
         val pod = screen.hudContainer
         val bottomRow = screen.bottomHudBarRow
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val effectiveStableBottomPx = resolveEffectiveBottomRowStableBottomPx(metrics)
         if (pod != null && bottomRow != null && bottomRow.bottom > 0 && pod.height > 0) {
             val rowTop = if (bottomRow.top > 0) {
                 bottomRow.top
             } else if (metrics.surfaceHeightPx > 0) {
                 val bottomMarginPx = computeBottomSafeMarginPx(
                     surfaceHeight = metrics.surfaceHeightPx,
-                    stableAreaBottom = metrics.stableRect.bottom,
+                    stableAreaBottom = effectiveStableBottomPx,
                     visibleAreaBottom = metrics.visibleRect.bottom,
                     density = density,
-                    playCompliantModeEnabled = playCompliant
+                    playCompliantModeEnabled = playCompliant,
+                    bottomTrimPx = metrics.bottomTrimPx
                 )
                 metrics.surfaceHeightPx - bottomMarginPx - bottomRow.height
             } else {
@@ -1570,10 +2302,11 @@ internal class RadarNavHudBinder(
         if (metrics.surfaceHeightPx <= 0) return 0
         val bottomMarginPx = computeBottomSafeMarginPx(
             surfaceHeight = metrics.surfaceHeightPx,
-            stableAreaBottom = metrics.stableRect.bottom,
+            stableAreaBottom = effectiveStableBottomPx,
             visibleAreaBottom = metrics.visibleRect.bottom,
             density = density,
-            playCompliantModeEnabled = playCompliant
+            playCompliantModeEnabled = playCompliant,
+            bottomTrimPx = metrics.bottomTrimPx
         )
         val podHeightPx = when {
             pod != null && pod.height > 0 -> pod.height
@@ -1588,21 +2321,31 @@ internal class RadarNavHudBinder(
     }
 
     internal fun computeRightActionRailTopMarginPx(metrics: AutoViewportMetrics): Int {
-        val desiredTop = computeDynamicTopClearancePx(
-            metrics = metrics,
-            baselineTopPx = metrics.rightRailTopOffsetPx,
-            forRightRailOnly = true
-        )
         val rail = screen.rightActionRailView
+        val canUseMeasuredHeight = rail != null &&
+            !rail.isLayoutRequested &&
+            rail.isHorizontalMode == metrics.isHorizontalRightRail
         val railHeightPx = when {
-            rail != null && rail.height > 0 -> rail.height
-            rail != null && rail.measuredHeight > 0 -> rail.measuredHeight
+            canUseMeasuredHeight && rail!!.height > 0 -> rail.height
+            canUseMeasuredHeight && rail!!.measuredHeight > 0 -> rail.measuredHeight
             else -> AutoRightActionRailView.expectedHeightPx(
                 density = metrics.surfaceDensity,
-                isCompactLowDpi = metrics.isCompactLowDpi
+                isCompactLowDpi = metrics.isCompactLowDpi,
+                isHorizontal = metrics.isHorizontalRightRail
             )
         }
         val bottomPodTopPx = resolveBottomRightPodTopPx(metrics)
+        val desiredTop = if (metrics.isHorizontalRightRail) {
+            bottomPodTopPx -
+                (8f * metrics.surfaceDensity.coerceAtLeast(1f)).roundToInt() -
+                railHeightPx
+        } else {
+            computeDynamicTopClearancePx(
+                metrics = metrics,
+                baselineTopPx = metrics.rightRailTopOffsetPx,
+                forRightRailOnly = true
+            )
+        }
         return metrics.clampRightRailTopOffsetPx(
             desiredTopPx = desiredTop,
             railHeightPx = railHeightPx,
@@ -1628,8 +2371,10 @@ internal class RadarNavHudBinder(
         screen.rightActionRailView?.let { rail ->
             val lp = rail.layoutParams as? FrameLayout.LayoutParams ?: return@let
             val desiredTop = computeRightActionRailTopMarginPx(metrics)
-            if (lp.topMargin != desiredTop) {
+            val desiredRight = resolveEffectiveRightActionRailRightMarginPx(metrics)
+            if (lp.topMargin != desiredTop || lp.rightMargin != desiredRight) {
                 lp.topMargin = desiredTop
+                lp.rightMargin = desiredRight
                 rail.layoutParams = lp
                 rail.requestLayout()
             }
@@ -1675,38 +2420,18 @@ internal class RadarNavHudBinder(
             isRailVisible = isRailVisible,
             containerWidthPx = containerWidthPx
         )
-        screen.rightAlertStackContainer?.let { stack ->
-            val lp = stack.layoutParams as? FrameLayout.LayoutParams ?: return@let
-            val desiredTop = resolveRightAlertStackTopMarginPx(metrics)
-            val desiredRight = metrics.computeRightAlertRightMarginPx(
-                actionRailLeftPx = activeRailLeft,
-                actionRailWidthPx = activeRailWidth,
-                isRailVisible = isRailVisible,
-                viewDensity = viewDensity,
-                containerWidthPx = containerWidthPx
-            )
-            val desiredWidth = metrics.computeRightAlertMaxWidthPx(
-                actionRailLeftPx = activeRailLeft,
-                actionRailWidthPx = activeRailWidth,
-                isRailVisible = isRailVisible,
-                viewDensity = viewDensity,
-                containerWidthPx = containerWidthPx
-            )
-            if (lp.topMargin != desiredTop || lp.rightMargin != desiredRight || lp.width != desiredWidth) {
-                lp.topMargin = desiredTop
-                lp.rightMargin = desiredRight
-                lp.width = desiredWidth
-                stack.layoutParams = lp
-                stack.requestLayout()
-            }
-        }
+        applyFrameLayoutParamsIfChanged(
+            screen.rightAlertStackContainer,
+            buildRightAlertStackLayoutParams()
+        )
         screen.topMergedRowView?.let { row ->
             val lp = row.layoutParams as? LinearLayout.LayoutParams ?: return@let
             val desiredMarginEnd = metrics.computeSessionEndMarginFromRailPx(
                 actionRailLeftPx = activeRailLeft,
                 actionRailWidthPx = activeRailWidth,
                 viewDensity = viewDensity,
-                containerWidthPx = containerWidthPx
+                containerWidthPx = containerWidthPx,
+                isRailVisible = isRailVisible
             )
             if (lp.marginEnd != desiredMarginEnd) {
                 lp.marginEnd = desiredMarginEnd
@@ -1714,19 +2439,10 @@ internal class RadarNavHudBinder(
                 row.requestLayout()
             }
         }
-        screen.topCenterTransientStack?.let { stack ->
-            val lp = stack.layoutParams as? FrameLayout.LayoutParams ?: return@let
-            val desiredTop = computeDynamicTopClearancePx(
-                metrics = metrics,
-                baselineTopPx = metrics.transientBannerTopMarginPx,
-                forRightRailOnly = false
-            )
-            if (lp.topMargin != desiredTop) {
-                lp.topMargin = desiredTop
-                stack.layoutParams = lp
-                stack.requestLayout()
-            }
-        }
+        applyFrameLayoutParamsIfChanged(
+            screen.topCenterTransientStack,
+            buildTopCenterTransientStackLayoutParams()
+        )
     }
 
     internal fun syncCompactBottomTickerVisibility() {
@@ -1768,8 +2484,35 @@ internal class RadarNavHudBinder(
         val metrics = screen.viewportMetrics
         val density = metrics.surfaceDensity.coerceAtLeast(1f)
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val bottomLeftW = screen.bottomLeftContainer?.let { if (it.width > 0) it.width else it.measuredWidth }
+            ?.takeIf { it > 0 }
+            ?: (176f * density).roundToInt()
+        val unmeasuredSpeedLimitDp = if (metrics.isCompactLowDpi) {
+            HudSpeedRadarGaugeView.COMPACT_TILE_WIDTH_DP * 2f + HudSpeedRadarGaugeView.COMPACT_TILE_GAP_DP
+        } else {
+            HudSpeedRadarGaugeView.STANDARD_TILE_WIDTH_DP * 2f + HudSpeedRadarGaugeView.STANDARD_TILE_GAP_DP
+        }
+        val speedLimitW = screen.hudGaugeView?.let { if (it.width > 0) it.width else it.measuredWidth }
+            ?.takeIf { it > 0 }
+            ?: (unmeasuredSpeedLimitDp * density).roundToInt()
+        val prevWingFallback = wingFallbackToSafeBoxActive
+        val wingBudgetPx = if (metrics.useRightWingOverhang) {
+            val latchedRightPx = activeShapeLatch?.latchedVisibleRightPx?.takeIf { it > 0 }
+                ?: metrics.visibleRect.right
+            AaDisplayGeometryResolver.resolveWingRightClusterBudgetPx(
+                surfaceWidthPx = metrics.surfaceWidthPx,
+                latchedVisibleRightPx = latchedRightPx,
+                bottomRightMarginPx = metrics.bottomRightMarginPx,
+                gapPx = (8f * density).roundToInt()
+            )
+        } else {
+            0
+        }
+        wingFallbackToSafeBoxActive = metrics.useRightWingOverhang &&
+            (wingBudgetPx <= 0 || speedLimitW > wingBudgetPx)
+        val effectiveBottomRightMarginPx = resolveEffectiveBottomRightMarginPx(metrics)
         val reclaimedRowSpanW = if (metrics.surfaceWidthPx > 0) {
-            (metrics.surfaceWidthPx - metrics.bottomLeftMarginPx - metrics.bottomRightMarginPx).coerceAtLeast(0)
+            (metrics.surfaceWidthPx - metrics.bottomLeftMarginPx - effectiveBottomRightMarginPx).coerceAtLeast(0)
         } else {
             0
         }
@@ -1783,15 +2526,9 @@ internal class RadarNavHudBinder(
         } else {
             metrics.visibleRect.height().takeIf { it > 0 } ?: screen.surfaceHeight
         }
-        val bottomLeftW = screen.bottomLeftContainer?.let { if (it.width > 0) it.width else it.measuredWidth }
-            ?.takeIf { it > 0 }
-            ?: (176f * density).roundToInt()
-        val speedLimitW = screen.hudGaugeView?.let { if (it.width > 0) it.width else it.measuredWidth }
-            ?.takeIf { it > 0 }
-            ?: ((HudSpeedRadarGaugeView.STANDARD_TILE_WIDTH_DP * 2f + HudSpeedRadarGaugeView.STANDARD_TILE_GAP_DP) * density).roundToInt()
         val currentSettings = RadarAppState.settings.value
-        // Step 9.9.5b-2: Use the reclaimed horizontal width in both custom and Play-Compliant modes
-        // to restore the G-Force and Altimeter gauges whenever the 3-tier layout policy fits them.
+        // Step 9.9.5b-2 & Build 115: Use the reclaimed horizontal width (and right-wing overhang
+        // budget when active) to resolve the 3-tier telemetry pod policy cleanly.
         val tier = AutoTelemetrySlotLayoutPolicy.resolvePodTier(
             slotMode = currentSettings.telemetrySlotMode,
             showOnAndroidAuto = currentSettings.showTelemetryGaugeOnAuto,
@@ -1801,8 +2538,19 @@ internal class RadarNavHudBinder(
             speedLimitWidthPx = speedLimitW,
             availableVisibleHeightPx = availableVisibleH,
             density = density,
-            isCompactHeightViewport = metrics.isCompactHeightViewport
+            isCompactHeightViewport = metrics.isCompactHeightViewport,
+            maxRightClusterWidthPx = if (metrics.useRightWingOverhang) wingBudgetPx else 0
         )
+        if (prevWingFallback != wingFallbackToSafeBoxActive && !isHudHierarchyInLayout()) {
+            screen.bottomHudBarRow?.layoutParams = buildBottomHudBarLayoutParams()
+            syncPlayCompliantBottomLeftClearance(
+                playCompliantModeEnabled = playCompliant,
+                isActiveNavigation = RadarAppState.activeDestination.value != null
+            )
+            screen.bottomHudBarRow?.requestLayout()
+            screen.rightActionRailView?.layoutParams = buildRightActionRailLayoutParams()
+            screen.rightActionRailView?.requestLayout()
+        }
         screen.currentTelemetryPodTier = tier
         when (tier) {
             AutoTelemetryPodTier.TIER_1_DUAL -> {
@@ -2070,11 +2818,11 @@ internal class RadarNavHudBinder(
         val badgesChanged = screen.zoneBadgeOverlay.updateExclusionRects(exclusionRects)
         val vectorLabelsChanged = screen.vectorLabelOverlay?.updateHudExclusionRects(exclusionRects) == true
 
-        val customTopOccupiedPx = topBarRect?.bottom?.roundToInt()?.coerceAtLeast(0)
-            ?: maxOf(
-                topLeftStackRect?.bottom?.roundToInt()?.coerceAtLeast(0) ?: 0,
-                topSessionRect?.bottom?.roundToInt()?.coerceAtLeast(0) ?: 0
-            )
+        val customTopOccupiedPx = maxOf(
+            topBarRect?.bottom?.roundToInt()?.coerceAtLeast(0) ?: 0,
+            topLeftStackRect?.bottom?.roundToInt()?.coerceAtLeast(0) ?: 0,
+            topSessionRect?.bottom?.roundToInt()?.coerceAtLeast(0) ?: 0
+        )
         val topOccupiedPx = if (playCompliant) {
             maxOf(
                 metrics.visibleTopInsetPx,
@@ -2531,6 +3279,7 @@ internal class RadarNavHudBinder(
 
     internal fun showIncidentReportOverlay() {
         val overlay = screen.incidentReportOverlay ?: return
+        applyFrameLayoutParamsIfChanged(overlay, buildIncidentReportOverlayLayoutParams())
         overlay.applyTheme(resolveOverlayIsNight())
         overlay.visibility = View.VISIBLE
         screen.osmMapView?.post { syncHudSafeZones() }
@@ -2710,10 +3459,11 @@ internal class RadarNavHudBinder(
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val bottomMarginPx = computeBottomSafeMarginPx(
             surfaceHeight = metrics.surfaceHeightPx,
-            stableAreaBottom = metrics.stableRect.bottom,
+            stableAreaBottom = resolveEffectiveBottomRowStableBottomPx(metrics),
             visibleAreaBottom = metrics.visibleRect.bottom,
             density = density,
-            playCompliantModeEnabled = playCompliant
+            playCompliantModeEnabled = playCompliant,
+            bottomTrimPx = metrics.bottomTrimPx
         )
         return FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2723,7 +3473,7 @@ internal class RadarNavHudBinder(
             setMargins(
                 metrics.bottomLeftMarginPx,
                 0,
-                metrics.bottomRightMarginPx,
+                resolveEffectiveBottomRightMarginPx(metrics),
                 bottomMarginPx
             )
         }
@@ -2779,7 +3529,8 @@ internal class RadarNavHudBinder(
                 actionRailLeftPx = activeRailLeft,
                 actionRailWidthPx = activeRailWidth,
                 viewDensity = viewDensity,
-                containerWidthPx = containerWidthPx
+                containerWidthPx = containerWidthPx,
+                isRailVisible = isRailVisible
             )
         }
     }
@@ -2843,11 +3594,21 @@ internal class RadarNavHudBinder(
             setMargins(
                 0,
                 computeRightActionRailTopMarginPx(metrics),
-                metrics.rightRailRightMarginPx,
+                resolveEffectiveRightActionRailRightMarginPx(metrics),
                 0
             )
         }
     }
+
+    private fun resolveOverlayContainerWidthPx(metrics: AutoViewportMetrics): Int =
+        screen.transientOverlayLayer?.width?.takeIf { it > 0 }
+            ?: screen.persistentHudLayer?.width?.takeIf { it > 0 }
+            ?: metrics.surfaceWidthPx
+
+    private fun resolveOverlayContainerHeightPx(metrics: AutoViewportMetrics): Int =
+        screen.transientOverlayLayer?.height?.takeIf { it > 0 }
+            ?: screen.persistentHudLayer?.height?.takeIf { it > 0 }
+            ?: metrics.surfaceHeightPx
 
     internal fun buildRightAlertStackLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
@@ -2868,51 +3629,90 @@ internal class RadarNavHudBinder(
         }
         val containerWidthPx = screen.persistentHudLayer?.width?.takeIf { it > 0 }
             ?: metrics.surfaceWidthPx
+        val containerHeightPx = screen.persistentHudLayer?.height?.takeIf { it > 0 }
+            ?: metrics.surfaceHeightPx
         val viewDensity = screen.carContext.resources.displayMetrics.density
+        val desiredWidth = metrics.computeRightAlertMaxWidthPx(
+            actionRailLeftPx = activeRailLeft,
+            actionRailWidthPx = activeRailWidth,
+            isRailVisible = isRailVisible,
+            viewDensity = viewDensity,
+            containerWidthPx = containerWidthPx
+        )
+        val baseTopMarginPx = resolveRightAlertStackTopMarginPx(metrics)
+        val baseRightMarginPx = metrics.computeRightAlertRightMarginPx(
+            actionRailLeftPx = activeRailLeft,
+            actionRailWidthPx = activeRailWidth,
+            isRailVisible = isRailVisible,
+            viewDensity = viewDensity,
+            containerWidthPx = containerWidthPx
+        )
+        val clamped = computeClampedRightAlertStackMarginsPx(
+            containerWidthPx = containerWidthPx,
+            containerHeightPx = containerHeightPx,
+            cardWidthPx = desiredWidth,
+            baseLeftMarginPx = metrics.topContainerLeftMarginPx,
+            baseTopMarginPx = baseTopMarginPx,
+            baseRightMarginPx = baseRightMarginPx,
+            offsetXPx = metrics.dialogOffsetXPx,
+            offsetYPx = metrics.dialogOffsetYPx,
+            density = metrics.surfaceDensity,
+            isCompactLowDpi = metrics.isCompactLowDpi,
+            visibleBoundsPx = resolveVisibleBoundsPx(metrics)
+        )
         return FrameLayout.LayoutParams(
-            metrics.computeRightAlertMaxWidthPx(
-                actionRailLeftPx = activeRailLeft,
-                actionRailWidthPx = activeRailWidth,
-                isRailVisible = isRailVisible,
-                viewDensity = viewDensity,
-                containerWidthPx = containerWidthPx
-            ),
+            desiredWidth,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             setMargins(
-                metrics.topContainerLeftMarginPx,
-                resolveRightAlertStackTopMarginPx(metrics),
-                metrics.computeRightAlertRightMarginPx(
-                    actionRailLeftPx = activeRailLeft,
-                    actionRailWidthPx = activeRailWidth,
-                    isRailVisible = isRailVisible,
-                    viewDensity = viewDensity,
-                    containerWidthPx = containerWidthPx
-                ),
-                0
+                clamped.leftMarginPx,
+                clamped.topMarginPx,
+                clamped.rightMarginPx,
+                clamped.bottomMarginPx
             )
         }
     }
 
     internal fun buildTopCenterTransientStackLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val hasMeasuredPromptWidth = metrics.surfaceWidthPx > 0 && metrics.fasterRoutePromptWidthPx > 0
+        val clamped = computeClampedTopCenterTransientMarginsPx(
+            containerWidthPx = resolveOverlayContainerWidthPx(metrics),
+            containerHeightPx = resolveOverlayContainerHeightPx(metrics),
+            cardWidthPx = metrics.fasterRoutePromptWidthPx,
+            baseLeftMarginPx = metrics.topContainerLeftMarginPx,
+            baseTopMarginPx = computeDynamicTopClearancePx(
+                metrics = metrics,
+                baselineTopPx = metrics.transientBannerTopMarginPx,
+                forRightRailOnly = false
+            ),
+            baseRightMarginPx = metrics.topCenterTransientRightMarginPx,
+            offsetXPx = metrics.dialogOffsetXPx,
+            offsetYPx = metrics.dialogOffsetYPx,
+            density = metrics.surfaceDensity,
+            visibleBoundsPx = resolveVisibleBoundsPx(metrics),
+            playCompliantModeEnabled = playCompliant,
+            effectiveShapeClass = metrics.effectiveShapeClass
+        )
         return FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+            if (hasMeasuredPromptWidth) metrics.fasterRoutePromptWidthPx else ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             setMargins(
-                metrics.topContainerLeftMarginPx,
-                computeDynamicTopClearancePx(metrics, metrics.transientBannerTopMarginPx),
-                metrics.rightRailRightMarginPx + (64f * metrics.surfaceDensity).roundToInt(),
-                0
+                clamped.leftMarginPx,
+                clamped.topMarginPx,
+                clamped.rightMarginPx,
+                clamped.bottomMarginPx
             )
         }
     }
 
     internal fun updateRightActionRail() {
         val rail = screen.rightActionRailView ?: return
+        rail.setHorizontalMode(screen.viewportMetrics.isHorizontalRightRail)
         if (screen.completedTripSummary != null ||
             screen.isRouteOverviewMode ||
             RadarAppState.playCompliantAaLayoutEnabled.value
@@ -2944,17 +3744,34 @@ internal class RadarNavHudBinder(
 
     internal fun buildIncidentReportOverlayLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val defaultPad = (16f * metrics.surfaceDensity).roundToInt()
+        val clamped = computeClampedIncidentReportMarginsPx(
+            containerWidthPx = resolveOverlayContainerWidthPx(metrics),
+            containerHeightPx = resolveOverlayContainerHeightPx(metrics),
+            cardWidthPx = metrics.incidentOverlayWidthPx,
+            baseLeftMarginPx = metrics.bottomLeftMarginPx,
+            baseTopMarginPx = defaultPad,
+            baseRightMarginPx = metrics.bottomRightMarginPx,
+            baseBottomMarginPx = metrics.bottomSafeMarginPx,
+            offsetXPx = metrics.dialogOffsetXPx,
+            offsetYPx = metrics.dialogOffsetYPx,
+            density = metrics.surfaceDensity,
+            isCompactLowDpi = metrics.isCompactLowDpi,
+            visibleBoundsPx = resolveVisibleBoundsPx(metrics),
+            playCompliantModeEnabled = playCompliant,
+            effectiveShapeClass = metrics.effectiveShapeClass
+        )
         return FrameLayout.LayoutParams(
             metrics.incidentOverlayWidthPx,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.START
             setMargins(
-                metrics.bottomLeftMarginPx,
-                defaultPad,
-                metrics.bottomRightMarginPx,
-                metrics.bottomSafeMarginPx
+                clamped.leftMarginPx,
+                clamped.topMarginPx,
+                clamped.rightMarginPx,
+                clamped.bottomMarginPx
             )
         }
     }
@@ -3063,17 +3880,19 @@ internal class RadarNavHudBinder(
         val rowBottomMarginPx = (screen.bottomHudBarRow?.layoutParams as? FrameLayout.LayoutParams)?.bottomMargin
             ?: computeBottomSafeMarginPx(
                 surfaceHeight = metrics.surfaceHeightPx,
-                stableAreaBottom = metrics.stableRect.bottom,
+                stableAreaBottom = resolveEffectiveBottomRowStableBottomPx(metrics),
                 visibleAreaBottom = metrics.visibleRect.bottom,
                 density = density,
-                playCompliantModeEnabled = playCompliantModeEnabled
+                playCompliantModeEnabled = playCompliantModeEnabled,
+                bottomTrimPx = metrics.bottomTrimPx
             )
         val requiredTotalBottomLeftMarginPx = AutoViewportMetrics.computeBottomLeftClusterTotalMarginPx(
             surfaceHeightPx = metrics.surfaceHeightPx,
             visibleAreaBottomPx = metrics.visibleRect.bottom,
             stableAreaBottomPx = metrics.stableRect.bottom,
             density = density,
-            hasNativeTravelEstimate = playCompliantModeEnabled && isActiveNavigation
+            hasNativeTravelEstimate = playCompliantModeEnabled && isActiveNavigation,
+            bottomTrimPx = metrics.bottomTrimPx
         )
         val desiredBottomMarginPx = (requiredTotalBottomLeftMarginPx - rowBottomMarginPx).coerceAtLeast(0)
         if (lp.bottomMargin != desiredBottomMarginPx) {
@@ -3365,7 +4184,7 @@ internal class RadarNavHudBinder(
             }
             return
         }
-        val useBannerOnlyCompactSwap = screen.viewportMetrics.isCompactHeightViewport ||
+        val useBannerOnlyCompactSwap = screen.viewportMetrics.useCompactSessionWithAlertHide ||
             (forceGarageBanner && (!enabled || screen.completedTripSummary != null || isSessionSuppressedByAlertCushion()))
         if (panel.isUltraCompactSingleRow != useBannerOnlyCompactSwap) {
             panel.setUltraCompactSingleRowMode(useBannerOnlyCompactSwap)
@@ -3411,7 +4230,7 @@ internal class RadarNavHudBinder(
     }
 
     internal fun isSessionSuppressedByAlertCushion(): Boolean =
-        screen.viewportMetrics.isCompactHeightViewport && screen.isSessionHiddenForAlert
+        screen.viewportMetrics.useCompactSessionWithAlertHide && screen.isSessionHiddenForAlert
 
     private fun cancelSessionAlertRestoreCushion(resetHiddenFlag: Boolean = true) {
         screen.sessionAlertRestoreJob?.cancel()
@@ -3429,7 +4248,7 @@ internal class RadarNavHudBinder(
     internal fun resolveRightAlertStackTopMarginPx(metrics: AutoViewportMetrics): Int {
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val resolvedTopMarginPx = resolveTopHudTopMarginPx(metrics, playCompliant)
-        if (isSessionSuppressedByAlertCushion()) {
+        if ((!playCompliant && metrics.useCompactLeftTuckedSession) || isSessionSuppressedByAlertCushion()) {
             return resolvedTopMarginPx
         }
         return computeDynamicTopClearancePx(
@@ -3442,7 +4261,7 @@ internal class RadarNavHudBinder(
     internal fun syncSessionVisibilityForActiveAlert(isRadarOrLaserAlertVisible: Boolean) {
         val metrics = screen.viewportMetrics
         val forceGarageBanner = shouldForceGarageModeBannerInFreeDrive(screen.gpsLossMuteState)
-        if (!metrics.isCompactHeightViewport) {
+        if (!metrics.useCompactSessionWithAlertHide) {
             if (screen.isSessionHiddenForAlert || screen.sessionAlertRestoreJob != null) {
                 cancelSessionAlertRestoreCushion(resetHiddenFlag = true)
                 val shouldShowSession = !screen.isRouteOverviewMode && (
@@ -3856,34 +4675,91 @@ internal class RadarNavHudBinder(
             isGpsLossMuteActive ||
             !resolvedMuteReason.isNullOrBlank()
         screen.riskCircleBadgeView?.updateMuted(isMuted = resolveRiskBadgeMutedState())
-        val density = screen.viewportMetrics.surfaceDensity.coerceAtLeast(1f)
-        val willPromoteToTopRightSlot = screen.viewportMetrics.isCompactHeightViewport &&
-            (liveBogeys.isNotEmpty() || screen.isSessionHiddenForAlert)
-        val radarStackTop = if (willPromoteToTopRightSlot) {
-            resolveTopHudTopMarginPx(screen.viewportMetrics, playCompliant)
+        val metrics = screen.viewportMetrics
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val willPromoteToTopRightSlot = shouldPromoteRightAlertToTopSlot(
+            useCompactSessionWithAlertHide = metrics.useCompactSessionWithAlertHide,
+            useCompactLeftTuckedSession = metrics.useCompactLeftTuckedSession,
+            playCompliantModeEnabled = playCompliant,
+            hasLiveBogeys = liveBogeys.isNotEmpty(),
+            isSessionHiddenForAlert = screen.isSessionHiddenForAlert
+        )
+        val rawRadarStackTop = if (willPromoteToTopRightSlot) {
+            resolveTopHudTopMarginPx(metrics, playCompliant)
         } else {
-            (screen.rightAlertStackContainer?.layoutParams as? FrameLayout.LayoutParams)?.topMargin
-                ?: screen.viewportMetrics.rightRailTopOffsetPx
+            resolveRightAlertStackTopMarginPx(metrics)
         }
+        val alertContainerWidthPx = screen.persistentHudLayer?.width?.takeIf { it > 0 }
+            ?: metrics.surfaceWidthPx
+        val alertContainerHeightPx = screen.persistentHudLayer?.height?.takeIf { it > 0 }
+            ?: metrics.surfaceHeightPx
+        val curAlertStackLp = screen.rightAlertStackContainer?.layoutParams as? FrameLayout.LayoutParams
+        val radarStackTop = computeClampedRightAlertStackMarginsPx(
+            containerWidthPx = alertContainerWidthPx,
+            containerHeightPx = alertContainerHeightPx,
+            cardWidthPx = curAlertStackLp?.width?.takeIf { it > 0 } ?: metrics.rightAlertMaxWidthPx,
+            baseLeftMarginPx = metrics.topContainerLeftMarginPx,
+            baseTopMarginPx = rawRadarStackTop,
+            baseRightMarginPx = curAlertStackLp?.rightMargin ?: metrics.rightAlertRightMarginPx,
+            offsetXPx = metrics.dialogOffsetXPx,
+            offsetYPx = metrics.dialogOffsetYPx,
+            density = metrics.surfaceDensity,
+            isCompactLowDpi = metrics.isCompactLowDpi,
+            visibleBoundsPx = resolveVisibleBoundsPx(metrics)
+        ).topMarginPx
         val bottomPodTop = screen.hudContainer?.let { pod ->
             val podLoc = IntArray(2)
             pod.getLocationInWindow(podLoc)
             podLoc[1].takeIf { it > 0 } ?: (screen.bottomHudBarRow?.top?.takeIf { it > 0 })
         } ?: if (screen.surfaceHeight > 0) {
-            val estPodDp = if (screen.viewportMetrics.isCompactLowDpi) {
+            val estPodDp = if (metrics.isCompactLowDpi) {
                 HudSpeedRadarGaugeView.COMPACT_POD_ESTIMATED_HEIGHT_DP
             } else {
                 HudSpeedRadarGaugeView.POD_ESTIMATED_HEIGHT_DP
             }
-            screen.surfaceHeight - screen.viewportMetrics.bottomSafeMarginPx - (estPodDp * density).roundToInt()
+            screen.surfaceHeight - metrics.bottomSafeMarginPx - (estPodDp * density).roundToInt()
         } else {
             0
         }
-        val availForRadarPx = if (bottomPodTop > 0 && radarStackTop > 0) {
-            (bottomPodTop - radarStackTop - (8f * density).roundToInt()).coerceAtLeast(0)
+        val horizontalRailTopPx = if (
+            !playCompliant &&
+            metrics.isHorizontalRightRail &&
+            (!metrics.useRightWingOverhang || wingFallbackToSafeBoxActive)
+        ) {
+            val rail = screen.rightActionRailView
+            val measuredRailTop = if (
+                rail != null &&
+                rail.visibility == View.VISIBLE &&
+                !rail.isLayoutRequested &&
+                rail.isHorizontalMode &&
+                rail.top > 0
+            ) {
+                rail.top
+            } else {
+                null
+            }
+            measuredRailTop ?: computeRightActionRailTopMarginPx(metrics)
         } else {
             Int.MAX_VALUE
         }
+        val rightColumnBottomCeilingPx = resolveRightColumnBottomCeilingPx(
+            bottomPodTopPx = bottomPodTop,
+            horizontalRailTopPx = horizontalRailTopPx,
+            isHorizontalRightRail = metrics.isHorizontalRightRail,
+            useRightWingOverhang = metrics.useRightWingOverhang,
+            wingFallbackToSafeBoxActive = wingFallbackToSafeBoxActive,
+            playCompliantModeEnabled = playCompliant
+        )
+        val availForRadarPx = resolveRightAlertAvailableHeightPx(
+            radarStackTopPx = radarStackTop,
+            bottomPodTopPx = bottomPodTop,
+            horizontalRailTopPx = horizontalRailTopPx,
+            isHorizontalRightRail = metrics.isHorizontalRightRail,
+            useRightWingOverhang = metrics.useRightWingOverhang,
+            wingFallbackToSafeBoxActive = wingFallbackToSafeBoxActive,
+            playCompliantModeEnabled = playCompliant,
+            density = density
+        )
         val laserNormalizedBogey = cleanNormalizedBogeys.firstOrNull { norm ->
             val normFreqMhz = norm.frequencyMhz ?: Bogey.normalizeGhzToMhz(norm.frequencyGhz)
             resolveBandForFrequencyMhz(norm.band, normFreqMhz) == RadarBand.LASER
@@ -4086,7 +4962,7 @@ internal class RadarNavHudBinder(
                     hasActiveHotspot = true,
                     radarCardVisible = false,
                     radarCardBottomPx = 0,
-                    bottomPodTopPx = bottomPodTop,
+                    bottomPodTopPx = rightColumnBottomCeilingPx,
                     density = density,
                     sessionBottomPx = radarStackTop
                 )
@@ -4369,16 +5245,38 @@ internal class RadarNavHudBinder(
 
     internal fun buildTripSummaryLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val density = metrics.surfaceDensity
         val pad = (16f * density).roundToInt()
         val leftMargin = maxOf(pad, metrics.safeLeftInsetPx + pad, metrics.topActionStripClearancePx)
         val rightMargin = maxOf(pad, metrics.safeRightInsetPx + pad, metrics.topActionStripClearancePx)
+        val clamped = computeClampedTripSummaryMarginsPx(
+            containerWidthPx = resolveOverlayContainerWidthPx(metrics),
+            containerHeightPx = resolveOverlayContainerHeightPx(metrics),
+            cardWidthPx = metrics.tripSummaryWidthPx,
+            baseLeftMarginPx = leftMargin,
+            baseTopMarginPx = pad,
+            baseRightMarginPx = rightMargin,
+            baseBottomMarginPx = metrics.bottomSafeMarginPx,
+            offsetXPx = metrics.dialogOffsetXPx,
+            offsetYPx = metrics.dialogOffsetYPx,
+            density = density,
+            isCompactLowDpi = metrics.isCompactLowDpi,
+            visibleBoundsPx = resolveVisibleBoundsPx(metrics),
+            playCompliantModeEnabled = playCompliant,
+            effectiveShapeClass = metrics.effectiveShapeClass
+        )
         return FrameLayout.LayoutParams(
             metrics.tripSummaryWidthPx,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            setMargins(leftMargin, pad, rightMargin, metrics.bottomSafeMarginPx)
+            setMargins(
+                clamped.leftMarginPx,
+                clamped.topMarginPx,
+                clamped.rightMarginPx,
+                clamped.bottomMarginPx
+            )
         }
     }
 
@@ -4389,7 +5287,7 @@ internal class RadarNavHudBinder(
             val isNight = resolveOverlayIsNight()
             val isElectricVehicle = RadarAppState.activeVehicleProfile.value
                 .isResolvedElectricVehicle(RadarAppState.carHardwareIsElectric.value)
-            overlay?.layoutParams = buildTripSummaryLayoutParams()
+            applyFrameLayoutParamsIfChanged(overlay, buildTripSummaryLayoutParams())
             overlay?.updateSummary(
                 summary = summary,
                 isNight = isNight,
@@ -4488,18 +5386,35 @@ internal class RadarNavHudBinder(
 
     internal fun buildRouteOverviewOverlayLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val pad = (12f * metrics.surfaceDensity).roundToInt()
         val hasMeasuredSurface = metrics.surfaceWidthPx > 0 && metrics.routeOverviewWidthPx > 0
+        val clamped = computeClampedRouteOverviewMarginsPx(
+            containerWidthPx = resolveOverlayContainerWidthPx(metrics),
+            containerHeightPx = resolveOverlayContainerHeightPx(metrics),
+            cardWidthPx = if (hasMeasuredSurface) metrics.routeOverviewWidthPx else 0,
+            baseLeftMarginPx = metrics.routeOverviewLeftMarginPx,
+            baseTopMarginPx = pad,
+            baseRightMarginPx = metrics.routeOverviewRightMarginPx,
+            baseBottomMarginPx = metrics.bottomSafeMarginPx,
+            offsetXPx = metrics.dialogOffsetXPx,
+            offsetYPx = metrics.dialogOffsetYPx,
+            density = metrics.surfaceDensity,
+            isCompactLowDpi = metrics.isCompactLowDpi,
+            visibleBoundsPx = resolveVisibleBoundsPx(metrics),
+            playCompliantModeEnabled = playCompliant,
+            effectiveShapeClass = metrics.effectiveShapeClass
+        )
         return FrameLayout.LayoutParams(
             if (hasMeasuredSurface) metrics.routeOverviewWidthPx else ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.START
             setMargins(
-                metrics.routeOverviewLeftMarginPx,
-                pad,
-                metrics.routeOverviewRightMarginPx,
-                metrics.bottomSafeMarginPx
+                clamped.leftMarginPx,
+                clamped.topMarginPx,
+                clamped.rightMarginPx,
+                clamped.bottomMarginPx
             )
         }
     }
@@ -4579,6 +5494,7 @@ internal class RadarNavHudBinder(
             selectedPlan = selectedPlan,
             useMetricUnits = useMetricUnits
         )
+        applyFrameLayoutParamsIfChanged(overlay, buildRouteOverviewOverlayLayoutParams())
         overlay.updateState(
             destination = dest,
             alternatives = screen.routeAlternatives,
@@ -5262,6 +6178,12 @@ internal class RadarNavHudBinder(
         rlcCameraAlertStateObserverJob = null
         evTelemetryStateObserverJob?.cancel()
         evTelemetryStateObserverJob = null
+        aaDisplayConfigObserverJob?.cancel()
+        aaDisplayConfigObserverJob = null
+        activeShapeLatch = null
+        lastLatchedStableRect = null
+        lastLatchHadVisibleArea = false
+        wingFallbackToSafeBoxActive = false
         clearCachedRouteOverviewEvEstimate()
         lastAppliedTopLeftEvExpanded = false
         screen.hotspotCountdownAlertView?.stopFlashing()

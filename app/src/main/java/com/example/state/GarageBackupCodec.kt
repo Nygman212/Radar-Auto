@@ -23,6 +23,9 @@ import org.json.JSONObject
  *   `lastConnectedAtMs`, `lastDetectorUsed`, `associatedDetectorAddress`)
  * - Per-Vehicle EV Config (`isElectricVehicle`, `evAmberRangeMiles`, `evRedRangeMiles`,
  *   `evUsableBatteryKwh`, `evBaselineMiPerKwh` — backward-compatible defaults when absent)
+ * - Per-Vehicle AA Display Config (`aaDisplayShapeOverride`, `aaSessionBarMode`,
+ *   `aaRightControlsLayout`, `aaTopTrimDp`, `aaLeftTrimDp`, `aaRightTrimDp`, `aaBottomTrimDp`,
+ *   `aaDialogOffsetXDp`, `aaDialogOffsetYDp`, `aaAutoWingConfirmed` — backward-compatible defaults when absent)
  *
  * Never mutates active trip/performance records or ephemeral Bandit/theme state.
  */
@@ -131,6 +134,7 @@ object GarageBackupCodec {
                     val normalized = importedProfile
                         .withAvatarAppearance(importedProfile.toAvatarAppearance())
                         .withEvConfig(importedProfile.toEvConfig())
+                        .withAaDisplayConfig(importedProfile.toAaDisplayConfig())
                         .copy(
                             mapIconScale = importedProfile.effectiveMapIconScale(),
                             hazardIconScale = importedProfile.effectiveHazardIconScale()

@@ -24,6 +24,8 @@ import androidx.car.app.hardware.info.TollCard
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
+import com.example.state.AaViewportDiagnosticsSnapshot
+import com.example.state.RadarAppState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -178,6 +180,9 @@ object CarHardwareSnoopLogger {
     @Volatile
     private var imuMinIntervalMs: Long = DEFAULT_IMU_MIN_INTERVAL_MS
 
+    @Volatile
+    private var lastLoggedViewportGeometryKey: String? = null
+
     private val sessionRecordCounter = AtomicLong(0L)
 
     private val _enabled = MutableStateFlow(false)
@@ -243,6 +248,7 @@ object CarHardwareSnoopLogger {
     fun init(context: Context, initialEnabled: Boolean? = null) {
         val ctx = context.applicationContext ?: context
         appContext = ctx
+        RadarAppState.bindAppContext(ctx)
         if (initialEnabled != null) {
             _enabled.value = initialEnabled
         } else {
@@ -451,6 +457,7 @@ object CarHardwareSnoopLogger {
             lastImuLoggedAtMs.clear()
             lastImuStatus.clear()
             suppressedImuSamples.clear()
+            lastLoggedViewportGeometryKey = null
         }
 
         if (_enabled.value) {
@@ -497,6 +504,29 @@ object CarHardwareSnoopLogger {
         val sid = _activeSessionId.value ?: "NO_SESSION"
         val line = "[${formatTimestamp(nowMs)}] SID=$sid | THEME | STATUS_SUCCESS | darkMode=${if (isDarkMode) "NIGHT" else "DAY"}"
         enqueueRawLine(line, flushImmediately = true)
+    }
+
+    /**
+     * Records an Android Auto surface/viewport geometry transition inside the snoop ring buffer,
+     * deduplicating strictly by [AaViewportDiagnosticsSnapshot.geometryKey] per session and
+     * executing all disk writes asynchronously off-Main via [diskExecutor] with zero vehicle names
+     * or raw Bluetooth MAC identifiers.
+     */
+    fun recordViewportGeometry(
+        snapshot: AaViewportDiagnosticsSnapshot,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (!snapshot.hasValidSurface) return
+        val key = snapshot.geometryKey
+        synchronized(throttleLock) {
+            if (lastLoggedViewportGeometryKey == key) return
+            lastLoggedViewportGeometryKey = key
+        }
+        if (_enabled.value) {
+            val sid = _activeSessionId.value ?: "NO_SESSION"
+            val line = "[${formatTimestamp(nowMs)}] SID=$sid | AA_VIEWPORT | STATUS_SUCCESS | ${snapshot.formatSnoopHeaderLine()}"
+            enqueueRawLine(line, flushImmediately = false)
+        }
     }
 
     /**
@@ -1199,6 +1229,7 @@ object CarHardwareSnoopLogger {
             lastImuLoggedAtMs.clear()
             lastImuStatus.clear()
             suppressedImuSamples.clear()
+            lastLoggedViewportGeometryKey = null
         }
         sessionRecordCounter.set(0L)
         _totalRecordsLogged.value = 0L
@@ -1281,7 +1312,15 @@ object CarHardwareSnoopLogger {
         return copied
     }
 
-    private fun buildExportHeader(nowMs: Long, diskBytes: Long): String {
+    internal fun snapshotPendingLinesForTest(): List<String> =
+        synchronized(diskLock) {
+            pendingLines.map { String(it, Charsets.UTF_8).trimEnd('\n') }
+        }
+
+    internal fun buildExportHeader(
+        nowMs: Long,
+        diskBytes: Long = _bufferUsedBytes.value
+    ): String {
         val availabilitySummary = _channelStates.value.values.joinToString(", ") { snap ->
             "${snap.channel.displayName}=${snap.status.wireCode}(n=${snap.sampleCount})"
         }
@@ -1293,12 +1332,16 @@ object CarHardwareSnoopLogger {
             false -> "DAY"
             null -> "UNKNOWN"
         }
-        return buildString(512) {
+        val viewportSnap = RadarAppState.aaViewportDiagnostics.value?.takeIf { it.hasValidSurface }
+        return buildString(768) {
             append("# RadarHUD Android Auto CarHardware Snoop Log (10 MB Dual-Segment FIFO)\n")
             append("# ExportedAt: ${formatTimestamp(nowMs)} | App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n")
             append("# PersistedBytes: ${formatUsedSpace(diskBytes)} / ${formatMaxSpace()} ($diskBytes B) | SnoopEnabled: ${_enabled.value} | DarkMode: $darkLabel\n")
             append("# Permissions: $permsSummary\n")
             append("# Channels: $availabilitySummary\n")
+            if (viewportSnap != null) {
+                append("# AAViewport: ${viewportSnap.sourceBadge} ${viewportSnap.formatSnoopHeaderLine()}\n")
+            }
             append("# -----------------------------------------------------------------------------\n")
         }
     }

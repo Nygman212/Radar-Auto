@@ -76,6 +76,8 @@ object AutoTelemetrySlotLayoutPolicy {
     private const val TIER1_DUAL_MIN_VISIBLE_HEIGHT_DP = 332f
     const val COMPACT_HEIGHT_POD_COLLAPSE_THRESHOLD_DP = 420f
     const val POD_RECLAIMED_FOOTER_HEIGHT_DP = 28f
+    const val POD_INTER_TILE_GAP_DP = 8f
+    private const val ALTIMETER_ROW_PILL_AND_GAP_DP = 54f
     private const val STANDARD_MIN_REMAINING_DP = 96f
     private const val SAFE_HORIZONTAL_BUFFER_DP = 24f
 
@@ -88,7 +90,8 @@ object AutoTelemetrySlotLayoutPolicy {
         speedLimitWidthPx: Int,
         availableVisibleHeightPx: Int,
         density: Float,
-        isCompactHeightViewport: Boolean = isCompactLowDpi
+        isCompactHeightViewport: Boolean = isCompactLowDpi,
+        maxRightClusterWidthPx: Int = 0
     ): AutoTelemetryPodTier {
         if (!slotMode.isEnabled || !showOnAndroidAuto) {
             return AutoTelemetryPodTier.TIER_3_HIDDEN
@@ -120,7 +123,7 @@ object AutoTelemetrySlotLayoutPolicy {
             dualFits = !isCompactLowDpi && remainingW >= dualMinW && heightAllowsTwoRows
         }
 
-        return when (slotMode) {
+        val baseTier = when (slotMode) {
             TelemetrySlotMode.NONE -> AutoTelemetryPodTier.TIER_3_HIDDEN
             TelemetrySlotMode.G_FORCE_ONLY -> {
                 if (singleFits && !isCompactLowDpi) {
@@ -144,7 +147,8 @@ object AutoTelemetrySlotLayoutPolicy {
                     val bufferPx = (SAFE_HORIZONTAL_BUFFER_DP * safeDensity).roundToInt()
                     val remainingW = availableBottomRowWidthPx - bottomLeftWidthPx - speedLimitWidthPx - bufferPx
                     val minCompactAltRowPx =
-                        ((AutoTelemetryGaugeView.TIER1_WIDE_ALTIMETER_COMPACT_WIDTH_DP + 54f) * safeDensity).roundToInt()
+                        ((AutoTelemetryGaugeView.TIER1_WIDE_ALTIMETER_COMPACT_WIDTH_DP + ALTIMETER_ROW_PILL_AND_GAP_DP) *
+                            safeDensity).roundToInt()
                     if (remainingW >= (STANDARD_MIN_REMAINING_DP * safeDensity).roundToInt() &&
                         (speedLimitWidthPx + remainingW) >= minCompactAltRowPx
                     ) {
@@ -162,6 +166,74 @@ object AutoTelemetrySlotLayoutPolicy {
                 else -> AutoTelemetryPodTier.TIER_3_HIDDEN
             }
         }
+
+        if (maxRightClusterWidthPx <= 0 || baseTier == AutoTelemetryPodTier.TIER_3_HIDDEN) {
+            return baseTier
+        }
+
+        val effSpeedLimitWidthPx = if (speedLimitWidthPx > 0) {
+            speedLimitWidthPx
+        } else {
+            val tileW = if (isCompactLowDpi) {
+                HudSpeedRadarGaugeView.COMPACT_TILE_WIDTH_DP
+            } else {
+                HudSpeedRadarGaugeView.STANDARD_TILE_WIDTH_DP
+            }
+            val gap = if (isCompactLowDpi) {
+                HudSpeedRadarGaugeView.COMPACT_TILE_GAP_DP
+            } else {
+                HudSpeedRadarGaugeView.STANDARD_TILE_GAP_DP
+            }
+            ((tileW * 2f + gap) * safeDensity).roundToInt()
+        }
+        val interTileGapPx = (POD_INTER_TILE_GAP_DP * safeDensity).roundToInt()
+        val singleGaugeTileWidthPx = ((if (isCompactLowDpi) {
+            AutoTelemetryGaugeView.TIER1_CIRCULAR_G_FORCE_COMPACT_SIZE_DP
+        } else {
+            AutoTelemetryGaugeView.TIER1_CIRCULAR_G_FORCE_SIZE_DP
+        }) * safeDensity).roundToInt()
+        val tier2RightPodWidthPx = effSpeedLimitWidthPx + singleGaugeTileWidthPx + interTileGapPx
+
+        val tier1GForceTileWidthPx =
+            (AutoTelemetryGaugeView.TIER1_CIRCULAR_G_FORCE_SIZE_DP * safeDensity).roundToInt()
+        val tier1TopRowWidthPx = effSpeedLimitWidthPx + tier1GForceTileWidthPx + interTileGapPx
+        val tier1BottomRowWidthPx =
+            ((AutoTelemetryGaugeView.TIER1_WIDE_ALTIMETER_MIN_WIDTH_DP + ALTIMETER_ROW_PILL_AND_GAP_DP) *
+                safeDensity).roundToInt()
+        val tier1MaxRowWidthPx = maxOf(tier1TopRowWidthPx, tier1BottomRowWidthPx)
+
+        return when (baseTier) {
+            AutoTelemetryPodTier.TIER_3_HIDDEN -> AutoTelemetryPodTier.TIER_3_HIDDEN
+            AutoTelemetryPodTier.TIER_1_DUAL -> when {
+                tier1MaxRowWidthPx <= maxRightClusterWidthPx -> AutoTelemetryPodTier.TIER_1_DUAL
+                singleFits && !isCompactLowDpi && tier2RightPodWidthPx <= maxRightClusterWidthPx ->
+                    AutoTelemetryPodTier.TIER_2_SINGLE_SWAP
+                else -> AutoTelemetryPodTier.TIER_3_HIDDEN
+            }
+            AutoTelemetryPodTier.TIER_2_SINGLE_SWAP,
+            AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_G_FORCE -> {
+                if (tier2RightPodWidthPx <= maxRightClusterWidthPx) {
+                    baseTier
+                } else {
+                    AutoTelemetryPodTier.TIER_3_HIDDEN
+                }
+            }
+            AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_ALTIMETER -> {
+                val requiredAltPodWidthPx = if (isCompactLowDpi) {
+                    val minCompactAltRowPx =
+                        ((AutoTelemetryGaugeView.TIER1_WIDE_ALTIMETER_COMPACT_WIDTH_DP + ALTIMETER_ROW_PILL_AND_GAP_DP) *
+                            safeDensity).roundToInt()
+                    maxOf(tier2RightPodWidthPx, minCompactAltRowPx)
+                } else {
+                    tier2RightPodWidthPx
+                }
+                if (requiredAltPodWidthPx <= maxRightClusterWidthPx) {
+                    baseTier
+                } else {
+                    AutoTelemetryPodTier.TIER_3_HIDDEN
+                }
+            }
+        }
     }
 
     fun resolvePresentation(
@@ -172,7 +244,8 @@ object AutoTelemetrySlotLayoutPolicy {
         bottomLeftWidthPx: Int,
         speedRadarWidthPx: Int,
         density: Float,
-        isCompactHeightViewport: Boolean = isCompactLowDpi
+        isCompactHeightViewport: Boolean = isCompactLowDpi,
+        maxRightClusterWidthPx: Int = 0
     ): AutoTelemetrySlotPresentation {
         val tier = resolvePodTier(
             slotMode = slotMode,
@@ -183,7 +256,8 @@ object AutoTelemetrySlotLayoutPolicy {
             speedLimitWidthPx = speedRadarWidthPx,
             availableVisibleHeightPx = if (isCompactLowDpi) 320 else 720,
             density = density,
-            isCompactHeightViewport = isCompactHeightViewport
+            isCompactHeightViewport = isCompactHeightViewport,
+            maxRightClusterWidthPx = maxRightClusterWidthPx
         )
         return when (tier) {
             AutoTelemetryPodTier.TIER_3_HIDDEN -> AutoTelemetrySlotPresentation.HIDDEN

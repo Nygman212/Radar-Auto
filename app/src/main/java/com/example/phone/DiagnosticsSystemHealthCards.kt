@@ -103,6 +103,7 @@ import com.example.service.ClusterPacketMirrorGateState
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
+import com.example.service.DiagnosticBundleExporter
 import com.example.service.LinearAccelHealthSnapshot
 import com.example.service.LinearAccelHealthState
 import com.example.service.LoopBeatAction
@@ -116,6 +117,8 @@ import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
 import com.example.service.TelemetryGaugeTracker
 import com.example.service.TelemetryLogStorageStats
+import com.example.state.AaVehicleDisplayConfig
+import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.ActiveTripTelemetry
 import com.example.state.AiKeyTier
 import com.example.state.AiModelOverrides
@@ -233,6 +236,11 @@ data class DiagnosticsSystemSnapshot(
     // 2. Android Auto & Cluster Snapshot
     val aaSessionItem: DiagnosticsHealthItem,
     val aaSurfaceSync3GateItem: DiagnosticsHealthItem,
+    val aaViewportBezelTrimsItem: DiagnosticsHealthItem = DiagnosticsHealthItem(
+        label = "AA Viewport & Bezel Trims",
+        value = "No AA Viewport Captured Yet • Trims: ${AaVehicleDisplayConfig.DEFAULT.formatCompactSummary()}",
+        isOk = true
+    ),
     val activeVehicleItem: DiagnosticsHealthItem,
     val clusterTbtModeItem: DiagnosticsHealthItem,
     val lastTripUpdateItem: DiagnosticsHealthItem,
@@ -269,6 +277,7 @@ data class DiagnosticsSystemSnapshot(
         get() = listOf(
             aaSessionItem,
             aaSurfaceSync3GateItem,
+            aaViewportBezelTrimsItem,
             activeVehicleItem,
             clusterTbtModeItem,
             lastTripUpdateItem
@@ -367,7 +376,8 @@ fun buildDiagnosticsSystemSnapshot(
     aiCopilotModelId: String = RadarAppState.aiCopilotModelId.value,
     aiTaggingModelId: String = RadarAppState.aiTaggingModelId.value,
     nowMs: Long = System.currentTimeMillis(),
-    linearAccelHealth: LinearAccelHealthSnapshot? = telemetryGaugeState.linearAccelHealth
+    linearAccelHealth: LinearAccelHealthSnapshot? = telemetryGaugeState.linearAccelHealth,
+    aaViewportSnapshot: AaViewportDiagnosticsSnapshot? = RadarAppState.aaViewportDiagnostics.value
 ): DiagnosticsSystemSnapshot {
     val timeOnlyFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -503,9 +513,12 @@ fun buildDiagnosticsSystemSnapshot(
         )
     }
 
-    val hasSurfaceDims = autoSurfaceWidthPx > 0 && autoSurfaceHeightPx > 0
-    val shortEdgePx = if (hasSurfaceDims) minOf(autoSurfaceWidthPx, autoSurfaceHeightPx) else 0
-    val effectiveDpi = if (autoSurfaceDpi > 0) autoSurfaceDpi else 160
+    val resolvedSurfaceW = autoSurfaceWidthPx.takeIf { it > 0 } ?: aaViewportSnapshot?.surfaceWidthPx ?: 0
+    val resolvedSurfaceH = autoSurfaceHeightPx.takeIf { it > 0 } ?: aaViewportSnapshot?.surfaceHeightPx ?: 0
+    val resolvedSurfaceDpi = autoSurfaceDpi.takeIf { it > 0 } ?: aaViewportSnapshot?.surfaceDpi ?: 0
+    val hasSurfaceDims = resolvedSurfaceW > 0 && resolvedSurfaceH > 0
+    val shortEdgePx = if (hasSurfaceDims) minOf(resolvedSurfaceW, resolvedSurfaceH) else 0
+    val effectiveDpi = if (resolvedSurfaceDpi > 0) resolvedSurfaceDpi else 160
     val sync3GateApplies = if (hasSurfaceDims) {
         shortEdgePx <= AutoViewportMetrics.COMPACT_LOW_DPI_SHORT_EDGE_PX ||
             effectiveDpi <= AutoViewportMetrics.COMPACT_LOW_DPI_MAX_DPI
@@ -513,7 +526,7 @@ fun buildDiagnosticsSystemSnapshot(
         activeVehicleProfile.id == VehicleProfile.PRESET_FORD_FLEX_ID
     }
     val aaSurfaceText = if (hasSurfaceDims) {
-        "${autoSurfaceWidthPx}×${autoSurfaceHeightPx}px @ ${effectiveDpi}dpi • " +
+        "${resolvedSurfaceW}×${resolvedSurfaceH}px @ ${effectiveDpi}dpi • " +
             "SYNC 3 Gate (<=520px || <=160dpi): ${if (sync3GateApplies) "APPLIES" else "Standard"}"
     } else {
         "No Active Surface • SYNC 3 Gate (<=520px || <=160dpi): ${if (sync3GateApplies) "APPLIES (Profile)" else "Standby"}" +
@@ -525,6 +538,32 @@ fun buildDiagnosticsSystemSnapshot(
         isOk = true
     )
 
+    val activeAaDisplayConfigSummary = activeVehicleProfile.toAaDisplayConfig().formatCompactSummary()
+    val validAaViewport = aaViewportSnapshot?.takeIf { it.hasValidSurface }
+    val aaViewportBezelTrimsValue = if (validAaViewport != null) {
+        val viewportDpi = if (validAaViewport.surfaceDpi > 0) validAaViewport.surfaceDpi else effectiveDpi
+        val safeVehicleKey = DiagnosticBundleExporter.sanitizeAaVehicleKey(
+            rawKey = validAaViewport.activeVehicleKey,
+            fallbackProfile = activeVehicleProfile
+        )
+        "${validAaViewport.sourceBadge} • " +
+            "${validAaViewport.surfaceWidthPx}×${validAaViewport.surfaceHeightPx}px @ ${viewportDpi}dpi • " +
+            "vis=${validAaViewport.visibleBounds.formatCompact()} • " +
+            "stable=${validAaViewport.stableBounds.formatCompact()} • " +
+            "${validAaViewport.formatSanitizeSafeSummaryLine()} • " +
+            "shape=${validAaViewport.detectedShape.name}->${validAaViewport.effectiveShape.name} • " +
+            "wing=${validAaViewport.useRightWingOverhang} • " +
+            "key=$safeVehicleKey • " +
+            activeAaDisplayConfigSummary
+    } else {
+        "No AA Viewport Captured Yet • Trims: $activeAaDisplayConfigSummary"
+    }
+    val aaViewportBezelTrimsItem = DiagnosticsHealthItem(
+        label = "AA Viewport & Bezel Trims",
+        value = aaViewportBezelTrimsValue,
+        isOk = true
+    )
+
     val vehicleSlotLabel = when {
         activeVehicleProfile.isStandaloneDefault -> "Standalone"
         activeVehicleProfile.isRentalGuest -> "Guest (45-Day)"
@@ -533,9 +572,18 @@ fun buildDiagnosticsSystemSnapshot(
     val scaleText = String.format(Locale.US, "%.2fx", activeVehicleProfile.effectiveMapIconScale())
         .replace(".00x", ".0x")
         .replace(".50x", ".5x")
+    val rawVehicleDisplayName = activeVehicleProfile.displayName.trim()
+    val safeVehicleDisplayName = if (
+        rawVehicleDisplayName.startsWith("bt:", ignoreCase = true) ||
+        rawVehicleDisplayName.startsWith("btname:", ignoreCase = true)
+    ) {
+        DiagnosticBundleExporter.sanitizeAaVehicleKey("", fallbackProfile = activeVehicleProfile)
+    } else {
+        activeVehicleProfile.displayName
+    }
     val activeVehicleItem = DiagnosticsHealthItem(
         label = "Active Vehicle Profile",
-        value = "${activeVehicleProfile.displayName} • $vehicleSlotLabel • Scale $scaleText",
+        value = "$safeVehicleDisplayName • $vehicleSlotLabel • Scale $scaleText",
         isOk = true
     )
 
@@ -865,6 +913,7 @@ fun buildDiagnosticsSystemSnapshot(
         wzSabreBatteryItem = wzSabreBatteryItem,
         aaSessionItem = aaSessionItem,
         aaSurfaceSync3GateItem = aaSurfaceSync3GateItem,
+        aaViewportBezelTrimsItem = aaViewportBezelTrimsItem,
         activeVehicleItem = activeVehicleItem,
         clusterTbtModeItem = clusterTbtModeItem,
         lastTripUpdateItem = lastTripUpdateItem,

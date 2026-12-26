@@ -425,7 +425,17 @@ data class VehicleProfile(
     val lastKnownEvBatteryUpdatedAtMs: Long = 0L,
     val evEfficiencyUnit: EvEfficiencyUnit? = null,
     val homeGarageParkingOrientation: HomeGarageParkingOrientation = HomeGarageParkingOrientation.NOSE_IN_FORWARD,
-    val homeGarageOrientationPrompted: Boolean = false
+    val homeGarageOrientationPrompted: Boolean = false,
+    val aaDisplayShapeOverride: AaDisplayShapeOverride = AaDisplayShapeOverride.AUTO,
+    val aaSessionBarMode: AaSessionBarMode = AaSessionBarMode.AUTO,
+    val aaRightControlsLayout: AaRightControlsLayout = AaRightControlsLayout.AUTO,
+    val aaTopTrimDp: Int = 0,
+    val aaLeftTrimDp: Int = 0,
+    val aaRightTrimDp: Int = 0,
+    val aaBottomTrimDp: Int = 0,
+    val aaDialogOffsetXDp: Int = 0,
+    val aaDialogOffsetYDp: Int = 0,
+    val aaAutoWingConfirmed: Boolean = false
 ) {
     fun resolvedEvEfficiencyUnit(useMetricUnits: Boolean): EvEfficiencyUnit =
         EvEfficiencyUnit.resolve(evEfficiencyUnit, useMetricUnits)
@@ -446,6 +456,35 @@ data class VehicleProfile(
             evRedRangeMiles = norm.evRedRangeMiles,
             evUsableBatteryKwh = norm.evUsableBatteryKwh,
             evBaselineMiPerKwh = norm.evBaselineMiPerKwh
+        )
+    }
+
+    fun toAaDisplayConfig(): AaVehicleDisplayConfig = AaVehicleDisplayConfig(
+        shapeOverride = aaDisplayShapeOverride,
+        sessionBarMode = aaSessionBarMode,
+        rightControlsLayout = aaRightControlsLayout,
+        topTrimDp = aaTopTrimDp,
+        leftTrimDp = aaLeftTrimDp,
+        rightTrimDp = aaRightTrimDp,
+        bottomTrimDp = aaBottomTrimDp,
+        dialogOffsetXDp = aaDialogOffsetXDp,
+        dialogOffsetYDp = aaDialogOffsetYDp,
+        autoWingConfirmed = aaAutoWingConfirmed
+    ).normalized()
+
+    fun withAaDisplayConfig(config: AaVehicleDisplayConfig): VehicleProfile {
+        val norm = config.normalized()
+        return copy(
+            aaDisplayShapeOverride = norm.shapeOverride,
+            aaSessionBarMode = norm.sessionBarMode,
+            aaRightControlsLayout = norm.rightControlsLayout,
+            aaTopTrimDp = norm.topTrimDp,
+            aaLeftTrimDp = norm.leftTrimDp,
+            aaRightTrimDp = norm.rightTrimDp,
+            aaBottomTrimDp = norm.bottomTrimDp,
+            aaDialogOffsetXDp = norm.dialogOffsetXDp,
+            aaDialogOffsetYDp = norm.dialogOffsetYDp,
+            aaAutoWingConfirmed = norm.autoWingConfirmed
         )
     }
 
@@ -1573,6 +1612,7 @@ object VehicleProfileClassifier {
             if (!isWatchVehicleProfile(profile) && (profile.id == activeProfileId || !profile.isGuestExpired(nowMs))) {
                 combined[id] = profile
                     .withEvConfig(profile.toEvConfig())
+                    .withAaDisplayConfig(profile.toAaDisplayConfig())
                     .copy(
                         mapIconScale = profile.effectiveMapIconScale(),
                         hazardIconScale = profile.effectiveHazardIconScale()
@@ -1709,6 +1749,17 @@ object VehicleProfileJsonCodec {
             p.evEfficiencyUnit?.let { obj.put("evEfficiencyUnit", it.name) }
             obj.put("homeGarageParkingOrientation", p.homeGarageParkingOrientation.name)
             obj.put("homeGarageOrientationPrompted", p.homeGarageOrientationPrompted)
+            val aaDisplayConfig = p.toAaDisplayConfig()
+            obj.put("aaDisplayShapeOverride", aaDisplayConfig.shapeOverride.name)
+            obj.put("aaSessionBarMode", aaDisplayConfig.sessionBarMode.name)
+            obj.put("aaRightControlsLayout", aaDisplayConfig.rightControlsLayout.name)
+            obj.put("aaTopTrimDp", aaDisplayConfig.topTrimDp)
+            obj.put("aaLeftTrimDp", aaDisplayConfig.leftTrimDp)
+            obj.put("aaRightTrimDp", aaDisplayConfig.rightTrimDp)
+            obj.put("aaBottomTrimDp", aaDisplayConfig.bottomTrimDp)
+            obj.put("aaDialogOffsetXDp", aaDisplayConfig.dialogOffsetXDp)
+            obj.put("aaDialogOffsetYDp", aaDisplayConfig.dialogOffsetYDp)
+            obj.put("aaAutoWingConfirmed", aaDisplayConfig.autoWingConfirmed)
             arr.put(obj)
         }
         return arr.toString()
@@ -1885,6 +1936,18 @@ object VehicleProfileJsonCodec {
                     HomeGarageParkingOrientation.fromStorageName(obj.optString("homeGarageParkingOrientation"))
                 val parsedHomeGarageOrientationPrompted: Boolean =
                     obj.optBoolean("homeGarageOrientationPrompted", false)
+                val parsedAaDisplayConfig = AaVehicleDisplayConfig(
+                    shapeOverride = AaDisplayShapeOverride.fromStorageName(obj.optString("aaDisplayShapeOverride")),
+                    sessionBarMode = AaSessionBarMode.fromStorageName(obj.optString("aaSessionBarMode")),
+                    rightControlsLayout = AaRightControlsLayout.fromStorageName(obj.optString("aaRightControlsLayout")),
+                    topTrimDp = obj.optInt("aaTopTrimDp", 0),
+                    leftTrimDp = obj.optInt("aaLeftTrimDp", 0),
+                    rightTrimDp = obj.optInt("aaRightTrimDp", 0),
+                    bottomTrimDp = obj.optInt("aaBottomTrimDp", 0),
+                    dialogOffsetXDp = obj.optInt("aaDialogOffsetXDp", 0),
+                    dialogOffsetYDp = obj.optInt("aaDialogOffsetYDp", 0),
+                    autoWingConfirmed = obj.optBoolean("aaAutoWingConfirmed", false)
+                ).normalized()
                 result[id] = VehicleProfile(
                     id = id,
                     displayName = migratedDisplayName,
@@ -1963,7 +2026,17 @@ object VehicleProfileJsonCodec {
                     lastKnownEvBatteryUpdatedAtMs = parsedLastKnownEvBattAtMs,
                     evEfficiencyUnit = parsedEvEfficiencyUnit,
                     homeGarageParkingOrientation = parsedHomeGarageOrientation,
-                    homeGarageOrientationPrompted = parsedHomeGarageOrientationPrompted
+                    homeGarageOrientationPrompted = parsedHomeGarageOrientationPrompted,
+                    aaDisplayShapeOverride = parsedAaDisplayConfig.shapeOverride,
+                    aaSessionBarMode = parsedAaDisplayConfig.sessionBarMode,
+                    aaRightControlsLayout = parsedAaDisplayConfig.rightControlsLayout,
+                    aaTopTrimDp = parsedAaDisplayConfig.topTrimDp,
+                    aaLeftTrimDp = parsedAaDisplayConfig.leftTrimDp,
+                    aaRightTrimDp = parsedAaDisplayConfig.rightTrimDp,
+                    aaBottomTrimDp = parsedAaDisplayConfig.bottomTrimDp,
+                    aaDialogOffsetXDp = parsedAaDisplayConfig.dialogOffsetXDp,
+                    aaDialogOffsetYDp = parsedAaDisplayConfig.dialogOffsetYDp,
+                    aaAutoWingConfirmed = parsedAaDisplayConfig.autoWingConfirmed
                 )
             }
             result

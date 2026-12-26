@@ -39,6 +39,7 @@ import com.example.overlays.MapOverlaysRepository
 import com.example.service.NavigatorHolder
 import com.example.service.PlacesAutocompleteRepository
 import com.example.service.RadarForegroundService
+import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.AlertEncounter
 import com.example.state.CrowdVoteType
 import com.example.state.DeadReckoningState
@@ -117,6 +118,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
@@ -319,6 +321,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val activeTrip = RadarAppState.activeTrip
     val carSessionActive = RadarAppState.carSessionActive
     val carWasConnectedInSession = RadarAppState.carWasConnectedInSession
+    val aaViewportDiagnostics: StateFlow<AaViewportDiagnosticsSnapshot?> =
+        RadarAppState.aaViewportDiagnostics
     val isPassengerMotionLocked: StateFlow<Boolean> = RadarAppState.isPassengerMotionLocked
     val tripCompleted = RadarAppState.tripCompleted
 
@@ -797,6 +801,16 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             runCatching {
                 val (trip1, trip2) = settingsStore.getPersistedTelemetryBuckets()
                 RadarAppState.seedPersistedTelemetryBuckets(trip1 = trip1, trip2 = trip2)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val loaded = settingsStore.lastSeenAaViewportDiagnosticsFlow.firstOrNull()
+                RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(loaded)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Fail closed if persisted AA viewport diagnostics cannot be read.
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -2749,7 +2763,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
      * profile map.
      */
     fun saveVehicleProfile(profile: VehicleProfile) {
-        val normalizedAppearance = profile.withAvatarAppearance(profile.toAvatarAppearance())
+        val normalizedProfile = profile.withAaDisplayConfig(profile.toAaDisplayConfig())
+        val normalizedAppearance = normalizedProfile.withAvatarAppearance(normalizedProfile.toAvatarAppearance())
         val fallbackDefaultName = VehicleProfile.defaultDisplayNameForModel(
             model = normalizedAppearance.avatarModel,
             mysteryVariant = normalizedAppearance.mysteryVehicleVariant

@@ -1,5 +1,7 @@
 package com.example.phone
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -34,9 +38,11 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -45,7 +51,9 @@ import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -54,20 +62,25 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +90,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -91,6 +105,12 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.overlays.MachEVehicleDrawable
 import com.example.service.VehicleProfileMonitor
+import com.example.state.AaDisplayShapeClass
+import com.example.state.AaDisplayShapeOverride
+import com.example.state.AaRightControlsLayout
+import com.example.state.AaSessionBarMode
+import com.example.state.AaVehicleDisplayConfig
+import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.ConvertibleInteriorColor
 import com.example.state.ConvertibleRoofMode
@@ -101,12 +121,14 @@ import com.example.state.HomeGarageParkingOrientation
 import com.example.state.MustangBodyStyle
 import com.example.state.MysteryAnimationFrame
 import com.example.state.PairedBtDevice
+import com.example.state.RadarAppState
 import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.ui.theme.RadarTheme
+import com.example.uniden.BinderSafeClipboard
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -129,6 +151,8 @@ internal const val EDITOR_SECTION_ROOF_TRIM_CABIN = "roof_trim_cabin"
 internal const val EDITOR_SECTION_REACTIVE_EFFECTS = "reactive_effects"
 internal const val EDITOR_SECTION_EV_TELEMETRY = "ev_telemetry"
 internal const val EDITOR_SECTION_MAP_SCALE_STORAGE = "map_scale_storage"
+internal const val EDITOR_SECTION_AA_DISPLAY_TRIMS = "aa_display_trims"
+private const val AA_DRAFT_DEBOUNCE_MS = 400L
 
 /**
  * High-contrast dark asphalt inner road backdrop used inside the theme-framed vehicle preview
@@ -615,6 +639,72 @@ internal fun GarageVehicleExpandedEditor(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
+    val context = LocalContext.current
+    val aaViewportSnapshot by RadarAppState.aaViewportDiagnostics.collectAsState()
+    val vehicleProfilesMap by RadarAppState.vehicleProfiles.collectAsState()
+    val latestProfile by rememberUpdatedState(profile)
+    val latestOnSaveProfile by rememberUpdatedState(onSaveProfile)
+
+    val incomingAaConfig = remember(
+        profile.id,
+        profile.aaDisplayShapeOverride,
+        profile.aaSessionBarMode,
+        profile.aaRightControlsLayout,
+        profile.aaTopTrimDp,
+        profile.aaLeftTrimDp,
+        profile.aaRightTrimDp,
+        profile.aaBottomTrimDp,
+        profile.aaDialogOffsetXDp,
+        profile.aaDialogOffsetYDp,
+        profile.aaAutoWingConfirmed
+    ) {
+        profile.toAaDisplayConfig()
+    }
+    var aaDraft by remember(profile.id) { mutableStateOf(profile.toAaDisplayConfig()) }
+    var hasPendingAaDraftCommit by remember(profile.id) { mutableStateOf(false) }
+
+    LaunchedEffect(profile.id, incomingAaConfig) {
+        if (!hasPendingAaDraftCommit && aaDraft != incomingAaConfig) {
+            aaDraft = incomingAaConfig
+        }
+    }
+
+    LaunchedEffect(profile.id, aaDraft, hasPendingAaDraftCommit) {
+        if (hasPendingAaDraftCommit) {
+            delay(AA_DRAFT_DEBOUNCE_MS)
+            hasPendingAaDraftCommit = false
+            latestOnSaveProfile(latestProfile.withAaDisplayConfig(aaDraft))
+        }
+    }
+
+    LaunchedEffect(editsLocked) {
+        if (editsLocked && hasPendingAaDraftCommit) {
+            hasPendingAaDraftCommit = false
+            latestOnSaveProfile(latestProfile.withAaDisplayConfig(aaDraft))
+        }
+    }
+
+    DisposableEffect(profile.id) {
+        onDispose {
+            if (hasPendingAaDraftCommit) {
+                hasPendingAaDraftCommit = false
+                latestOnSaveProfile(latestProfile.withAaDisplayConfig(aaDraft))
+            }
+        }
+    }
+
+    val commitAaConfigImmediately: (AaVehicleDisplayConfig) -> Unit = { rawNext ->
+        val next = rawNext.normalized()
+        hasPendingAaDraftCommit = false
+        aaDraft = next
+        latestOnSaveProfile(latestProfile.withAaDisplayConfig(next))
+    }
+
+    val stageDebouncedAaConfig: (AaVehicleDisplayConfig) -> Unit = { rawNext ->
+        aaDraft = rawNext.normalized()
+        hasPendingAaDraftCommit = true
+    }
+
     var previewHeadlightsOn by remember(profile.id) { mutableStateOf(true) }
     var previewOpenRoof by remember(
         profile.id,
@@ -789,6 +879,54 @@ internal fun GarageVehicleExpandedEditor(
     val formattedHazardScale = VehicleProfile.formatHazardIconScale(hazardSliderPosition)
 
     val renderCollapsibleSections: @Composable () -> Unit = {
+        // OPUS-01: One-Tap Detected Right-Wing Opt-In Banner Chip
+        if (shouldShowAaWingOptInBanner(
+                editsLocked = editsLocked,
+                isActiveVehicle = isActiveVehicle,
+                savedVehicleCount = vehicleProfilesMap.size,
+                snapshot = aaViewportSnapshot,
+                draft = aaDraft
+            )
+        ) {
+            Surface(
+                onClick = {
+                    if (!editsLocked) {
+                        commitAaConfigImmediately(aaDraft.copy(autoWingConfirmed = true))
+                    }
+                },
+                enabled = !editsLocked,
+                shape = RoundedCornerShape(14.dp),
+                color = colors.accent.copy(alpha = 0.16f),
+                border = BorderStroke(1.5.dp, colors.accent),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("garage_aa_wing_opt_in_${profile.id}")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Detected right-wing display — Tap to use wing for Speed & controls",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
         // 1. Car Model / Body Selector (Custom Bodies / Featured Models / ? + model body sub-controls)
         val modelSectionSummary = when {
             selectedModel == VehicleAvatarModel.MYSTERY ->
@@ -1315,6 +1453,34 @@ internal fun GarageVehicleExpandedEditor(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("garage_forget_button_${profile.id}")
+            )
+        }
+
+        // 7. Advanced AA HUD & Dialog Trims (Collapsed by default)
+        GarageCollapsibleEditorSection(
+            title = "Advanced AA HUD & Dialog Trims",
+            summary = aaDraft.formatCompactSummary(),
+            expanded = EDITOR_SECTION_AA_DISPLAY_TRIMS in expandedSections,
+            onToggleExpanded = { toggleSection(EDITOR_SECTION_AA_DISPLAY_TRIMS) },
+            sectionTestTag = "garage_section_aa_display_trims_${profile.id}",
+            headerTestTag = "garage_section_aa_display_trims_header_${profile.id}",
+            summaryTestTag = "garage_section_aa_display_trims_summary_${profile.id}",
+            bodyTestTag = "garage_section_aa_display_trims_body_${profile.id}"
+        ) {
+            GarageAaDisplayTrimsSectionContent(
+                profile = latestProfile,
+                aaDraft = aaDraft,
+                aaViewportSnapshot = aaViewportSnapshot,
+                editsLocked = editsLocked,
+                context = context,
+                onCommitImmediate = commitAaConfigImmediately,
+                onStageDebounced = stageDebouncedAaConfig,
+                onApplyFullProfileImmediate = { updatedProfile ->
+                    val nextConfig = updatedProfile.toAaDisplayConfig()
+                    hasPendingAaDraftCommit = false
+                    aaDraft = nextConfig
+                    latestOnSaveProfile(updatedProfile)
+                }
             )
         }
     }
@@ -2607,6 +2773,635 @@ private fun GarageEvTelemetrySectionContent(
                             fontSize = 10.sp,
                             color = colors.textMuted
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun shouldShowAaWingOptInBanner(
+    editsLocked: Boolean,
+    isActiveVehicle: Boolean,
+    savedVehicleCount: Int,
+    snapshot: AaViewportDiagnosticsSnapshot?,
+    draft: AaVehicleDisplayConfig
+): Boolean {
+    if (editsLocked) return false
+    if (!isActiveVehicle && savedVehicleCount > 1) return false
+    return snapshot?.detectedShape == AaDisplayShapeClass.RIGHT_WING_TEARDROP &&
+        !draft.autoWingConfirmed &&
+        draft.shapeOverride == AaDisplayShapeOverride.AUTO
+}
+
+internal fun formatAaViewportGeometryHint(
+    snapshot: AaViewportDiagnosticsSnapshot?
+): String? {
+    val snap = snapshot?.takeIf { it.hasValidSurface } ?: return null
+    return "${snap.sourceBadge} ${snap.surfaceWidthPx}×${snap.surfaceHeightPx} @ ${snap.surfaceDpi}dpi • ${snap.detectedShape.displayLabel}"
+}
+
+internal fun formatSignedTrimDp(valueDp: Int): String =
+    String.format(Locale.US, "%+d dp", valueDp)
+
+internal data class AaPresetPasteOutcome(
+    val appliedProfile: VehicleProfile?,
+    val statusMessage: String,
+    val isError: Boolean
+)
+
+internal fun applyPastedAaTrimPreset(
+    profile: VehicleProfile,
+    rawClipboardText: String?
+): AaPresetPasteOutcome {
+    if (rawClipboardText.isNullOrBlank()) {
+        return AaPresetPasteOutcome(
+            appliedProfile = null,
+            statusMessage = "Clipboard is empty — copy an AA trim preset JSON first.",
+            isError = true
+        )
+    }
+    return when (val decoded = AaVehicleDisplayConfig.PresetJsonCodec.decode(rawClipboardText)) {
+        is AaVehicleDisplayConfig.PresetJsonCodec.DecodeResult.Success -> {
+            val updatedProfile = profile.withAaDisplayConfig(decoded.config)
+            val hintSuffix = decoded.modelHint?.let { " ($it)" }.orEmpty()
+            AaPresetPasteOutcome(
+                appliedProfile = updatedProfile,
+                statusMessage = "Applied AA trim preset$hintSuffix.",
+                isError = false
+            )
+        }
+        is AaVehicleDisplayConfig.PresetJsonCodec.DecodeResult.Error -> {
+            AaPresetPasteOutcome(
+                appliedProfile = null,
+                statusMessage = "Invalid trim preset: ${decoded.reason}",
+                isError = true
+            )
+        }
+    }
+}
+
+private fun readClipboardPresetTextSafely(context: Context): Result<String?> = runCatching {
+    val mgr = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return@runCatching null
+    if (!mgr.hasPrimaryClip()) return@runCatching null
+    val item = mgr.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+        ?: return@runCatching null
+    val rawCharSeq = item.text ?: item.coerceToText(context)
+    rawCharSeq?.let { seq ->
+        val cap = AaVehicleDisplayConfig.PresetJsonCodec.MAX_CLIPBOARD_CHARS + 64
+        if (seq.length > cap) {
+            seq.subSequence(0, cap).toString()
+        } else {
+            seq.toString()
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GarageAaDisplayTrimsSectionContent(
+    profile: VehicleProfile,
+    aaDraft: AaVehicleDisplayConfig,
+    aaViewportSnapshot: AaViewportDiagnosticsSnapshot?,
+    editsLocked: Boolean,
+    context: Context,
+    onCommitImmediate: (AaVehicleDisplayConfig) -> Unit,
+    onStageDebounced: (AaVehicleDisplayConfig) -> Unit,
+    onApplyFullProfileImmediate: (VehicleProfile) -> Unit
+) {
+    val colors = RadarTheme.colors
+    var presetFeedbackMessage by remember(profile.id) { mutableStateOf<String?>(null) }
+    var presetFeedbackIsError by remember(profile.id) { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (editsLocked) 0.5f else 1f),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 1. Live / Last-Seen geometry hint line when aaViewportSnapshot?.hasValidSurface == true
+        val geometryHint = formatAaViewportGeometryHint(aaViewportSnapshot)
+        if (geometryHint != null) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = geometryHint,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("garage_aa_geometry_hint_${profile.id}")
+                )
+            }
+        }
+
+        // 2a. AA Display Shape
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "AA Display Shape",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AaDisplayShapeOverride.entries.forEach { option ->
+                    GarageAaModeOptionPill(
+                        label = option.displayLabel,
+                        selected = aaDraft.shapeOverride == option,
+                        enabled = !editsLocked,
+                        contentDesc = "AA Display Shape ${option.displayLabel}",
+                        onClick = {
+                            if (!editsLocked) {
+                                onCommitImmediate(aaDraft.copy(shapeOverride = option))
+                            }
+                        },
+                        modifier = Modifier.testTag("garage_aa_shape_${profile.id}_${option.name}")
+                    )
+                }
+            }
+        }
+
+        // 2b. Auto-Detect Right-Wing Overhang confirmation toggle
+        if (aaDraft.shapeOverride == AaDisplayShapeOverride.AUTO) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, colors.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .toggleable(
+                            value = aaDraft.autoWingConfirmed,
+                            enabled = !editsLocked,
+                            role = Role.Switch,
+                            onValueChange = { checked ->
+                                if (!editsLocked) {
+                                    onCommitImmediate(aaDraft.copy(autoWingConfirmed = checked))
+                                }
+                            }
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .testTag("garage_aa_auto_wing_toggle_${profile.id}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Use Right-Wing Overhang (Auto-Detect)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textPrimary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp)
+                    )
+                    Switch(
+                        checked = aaDraft.autoWingConfirmed,
+                        onCheckedChange = null,
+                        enabled = !editsLocked
+                    )
+                }
+            }
+        }
+
+        // 2c. Session Bar
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Session Bar",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AaSessionBarMode.entries.forEach { option ->
+                    GarageAaModeOptionPill(
+                        label = option.displayLabel,
+                        selected = aaDraft.sessionBarMode == option,
+                        enabled = !editsLocked,
+                        contentDesc = "Session Bar ${option.displayLabel}",
+                        onClick = {
+                            if (!editsLocked) {
+                                onCommitImmediate(aaDraft.copy(sessionBarMode = option))
+                            }
+                        },
+                        modifier = Modifier.testTag("garage_aa_session_bar_${profile.id}_${option.name}")
+                    )
+                }
+            }
+        }
+
+        // 2d. Right Controls
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Right Controls",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AaRightControlsLayout.entries.forEach { option ->
+                    GarageAaModeOptionPill(
+                        label = option.displayLabel,
+                        selected = aaDraft.rightControlsLayout == option,
+                        enabled = !editsLocked,
+                        contentDesc = "Right Controls ${option.displayLabel}",
+                        onClick = {
+                            if (!editsLocked) {
+                                onCommitImmediate(aaDraft.copy(rightControlsLayout = option))
+                            }
+                        },
+                        modifier = Modifier.testTag("garage_aa_right_controls_${profile.id}_${option.name}")
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        // 3. Compact -4 / -1 / +1 / +4 dp stepper rows
+        GarageAaTrimStepperRow(
+            profileId = profile.id,
+            tagKey = "top_trim",
+            title = "Top Hood / Bezel Trim",
+            valueDp = aaDraft.topTrimDp,
+            valueRange = AaVehicleDisplayConfig.TOP_TRIM_DP_RANGE,
+            editsLocked = editsLocked,
+            onStepTo = { next -> onStageDebounced(aaDraft.copy(topTrimDp = next)) }
+        )
+        GarageAaTrimStepperRow(
+            profileId = profile.id,
+            tagKey = "left_trim",
+            title = "Left Edge Trim",
+            valueDp = aaDraft.leftTrimDp,
+            valueRange = AaVehicleDisplayConfig.LEFT_TRIM_DP_RANGE,
+            editsLocked = editsLocked,
+            onStepTo = { next -> onStageDebounced(aaDraft.copy(leftTrimDp = next)) }
+        )
+        GarageAaTrimStepperRow(
+            profileId = profile.id,
+            tagKey = "right_trim",
+            title = "Right Edge / Wing Trim",
+            valueDp = aaDraft.rightTrimDp,
+            valueRange = AaVehicleDisplayConfig.RIGHT_TRIM_DP_RANGE,
+            editsLocked = editsLocked,
+            onStepTo = { next -> onStageDebounced(aaDraft.copy(rightTrimDp = next)) }
+        )
+        GarageAaTrimStepperRow(
+            profileId = profile.id,
+            tagKey = "bottom_trim",
+            title = "Bottom Floor Trim",
+            valueDp = aaDraft.bottomTrimDp,
+            valueRange = AaVehicleDisplayConfig.BOTTOM_TRIM_DP_RANGE,
+            editsLocked = editsLocked,
+            onStepTo = { next -> onStageDebounced(aaDraft.copy(bottomTrimDp = next)) }
+        )
+        GarageAaTrimStepperRow(
+            profileId = profile.id,
+            tagKey = "dialog_offset_x",
+            title = "Alert & Prompt Offset X",
+            valueDp = aaDraft.dialogOffsetXDp,
+            valueRange = AaVehicleDisplayConfig.DIALOG_OFFSET_X_DP_RANGE,
+            editsLocked = editsLocked,
+            onStepTo = { next -> onStageDebounced(aaDraft.copy(dialogOffsetXDp = next)) }
+        )
+        GarageAaTrimStepperRow(
+            profileId = profile.id,
+            tagKey = "dialog_offset_y",
+            title = "Alert & Prompt Offset Y",
+            valueDp = aaDraft.dialogOffsetYDp,
+            valueRange = AaVehicleDisplayConfig.DIALOG_OFFSET_Y_DP_RANGE,
+            editsLocked = editsLocked,
+            onStepTo = { next -> onStageDebounced(aaDraft.copy(dialogOffsetYDp = next)) }
+        )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        // 4. Action row: Reset Trims (0 dp), Copy Trim Preset, Paste Trim Preset
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    if (!editsLocked) {
+                        val reset = aaDraft.resetTrimsAndOffsetsToZero(keepModeOverrides = true)
+                        onCommitImmediate(reset)
+                        presetFeedbackMessage = "Reset all trims and dialog offsets to 0 dp."
+                        presetFeedbackIsError = false
+                    }
+                },
+                enabled = !editsLocked,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, colors.outline),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("garage_aa_reset_trims_${profile.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.RestartAlt,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Reset Trims (0 dp)",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    if (!editsLocked) {
+                        val encoded = AaVehicleDisplayConfig.PresetJsonCodec.encode(
+                            config = aaDraft,
+                            modelHint = profile.avatarModel.name
+                        )
+                        val copyResult = BinderSafeClipboard.copyTextSafely(
+                            context = context,
+                            rawText = encoded,
+                            label = "RadarHUD AA Trim Preset"
+                        )
+                        if (copyResult.copied) {
+                            presetFeedbackMessage = "Copied AA trim preset JSON to clipboard."
+                            presetFeedbackIsError = false
+                        } else {
+                            presetFeedbackMessage = "Unable to copy AA trim preset to clipboard."
+                            presetFeedbackIsError = true
+                        }
+                    }
+                },
+                enabled = !editsLocked,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("garage_aa_copy_preset_${profile.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Copy Trim Preset",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    if (!editsLocked) {
+                        readClipboardPresetTextSafely(context).fold(
+                            onSuccess = { rawClipboardText ->
+                                val outcome = applyPastedAaTrimPreset(profile, rawClipboardText)
+                                if (outcome.appliedProfile != null) {
+                                    onApplyFullProfileImmediate(outcome.appliedProfile)
+                                }
+                                presetFeedbackMessage = outcome.statusMessage
+                                presetFeedbackIsError = outcome.isError
+                            },
+                            onFailure = {
+                                presetFeedbackMessage = "Unable to read clipboard preset."
+                                presetFeedbackIsError = true
+                            }
+                        )
+                    }
+                },
+                enabled = !editsLocked,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("garage_aa_paste_preset_${profile.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FileDownload,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Paste Trim Preset",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
+        val statusMsg = presetFeedbackMessage
+        if (statusMsg != null) {
+            Text(
+                text = statusMsg,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (presetFeedbackIsError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    colors.successAccent
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("garage_aa_preset_status_${profile.id}")
+            )
+        }
+    }
+}
+
+@Composable
+private fun GarageAaModeOptionPill(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    contentDesc: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) colors.accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) colors.accent else colors.outline
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .semantics { contentDescription = contentDesc }
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) colors.accent else colors.textPrimary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun GarageAaTrimStepperRow(
+    profileId: String,
+    tagKey: String,
+    title: String,
+    valueDp: Int,
+    valueRange: IntRange,
+    editsLocked: Boolean,
+    onStepTo: (Int) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val formattedValue = formatSignedTrimDp(valueDp)
+    val steps = listOf(
+        -4 to "minus4",
+        -1 to "minus1",
+        1 to "plus1",
+        4 to "plus4"
+    )
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, colors.outline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("garage_aa_stepper_${tagKey}_$profileId")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (valueDp != 0) {
+                        colors.accent.copy(alpha = 0.16f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (valueDp != 0) colors.accent.copy(alpha = 0.65f) else colors.outline
+                    )
+                ) {
+                    Text(
+                        text = formattedValue,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (valueDp != 0) colors.accent else colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("garage_aa_stepper_${tagKey}_value_$profileId")
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                steps.forEach { (delta, deltaTag) ->
+                    val canStep = !editsLocked && (
+                        if (delta < 0) valueDp > valueRange.first else valueDp < valueRange.last
+                        )
+                    val buttonLabel = if (delta > 0) "+$delta" else "$delta"
+                    val buttonCd = "$title $buttonLabel dp"
+                    Surface(
+                        onClick = {
+                            if (canStep) {
+                                onStepTo((valueDp + delta).coerceIn(valueRange.first, valueRange.last))
+                            }
+                        },
+                        enabled = canStep,
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (canStep) colors.accent.copy(alpha = 0.55f) else colors.outline
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .alpha(if (canStep) 1f else 0.45f)
+                            .semantics { contentDescription = buttonCd }
+                            .testTag("garage_aa_stepper_${tagKey}_${deltaTag}_$profileId")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = buttonLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (canStep) colors.accent else colors.textMuted,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }

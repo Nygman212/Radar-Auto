@@ -114,6 +114,7 @@ import com.example.service.SelfModeReplayState
 import com.example.service.SessionGeospatialExporter.SessionExportStorageStats
 import com.example.service.TelemetryLogStorageStats
 import com.example.uniden.BinderSafeClipboard
+import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.AiModelOverrides
 import com.example.state.AircraftTarget
 import com.example.state.BanditModePreferences
@@ -182,6 +183,7 @@ fun DiagnosticsScreen(
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val carSessionActive by viewModel.carSessionActive.collectAsStateWithLifecycle()
     val carWasConnectedInSession by viewModel.carWasConnectedInSession.collectAsStateWithLifecycle()
+    val aaViewportDiagnostics by viewModel.aaViewportDiagnostics.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
     val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
     val activeDestination by viewModel.activeDestination.collectAsStateWithLifecycle()
@@ -237,6 +239,7 @@ fun DiagnosticsScreen(
         permissions,
         carSessionActive,
         carWasConnectedInSession,
+        aaViewportDiagnostics,
         activeVehicleProfile,
         connectedVehicleIdentity,
         settings,
@@ -268,6 +271,9 @@ fun DiagnosticsScreen(
             permissions = permissions,
             carSessionActive = carSessionActive,
             carWasConnectedInSession = carWasConnectedInSession,
+            autoSurfaceWidthPx = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceWidthPx ?: 0,
+            autoSurfaceHeightPx = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceHeightPx ?: 0,
+            autoSurfaceDpi = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceDpi ?: 0,
             activeVehicleProfile = activeVehicleProfile,
             connectedVehicleIdentity = connectedVehicleIdentity,
             settings = settings,
@@ -291,7 +297,8 @@ fun DiagnosticsScreen(
             pollingMode = pollingMode,
             sabreIpc = sabreIpc,
             aiCopilotModelId = aiCopilotModelId,
-            aiTaggingModelId = aiTaggingModelId
+            aiTaggingModelId = aiTaggingModelId,
+            aaViewportSnapshot = aaViewportDiagnostics
         )
     }
 
@@ -305,6 +312,9 @@ fun DiagnosticsScreen(
             permissions = permissions,
             carSessionActive = carSessionActive,
             carWasConnectedInSession = carWasConnectedInSession,
+            autoSurfaceWidthPx = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceWidthPx ?: 0,
+            autoSurfaceHeightPx = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceHeightPx ?: 0,
+            autoSurfaceDpi = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceDpi ?: 0,
             activeVehicleProfile = activeVehicleProfile,
             connectedVehicleIdentity = connectedVehicleIdentity,
             settings = settings,
@@ -328,7 +338,8 @@ fun DiagnosticsScreen(
             pollingMode = pollingMode,
             sabreIpc = sabreIpc,
             aiCopilotModelId = aiCopilotModelId,
-            aiTaggingModelId = aiTaggingModelId
+            aiTaggingModelId = aiTaggingModelId,
+            aaViewportSnapshot = aaViewportDiagnostics
         )
         viewModel.exportDiagnosticZipToSafUri(
             uri = uri,
@@ -590,7 +601,8 @@ fun DiagnosticsScreen(
                 }
                 diagnosticZipExportLauncher.launch(intent)
             }
-        }
+        },
+        aaViewportDiagnostics = aaViewportDiagnostics
     )
 }
 
@@ -713,7 +725,8 @@ fun DiagnosticsContent(
     diagnosticExportSanitized: Boolean = true,
     diagnosticBundleExportState: DiagnosticBundleExportUiState = DiagnosticBundleExportUiState(),
     onSelectDiagnosticExportSanitized: (Boolean) -> Unit = {},
-    onExportDiagnosticZip: () -> Unit = {}
+    onExportDiagnosticZip: () -> Unit = {},
+    aaViewportDiagnostics: AaViewportDiagnosticsSnapshot? = RadarAppState.aaViewportDiagnostics.value
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -793,6 +806,7 @@ fun DiagnosticsContent(
 
     val unmappedCount = remember(entries) { entries.count { !it.isParserMatch } }
     val effectiveSnapshot = systemSnapshot ?: remember(
+        aaViewportDiagnostics,
         unidenState,
         telemetryStats,
         totalCaptured,
@@ -805,6 +819,9 @@ fun DiagnosticsContent(
     ) {
         buildDiagnosticsSystemSnapshot(
             context = context,
+            autoSurfaceWidthPx = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceWidthPx ?: 0,
+            autoSurfaceHeightPx = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceHeightPx ?: 0,
+            autoSurfaceDpi = aaViewportDiagnostics?.takeIf { it.isLiveSession }?.surfaceDpi ?: 0,
             unidenState = unidenState,
             telemetryStats = telemetryStats,
             totalBlePacketsCaptured = totalCaptured,
@@ -813,7 +830,8 @@ fun DiagnosticsContent(
             pollingMode = pollingMode,
             sabreIpc = sabreIpc,
             aiCopilotModelId = aiCopilotModelId,
-            aiTaggingModelId = aiTaggingModelId
+            aiTaggingModelId = aiTaggingModelId,
+            aaViewportSnapshot = aaViewportDiagnostics
         )
     }
 

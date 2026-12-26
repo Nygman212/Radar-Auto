@@ -16,8 +16,7 @@ import com.example.R
 import kotlin.math.roundToInt
 
 /**
- * Actions hosted in the compact right-edge vertical map action rail docked directly below
- * the locked top HUD bar on Android Auto.
+ * Actions hosted in the compact right-edge map action rail on Android Auto.
  */
 enum class RightRailAction {
     SEARCH,
@@ -26,16 +25,127 @@ enum class RightRailAction {
 }
 
 /**
- * Compact vertical glass action rail anchored on the right edge directly beneath the merged
- * top HUD bar so map controls (`Search`, context-aware `Detour` / `Radar Bands`, and `Settings`)
- * stay reachable with >= 48dp touch targets and never collide with or push down the top HUD.
+ * Pure-JVM pixel bounds for a single visible slot inside [AutoRightActionRailView].
+ *
+ * Defined top-level outside [AutoRightActionRailView] so loading it on a bare JVM never
+ * initializes Android `View` / `Color` statics.
+ */
+data class RailSlotBoundsPx(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+) {
+    val width: Int
+        get() = (right - left).coerceAtLeast(0)
+
+    val height: Int
+        get() = (bottom - top).coerceAtLeast(0)
+}
+
+/**
+ * Pure-JVM slot hit-tester for [AutoRightActionRailView] supporting both vertical 3-button rails
+ * and horizontal 3-button rails docked above the bottom-right telemetry pod.
+ */
+object RightRailSlotHitTester {
+    fun hitTestSlotIndex(
+        slots: List<RailSlotBoundsPx>,
+        isHorizontal: Boolean,
+        railWidthPx: Int,
+        railHeightPx: Int,
+        localX: Float,
+        localY: Float,
+        minTouchPx: Float,
+        padPx: Float
+    ): Int {
+        if (slots.isEmpty() ||
+            railWidthPx <= 0 ||
+            railHeightPx <= 0 ||
+            !localX.isFinite() ||
+            !localY.isFinite()
+        ) {
+            return -1
+        }
+        val safePad = if (padPx.isFinite()) padPx.coerceAtLeast(0f) else 0f
+        val safeMinTouch = if (minTouchPx.isFinite()) minTouchPx.coerceAtLeast(0f) else 0f
+        val railW = railWidthPx.toFloat()
+        val railH = railHeightPx.toFloat()
+        if (localX < -safePad ||
+            localX > railW + safePad ||
+            localY < -safePad ||
+            localY > railH + safePad
+        ) {
+            return -1
+        }
+        for (i in slots.indices) {
+            val slot = slots[i]
+            if (slot.width <= 0 || slot.height <= 0) continue
+            val centerX = (slot.left + slot.right) * 0.5f
+            val centerY = (slot.top + slot.bottom) * 0.5f
+            val halfW = maxOf(slot.width * 0.5f + safePad, safeMinTouch * 0.5f)
+            val halfH = maxOf(slot.height * 0.5f + safePad, safeMinTouch * 0.5f)
+
+            val hitLeft: Float
+            val hitRight: Float
+            val hitTop: Float
+            val hitBottom: Float
+
+            if (isHorizontal) {
+                val minX = if (i > 0) {
+                    (slots[i - 1].right + slot.left) * 0.5f
+                } else {
+                    0f
+                }
+                val maxX = if (i < slots.lastIndex) {
+                    (slot.right + slots[i + 1].left) * 0.5f
+                } else {
+                    railW
+                }
+                hitLeft = (centerX - halfW).coerceAtLeast(minX.coerceAtLeast(0f))
+                hitRight = (centerX + halfW).coerceAtMost(maxX.coerceAtMost(railW))
+                hitTop = (centerY - halfH).coerceAtLeast(0f)
+                hitBottom = (centerY + halfH).coerceAtMost(railH)
+            } else {
+                val minY = if (i > 0) {
+                    (slots[i - 1].bottom + slot.top) * 0.5f
+                } else {
+                    0f
+                }
+                val maxY = if (i < slots.lastIndex) {
+                    (slot.bottom + slots[i + 1].top) * 0.5f
+                } else {
+                    railH
+                }
+                hitLeft = (centerX - halfW).coerceAtLeast(0f)
+                hitRight = (centerX + halfW).coerceAtMost(railW)
+                hitTop = (centerY - halfH).coerceAtLeast(minY.coerceAtLeast(0f))
+                hitBottom = (centerY + halfH).coerceAtMost(maxY.coerceAtMost(railH))
+            }
+
+            if (hitLeft <= hitRight &&
+                hitTop <= hitBottom &&
+                localX in hitLeft..hitRight &&
+                localY in hitTop..hitBottom
+            ) {
+                return i
+            }
+        }
+        return -1
+    }
+}
+
+/**
+ * Compact glass action rail anchored on the right edge (vertical below the top HUD bar, or
+ * horizontal directly above the bottom-right telemetry pod) so map controls (`Search`,
+ * context-aware `Detour` / `Radar Bands`, and `Settings`) stay reachable with >= 48dp touch
+ * targets and never collide with or push down the top HUD.
  */
 class AutoRightActionRailView(context: Context) : LinearLayout(context) {
 
     companion object {
-        val CONTAINER_BG_ARGB: Int = Color.argb(217, 15, 23, 42) // rgba(15, 23, 42, 0.85)
-        val CONTAINER_BORDER_NIGHT_ARGB: Int = Color.argb(215, 148, 163, 184)
-        val CONTAINER_BORDER_DAY_ARGB: Int = Color.argb(225, 15, 23, 42)
+        val CONTAINER_BG_ARGB: Int = (217 shl 24) or (15 shl 16) or (23 shl 8) or 42 // rgba(15, 23, 42, 0.85)
+        val CONTAINER_BORDER_NIGHT_ARGB: Int = (215 shl 24) or (148 shl 16) or (163 shl 8) or 184
+        val CONTAINER_BORDER_DAY_ARGB: Int = (225 shl 24) or (15 shl 16) or (23 shl 8) or 42
 
         const val STANDARD_CONTAINER_PAD_DP: Float = 6f
         const val COMPACT_CONTAINER_PAD_DP: Float = 4f
@@ -47,10 +157,21 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         const val MIN_TOUCH_TARGET_DP: Float = 48f
         const val STANDARD_TOTAL_HEIGHT_DP: Float = 168f
         const val COMPACT_TOTAL_HEIGHT_DP: Float = 148f
+        const val STANDARD_HORIZONTAL_HEIGHT_DP: Float = 60f
+        const val COMPACT_HORIZONTAL_HEIGHT_DP: Float = 52f
 
-        fun expectedHeightPx(density: Float, isCompactLowDpi: Boolean): Int {
-            val totalDp = if (isCompactLowDpi) COMPACT_TOTAL_HEIGHT_DP else STANDARD_TOTAL_HEIGHT_DP
-            return (totalDp * density.coerceAtLeast(1f)).roundToInt()
+        fun expectedHeightPx(
+            density: Float,
+            isCompactLowDpi: Boolean,
+            isHorizontal: Boolean = false
+        ): Int {
+            val safeDensity = (if (density.isFinite()) density else 1f).coerceAtLeast(1f)
+            val totalDp = if (isHorizontal) {
+                if (isCompactLowDpi) COMPACT_HORIZONTAL_HEIGHT_DP else STANDARD_HORIZONTAL_HEIGHT_DP
+            } else {
+                if (isCompactLowDpi) COMPACT_TOTAL_HEIGHT_DP else STANDARD_TOTAL_HEIGHT_DP
+            }
+            return (totalDp * safeDensity).roundToInt()
         }
     }
 
@@ -81,6 +202,8 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
     private var lastIsBanditMode: Boolean? = null
     private var lastIsNavigating: Boolean? = null
     var isCompactLowDpiMode: Boolean = false
+        private set
+    var isHorizontalMode: Boolean = false
         private set
 
     val isNavigatingContext: Boolean get() = lastIsNavigating == true
@@ -167,6 +290,42 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         )
     }
 
+    private fun applySlotGapMargins(
+        lp: LayoutParams,
+        hasTrailingGap: Boolean,
+        gapPx: Int
+    ) {
+        val trailingGapPx = if (hasTrailingGap) gapPx else 0
+        if (isHorizontalMode) {
+            lp.rightMargin = trailingGapPx
+            lp.bottomMargin = 0
+        } else {
+            lp.bottomMargin = trailingGapPx
+            lp.rightMargin = 0
+        }
+    }
+
+    fun setHorizontalMode(horizontal: Boolean) {
+        if (isHorizontalMode == horizontal) return
+        isHorizontalMode = horizontal
+        orientation = if (horizontal) HORIZONTAL else VERTICAL
+        gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+        val btnW = dp(if (isCompactLowDpiMode) COMPACT_BUTTON_WIDTH_DP else STANDARD_BUTTON_SIZE_DP)
+        val btnH = dp(if (isCompactLowDpiMode) COMPACT_BUTTON_HEIGHT_DP else STANDARD_BUTTON_SIZE_DP)
+        val gapPx = dp(if (isCompactLowDpiMode) COMPACT_BUTTON_GAP_DP else STANDARD_BUTTON_GAP_DP)
+        allSlots.forEach { slot ->
+            val lp = (slot.container.layoutParams as? LayoutParams) ?: LayoutParams(btnW, btnH)
+            applySlotGapMargins(
+                lp = lp,
+                hasTrailingGap = slot.hasBottomGap,
+                gapPx = gapPx
+            )
+            slot.container.layoutParams = lp
+        }
+        requestLayout()
+        invalidate()
+    }
+
     fun setCompactLowDpiMode(compact: Boolean) {
         if (isCompactLowDpiMode == compact) return
         isCompactLowDpiMode = compact
@@ -186,7 +345,11 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
             val lp = (slot.container.layoutParams as? LayoutParams) ?: LayoutParams(btnW, btnH)
             lp.width = btnW
             lp.height = btnH
-            lp.bottomMargin = if (slot.hasBottomGap) gapPx else 0
+            applySlotGapMargins(
+                lp = lp,
+                hasTrailingGap = slot.hasBottomGap,
+                gapPx = gapPx
+            )
             slot.container.layoutParams = lp
 
             val iconLp = (slot.icon.layoutParams as? FrameLayout.LayoutParams)
@@ -318,35 +481,26 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
             return null
         }
         val visibleSlots = allSlots.filter { it.container.visibility == View.VISIBLE }
-        val minTouchPx = MIN_TOUCH_TARGET_DP * density
-        val pad = 3f * density
-        for (i in visibleSlots.indices) {
-            val slot = visibleSlots[i]
+        if (visibleSlots.isEmpty()) return null
+        val slotBounds = visibleSlots.map { slot ->
             val view = slot.container
-            val centerX = (view.left + view.right) * 0.5f
-            val halfW = maxOf(view.width * 0.5f + pad, minTouchPx * 0.5f)
-            val hitLeft = (centerX - halfW).coerceAtLeast(0f)
-            val hitRight = (centerX + halfW).coerceAtMost(width.toFloat())
-
-            val centerY = (view.top + view.bottom) * 0.5f
-            val halfH = maxOf(view.height * 0.5f + pad, minTouchPx * 0.5f)
-            val minY = if (i > 0) {
-                (visibleSlots[i - 1].container.bottom + view.top) * 0.5f
-            } else {
-                0f
-            }
-            val maxY = if (i < visibleSlots.lastIndex) {
-                (view.bottom + visibleSlots[i + 1].container.top) * 0.5f
-            } else {
-                height.toFloat()
-            }
-            val hitTop = (centerY - halfH).coerceAtLeast(minY)
-            val hitBottom = (centerY + halfH).coerceAtMost(maxY)
-
-            if (localX in hitLeft..hitRight && localY in hitTop..hitBottom) {
-                return slot.action
-            }
+            RailSlotBoundsPx(
+                left = view.left,
+                top = view.top,
+                right = view.right,
+                bottom = view.bottom
+            )
         }
-        return null
+        val hitIndex = RightRailSlotHitTester.hitTestSlotIndex(
+            slots = slotBounds,
+            isHorizontal = isHorizontalMode,
+            railWidthPx = width,
+            railHeightPx = height,
+            localX = localX,
+            localY = localY,
+            minTouchPx = MIN_TOUCH_TARGET_DP * density,
+            padPx = 3f * density
+        )
+        return visibleSlots.getOrNull(hitIndex)?.action
     }
 }

@@ -1,13 +1,17 @@
 package com.example.phone
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -78,8 +82,22 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
+import com.example.service.ApiKeyVault
+import com.example.service.DiagnosticBundleExporter
+import com.example.service.DiagnosticExportMode
+import com.example.service.MapTileCacheManager
+import com.example.state.AaViewportDiagnosticsSnapshot
+import com.example.state.FavoriteDestination
+import com.example.state.NavStepPreview
+import com.example.state.RadarAppState
+import com.example.state.RouteDestination
+import com.example.state.VehicleIdentity
+import com.example.state.VehicleProfile
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+import com.example.uniden.BinderSafeClipboard
+import com.example.uniden.BlePacketLogger
+import java.util.LinkedHashSet
 
 internal const val SUPPORT_EMAIL: String = "radarhud@gmail.com"
 internal const val PAYPAL_DONATE_URL: String =
@@ -311,10 +329,7 @@ fun AboutScreen(
     val colors = RadarTheme.colors
     val context = LocalContext.current
     val hostActivity = remember(context) { context.findComponentActivity() }
-    val sharedViewModel: RadarHudViewModel? = if (
-        (hasMarkedSupportGiven == null || onMarkSupportGiven == null) &&
-        hostActivity is MainActivity
-    ) {
+    val sharedViewModel: RadarHudViewModel? = if (hostActivity is MainActivity) {
         viewModel(viewModelStoreOwner = hostActivity)
     } else {
         null
@@ -360,7 +375,10 @@ fun AboutScreen(
         }
 
         item(key = "about_header_card", contentType = "about_header") {
-            AboutHeaderCard(onVersionTap = handleVersionRowTap)
+            AboutHeaderCard(
+                onVersionTap = handleVersionRowTap,
+                sharedViewModel = sharedViewModel
+            )
         }
 
         if (!BuildConfig.IS_PLAY_STORE) {
@@ -481,11 +499,14 @@ fun AboutScreen(
 @Composable
 internal fun AboutHeaderCard(
     onVersionTap: () -> Unit,
+    sharedViewModel: RadarHudViewModel? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
     val context = LocalContext.current
     var creditsExpanded by remember { mutableStateOf(false) }
+    var supportSnapshotStatusMessage by remember { mutableStateOf<String?>(null) }
+    var supportSnapshotCopyFailed by remember { mutableStateOf(false) }
 
     Card(
         modifier = modifier
@@ -625,6 +646,67 @@ internal fun AboutHeaderCard(
                         )
                     }
                 }
+            }
+
+            // Spoiler-free Copy Support Snapshot action button
+            OutlinedButton(
+                onClick = {
+                    val copyResult = copySanitizedSupportSnapshotToClipboard(
+                        context = context,
+                        sharedViewModel = sharedViewModel
+                    )
+                    if (copyResult.copied) {
+                        supportSnapshotCopyFailed = false
+                        supportSnapshotStatusMessage = if (copyResult.wasTruncated) {
+                            "Copied latest sanitized support snapshot to clipboard."
+                        } else {
+                            "Copied sanitized support snapshot to clipboard."
+                        }
+                    } else {
+                        supportSnapshotCopyFailed = true
+                        supportSnapshotStatusMessage = "Unable to copy support snapshot to clipboard."
+                    }
+                },
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("about_copy_support_snapshot_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.ContentCopy,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Copy Support Snapshot",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            val snapshotFeedback = supportSnapshotStatusMessage
+            if (snapshotFeedback != null) {
+                Text(
+                    text = snapshotFeedback,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (supportSnapshotCopyFailed) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        colors.successAccent
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("about_copy_support_snapshot_status")
+                )
             }
 
             // Tap-to-Expand Mapping & Alert Credits Accordion Card
@@ -1116,4 +1198,202 @@ internal fun openExternalWebPage(
         Toast.makeText(context, fallbackToastMessage, Toast.LENGTH_SHORT).show()
     }
     return launched
+}
+
+internal fun collectSupportSnapshotSensitiveLiterals(
+    activeVehicleProfile: VehicleProfile,
+    allVehicleProfiles: Collection<VehicleProfile> = emptyList(),
+    connectedVehicleIdentity: VehicleIdentity? = null,
+    activeDestination: RouteDestination? = null,
+    navStepPreview: NavStepPreview? = null,
+    currentRoadName: String? = null,
+    favoriteDestinations: Collection<FavoriteDestination> = emptyList(),
+    recentDestinations: Collection<RouteDestination> = emptyList(),
+    autoMuteRoadNames: Collection<String> = emptyList(),
+    gpsLossZoneLabels: Collection<String> = emptyList()
+): List<String> {
+    val literals = LinkedHashSet<String>()
+    fun addIfSensitive(raw: String?) {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length >= DiagnosticBundleExporter.MIN_SENSITIVE_LITERAL_LENGTH) {
+            literals.add(trimmed)
+        }
+    }
+    fun addProfileIfCustom(profile: VehicleProfile) {
+        if (!profile.isBuiltInPreset || profile.hasCustomName) {
+            addIfSensitive(profile.displayName)
+        }
+        addIfSensitive(profile.bluetoothName)
+    }
+
+    addProfileIfCustom(activeVehicleProfile)
+    allVehicleProfiles.forEach(::addProfileIfCustom)
+    addIfSensitive(connectedVehicleIdentity?.bluetoothName)
+    addIfSensitive(activeDestination?.name)
+    addIfSensitive(activeDestination?.address)
+    addIfSensitive(navStepPreview?.roadName)
+    addIfSensitive(currentRoadName)
+
+    favoriteDestinations.forEach { fav ->
+        addIfSensitive(fav.label)
+        addIfSensitive(fav.destination.name)
+        addIfSensitive(fav.destination.address)
+        addIfSensitive(fav.cleanPinZoneStreetOverride)
+    }
+    recentDestinations.forEach { dest ->
+        addIfSensitive(dest.name)
+        addIfSensitive(dest.address)
+    }
+    autoMuteRoadNames.forEach(::addIfSensitive)
+    gpsLossZoneLabels.forEach(::addIfSensitive)
+
+    return literals.toList()
+}
+
+internal fun formatSanitizedSupportSnapshot(
+    rawSnapshotReport: String,
+    aaViewport: AaViewportDiagnosticsSnapshot? = null,
+    extraSensitiveLiterals: Collection<String> = emptyList()
+): String {
+    val validViewport = aaViewport?.takeIf { it.hasValidSurface }
+    val combinedReport = if (validViewport != null && !rawSnapshotReport.contains("AA_VIEWPORT ")) {
+        buildString(rawSnapshotReport.length + 360) {
+            append(rawSnapshotReport.trimEnd())
+            append('\n')
+            append("AA Viewport: ")
+            append(validViewport.formatSnoopHeaderLine())
+        }
+    } else {
+        rawSnapshotReport
+    }
+    val scrubbed = DiagnosticBundleExporter.scrubDiagnosticText(
+        rawText = combinedReport,
+        mode = DiagnosticExportMode.SANITIZED,
+        extraSensitiveLiterals = extraSensitiveLiterals
+    )
+    return ApiKeyVault.redactSecrets(scrubbed)
+}
+
+private fun readLivePermissionStatusSnapshot(context: Context): PermissionStatusSnapshot {
+    val fine = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_FINE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+    val btScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_SCAN
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+    val btConn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+    val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+    val audio = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
+
+    return PermissionStatusSnapshot(
+        fineLocationGranted = fine,
+        bluetoothScanGranted = btScan,
+        bluetoothConnectGranted = btConn,
+        postNotificationsGranted = notif,
+        recordAudioGranted = audio
+    )
+}
+
+private fun copySanitizedSupportSnapshotToClipboard(
+    context: Context,
+    sharedViewModel: RadarHudViewModel?
+): com.example.uniden.ClipboardCopyResult {
+    val aaViewport = RadarAppState.aaViewportDiagnostics.value?.takeIf { it.hasValidSurface }
+    val activeVehicle = RadarAppState.activeVehicleProfile.value
+    val connectedIdentity = RadarAppState.connectedVehicleIdentity.value
+    val activeDestination = RadarAppState.activeDestination.value
+    val navStepPreview = RadarAppState.navStepPreview.value
+    val bleEntries = BlePacketLogger.entries.value
+
+    val snapshot = buildDiagnosticsSystemSnapshot(
+        context = context,
+        permissions = sharedViewModel?.permissions?.value ?: readLivePermissionStatusSnapshot(context),
+        carSessionActive = RadarAppState.carSessionActive.value,
+        carWasConnectedInSession = RadarAppState.carWasConnectedInSession.value,
+        autoSurfaceWidthPx = aaViewport?.surfaceWidthPx ?: 0,
+        autoSurfaceHeightPx = aaViewport?.surfaceHeightPx ?: 0,
+        autoSurfaceDpi = aaViewport?.surfaceDpi ?: 0,
+        activeVehicleProfile = activeVehicle,
+        connectedVehicleIdentity = connectedIdentity,
+        settings = RadarAppState.settings.value,
+        driverMode = RadarAppState.driverMode.value,
+        activeDestination = activeDestination,
+        navStepPreview = navStepPreview,
+        activeTrip = RadarAppState.activeTrip.value,
+        currentLocation = RadarAppState.currentLocation.value,
+        telemetryGaugeState = RadarAppState.telemetryGaugeState.value,
+        telemetryLogStorageStats = RadarAppState.telemetryLogStorageStats.value,
+        tomTomApiHealth = RadarAppState.tomTomApiHealth.value,
+        aiTriageHealth = RadarAppState.aiTriageHealth.value,
+        mapTileCacheStats = MapTileCacheManager.stats.value,
+        trafficCameraDbStatus = RadarAppState.trafficCameraDbStatus.value,
+        unidenState = RadarAppState.unidenConnectionState.value,
+        detectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        telemetryStats = RadarAppState.telemetryStats.value,
+        totalBlePacketsCaptured = BlePacketLogger.totalPacketsCaptured.value,
+        unmappedBlePacketsCount = bleEntries.count { !it.isParserMatch },
+        unidenAutomation = RadarAppState.unidenAutomation.value,
+        pollingMode = RadarAppState.pollingModeState.value,
+        sabreIpc = RadarAppState.sabreIpcDiagnostics.value,
+        aiCopilotModelId = RadarAppState.aiCopilotModelId.value,
+        aiTaggingModelId = RadarAppState.aiTaggingModelId.value
+    )
+
+    val extraLiterals = collectSupportSnapshotSensitiveLiterals(
+        activeVehicleProfile = activeVehicle,
+        allVehicleProfiles = RadarAppState.vehicleProfiles.value.values,
+        connectedVehicleIdentity = connectedIdentity,
+        activeDestination = activeDestination,
+        navStepPreview = navStepPreview,
+        currentRoadName = RadarAppState.currentRoadName.value,
+        favoriteDestinations = RadarAppState.favoriteDestinations.value,
+        recentDestinations = sharedViewModel?.recentDestinations?.value.orEmpty(),
+        autoMuteRoadNames = sharedViewModel?.autoMuteZones?.value?.map { it.roadName }.orEmpty(),
+        gpsLossZoneLabels = RadarAppState.gpsLossZones.value.map { it.label }
+    )
+
+    val sanitizedText = formatSanitizedSupportSnapshot(
+        rawSnapshotReport = snapshot.formatFullSystemSnapshotReport(),
+        aaViewport = aaViewport,
+        extraSensitiveLiterals = extraLiterals
+    )
+
+    val copyResult = BinderSafeClipboard.copyTextSafely(
+        context = context,
+        rawText = sanitizedText,
+        label = "RadarHUD Support Snapshot"
+    )
+    if (copyResult.copied && !copyResult.wasTruncated) {
+        runCatching {
+            Toast.makeText(
+                context,
+                "Support snapshot copied to clipboard",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+    return copyResult
 }

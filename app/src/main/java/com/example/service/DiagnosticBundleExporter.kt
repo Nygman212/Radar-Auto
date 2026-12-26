@@ -3,14 +3,20 @@ package com.example.service
 import android.content.Context
 import com.example.BuildConfig
 import com.example.auto.CarHardwareSnoopLogger
+import com.example.state.AaVehicleDisplayConfig
+import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.DriverMode
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
+import com.example.state.SettingsStore
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleProfile
+import com.example.state.ViewportBoundsPx
+import com.example.state.buildAaActiveVehicleKey
 import com.example.uniden.BlePacketLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.FilterOutputStream
@@ -119,6 +125,8 @@ object DiagnosticBundleExporter {
 
     // SANITIZED-only patterns
     private val VOICE_HEARD_REGEX = Regex("""(?i)\bHeard:\s*[^\r\n]*""")
+    private val BT_PROFILE_ID_REGEX = Regex("""(?i)\bbt:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b""")
+    private val BTNAME_PROFILE_ID_REGEX = Regex("""(?i)\bbtname:[A-Za-z0-9_.-]+""")
     private val BT_MAC_REGEX = Regex("""\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b""")
     private val VIN_17_REGEX = Regex("""\b[A-HJ-NPR-Z0-9]{17}\b""")
     private val CAR_HARDWARE_ODOMETER_REGEX = Regex("""\bodoM=-?\d+(?:\.\d+)?""")
@@ -131,6 +139,11 @@ object DiagnosticBundleExporter {
     private val BARE_LAT_LON_PAIR_REGEX = Regex(
         """(?<![\d.])(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})(?![\d.])"""
     )
+
+    // Hashed Android Auto diagnostic vehicle key (`MODEL#hex6` or `UNBOUND`)
+    private val AA_MODEL_TOKEN_REGEX = Regex("""^[A-Z][A-Z0-9_]*$""")
+    private val CANONICAL_AA_VEHICLE_KEY_REGEX = Regex("""^[A-Z][A-Z0-9_]*#[0-9a-fA-F]{6}$""")
+    private val AA_SAFE_VEHICLE_KEY_VALUE_REGEX = Regex("""^(?:[A-Z][A-Z0-9_]*#[0-9a-fA-F]{6}|UNBOUND)$""")
 
     private val REDACTION_TOKENS = setOf(
         REDACTED_SECRET,
@@ -224,7 +237,17 @@ object DiagnosticBundleExporter {
         }
         out = URL_USERINFO_REGEX.replace(out, "$1$REDACTED_SECRET@")
         out = QUERY_SECRET_REGEX.replace(out, "$1$REDACTED_SECRET")
-        out = BARE_KV_SECRET_REGEX.replace(out, "$1$REDACTED_SECRET")
+        out = BARE_KV_SECRET_REGEX.replace(out) { match ->
+            val keyPrefix = match.groupValues[1]
+            val value = match.groupValues[2]
+            if (keyPrefix.equals("key=", ignoreCase = true) &&
+                AA_SAFE_VEHICLE_KEY_VALUE_REGEX.matches(value)
+            ) {
+                match.value
+            } else {
+                "$keyPrefix$REDACTED_SECRET"
+            }
+        }
         out = HEADER_SECRET_REGEX.replace(out, "$1$REDACTED_SECRET")
         out = AUTH_BEARER_REGEX.replace(out, "$1$REDACTED_SECRET")
         out = STANDALONE_BEARER_REGEX.replace(out, "$1$REDACTED_SECRET")
@@ -235,6 +258,8 @@ object DiagnosticBundleExporter {
 
         // 2) SANITIZED-only personal/location/hardware scrubs
         out = VOICE_HEARD_REGEX.replace(out, REDACTED_VOICE)
+        out = BT_PROFILE_ID_REGEX.replace(out, REDACTED_PRIVATE)
+        out = BTNAME_PROFILE_ID_REGEX.replace(out, REDACTED_PRIVATE)
         out = BT_MAC_REGEX.replace(out, REDACTED_MAC)
         out = VIN_17_REGEX.replace(out, REDACTED_VIN)
         out = CAR_HARDWARE_ODOMETER_REGEX.replace(out, REDACTED_ODOMETER)
@@ -289,6 +314,117 @@ object DiagnosticBundleExporter {
     }
 
     /**
+     * Ensures an Android Auto diagnostic vehicle key is strictly formatted as privacy-safe
+     * `MODEL#hex6` (or `"UNBOUND"` when blank with no [fallbackProfile]), never emitting raw
+     * Bluetooth MAC IDs (`"bt:AA:BB:..."`) or user-authored custom vehicle names in either mode.
+     */
+    fun sanitizeAaVehicleKey(
+        rawKey: String?,
+        fallbackProfile: VehicleProfile? = null
+    ): String {
+        val trimmed = rawKey?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return fallbackProfile?.let {
+                buildAaActiveVehicleKey(it.avatarModel.name, it.id)
+            } ?: "UNBOUND"
+        }
+        if (CANONICAL_AA_VEHICLE_KEY_REGEX.matches(trimmed)) {
+            val hashIdx = trimmed.indexOf('#')
+            return trimmed.substring(0, hashIdx + 1) +
+                trimmed.substring(hashIdx + 1).lowercase(Locale.US)
+        }
+        val hashIdx = trimmed.indexOf('#')
+        if (hashIdx > 0) {
+            val candidateModel = trimmed.substring(0, hashIdx)
+            val remainder = trimmed.substring(hashIdx + 1)
+            if (AA_MODEL_TOKEN_REGEX.matches(candidateModel) && remainder.isNotEmpty()) {
+                return buildAaActiveVehicleKey(candidateModel, remainder)
+            }
+        }
+        val modelToken = fallbackProfile?.avatarModel?.name ?: "VEHICLE"
+        return buildAaActiveVehicleKey(modelToken, trimmed)
+    }
+
+    /**
+     * Pure-JVM JSON builder for an [AaViewportDiagnosticsSnapshot] block without Android `org.json`
+     * dependencies. Emits `"null"` when [snapshot] is `null` or `!snapshot.hasValidSurface`.
+     *
+     * Never emits raw Bluetooth MAC profile IDs or custom vehicle names in either [mode].
+     */
+    fun buildAaViewportJsonBlock(
+        snapshot: AaViewportDiagnosticsSnapshot?,
+        mode: DiagnosticExportMode,
+        indent: String = "  "
+    ): String {
+        if (snapshot == null || !snapshot.hasValidSurface) return "null"
+        val fieldIndent = "$indent  "
+        val sourceLabel = if (snapshot.isLiveSession) "LIVE" else "LAST_SEEN"
+        val safeVehicleKey = sanitizeAaVehicleKey(snapshot.activeVehicleKey)
+        val displayConfigBlock = buildAaDisplayConfigJsonBlock(
+            config = snapshot.activeDisplayConfig,
+            indent = fieldIndent
+        )
+        return buildString(768) {
+            appendLine("{")
+            appendLine("$fieldIndent\"source\": ${jsonString(sourceLabel)},")
+            appendLine("$fieldIndent\"capturedAtMs\": ${snapshot.capturedAtMs},")
+            appendLine("$fieldIndent\"surfaceWidthPx\": ${snapshot.surfaceWidthPx},")
+            appendLine("$fieldIndent\"surfaceHeightPx\": ${snapshot.surfaceHeightPx},")
+            appendLine("$fieldIndent\"surfaceDpi\": ${snapshot.surfaceDpi},")
+            appendLine("$fieldIndent\"visibleBounds\": ${buildViewportBoundsJson(snapshot.visibleBounds)},")
+            appendLine("$fieldIndent\"stableBounds\": ${buildViewportBoundsJson(snapshot.stableBounds)},")
+            appendLine("$fieldIndent\"leftOverhangRatio\": ${jsonFiniteFloat(snapshot.leftOverhangRatio)},")
+            appendLine("$fieldIndent\"topOverhangRatio\": ${jsonFiniteFloat(snapshot.topOverhangRatio)},")
+            appendLine("$fieldIndent\"rightOverhangRatio\": ${jsonFiniteFloat(snapshot.rightOverhangRatio)},")
+            appendLine("$fieldIndent\"bottomOverhangRatio\": ${jsonFiniteFloat(snapshot.bottomOverhangRatio)},")
+            appendLine("$fieldIndent\"detectedShape\": ${jsonString(snapshot.detectedShape.name)},")
+            appendLine("$fieldIndent\"effectiveShape\": ${jsonString(snapshot.effectiveShape.name)},")
+            appendLine("$fieldIndent\"effectiveSessionBarMode\": ${jsonString(snapshot.effectiveSessionBarMode.name)},")
+            appendLine("$fieldIndent\"effectiveRightControlsLayout\": ${jsonString(snapshot.effectiveRightControlsLayout.name)},")
+            appendLine("$fieldIndent\"useRightWingOverhang\": ${snapshot.useRightWingOverhang},")
+            appendLine("$fieldIndent\"playCompliantModeActive\": ${snapshot.playCompliantModeActive},")
+            appendLine("$fieldIndent\"activeVehicleKey\": ${jsonString(safeVehicleKey)},")
+            appendLine("$fieldIndent\"activeDisplayConfig\": $displayConfigBlock")
+            append("$indent}")
+        }
+    }
+
+    private fun buildViewportBoundsJson(bounds: ViewportBoundsPx): String =
+        "{\"left\": ${bounds.left}, \"top\": ${bounds.top}, \"right\": ${bounds.right}, " +
+            "\"bottom\": ${bounds.bottom}, \"width\": ${bounds.width}, \"height\": ${bounds.height}}"
+
+    private fun buildAaDisplayConfigJsonBlock(
+        config: AaVehicleDisplayConfig,
+        indent: String
+    ): String {
+        val norm = config.normalized()
+        val fieldIndent = "$indent  "
+        return buildString(320) {
+            appendLine("{")
+            appendLine("$fieldIndent\"shapeOverride\": ${jsonString(norm.shapeOverride.name)},")
+            appendLine("$fieldIndent\"sessionBarMode\": ${jsonString(norm.sessionBarMode.name)},")
+            appendLine("$fieldIndent\"rightControlsLayout\": ${jsonString(norm.rightControlsLayout.name)},")
+            appendLine("$fieldIndent\"topTrimDp\": ${norm.topTrimDp},")
+            appendLine("$fieldIndent\"leftTrimDp\": ${norm.leftTrimDp},")
+            appendLine("$fieldIndent\"rightTrimDp\": ${norm.rightTrimDp},")
+            appendLine("$fieldIndent\"bottomTrimDp\": ${norm.bottomTrimDp},")
+            appendLine("$fieldIndent\"dialogOffsetXDp\": ${norm.dialogOffsetXDp},")
+            appendLine("$fieldIndent\"dialogOffsetYDp\": ${norm.dialogOffsetYDp},")
+            appendLine("$fieldIndent\"autoWingConfirmed\": ${norm.autoWingConfirmed}")
+            append("$indent}")
+        }
+    }
+
+    private fun jsonFiniteFloat(value: Float, fallback: Float = 0f): String {
+        val clean = if (value.isFinite()) {
+            if (value == -0.0f) 0f else value
+        } else {
+            fallback
+        }
+        return clean.toString()
+    }
+
+    /**
      * Pure-JVM JSON builder for `settings_snapshot.json`.
      *
      * Never emits API keys, `PARKED_VEHICLE_PINS_JSON`, or saved place coordinates/labels.
@@ -299,7 +435,8 @@ object DiagnosticBundleExporter {
         settings: RadarHudSettings,
         activeVehicleProfile: VehicleProfile,
         driverMode: DriverMode,
-        mode: DiagnosticExportMode
+        mode: DiagnosticExportMode,
+        aaViewportSnapshot: AaViewportDiagnosticsSnapshot? = RadarAppState.aaViewportDiagnostics.value
     ): String {
         val vehicleDisplayLabel = when {
             mode == DiagnosticExportMode.FULL_RAW -> activeVehicleProfile.displayName
@@ -391,8 +528,10 @@ object DiagnosticBundleExporter {
             appendLine("    \"isBuiltInPreset\": ${activeVehicleProfile.isBuiltInPreset},")
             appendLine("    \"isElectricVehicle\": ${activeVehicleProfile.isElectricVehicle?.toString() ?: "null"},")
             appendLine("    \"hasBluetoothLink\": ${!activeVehicleProfile.bluetoothAddress.isNullOrBlank()},")
-            appendLine("    \"hasAssociatedDetector\": ${!activeVehicleProfile.associatedDetectorAddress.isNullOrBlank()}")
-            appendLine("  }")
+            appendLine("    \"hasAssociatedDetector\": ${!activeVehicleProfile.associatedDetectorAddress.isNullOrBlank()},")
+            appendLine("    \"aaDisplayConfig\": ${buildAaDisplayConfigJsonBlock(activeVehicleProfile.toAaDisplayConfig(), indent = "    ")}")
+            appendLine("  },")
+            appendLine("  \"aaViewportDiagnostics\": ${buildAaViewportJsonBlock(aaViewportSnapshot, mode, indent = "  ")}")
             append("}")
         }
     }
@@ -538,12 +677,17 @@ object DiagnosticBundleExporter {
         val settings = RadarAppState.settings.value
         val activeVehicle = RadarAppState.activeVehicleProfile.value
         val driverMode = RadarAppState.driverMode.value
+        val aaViewportSnapshot = RadarAppState.aaViewportDiagnostics.value
+            ?: safeReadOrDefault(null) {
+                SettingsStore(appContext).lastSeenAaViewportDiagnosticsFlow.firstOrNull()
+            }
 
         val settingsSnapshotJson = buildSettingsSnapshotJson(
             settings = settings,
             activeVehicleProfile = activeVehicle,
             driverMode = driverMode,
-            mode = mode
+            mode = mode,
+            aaViewportSnapshot = aaViewportSnapshot
         )
         val appActivityLogText = RadarAppState.formatDiagnosticActivityLogText(
             RadarAppState.snapshotDiagnosticActivityLog()

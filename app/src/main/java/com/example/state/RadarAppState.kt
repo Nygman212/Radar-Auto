@@ -46,6 +46,13 @@ object RadarAppState {
     const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
     const val DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES: Int = 1500
 
+    @Volatile
+    private var appContext: Context? = null
+
+    fun bindAppContext(context: Context) {
+        appContext = runCatching { context.applicationContext }.getOrNull() ?: context
+    }
+
     private val _serviceRunning = MutableStateFlow(false)
     val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
 
@@ -483,6 +490,68 @@ object RadarAppState {
 
     private val _carWasConnectedInSession = MutableStateFlow(false)
     val carWasConnectedInSession: StateFlow<Boolean> = _carWasConnectedInSession.asStateFlow()
+
+    private val aaViewportDiagnosticsLock = Any()
+    private val _aaViewportDiagnostics = MutableStateFlow<AaViewportDiagnosticsSnapshot?>(null)
+    val aaViewportDiagnostics: StateFlow<AaViewportDiagnosticsSnapshot?> =
+        _aaViewportDiagnostics.asStateFlow()
+
+    /**
+     * Publishes a live Android Auto viewport diagnostics snapshot, normalizing `isLiveSession = true`
+     * and deduplicating strictly on [AaViewportDiagnosticsSnapshot.geometryKey] so repeated layout
+     * callbacks with unchanged geometry (and only a newer timestamp) do not churn UI collectors.
+     *
+     * @return `true` if [aaViewportDiagnostics] transitioned to a new live geometry or from
+     *   disconnected `[LAST SEEN]` to `[LIVE]`; `false` if invalid or deduplicated.
+     */
+    fun publishLiveAaViewportDiagnostics(snapshot: AaViewportDiagnosticsSnapshot): Boolean {
+        if (!snapshot.hasValidSurface) return false
+        val live = if (snapshot.isLiveSession) snapshot else snapshot.copy(isLiveSession = true)
+        synchronized(aaViewportDiagnosticsLock) {
+            val current = _aaViewportDiagnostics.value
+            if (current?.isLiveSession == true && current.geometryKey == live.geometryKey) {
+                return false
+            }
+            _aaViewportDiagnostics.value = live
+            return true
+        }
+    }
+
+    /**
+     * Marks any active `[LIVE]` Android Auto viewport snapshot as disconnected `[LAST SEEN]`
+     * and flushes any pending debounced viewport persistence immediately off-Main.
+     */
+    fun markAaViewportDisconnected() {
+        synchronized(aaViewportDiagnosticsLock) {
+            val current = _aaViewportDiagnostics.value
+            if (current?.isLiveSession == true) {
+                _aaViewportDiagnostics.value = current.asDisconnectedLastSeen()
+            }
+        }
+        appContext?.let { ctx ->
+            SettingsStore.flushPendingLastSeenAaViewportAsync(ctx)
+        }
+    }
+
+    /**
+     * Hydrates [aaViewportDiagnostics] from persisted DataStore state only when no snapshot has
+     * been populated yet, strictly refusing invalid surfaces and never overwriting an active
+     * `[LIVE]` session or an already-populated snapshot.
+     */
+    fun hydrateLastSeenAaViewportDiagnosticsIfEmpty(
+        loaded: AaViewportDiagnosticsSnapshot?
+    ): Boolean {
+        if (loaded == null || !loaded.hasValidSurface) return false
+        synchronized(aaViewportDiagnosticsLock) {
+            val current = _aaViewportDiagnostics.value
+            if (current?.isLiveSession == true) return false
+            if (current == null) {
+                _aaViewportDiagnostics.value = loaded.asDisconnectedLastSeen()
+                return true
+            }
+            return false
+        }
+    }
 
     const val PASSENGER_MOTION_LOCK_SPEED_MPH: Double = 5.0
     const val PASSENGER_LOCK_RELEASE_SPEED_MPH: Double = 3.0
@@ -4978,6 +5047,7 @@ object RadarAppState {
     }
 
     fun sendDestinationToNavigation(context: Context, destination: RouteDestination) {
+        bindAppContext(context)
         if (_isSimulationLoopActive.value) return
         if (!_serviceRunning.value) {
             RadarForegroundService.start(context.applicationContext)
@@ -4991,6 +5061,7 @@ object RadarAppState {
      * until the user taps "Go" or the 30-second motion auto-start countdown finishes.
      */
     fun openRouteOverviewPreview(context: Context, destination: RouteDestination) {
+        bindAppContext(context)
         if (_isSimulationLoopActive.value) return
         if (!_serviceRunning.value) {
             RadarForegroundService.start(context.applicationContext)
@@ -5174,6 +5245,7 @@ object RadarAppState {
     fun onCarDisconnected() {
         val wasActive = _carSessionActive.value
         _carSessionActive.value = false
+        markAaViewportDisconnected()
         resetPassengerMotionLockState()
         if (wasActive) {
             notifyTelemetryTripEnded(TelemetryTripEndReason.ANDROID_AUTO_DISCONNECT)
@@ -5366,6 +5438,11 @@ object RadarAppState {
     fun resetSessionLifecycleForTest() {
         _carSessionActive.value = false
         _carWasConnectedInSession.value = false
+        synchronized(aaViewportDiagnosticsLock) {
+            _aaViewportDiagnostics.value = null
+        }
+        appContext = null
+        SettingsStore.resetLastSeenAaViewportPersisterForTest()
         resetPassengerMotionLockState()
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)

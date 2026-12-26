@@ -12,6 +12,11 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,12 +25,20 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 private val Context.radarSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "radar_hud_settings"
 )
 
 class SettingsStore(private val context: Context) {
+
+    init {
+        RadarAppState.bindAppContext(context)
+    }
 
     private object Keys {
         val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
@@ -221,6 +234,7 @@ class SettingsStore(private val context: Context) {
         val TWISTY_HILLINESS = stringPreferencesKey("twisty_hilliness")
         val TWISTY_MAX_DETOUR_CAP = stringPreferencesKey("twisty_max_detour_cap")
         val MAP_TILE_CACHE_MAX_MB = intPreferencesKey("map_tile_cache_max_mb")
+        val LAST_SEEN_AA_VIEWPORT_JSON = stringPreferencesKey(LAST_SEEN_AA_VIEWPORT_JSON_KEY_NAME)
         val UNIFIED_SETTINGS_MIGRATED_V105 =
             booleanPreferencesKey(UNIFIED_SETTINGS_MIGRATED_V105_KEY_NAME)
     }
@@ -782,10 +796,50 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.DIAGNOSTIC_EXPORT_SANITIZED] ?: true
         }
 
+    private fun parseLastSeenAaViewportDiagnosticsFromPreferences(
+        prefs: Preferences
+    ): AaViewportDiagnosticsSnapshot? {
+        val decoded = AaViewportDiagnosticsSnapshot.JsonCodec.decode(
+            prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON]
+        )?.takeIf { it.hasValidSurface }?.asDisconnectedLastSeen()
+        syncPersistedViewportGeometryKeyFromDisk(decoded?.geometryKey)
+        return decoded
+    }
+
+    val lastSeenAaViewportDiagnosticsFlow: Flow<AaViewportDiagnosticsSnapshot?> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            parseLastSeenAaViewportDiagnosticsFromPreferences(prefs).also { loaded ->
+                RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(loaded)
+            }
+        }
+
+    suspend fun saveLastSeenAaViewportDiagnostics(snapshot: AaViewportDiagnosticsSnapshot) {
+        if (!snapshot.hasValidSurface) return
+        val toPersist = snapshot.asDisconnectedLastSeen()
+        val encoded = AaViewportDiagnosticsSnapshot.JsonCodec.encode(toPersist)
+        viewportWriteMutex.withLock {
+            synchronized(viewportPersistLock) {
+                if (pendingViewportSnapshot?.geometryKey == toPersist.geometryKey) {
+                    viewportDebounceJob?.cancel()
+                    viewportDebounceJob = null
+                    pendingViewportSnapshot = null
+                }
+            }
+            context.radarSettingsDataStore.edit { prefs ->
+                prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON] = encoded
+            }
+            synchronized(viewportPersistLock) {
+                lastPersistedGeometryKey = toPersist.geometryKey
+            }
+        }
+        RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(toPersist)
+    }
+
     private fun hasOnlyMigrationKeys(prefs: Preferences): Boolean =
         prefs.asMap().keys.all {
             it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 ||
-                it == Keys.UNIFIED_SETTINGS_MIGRATED_V105
+                it == Keys.UNIFIED_SETTINGS_MIGRATED_V105 ||
+                it == Keys.LAST_SEEN_AA_VIEWPORT_JSON
         }
 
     /**
@@ -1120,6 +1174,11 @@ class SettingsStore(private val context: Context) {
         if (!RadarAppState.isParkedVehiclePinsHydrated()) {
             RadarAppState.hydrateParkedVehiclePins(
                 ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+            )
+        }
+        if (RadarAppState.aaViewportDiagnostics.value == null) {
+            RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(
+                parseLastSeenAaViewportDiagnosticsFromPreferences(prefs)
             )
         }
         modeState.unifiedSettings
@@ -1524,6 +1583,7 @@ class SettingsStore(private val context: Context) {
     suspend fun saveVehicleProfile(profile: VehicleProfile): Map<String, VehicleProfile> {
         val normalized = profile
             .withAvatarAppearance(profile.toAvatarAppearance())
+            .withAaDisplayConfig(profile.toAaDisplayConfig())
             .copy(
                 mapIconScale = profile.effectiveMapIconScale(),
                 hazardIconScale = profile.effectiveHazardIconScale()
@@ -2815,7 +2875,8 @@ class SettingsStore(private val context: Context) {
             it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP ||
                 it == Keys.GARAGE_INITIALIZED ||
                 it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 ||
-                it == Keys.UNIFIED_SETTINGS_MIGRATED_V105
+                it == Keys.UNIFIED_SETTINGS_MIGRATED_V105 ||
+                it == Keys.LAST_SEEN_AA_VIEWPORT_JSON
         }
         return priorKeys.isNotEmpty()
     }
@@ -2924,10 +2985,161 @@ class SettingsStore(private val context: Context) {
             "highway_zoom_default_tight_migrated_v98"
         const val UNIFIED_SETTINGS_MIGRATED_V105_KEY_NAME: String =
             "unified_settings_migrated_v105"
+        const val LAST_SEEN_AA_VIEWPORT_JSON_KEY_NAME: String =
+            "last_seen_aa_viewport_json"
+        const val DEFAULT_VIEWPORT_PERSIST_DEBOUNCE_MS: Long = 750L
         private const val EMPTY_SET_SENTINEL = "__NONE__"
         private val HIGHWAY_ZOOM_JSON_FIELD_REGEX = Regex(
             """"highwayFollowZoomMode"\s*:\s*"[^"]*""""
         )
+
+        // OPUS-02: Process-scoped debounced AA viewport persister (never cancelled by RadarNavScreen.screenScope).
+        private val viewportPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val viewportPersistLock = Any()
+        private val viewportWriteMutex = Mutex()
+        private var pendingViewportSnapshot: AaViewportDiagnosticsSnapshot? = null
+        private var lastPersistedGeometryKey: String? = null
+        private var viewportDebounceJob: Job? = null
+
+        private fun resolveAppContext(context: Context): Context =
+            runCatching { context.applicationContext }.getOrNull() ?: context
+
+        private fun syncPersistedViewportGeometryKeyFromDisk(diskGeometryKey: String?) {
+            if (diskGeometryKey == null) return
+            synchronized(viewportPersistLock) {
+                if (lastPersistedGeometryKey == null &&
+                    pendingViewportSnapshot == null &&
+                    !viewportWriteMutex.isLocked
+                ) {
+                    lastPersistedGeometryKey = diskGeometryKey
+                }
+            }
+        }
+
+        /**
+         * Process-scoped debounced background persister for last-seen Android Auto viewport
+         * diagnostics. Ignores invalid `0x0` surfaces and duplicate [AaViewportDiagnosticsSnapshot.geometryKey]
+         * values already persisted on disk; otherwise debounces [debounceMs] on `Dispatchers.IO`
+         * and stores `snapshot.asDisconnectedLastSeen()`.
+         */
+        fun persistLastSeenAaViewportAsync(
+            appContext: Context,
+            snapshot: AaViewportDiagnosticsSnapshot,
+            debounceMs: Long = DEFAULT_VIEWPORT_PERSIST_DEBOUNCE_MS
+        ) {
+            if (!snapshot.hasValidSurface) return
+            val safeContext = resolveAppContext(appContext)
+            RadarAppState.bindAppContext(safeContext)
+            val normalized = snapshot.asDisconnectedLastSeen()
+            val incomingKey = normalized.geometryKey
+            val safeDelayMs = debounceMs.coerceAtLeast(0L)
+
+            synchronized(viewportPersistLock) {
+                if (incomingKey == lastPersistedGeometryKey) {
+                    viewportDebounceJob?.cancel()
+                    viewportDebounceJob = null
+                    pendingViewportSnapshot = null
+                    return
+                }
+                pendingViewportSnapshot = normalized
+                viewportDebounceJob?.cancel()
+                viewportDebounceJob = viewportPersistScope.launch {
+                    if (safeDelayMs > 0L) {
+                        delay(safeDelayMs)
+                    }
+                    drainAndPersistPendingViewport(safeContext)
+                }
+            }
+        }
+
+        /**
+         * Cancels any active viewport debounce timer and asynchronously writes any pending
+         * unpersisted snapshot immediately on the process-scoped `Dispatchers.IO` scope.
+         */
+        fun flushPendingLastSeenAaViewportAsync(appContext: Context) {
+            val safeContext = resolveAppContext(appContext)
+            RadarAppState.bindAppContext(safeContext)
+            val shouldLaunch = synchronized(viewportPersistLock) {
+                viewportDebounceJob?.cancel()
+                viewportDebounceJob = null
+                pendingViewportSnapshot != null
+            }
+            if (shouldLaunch) {
+                viewportPersistScope.launch {
+                    drainAndPersistPendingViewport(safeContext)
+                }
+            }
+        }
+
+        /**
+         * Cancels any active viewport debounce timer and suspends until any pending unpersisted
+         * snapshot has been written on `Dispatchers.IO`.
+         */
+        suspend fun flushPendingLastSeenAaViewport(appContext: Context) {
+            val safeContext = resolveAppContext(appContext)
+            RadarAppState.bindAppContext(safeContext)
+            val hasPending = synchronized(viewportPersistLock) {
+                viewportDebounceJob?.cancel()
+                viewportDebounceJob = null
+                pendingViewportSnapshot != null
+            }
+            if (!hasPending && !viewportWriteMutex.isLocked) return
+            withContext(Dispatchers.IO) {
+                drainAndPersistPendingViewport(safeContext)
+            }
+        }
+
+        private suspend fun drainAndPersistPendingViewport(appContext: Context) {
+            val safeContext = resolveAppContext(appContext)
+            viewportWriteMutex.withLock {
+                while (true) {
+                    val toWrite: AaViewportDiagnosticsSnapshot = synchronized(viewportPersistLock) {
+                        val candidate = pendingViewportSnapshot ?: return@withLock
+                        if (candidate.geometryKey == lastPersistedGeometryKey) {
+                            pendingViewportSnapshot = null
+                            return@withLock
+                        }
+                        pendingViewportSnapshot = null
+                        candidate
+                    }
+                    var failed = false
+                    runCatching {
+                        val encoded = AaViewportDiagnosticsSnapshot.JsonCodec.encode(toWrite)
+                        safeContext.radarSettingsDataStore.edit { prefs ->
+                            prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON] = encoded
+                        }
+                        synchronized(viewportPersistLock) {
+                            lastPersistedGeometryKey = toWrite.geometryKey
+                        }
+                    }.onFailure {
+                        failed = true
+                        synchronized(viewportPersistLock) {
+                            if (pendingViewportSnapshot == null &&
+                                lastPersistedGeometryKey != toWrite.geometryKey
+                            ) {
+                                pendingViewportSnapshot = toWrite
+                            }
+                        }
+                    }
+                    if (failed) return@withLock
+                }
+            }
+        }
+
+        fun resetLastSeenAaViewportPersisterForTest() {
+            synchronized(viewportPersistLock) {
+                viewportDebounceJob?.cancel()
+                viewportDebounceJob = null
+                pendingViewportSnapshot = null
+                lastPersistedGeometryKey = null
+            }
+        }
+
+        internal fun pendingLastSeenAaViewportForTest(): AaViewportDiagnosticsSnapshot? =
+            synchronized(viewportPersistLock) { pendingViewportSnapshot }
+
+        internal fun lastPersistedAaViewportGeometryKeyForTest(): String? =
+            synchronized(viewportPersistLock) { lastPersistedGeometryKey }
 
         private val _roadControlCacheSyncState = MutableStateFlow(RoadControlCacheSyncState())
 
