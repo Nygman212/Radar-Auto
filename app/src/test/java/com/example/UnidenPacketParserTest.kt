@@ -175,6 +175,7 @@ class UnidenPacketParserTest {
         }
         try {
             RadarAppState.setServiceRunning(true)
+            RadarAppState.setCommandCollectorAttached(true)
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
 
             val disconnectedMute = RadarAppState.sendR8Mute()
@@ -188,6 +189,7 @@ class UnidenPacketParserTest {
             RadarAppState.updateUnidenConnectionState(
                 UnidenConnectionState.Connected("Uniden R8", "AA:BB:CC:DD:EE:FF")
             )
+            RadarAppState.setR8Muted(muted = false, dispatchHardwareCommand = false)
 
             val connectedMute = RadarAppState.sendR8Mute()
             assertTrue(connectedMute.deliveredToHardware)
@@ -197,6 +199,7 @@ class UnidenPacketParserTest {
             assertTrue(connectedMark.deliveredToHardware)
             assertTrue(dispatched.any { it is RadarCommand.UserMarkR8 })
         } finally {
+            RadarAppState.setCommandCollectorAttached(false)
             collectJob.cancel()
             collectorScope.cancel()
         }

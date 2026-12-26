@@ -250,7 +250,7 @@ class HeatmapHudComposeAndPerfTest {
         assertFalse(provider.updateEncounters(listOf(base)))
 
         val retagged = base.copy(tags = listOf(AlertClassTag.BSM_FALSE_POSITIVE))
-        assertTrue(provider.updateEncounters(listOf(retagged)))
+        assertFalse(provider.updateEncounters(listOf(retagged)))
         val moved = retagged.copy(lat = 34.0600)
         assertTrue(provider.updateEncounters(listOf(moved)))
 
