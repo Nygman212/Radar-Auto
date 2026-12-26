@@ -2,7 +2,13 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 116 (`116.11.21.6` — Phase 11.21.6 — Tag `v116.11.21.6`)
+## Current Baseline: Build 117 (`117.11.21.7` — Phase 11.21.7 — Tag `v117.11.21.7`)
+* **Build 117 (`117.11.21.7` — Phase 11.21.7 — Tag `v117.11.21.7`):** Zero-feature runtime performance, thermal, and storage-durability pass.
+  * **Road-Control Cache Durability:** Low-memory streaming loading for downloaded traffic lights and stop signs, fail-closed protection so an unreadable or truncated cache never overwrites your multi-region downloads, and atomic background file writes.
+  * **Master Backup & Restore Hardening:** Restores install new data before pruning old data, staging uses same-volume atomic writes with disk sync, `.zip` archives get stricter validation, and interrupted staging folders are cleaned up automatically at startup.
+  * **Core State, Settings & EV Telemetry Smoothness:** Vehicle-profile and GPS background saves no longer overwrite each other, signal meters track steadily across simultaneous multi-band alerts, EV range readouts refresh on a 60-second freshness heartbeat, and passenger-unlock state is cleaned up properly at trip start and end.
+  * **Heatmap & Android Auto Display Efficiency:** Memory-safe background heatmap tile rendering, faster incremental heatmap updates, calm-cruise HUD refresh gating that still keeps speed-limit and `320 m` camera alerts responsive, less layout and safe-zone churn, and true spherical-distance gating for map overlay rebuilds.
+  * **Phone Map Thermal Gating During Android Auto:** Background phone-map calculations pause while RadarHUD is projected to the car screen (with instant recovery from the 1-tap **60-second wake** button), plus faster spatial traffic-camera de-duplication with passed-camera cleanup matching the car screen.
 * **Build 116 (`116.11.21.6` — Phase 11.21.6 — Tag `v116.11.21.6`):**
   * **One-File `.zip` Master App Backup & Restore:** Complete single-file `.zip` backup and restore in **Settings → Trips & Storage** and directly on the **First-Install Welcome** screen via Android's standard file picker (zero extra storage permissions, motion-locked above `5 mph` with passenger override). Backs up and restores all settings across Standard and Enthusiast modes, optional saved API keys (via an **Include & Restore Saved API Keys** toggle), Garage & Guest vehicles with per-car Android Auto display trims, custom `.zip` themes, downloaded speed & red-light cameras, traffic lights & stop signs, heatmap encounter history, false-alert lockouts & saved Garage zones (keeping `Ka`, `Laser`, and `POP` permanently protected on restore), Favorites, Recents, saved trips, 7-day map breadcrumbs, performance runs, and telemetry logs.
   * **Cross-Build Migration & Package Identity (`com.aistudio.radarhud.v8k2n`):** Supports seamless cross-package `.zip` restore when migrating from earlier installs, switching signing tracks, or setting up a new phone, and updates the active package ID to `com.aistudio.radarhud.v8k2n`.
@@ -69,7 +75,7 @@ This document outlines the current baseline, upcoming release phases, future fea
 ---
 
 ## Upcoming Queue
-* **Next (Phase 11.21.7 / Build 117 — `v117.11.21.7`):** Phase 11 Closeout bundle — Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands & 5-minute Alert Recap.
+* **Next (Phase 11 Closeout):** Phase 11 Closeout bundle — Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands & 5-minute Alert Recap.
 * **Phase 12:** OBD-II & Vehicle Telemetry (BLE/SPP on-demand adapter, VIN auto-ID, 4-corner TPMS, EV PIDs, 99.9 MPG decimal gas gauges, parked DTC scan/clear).
 * **Phase 13:** Google Play Store Release (`NavigationTemplate` compliance & Closed Testing).
 
