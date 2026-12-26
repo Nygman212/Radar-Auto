@@ -175,9 +175,55 @@ object AddressDisplayFormatter {
 
     private val DELIMITER_ONLY_CHARS = charArrayOf('•', '·', '—', '–', '-', ',')
 
-    private fun normalizeWhitespace(raw: String?): String {
-        if (raw.isNullOrBlank()) return ""
-        return raw.trim().replace(Regex("""\s+"""), " ")
+    /**
+     * Single-pass ASCII whitespace normalizer returning a trimmed string with internal
+     * whitespace runs collapsed to a single ASCII `' '` without allocating a regex `Matcher`
+     * (and with zero allocations when [raw] is already clean).
+     */
+    internal fun normalizeWhitespace(raw: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        val len = raw.length
+        var start = 0
+        while (start < len && raw[start].isWhitespace()) {
+            start++
+        }
+        if (start == len) return ""
+        var end = len - 1
+        while (end > start && raw[end].isWhitespace()) {
+            end--
+        }
+        var hasDirtyInteriorWhitespace = false
+        var prevWasWhitespace = false
+        for (i in start..end) {
+            val ch = raw[i]
+            if (ch.isWhitespace()) {
+                if (ch != ' ' || prevWasWhitespace) {
+                    hasDirtyInteriorWhitespace = true
+                    break
+                }
+                prevWasWhitespace = true
+            } else {
+                prevWasWhitespace = false
+            }
+        }
+        if (!hasDirtyInteriorWhitespace) {
+            return if (start == 0 && end == len - 1) raw else raw.substring(start, end + 1)
+        }
+        val sb = StringBuilder(end - start + 1)
+        prevWasWhitespace = false
+        for (i in start..end) {
+            val ch = raw[i]
+            if (ch.isWhitespace()) {
+                if (!prevWasWhitespace) {
+                    sb.append(' ')
+                    prevWasWhitespace = true
+                }
+            } else {
+                sb.append(ch)
+                prevWasWhitespace = false
+            }
+        }
+        return sb.toString()
     }
 
     /**

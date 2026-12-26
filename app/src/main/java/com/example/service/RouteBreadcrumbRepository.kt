@@ -63,6 +63,7 @@ class RouteBreadcrumbRepository(
         private const val CELL_DEGREES: Double = 0.00032 // ~35m latitude quantization
         private const val MAX_RENDERED_SEGMENTS: Int = 2_400
         internal const val MAX_ACTIVE_SESSION_RENDERED_SEGMENTS: Int = 1_500
+        internal const val RECENT_BREADCRUMB_QUERY_LIMIT: Int = 12_000
         private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
 
         /**
@@ -627,19 +628,36 @@ class RouteBreadcrumbRepository(
             nowMs: Long = System.currentTimeMillis(),
             activeTripSessionId: String? = null
         ): List<RenderedBreadcrumbSegment> {
+            if (entities.isEmpty()) return emptyList()
             val cutoff = nowMs - RETENTION_MS
-            val valid = entities.filter { it.recordedAtMs >= cutoff }
+            var allWithinCutoff = true
+            for (i in entities.indices) {
+                if (entities[i].recordedAtMs < cutoff) {
+                    allWithinCutoff = false
+                    break
+                }
+            }
+            val valid = if (allWithinCutoff) {
+                entities
+            } else {
+                entities.filter { it.recordedAtMs >= cutoff }
+            }
             if (valid.isEmpty()) return emptyList()
 
             val grouped = valid.groupBy { it.corridorKey }
             val corridorTripCounts = HashMap<String, Int>(grouped.size)
+            val seenTripIds = HashSet<String>()
             grouped.forEach { (key, bucket) ->
-                val distinctTrips = bucket.map { it.tripSessionId.ifBlank { it.recordedAtMs.toString() } }
-                    .distinct()
-                    .size
+                seenTripIds.clear()
+                for (i in bucket.indices) {
+                    val entity = bucket[i]
+                    seenTripIds.add(entity.tripSessionId.ifBlank { entity.recordedAtMs.toString() })
+                }
+                val distinctTrips = seenTripIds.size
                 // Count both distinct trips and repeat passes (at least 1)
                 corridorTripCounts[key] = maxOf(distinctTrips, bucket.size)
             }
+            seenTripIds.clear()
 
             val resolvedActiveSessionId = activeTripSessionId?.trim()?.takeIf { it.isNotEmpty() }
                 ?: valid.maxByOrNull { it.recordedAtMs }
@@ -1189,6 +1207,33 @@ class RouteBreadcrumbRepository(
             enforceFifoStorageCap()
             val rows = dao.getRecentSince(cutoff)
             aggregateSegments(rows, nowMs, activeTripSessionId = lastAnchorTripSessionId)
+        }
+
+    /**
+     * Loads and aggregates the 7-day rolling breadcrumb trail alongside the active raw segment
+     * count, eliding the secondary SQLite count query whenever [RouteBreadcrumbDao.getRecentSince]
+     * returns fewer than [RECENT_BREADCRUMB_QUERY_LIMIT] (`12,000`) rows (`C2-OPT-15`).
+     */
+    suspend fun loadAggregated7DayTrailWithCount(
+        nowMs: Long = System.currentTimeMillis(),
+        activeTripSessionId: String? = null
+    ): Pair<List<RenderedBreadcrumbSegment>, Int> =
+        withContext(Dispatchers.IO) {
+            val cutoff = nowMs - RETENTION_MS
+            dao.pruneBefore(cutoff)
+            enforceFifoStorageCap()
+            val rows = dao.getRecentSince(cutoff)
+            val rawCount = if (rows.size >= RECENT_BREADCRUMB_QUERY_LIMIT) {
+                dao.countSince(cutoff)
+            } else {
+                rows.size
+            }
+            val trail = aggregateSegments(
+                entities = rows,
+                nowMs = nowMs,
+                activeTripSessionId = activeTripSessionId ?: lastAnchorTripSessionId
+            )
+            trail to rawCount
         }
 
     suspend fun getBreadcrumbsSince(cutoffMs: Long): List<RouteBreadcrumbEntity> =

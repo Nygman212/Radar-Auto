@@ -9,7 +9,9 @@ import android.os.SystemClock
 import android.util.LruCache
 import com.example.state.AlertEncounter
 import com.example.state.SabreHistoricalAlert
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -54,6 +56,12 @@ enum class HeatmapColorScheme {
     SABRE_TRAP
 }
 
+data class DirtyPixelTransferWindow(
+    val offset: Int,
+    val width: Int,
+    val height: Int
+)
+
 /**
  * High-performance OpenMaps/osmdroid Gaussian density heatmap renderer generating
  * 256x256 PNG/ARGB tiles in memory without any external API keys or disk storage permissions.
@@ -71,20 +79,17 @@ class RadarHeatmapTileProvider(
     private val colorScheme: HeatmapColorScheme = HeatmapColorScheme.RADAR_RF
 ) {
 
-    private data class ProjectedHeatPoint(
-        val wx: Double,
-        val wy: Double,
-        val weight: Float
-    )
+    private class BoundedInsertionOrderMap<K, V>(
+        private val maxEntries: Int
+    ) : LinkedHashMap<K, V>(32, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean =
+            size > maxEntries
+    }
 
     private class TileScratchBuffers {
         val grid = FloatArray(TILE_PIXEL_COUNT)
         val pixels = IntArray(TILE_PIXEL_COUNT)
         val stream = ByteArrayOutputStream(8_192)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val canvas = Canvas()
-        val srcRect = Rect()
-        val dstRect = Rect()
         var dirtyMinX: Int = TILE_SIZE
         var dirtyMaxX: Int = -1
         var dirtyMinY: Int = TILE_SIZE
@@ -113,27 +118,34 @@ class RadarHeatmapTileProvider(
     private val dataLock = Any()
     private var mutationSeq: Long = 0L
     private val historicalEncounters = LinkedHashMap<String, AlertEncounter>()
-    private val liveAppendedEncounters = LinkedHashMap<String, AlertEncounter>()
+    private val liveAppendedEncounters =
+        BoundedInsertionOrderMap<String, AlertEncounter>(MAX_LIVE_APPENDED_ENTRIES)
     private val historicalSabreAlerts = LinkedHashMap<String, SabreHistoricalAlert>()
-    private val liveAppendedSabreAlerts = LinkedHashMap<String, SabreHistoricalAlert>()
+    private val liveAppendedSabreAlerts =
+        BoundedInsertionOrderMap<String, SabreHistoricalAlert>(MAX_LIVE_APPENDED_ENTRIES)
 
     private val datasetGeneration = AtomicInteger(0)
 
     @Volatile
-    private var projectedPoints: Array<ProjectedHeatPoint> = projectAndSort(initialEncounters)
+    private var projectedPoints: ProjectedHeatPointsSoA
 
     @Volatile
-    private var lastDatasetSignature: Int = computeSignature(initialEncounters)
+    private var lastDatasetSignature: Int
 
     @Volatile
-    private var lastInputCount: Int = initialEncounters.size
+    private var lastInputCount: Int
 
     init {
-        initialEncounters.forEach { enc ->
-            if (!enc.isJunked && !enc.isBsmFlagged && !enc.isMovingFollowSource) {
+        for (i in initialEncounters.indices) {
+            val enc = initialEncounters[i]
+            if (isRenderableEncounter(enc)) {
                 historicalEncounters[enc.id] = enc
             }
         }
+        val initialFiltered = ArrayList(historicalEncounters.values)
+        projectedPoints = projectAndSort(initialFiltered, inputsAreUniqueById = true)
+        lastDatasetSignature = computeSignature(initialFiltered)
+        lastInputCount = initialFiltered.size
     }
 
     val pointCount: Int
@@ -148,6 +160,9 @@ class RadarHeatmapTileProvider(
 
     companion object {
         val NO_TILE: HeatmapTileData? = null
+        internal const val TILE_BITMAP_CACHE_CAPACITY: Int = 128
+        internal const val EMPTY_TILE_KEYS_MAX_CAPACITY: Int = 512
+        internal const val MAX_LIVE_APPENDED_ENTRIES: Int = 256
         private const val TILE_SIZE = 256
         private const val TILE_PIXEL_COUNT = TILE_SIZE * TILE_SIZE
         private const val COLOR_LUT_SIZE = 512
@@ -161,6 +176,161 @@ class RadarHeatmapTileProvider(
         internal const val NEIGHBOR_MARGIN_RADIUS_MULTIPLIER = 2.0
         internal const val MIN_KERNEL_RADIUS_PX = 16
         internal const val MAX_KERNEL_RADIUS_PX = 40
+
+        internal enum class TileRenderOutcome {
+            RENDERED,
+            EMPTY,
+            FAILED_TRANSIENT
+        }
+
+        internal inline fun <T : Any> runTileRenderSafely(
+            block: () -> T?
+        ): Pair<TileRenderOutcome, T?> {
+            return try {
+                val result = block()
+                if (result != null) {
+                    TileRenderOutcome.RENDERED to result
+                } else {
+                    TileRenderOutcome.EMPTY to null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                TileRenderOutcome.FAILED_TRANSIENT to null
+            }
+        }
+
+        internal fun shouldCommitWorkerTile(
+            isCoroutineActive: Boolean,
+            isOverlayDetached: Boolean,
+            workerGen: Int,
+            currentOverlayGen: Int,
+            workerProviderGen: Int,
+            currentProviderGen: Int
+        ): Boolean {
+            return isCoroutineActive &&
+                !isOverlayDetached &&
+                workerGen == currentOverlayGen &&
+                workerProviderGen == currentProviderGen
+        }
+
+        internal fun computeDirtyPixelTransferWindow(
+            dirtyMinX: Int,
+            dirtyMaxX: Int,
+            dirtyMinY: Int,
+            dirtyMaxY: Int,
+            stride: Int = TILE_SIZE
+        ): DirtyPixelTransferWindow {
+            if (dirtyMaxX < dirtyMinX || dirtyMaxY < dirtyMinY) {
+                return DirtyPixelTransferWindow(offset = 0, width = 0, height = 0)
+            }
+            return DirtyPixelTransferWindow(
+                offset = dirtyMinY * stride + dirtyMinX,
+                width = dirtyMaxX - dirtyMinX + 1,
+                height = dirtyMaxY - dirtyMinY + 1
+            )
+        }
+
+        internal class ProjectedHeatPointsSoA(
+            val wx: DoubleArray,
+            val wy: DoubleArray,
+            val weight: FloatArray
+        ) {
+            init {
+                require(wx.size == wy.size && wx.size == weight.size) {
+                    "ProjectedHeatPointsSoA array lengths must match: wx=${wx.size}, wy=${wy.size}, weight=${weight.size}"
+                }
+            }
+
+            val size: Int
+                get() = wx.size
+
+            fun isEmpty(): Boolean = wx.isEmpty()
+
+            fun isNotEmpty(): Boolean = wx.isNotEmpty()
+
+            companion object {
+                val EMPTY = ProjectedHeatPointsSoA(
+                    wx = DoubleArray(0),
+                    wy = DoubleArray(0),
+                    weight = FloatArray(0)
+                )
+            }
+        }
+
+        internal fun stableMergeSortIndicesByWx(
+            wx: DoubleArray,
+            count: Int = wx.size
+        ): IntArray {
+            val n = count.coerceIn(0, wx.size)
+            if (n == 0) return IntArray(0)
+            var src = IntArray(n) { it }
+            if (n == 1) return src
+            var alreadySorted = true
+            for (i in 1 until n) {
+                if (wx[i - 1].compareTo(wx[i]) > 0) {
+                    alreadySorted = false
+                    break
+                }
+            }
+            if (alreadySorted) return src
+
+            var dst = IntArray(n)
+            var width = 1
+            while (width < n) {
+                var leftStart = 0
+                while (leftStart < n) {
+                    val mid = min(leftStart + width, n)
+                    val rightEnd = min(mid + width, n)
+                    if (mid >= rightEnd) {
+                        System.arraycopy(src, leftStart, dst, leftStart, rightEnd - leftStart)
+                    } else if (wx[src[mid - 1]].compareTo(wx[src[mid]]) <= 0) {
+                        System.arraycopy(src, leftStart, dst, leftStart, rightEnd - leftStart)
+                    } else {
+                        var l = leftStart
+                        var r = mid
+                        var out = leftStart
+                        while (l < mid && r < rightEnd) {
+                            val leftIdx = src[l]
+                            val rightIdx = src[r]
+                            if (wx[leftIdx].compareTo(wx[rightIdx]) <= 0) {
+                                dst[out++] = leftIdx
+                                l++
+                            } else {
+                                dst[out++] = rightIdx
+                                r++
+                            }
+                        }
+                        if (l < mid) {
+                            System.arraycopy(src, l, dst, out, mid - l)
+                        } else if (r < rightEnd) {
+                            System.arraycopy(src, r, dst, out, rightEnd - r)
+                        }
+                    }
+                    leftStart = rightEnd
+                }
+                val tmp = src
+                src = dst
+                dst = tmp
+                if (width > (Int.MAX_VALUE ushr 1)) break
+                width = width shl 1
+            }
+            return src
+        }
+
+        internal fun lowerBoundX(sortedWx: DoubleArray, targetX: Double): Int {
+            var lo = 0
+            var hi = sortedWx.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (sortedWx[mid] < targetX) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return lo
+        }
 
         private val DISCRETE_RADII = intArrayOf(16, 17, 18, 20, 21, 22, 24, 26, 30, 34, 38, 40)
 
@@ -219,7 +389,7 @@ class RadarHeatmapTileProvider(
             return (paddedPixels / TILE_SIZE.toDouble()) / n
         }
 
-        private val KERNELS_BY_RADIUS: Map<Int, FloatArray> = DISCRETE_RADII.associateWith { radius ->
+        private fun buildKernelForRadius(radius: Int): FloatArray {
             val diameter = radius * 2 + 1
             val kernel = FloatArray(diameter * diameter)
             val radiusSq = radius * radius
@@ -238,11 +408,58 @@ class RadarHeatmapTileProvider(
                     }
                 }
             }
-            kernel
+            return kernel
+        }
+
+        private fun buildRowHalfChordsForRadius(radius: Int): IntArray {
+            val diameter = radius * 2 + 1
+            val radiusSq = radius * radius
+            return IntArray(diameter) { rowIdx ->
+                val dy = rowIdx - radius
+                floor(sqrt((radiusSq - dy * dy).toDouble())).toInt()
+            }
+        }
+
+        private val KERNELS_BY_RADIUS: Map<Int, FloatArray> = DISCRETE_RADII.associateWith { radius ->
+            buildKernelForRadius(radius)
         }
 
         private val KERNELS_BY_RADIUS_ARRAY: Array<FloatArray?> = Array(MAX_KERNEL_RADIUS_PX + 1) { r ->
             KERNELS_BY_RADIUS[r]
+        }
+
+        private val KERNEL_ROW_HALF_CHORD_BY_RADIUS: Array<IntArray?> = Array(MAX_KERNEL_RADIUS_PX + 1) { r ->
+            if (KERNELS_BY_RADIUS.containsKey(r)) buildRowHalfChordsForRadius(r) else null
+        }
+
+        internal fun verifyCircularChordCoversAllPositiveKernelWeights(radiusPx: Int): Boolean {
+            if (radiusPx <= 0) return false
+            val diameter = radiusPx * 2 + 1
+            val kernel = KERNELS_BY_RADIUS_ARRAY.getOrNull(radiusPx)
+                ?: KERNELS_BY_RADIUS[radiusPx]
+                ?: buildKernelForRadius(radiusPx)
+            val rowHalfChords = KERNEL_ROW_HALF_CHORD_BY_RADIUS.getOrNull(radiusPx)
+                ?: buildRowHalfChordsForRadius(radiusPx)
+            if (rowHalfChords.size != diameter || kernel.size != diameter * diameter) {
+                return false
+            }
+            var sawPositive = false
+            for (dy in -radiusPx..radiusPx) {
+                val rowIdx = dy + radiusPx
+                val chord = rowHalfChords[rowIdx]
+                if (chord < 0 || chord > radiusPx) return false
+                val kRow = rowIdx * diameter
+                for (dx in -radiusPx..radiusPx) {
+                    val weight = kernel[kRow + (dx + radiusPx)]
+                    if (weight > 0f) {
+                        sawPositive = true
+                        if (abs(dx) > chord) {
+                            return false
+                        }
+                    }
+                }
+            }
+            return sawPositive
         }
 
         private val COLOR_LUT: IntArray = IntArray(COLOR_LUT_SIZE) { idx ->
@@ -270,13 +487,19 @@ class RadarHeatmapTileProvider(
 
         private val scratchLocal = ThreadLocal.withInitial { TileScratchBuffers() }
 
-        fun latLngToWorldFraction(lat: Double, lng: Double): Pair<Double, Double> {
-            val safeLat = if (lat.isFinite()) lat.coerceIn(-85.0511, 85.0511) else 0.0
+        internal fun lngToWorldX(lng: Double): Double {
             val safeLng = if (lng.isFinite()) lng.coerceIn(-180.0, 180.0) else 0.0
+            return (0.5 + safeLng / 360.0).coerceIn(0.0, 1.0)
+        }
+
+        internal fun latToWorldY(lat: Double): Double {
+            val safeLat = if (lat.isFinite()) lat.coerceIn(-85.0511, 85.0511) else 0.0
             val siny = sin(Math.toRadians(safeLat)).coerceIn(-0.9999, 0.9999)
-            val x = (0.5 + safeLng / 360.0).coerceIn(0.0, 1.0)
-            val y = (0.5 - ln((1.0 + siny) / (1.0 - siny)) / (4.0 * PI)).coerceIn(0.0, 1.0)
-            return x to y
+            return (0.5 - ln((1.0 + siny) / (1.0 - siny)) / (4.0 * PI)).coerceIn(0.0, 1.0)
+        }
+
+        fun latLngToWorldFraction(lat: Double, lng: Double): Pair<Double, Double> {
+            return lngToWorldX(lng) to latToWorldY(lat)
         }
 
         fun normalizeDensity(rawDensity: Float): Float {
@@ -413,6 +636,43 @@ class RadarHeatmapTileProvider(
             ) > tolerance
         }
 
+        private fun isEncounterFilterEligible(enc: AlertEncounter): Boolean {
+            return !enc.isJunked && !enc.isBsmFlagged && !enc.isMovingFollowSource
+        }
+
+        internal fun shouldRefreshLiveEncounterHeatmapEntry(
+            previous: AlertEncounter?,
+            candidate: AlertEncounter,
+            positionToleranceMeters: Double = 8.0
+        ): Boolean {
+            if (previous == null) return true
+            if (isEncounterFilterEligible(previous) != isEncounterFilterEligible(candidate)) return true
+            if (previous.band != candidate.band) return true
+            if (sessionWeightFor(previous).toBits() != sessionWeightFor(candidate).toBits()) return true
+            if (!previous.lat.isFinite() || !previous.lng.isFinite() ||
+                !candidate.lat.isFinite() || !candidate.lng.isFinite()
+            ) {
+                return previous.lat.toBits() != candidate.lat.toBits() ||
+                    previous.lng.toBits() != candidate.lng.toBits()
+            }
+            val tolerance = if (positionToleranceMeters.isFinite()) {
+                positionToleranceMeters.coerceAtLeast(0.0)
+            } else {
+                0.0
+            }
+            if (previous.lat.toBits() == candidate.lat.toBits() &&
+                previous.lng.toBits() == candidate.lng.toBits()
+            ) {
+                return false
+            }
+            return haversineDistanceMeters(
+                lat1 = previous.lat,
+                lng1 = previous.lng,
+                lat2 = candidate.lat,
+                lng2 = candidate.lng
+            ) > tolerance
+        }
+
         private fun computeSabreSignature(alerts: List<SabreHistoricalAlert>): Int {
             var hash = alerts.size
             for (i in alerts.indices) {
@@ -426,24 +686,46 @@ class RadarHeatmapTileProvider(
             return hash
         }
 
-        private fun projectSabreAndSort(alerts: List<SabreHistoricalAlert>): Array<ProjectedHeatPoint> {
-            if (alerts.isEmpty()) return emptyArray()
-            val seenIds = HashSet<String>(alerts.size)
-            val projected = ArrayList<ProjectedHeatPoint>(alerts.size)
+        internal fun projectSabreAndSort(
+            alerts: List<SabreHistoricalAlert>,
+            inputsAreUniqueById: Boolean = false
+        ): ProjectedHeatPointsSoA {
+            if (alerts.isEmpty()) return ProjectedHeatPointsSoA.EMPTY
+            val cap = alerts.size
+            val seenIds = if (inputsAreUniqueById) null else HashSet<String>(cap)
+            val rawWx = DoubleArray(cap)
+            val rawWy = DoubleArray(cap)
+            val rawWeight = FloatArray(cap)
+            var count = 0
             for (i in alerts.indices) {
                 val alert = alerts[i]
-                if (!seenIds.add(alert.id)) continue
+                if (seenIds != null && !seenIds.add(alert.id)) continue
                 if (!alert.lat.isFinite() || !alert.lng.isFinite() ||
                     alert.lat !in -90.0..90.0 || alert.lng !in -180.0..180.0
                 ) {
                     continue
                 }
-                val (wx, wy) = latLngToWorldFraction(alert.lat, alert.lng)
-                val weight = (alert.threatWeight.toFloat() / 3.5f).coerceIn(0.30f, 1.85f)
-                projected.add(ProjectedHeatPoint(wx = wx, wy = wy, weight = weight))
+                rawWx[count] = lngToWorldX(alert.lng)
+                rawWy[count] = latToWorldY(alert.lat)
+                rawWeight[count] = (alert.threatWeight.toFloat() / 3.5f).coerceIn(0.30f, 1.85f)
+                count++
             }
-            projected.sortBy { it.wx }
-            return projected.toTypedArray()
+            if (count == 0) return ProjectedHeatPointsSoA.EMPTY
+            val order = stableMergeSortIndicesByWx(rawWx, count)
+            val sortedWx = DoubleArray(count)
+            val sortedWy = DoubleArray(count)
+            val sortedWeight = FloatArray(count)
+            for (outIdx in 0 until count) {
+                val srcIdx = order[outIdx]
+                sortedWx[outIdx] = rawWx[srcIdx]
+                sortedWy[outIdx] = rawWy[srcIdx]
+                sortedWeight[outIdx] = rawWeight[srcIdx]
+            }
+            return ProjectedHeatPointsSoA(
+                wx = sortedWx,
+                wy = sortedWy,
+                weight = sortedWeight
+            )
         }
 
         private fun computeSignature(encounters: List<AlertEncounter>): Int {
@@ -457,7 +739,7 @@ class RadarHeatmapTileProvider(
                 hash = 31 * hash + e.band.ordinal
                 hash = 31 * hash + if (e.isInstantOn) 1 else 0
                 hash = 31 * hash + if (e.sabreCorroborated) 1 else 0
-                hash = 31 * hash + e.tags.hashCode()
+                hash = 31 * hash + if (isEncounterFilterEligible(e)) 1 else 0
             }
             return hash
         }
@@ -481,38 +763,53 @@ class RadarHeatmapTileProvider(
             return (bandBase + peakBonus + threatBonus).coerceIn(0.55f, 1.45f)
         }
 
-        private fun projectAndSort(encounters: List<AlertEncounter>): Array<ProjectedHeatPoint> {
-            if (encounters.isEmpty()) return emptyArray()
-            val seenIds = HashSet<String>(encounters.size)
-            val projected = ArrayList<ProjectedHeatPoint>(encounters.size)
-            for (i in encounters.indices) {
-                val enc = encounters[i]
-                if (!seenIds.add(enc.id)) continue
-                if (enc.isJunked || enc.isBsmFlagged || enc.isMovingFollowSource) continue
-                if (!enc.lat.isFinite() || !enc.lng.isFinite() ||
-                    enc.lat !in -90.0..90.0 || enc.lng !in -180.0..180.0
-                ) {
-                    continue
-                }
-                val (wx, wy) = latLngToWorldFraction(enc.lat, enc.lng)
-                projected.add(ProjectedHeatPoint(wx = wx, wy = wy, weight = sessionWeightFor(enc)))
-            }
-            projected.sortBy { it.wx }
-            return projected.toTypedArray()
+        private fun hasValidEncounterCoordinates(enc: AlertEncounter): Boolean {
+            return enc.lat.isFinite() &&
+                enc.lng.isFinite() &&
+                enc.lat in -90.0..90.0 &&
+                enc.lng in -180.0..180.0
         }
 
-        private fun lowerBoundX(points: Array<ProjectedHeatPoint>, targetX: Double): Int {
-            var lo = 0
-            var hi = points.size
-            while (lo < hi) {
-                val mid = (lo + hi) ushr 1
-                if (points[mid].wx < targetX) {
-                    lo = mid + 1
-                } else {
-                    hi = mid
-                }
+        private fun isRenderableEncounter(enc: AlertEncounter): Boolean {
+            return isEncounterFilterEligible(enc) && hasValidEncounterCoordinates(enc)
+        }
+
+        internal fun projectAndSort(
+            encounters: List<AlertEncounter>,
+            inputsAreUniqueById: Boolean = false
+        ): ProjectedHeatPointsSoA {
+            if (encounters.isEmpty()) return ProjectedHeatPointsSoA.EMPTY
+            val cap = encounters.size
+            val seenIds = if (inputsAreUniqueById) null else HashSet<String>(cap)
+            val rawWx = DoubleArray(cap)
+            val rawWy = DoubleArray(cap)
+            val rawWeight = FloatArray(cap)
+            var count = 0
+            for (i in encounters.indices) {
+                val enc = encounters[i]
+                if (seenIds != null && !seenIds.add(enc.id)) continue
+                if (!isRenderableEncounter(enc)) continue
+                rawWx[count] = lngToWorldX(enc.lng)
+                rawWy[count] = latToWorldY(enc.lat)
+                rawWeight[count] = sessionWeightFor(enc)
+                count++
             }
-            return lo
+            if (count == 0) return ProjectedHeatPointsSoA.EMPTY
+            val order = stableMergeSortIndicesByWx(rawWx, count)
+            val sortedWx = DoubleArray(count)
+            val sortedWy = DoubleArray(count)
+            val sortedWeight = FloatArray(count)
+            for (outIdx in 0 until count) {
+                val srcIdx = order[outIdx]
+                sortedWx[outIdx] = rawWx[srcIdx]
+                sortedWy[outIdx] = rawWy[srcIdx]
+                sortedWeight[outIdx] = rawWeight[srcIdx]
+            }
+            return ProjectedHeatPointsSoA(
+                wx = sortedWx,
+                wy = sortedWy,
+                weight = sortedWeight
+            )
         }
     }
 
@@ -534,7 +831,7 @@ class RadarHeatmapTileProvider(
                 mutationSeq++
                 historicalEncounters.clear()
                 liveAppendedEncounters.clear()
-                projectedPoints = emptyArray()
+                projectedPoints = ProjectedHeatPointsSoA.EMPTY
                 lastDatasetSignature = 0
                 lastInputCount = 0
                 if (hadData) {
@@ -546,7 +843,7 @@ class RadarHeatmapTileProvider(
             historicalEncounters.clear()
             for (i in updated.indices) {
                 val enc = updated[i]
-                if (!enc.isJunked && !enc.isBsmFlagged && !enc.isMovingFollowSource) {
+                if (isRenderableEncounter(enc)) {
                     historicalEncounters[enc.id] = enc
                 }
                 liveAppendedEncounters.remove(enc.id)
@@ -559,7 +856,7 @@ class RadarHeatmapTileProvider(
             seq = ++mutationSeq
         }
 
-        val nextProjected = projectAndSort(merged)
+        val nextProjected = projectAndSort(merged, inputsAreUniqueById = true)
 
         return synchronized(dataLock) {
             if (seq != mutationSeq) {
@@ -589,24 +886,28 @@ class RadarHeatmapTileProvider(
             var anyAdded = false
             for (i in live.indices) {
                 val enc = live[i]
-                if (enc.isJunked || enc.isBsmFlagged || enc.isMovingFollowSource) continue
-                if (!enc.lat.isFinite() || !enc.lng.isFinite() ||
-                    enc.lat !in -90.0..90.0 || enc.lng !in -180.0..180.0
-                ) {
+                if (!hasValidEncounterCoordinates(enc)) continue
+                val prev = liveAppendedEncounters[enc.id] ?: historicalEncounters[enc.id]
+                if (!isEncounterFilterEligible(enc)) {
+                    if (prev != null &&
+                        isEncounterFilterEligible(prev) &&
+                        shouldRefreshLiveEncounterHeatmapEntry(previous = prev, candidate = enc)
+                    ) {
+                        if (historicalEncounters.containsKey(enc.id)) {
+                            liveAppendedEncounters[enc.id] = enc
+                        } else {
+                            liveAppendedEncounters.remove(enc.id)
+                        }
+                        anyAdded = true
+                    }
                     continue
                 }
-                val prev = liveAppendedEncounters[enc.id] ?: historicalEncounters[enc.id]
-                if (prev != enc) {
+                if (shouldRefreshLiveEncounterHeatmapEntry(previous = prev, candidate = enc)) {
                     liveAppendedEncounters[enc.id] = enc
                     anyAdded = true
                 }
             }
             if (!anyAdded) return false
-            // Cap in-memory live delta buffer so long drives stay bounded
-            while (liveAppendedEncounters.size > 256) {
-                val oldestKey = liveAppendedEncounters.keys.firstOrNull() ?: break
-                liveAppendedEncounters.remove(oldestKey)
-            }
             merged = buildMergedEncountersLocked()
             newSig = computeSignature(merged)
             if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
@@ -615,7 +916,7 @@ class RadarHeatmapTileProvider(
             seq = ++mutationSeq
         }
 
-        val nextProjected = projectAndSort(merged)
+        val nextProjected = projectAndSort(merged, inputsAreUniqueById = true)
 
         return synchronized(dataLock) {
             if (seq != mutationSeq) {
@@ -647,7 +948,7 @@ class RadarHeatmapTileProvider(
                 mutationSeq++
                 historicalSabreAlerts.clear()
                 liveAppendedSabreAlerts.clear()
-                projectedPoints = emptyArray()
+                projectedPoints = ProjectedHeatPointsSoA.EMPTY
                 lastDatasetSignature = 0
                 lastInputCount = 0
                 if (hadData) {
@@ -670,7 +971,7 @@ class RadarHeatmapTileProvider(
             seq = ++mutationSeq
         }
 
-        val nextProjected = projectSabreAndSort(merged)
+        val nextProjected = projectSabreAndSort(merged, inputsAreUniqueById = true)
 
         return synchronized(dataLock) {
             if (seq != mutationSeq) {
@@ -712,10 +1013,6 @@ class RadarHeatmapTileProvider(
                 }
             }
             if (!anyAdded) return false
-            while (liveAppendedSabreAlerts.size > 256) {
-                val oldestKey = liveAppendedSabreAlerts.keys.firstOrNull() ?: break
-                liveAppendedSabreAlerts.remove(oldestKey)
-            }
             merged = buildMergedSabreLocked()
             newSig = computeSabreSignature(merged)
             if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
@@ -724,7 +1021,7 @@ class RadarHeatmapTileProvider(
             seq = ++mutationSeq
         }
 
-        val nextProjected = projectSabreAndSort(merged)
+        val nextProjected = projectSabreAndSort(merged, inputsAreUniqueById = true)
 
         return synchronized(dataLock) {
             if (seq != mutationSeq) {
@@ -749,7 +1046,7 @@ class RadarHeatmapTileProvider(
         liveAppendedEncounters.clear()
         historicalSabreAlerts.clear()
         liveAppendedSabreAlerts.clear()
-        projectedPoints = emptyArray()
+        projectedPoints = ProjectedHeatPointsSoA.EMPTY
         lastDatasetSignature = 0
         lastInputCount = 0
         if (hadData) {
@@ -760,18 +1057,206 @@ class RadarHeatmapTileProvider(
 
     private fun buildMergedEncountersLocked(): List<AlertEncounter> {
         if (liveAppendedEncounters.isEmpty()) return ArrayList(historicalEncounters.values)
-        val combined = LinkedHashMap<String, AlertEncounter>(historicalEncounters.size + liveAppendedEncounters.size)
-        combined.putAll(historicalEncounters)
-        combined.putAll(liveAppendedEncounters)
-        return ArrayList(combined.values)
+        if (historicalEncounters.isEmpty()) return ArrayList(liveAppendedEncounters.values)
+        val out = ArrayList<AlertEncounter>(historicalEncounters.size + liveAppendedEncounters.size)
+        for (h in historicalEncounters.values) {
+            out.add(liveAppendedEncounters[h.id] ?: h)
+        }
+        for (live in liveAppendedEncounters.values) {
+            if (!historicalEncounters.containsKey(live.id)) {
+                out.add(live)
+            }
+        }
+        return out
     }
 
     private fun buildMergedSabreLocked(): List<SabreHistoricalAlert> {
         if (liveAppendedSabreAlerts.isEmpty()) return ArrayList(historicalSabreAlerts.values)
-        val combined = LinkedHashMap<String, SabreHistoricalAlert>(historicalSabreAlerts.size + liveAppendedSabreAlerts.size)
-        combined.putAll(historicalSabreAlerts)
-        combined.putAll(liveAppendedSabreAlerts)
-        return ArrayList(combined.values)
+        if (historicalSabreAlerts.isEmpty()) return ArrayList(liveAppendedSabreAlerts.values)
+        val out = ArrayList<SabreHistoricalAlert>(historicalSabreAlerts.size + liveAppendedSabreAlerts.size)
+        for (h in historicalSabreAlerts.values) {
+            out.add(liveAppendedSabreAlerts[h.id] ?: h)
+        }
+        for (live in liveAppendedSabreAlerts.values) {
+            if (!historicalSabreAlerts.containsKey(live.id)) {
+                out.add(live)
+            }
+        }
+        return out
+    }
+
+    internal fun hasAnyPointForTile(
+        x: Int,
+        y: Int,
+        zoom: Int,
+        maxScanPoints: Int = 512
+    ): Boolean {
+        val snapshot = projectedPoints
+        if (snapshot.isEmpty() || zoom < MIN_TILE_ZOOM || zoom > MAX_TILE_ZOOM) {
+            return false
+        }
+        val nInt = 1 shl zoom
+        if (y < 0 || y >= nInt) return false
+        val wrappedX = ((x % nInt) + nInt) % nInt
+        val n = nInt.toDouble()
+        val radiusPx = resolveKernelRadiusPx(zoom)
+        val marginFrac = computeTileQueryMarginFraction(radiusPx, zoom)
+        val tileMinX = wrappedX / n - marginFrac
+        val tileMaxX = (wrappedX + 1) / n + marginFrac
+        val tileMinY = y / n - marginFrac
+        val tileMaxY = (y + 1) / n + marginFrac
+        return hasAnyPointInWorldRect(
+            snapshot = snapshot,
+            queryMinX = tileMinX,
+            queryMaxX = tileMaxX,
+            queryMinY = tileMinY,
+            queryMaxY = tileMaxY,
+            maxScanPoints = maxScanPoints
+        )
+    }
+
+    internal fun hasAnyPointForTileGrid(
+        minTx: Int,
+        maxTx: Int,
+        minTy: Int,
+        maxTy: Int,
+        zoom: Int,
+        maxScanPoints: Int = 512
+    ): Boolean {
+        val snapshot = projectedPoints
+        if (snapshot.isEmpty() || zoom < MIN_TILE_ZOOM || zoom > MAX_TILE_ZOOM) {
+            return false
+        }
+        if (minTx > maxTx || minTy > maxTy) return false
+        val nInt = 1 shl zoom
+        if (maxTy < 0 || minTy >= nInt) return false
+        val clampedMinTy = minTy.coerceIn(0, nInt - 1)
+        val clampedMaxTy = maxTy.coerceIn(0, nInt - 1)
+        val n = nInt.toDouble()
+        val radiusPx = resolveKernelRadiusPx(zoom)
+        val marginFrac = computeTileQueryMarginFraction(radiusPx, zoom)
+        val spanX = maxTx.toLong() - minTx.toLong() + 1L
+        val gridMinX: Double
+        val gridMaxX: Double
+        if (spanX >= nInt.toLong()) {
+            gridMinX = -marginFrac
+            gridMaxX = 1.0 + marginFrac
+        } else {
+            val wrappedMinTx = ((minTx % nInt) + nInt) % nInt
+            val unwrappedMaxTx = wrappedMinTx + spanX.toInt() - 1
+            gridMinX = wrappedMinTx / n - marginFrac
+            gridMaxX = (unwrappedMaxTx + 1) / n + marginFrac
+        }
+        val gridMinY = clampedMinTy / n - marginFrac
+        val gridMaxY = (clampedMaxTy + 1) / n + marginFrac
+        return hasAnyPointInWorldRect(
+            snapshot = snapshot,
+            queryMinX = gridMinX,
+            queryMaxX = gridMaxX,
+            queryMinY = gridMinY,
+            queryMaxY = gridMaxY,
+            maxScanPoints = maxScanPoints
+        )
+    }
+
+    private fun hasAnyPointInWorldRect(
+        snapshot: ProjectedHeatPointsSoA,
+        queryMinX: Double,
+        queryMaxX: Double,
+        queryMinY: Double,
+        queryMaxY: Double,
+        maxScanPoints: Int
+    ): Boolean {
+        var scanned = scanWorldXBandForPoint(
+            snapshot = snapshot,
+            rangeMinX = queryMinX,
+            rangeMaxX = queryMaxX,
+            wxShift = 0.0,
+            queryMinX = queryMinX,
+            queryMaxX = queryMaxX,
+            queryMinY = queryMinY,
+            queryMaxY = queryMaxY,
+            initialScanned = 0,
+            maxScanPoints = maxScanPoints
+        )
+        if (scanned < 0) return true
+        val coversFullWorldX = queryMinX <= 0.0 && queryMaxX >= 1.0
+        if (!coversFullWorldX) {
+            if (queryMinX < 0.0) {
+                scanned = scanWorldXBandForPoint(
+                    snapshot = snapshot,
+                    rangeMinX = 1.0 + queryMinX,
+                    rangeMaxX = 1.0,
+                    wxShift = -1.0,
+                    queryMinX = queryMinX,
+                    queryMaxX = queryMaxX,
+                    queryMinY = queryMinY,
+                    queryMaxY = queryMaxY,
+                    initialScanned = scanned,
+                    maxScanPoints = maxScanPoints
+                )
+                if (scanned < 0) return true
+            }
+            if (queryMaxX > 1.0) {
+                scanned = scanWorldXBandForPoint(
+                    snapshot = snapshot,
+                    rangeMinX = 0.0,
+                    rangeMaxX = queryMaxX - 1.0,
+                    wxShift = 1.0,
+                    queryMinX = queryMinX,
+                    queryMaxX = queryMaxX,
+                    queryMinY = queryMinY,
+                    queryMaxY = queryMaxY,
+                    initialScanned = scanned,
+                    maxScanPoints = maxScanPoints
+                )
+                if (scanned < 0) return true
+            }
+        }
+        return false
+    }
+
+    private fun scanWorldXBandForPoint(
+        snapshot: ProjectedHeatPointsSoA,
+        rangeMinX: Double,
+        rangeMaxX: Double,
+        wxShift: Double,
+        queryMinX: Double,
+        queryMaxX: Double,
+        queryMinY: Double,
+        queryMaxY: Double,
+        initialScanned: Int,
+        maxScanPoints: Int
+    ): Int {
+        if (rangeMinX > rangeMaxX) return initialScanned
+        val clampedMinX = rangeMinX.coerceIn(0.0, 1.0)
+        val clampedMaxX = rangeMaxX.coerceIn(0.0, 1.0)
+        if (clampedMinX > clampedMaxX) return initialScanned
+        val wxArr = snapshot.wx
+        val wyArr = snapshot.wy
+        val size = wxArr.size
+        var scanned = initialScanned
+        var idx = lowerBoundX(wxArr, clampedMinX)
+        while (idx < size) {
+            val ptWx = wxArr[idx]
+            if (ptWx > clampedMaxX) break
+            scanned++
+            if (scanned > maxScanPoints) {
+                return -1
+            }
+            val shiftedWx = ptWx + wxShift
+            val ptWy = wyArr[idx]
+            if (
+                shiftedWx >= queryMinX &&
+                shiftedWx <= queryMaxX &&
+                ptWy >= queryMinY &&
+                ptWy <= queryMaxY
+            ) {
+                return -1
+            }
+            idx++
+        }
+        return scanned
     }
 
     /**
@@ -819,6 +1304,8 @@ class RadarHeatmapTileProvider(
         val densityScale = resolveZoomDensityScale(zoom)
         val alphaScale = resolveZoomAlphaScale(zoom)
         val kernel = KERNELS_BY_RADIUS_ARRAY.getOrNull(radiusPx) ?: KERNELS_BY_RADIUS.getValue(radiusPx)
+        val rowHalfChords = KERNEL_ROW_HALF_CHORD_BY_RADIUS.getOrNull(radiusPx)
+            ?: buildRowHalfChordsForRadius(radiusPx)
         val diameter = radiusPx * 2 + 1
         val marginFrac = computeTileQueryMarginFraction(radiusPx, zoom)
 
@@ -848,6 +1335,7 @@ class RadarHeatmapTileProvider(
                 radiusPx = radiusPx,
                 diameter = diameter,
                 kernel = kernel,
+                rowHalfChords = rowHalfChords,
                 buffers = activeBuffers
             )
             // Antimeridian bleed across west/east world edges
@@ -865,6 +1353,7 @@ class RadarHeatmapTileProvider(
                     radiusPx = radiusPx,
                     diameter = diameter,
                     kernel = kernel,
+                    rowHalfChords = rowHalfChords,
                     buffers = activeBuffers
                 )
             }
@@ -882,6 +1371,7 @@ class RadarHeatmapTileProvider(
                     radiusPx = radiusPx,
                     diameter = diameter,
                     kernel = kernel,
+                    rowHalfChords = rowHalfChords,
                     buffers = activeBuffers
                 )
             }
@@ -931,8 +1421,18 @@ class RadarHeatmapTileProvider(
                 return null
             }
 
+            val win = computeDirtyPixelTransferWindow(
+                dirtyMinX = dirtyMinX,
+                dirtyMaxX = dirtyMaxX,
+                dirtyMinY = dirtyMinY,
+                dirtyMaxY = dirtyMaxY,
+                stride = TILE_SIZE
+            )
+            if (win.width <= 0 || win.height <= 0) {
+                return null
+            }
             val bitmap = Bitmap.createBitmap(TILE_SIZE, TILE_SIZE, Bitmap.Config.ARGB_8888)
-            bitmap.setPixels(pixels, 0, TILE_SIZE, 0, 0, TILE_SIZE, TILE_SIZE)
+            bitmap.setPixels(pixels, win.offset, TILE_SIZE, dirtyMinX, dirtyMinY, win.width, win.height)
             return bitmap
         } finally {
             activeBuffers.resetDirtyState()
@@ -940,7 +1440,7 @@ class RadarHeatmapTileProvider(
     }
 
     private fun splatWorldXRange(
-        snapshot: Array<ProjectedHeatPoint>,
+        snapshot: ProjectedHeatPointsSoA,
         rangeMinX: Double,
         rangeMaxX: Double,
         wxShift: Double,
@@ -952,27 +1452,39 @@ class RadarHeatmapTileProvider(
         radiusPx: Int,
         diameter: Int,
         kernel: FloatArray,
+        rowHalfChords: IntArray,
         buffers: TileScratchBuffers
     ) {
         if (rangeMinX > rangeMaxX) return
         val clampedMinX = rangeMinX.coerceIn(0.0, 1.0)
         val clampedMaxX = rangeMaxX.coerceIn(0.0, 1.0)
         if (clampedMinX > clampedMaxX) return
-        val startIdx = lowerBoundX(snapshot, clampedMinX)
-        if (startIdx >= snapshot.size || snapshot[startIdx].wx > clampedMaxX) return
+        val wxArr = snapshot.wx
+        val size = wxArr.size
+        val startIdx = lowerBoundX(wxArr, clampedMinX)
+        if (startIdx >= size || wxArr[startIdx] > clampedMaxX) return
 
+        val wyArr = snapshot.wy
+        val weightArr = snapshot.weight
         val localGrid = buffers.grid
+        var dirtyMinX = buffers.dirtyMinX
+        var dirtyMaxX = buffers.dirtyMaxX
+        var dirtyMinY = buffers.dirtyMinY
+        var dirtyMaxY = buffers.dirtyMaxY
+
         var i = startIdx
-        while (i < snapshot.size) {
-            val pt = snapshot[i]
-            if (pt.wx > clampedMaxX) break
+        while (i < size) {
+            val ptWx = wxArr[i]
+            if (ptWx > clampedMaxX) break
+            val ptWy = wyArr[i]
+            val weight = weightArr[i]
             i++
-            if (pt.wy < tileMinY || pt.wy > tileMaxY) continue
+            if (ptWy < tileMinY || ptWy > tileMaxY) continue
 
             // Global integer pixel coordinates guarantee mathematically identical kernel
             // placement across adjacent tiles (zero ±1px seam drift on tile borders).
-            val globalPxX = kotlin.math.round((pt.wx + wxShift) * worldPixelSpan).toLong()
-            val globalPxY = kotlin.math.round(pt.wy * worldPixelSpan).toLong()
+            val globalPxX = kotlin.math.round((ptWx + wxShift) * worldPixelSpan).toLong()
+            val globalPxY = kotlin.math.round(ptWy * worldPixelSpan).toLong()
             val cx = (globalPxX - tileOriginPxX).toInt()
             val cy = (globalPxY - tileOriginPxY).toInt()
 
@@ -982,16 +1494,20 @@ class RadarHeatmapTileProvider(
             val yEnd = min(TILE_SIZE - 1, cy + radiusPx)
             if (xStart > xEnd || yStart > yEnd) continue
 
-            val weight = pt.weight
-            if (xStart < buffers.dirtyMinX) buffers.dirtyMinX = xStart
-            if (xEnd > buffers.dirtyMaxX) buffers.dirtyMaxX = xEnd
-            if (yStart < buffers.dirtyMinY) buffers.dirtyMinY = yStart
-            if (yEnd > buffers.dirtyMaxY) buffers.dirtyMaxY = yEnd
+            if (xStart < dirtyMinX) dirtyMinX = xStart
+            if (xEnd > dirtyMaxX) dirtyMaxX = xEnd
+            if (yStart < dirtyMinY) dirtyMinY = yStart
+            if (yEnd > dirtyMaxY) dirtyMaxY = yEnd
 
             for (py in yStart..yEnd) {
+                val kernelRowIdx = py - cy + radiusPx
+                val chord = rowHalfChords[kernelRowIdx]
+                val rowXStart = max(0, cx - chord)
+                val rowXEnd = min(TILE_SIZE - 1, cx + chord)
+                if (rowXStart > rowXEnd) continue
                 val gridRow = py * TILE_SIZE
-                val kRow = (py - cy + radiusPx) * diameter - cx + radiusPx
-                for (px in xStart..xEnd) {
+                val kRow = kernelRowIdx * diameter - cx + radiusPx
+                for (px in rowXStart..rowXEnd) {
                     val kVal = kernel[kRow + px]
                     if (kVal > 0f) {
                         localGrid[gridRow + px] += weight * kVal
@@ -999,6 +1515,11 @@ class RadarHeatmapTileProvider(
                 }
             }
         }
+
+        buffers.dirtyMinX = dirtyMinX
+        buffers.dirtyMaxX = dirtyMaxX
+        buffers.dirtyMinY = dirtyMinY
+        buffers.dirtyMaxY = dirtyMaxY
     }
 }
 
@@ -1089,23 +1610,27 @@ class HeatmapOsmdroidOverlay(
     private val scopeLock = Any()
     @OptIn(ExperimentalCoroutinesApi::class)
     private val tileRasterDispatcher = Dispatchers.Default.limitedParallelism(2)
+    private val tileRenderExceptionHandler = CoroutineExceptionHandler { _, _ -> }
     @Volatile
     private var renderParentJob: CompletableJob = SupervisorJob()
     @Volatile
     private var generationJob: CompletableJob = SupervisorJob(renderParentJob)
     @Volatile
-    private var renderScope: CoroutineScope = CoroutineScope(generationJob + tileRasterDispatcher)
+    private var renderScope: CoroutineScope =
+        CoroutineScope(generationJob + tileRasterDispatcher + tileRenderExceptionHandler)
     internal val activeGenerationJob: Job
         get() = generationJob
     private val generation = AtomicInteger(0)
     private val lastObservedProviderGeneration = AtomicInteger(tileProvider.cacheGeneration)
-    private val bitmapCache = LruCache<Long, Bitmap>(160)
+    private val bitmapCache = LruCache<Long, Bitmap>(RadarHeatmapTileProvider.TILE_BITMAP_CACHE_CAPACITY)
     private val emptyKeys = Collections.synchronizedSet(HashSet<Long>())
     private val inFlightKeys = Collections.synchronizedSet(HashSet<Long>())
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 255 }
     private val effectiveDrawPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 255 }
     @Volatile
     private var routeOverviewDimmed: Boolean = false
+    @Volatile
+    private var isOverlayDetached: Boolean = false
     private val nwPoint = android.graphics.Point()
     private val sePoint = android.graphics.Point()
     private val nwGeo = GeoPoint(0.0, 0.0)
@@ -1117,6 +1642,13 @@ class HeatmapOsmdroidOverlay(
     private var lastThrottleRefreshAtMs: Long = Long.MIN_VALUE
     @Volatile
     private var lastDrawnZoom: Int = -1
+    private var memoGridProviderGen: Int = Int.MIN_VALUE
+    private var memoGridZoom: Int = Int.MIN_VALUE
+    private var memoGridMinTx: Int = Int.MIN_VALUE
+    private var memoGridMaxTx: Int = Int.MIN_VALUE
+    private var memoGridMinTy: Int = Int.MIN_VALUE
+    private var memoGridMaxTy: Int = Int.MIN_VALUE
+    private var memoGridHasAnyPoint: Boolean = true
 
     private fun packTileKey(gen: Int, providerGen: Int, zoom: Int, tx: Int, ty: Int): Long {
         val genBits = (((gen.toLong() and 0x7FL) shl 8) or (providerGen.toLong() and 0xFFL)) shl 49
@@ -1166,7 +1698,8 @@ class HeatmapOsmdroidOverlay(
         }
         val nextGenJob = SupervisorJob(parent)
         generationJob = nextGenJob
-        return CoroutineScope(nextGenJob + tileRasterDispatcher).also { renderScope = it }
+        return CoroutineScope(nextGenJob + tileRasterDispatcher + tileRenderExceptionHandler)
+            .also { renderScope = it }
     }
 
     internal fun ensureRenderScope(): CoroutineScope {
@@ -1211,32 +1744,61 @@ class HeatmapOsmdroidOverlay(
         return true
     }
 
+    private fun addEmptyTileKey(key: Long) {
+        synchronized(emptyKeys) {
+            if (emptyKeys.size >= RadarHeatmapTileProvider.EMPTY_TILE_KEYS_MAX_CAPACITY) {
+                emptyKeys.clear()
+            }
+            emptyKeys.add(key)
+        }
+    }
+
+    private fun resetMemoizedGridCheck() {
+        memoGridProviderGen = Int.MIN_VALUE
+        memoGridZoom = Int.MIN_VALUE
+        memoGridMinTx = Int.MIN_VALUE
+        memoGridMaxTx = Int.MIN_VALUE
+        memoGridMinTy = Int.MIN_VALUE
+        memoGridMaxTy = Int.MIN_VALUE
+        memoGridHasAnyPoint = true
+    }
+
     /**
      * Synchronizes this overlay's in-memory tile cache with [RadarHeatmapTileProvider.cacheGeneration]
      * so any dataset commit or filter update automatically evicts all visible and neighboring tiles.
      */
-    internal fun syncProviderGenerationIfChanged(mapView: MapView?): Boolean {
+    internal fun syncProviderGenerationIfChanged(
+        mapView: MapView?,
+        postRedraw: Boolean = true
+    ): Boolean {
         val providerGen = tileProvider.cacheGeneration
         val prev = lastObservedProviderGeneration.getAndSet(providerGen)
         if (prev != providerGen) {
-            invalidateTiles(mapView)
+            invalidateTilesInternal(mapView, postRedraw = postRedraw)
             return true
         }
         return false
     }
 
     fun invalidateTiles(mapView: MapView?) {
+        invalidateTilesInternal(mapView, postRedraw = true)
+    }
+
+    private fun invalidateTilesInternal(mapView: MapView?, postRedraw: Boolean) {
         lastObservedProviderGeneration.set(tileProvider.cacheGeneration)
-        generation.incrementAndGet()
         synchronized(scopeLock) {
+            generation.incrementAndGet()
             rotateGenerationScopeLocked()
+            bitmapCache.evictAll()
+            emptyKeys.clear()
+            inFlightKeys.clear()
         }
-        bitmapCache.evictAll()
-        emptyKeys.clear()
-        inFlightKeys.clear()
         lastThrottleRefreshAtMs = Long.MIN_VALUE
         lastDrawnZoom = -1
-        mapView?.postInvalidate()
+        resetMemoizedGridCheck()
+        if (postRedraw) {
+            mapView?.postInvalidate()
+        }
     }
 
     /**
@@ -1272,25 +1834,32 @@ class HeatmapOsmdroidOverlay(
     }
 
     override fun onDetach(mapView: MapView?) {
-        generation.incrementAndGet()
         synchronized(scopeLock) {
+            isOverlayDetached = true
+            generation.incrementAndGet()
             generationJob.cancelChildren()
             generationJob.cancel()
             renderParentJob.cancelChildren()
             renderParentJob.cancel()
             renderScope.cancel()
+            bitmapCache.evictAll()
+            emptyKeys.clear()
+            inFlightKeys.clear()
         }
-        bitmapCache.evictAll()
-        emptyKeys.clear()
-        inFlightKeys.clear()
         lastDrawnZoom = -1
+        resetMemoizedGridCheck()
         super.onDetach(mapView)
     }
 
     override fun draw(canvas: Canvas, mapView: MapView, shadow: Boolean) {
         if (shadow || !isEnabled || !tileProvider.hasData()) return
+        if (isOverlayDetached) {
+            synchronized(scopeLock) {
+                isOverlayDetached = false
+            }
+        }
         // Always flush stale visible + neighbor tiles if tileProvider committed a new generation
-        syncProviderGenerationIfChanged(mapView)
+        syncProviderGenerationIfChanged(mapView, postRedraw = false)
         val bbox = mapView.boundingBox ?: return
         resolveEffectiveTileGridInto(mapView.zoomLevelDouble, bbox, gridBoundsScratch)
         val zoom = gridBoundsScratch.zoom
@@ -1298,25 +1867,54 @@ class HeatmapOsmdroidOverlay(
         if (prevZoom >= 0 && abs(zoom - prevZoom) >= TRANSITION_ZOOM_JUMP_THRESHOLD) {
             // Abrupt multi-level zoom jump (e.g., Route Overview -> active street zoom): clear
             // stale zoomed-out tiles locally one-shot without bumping shared provider generation.
-            invalidateTiles(mapView)
+            invalidateTilesInternal(mapView, postRedraw = false)
         }
         lastDrawnZoom = zoom
+        val activeScope = ensureRenderScope()
         val minTx = gridBoundsScratch.minTx
         val maxTx = gridBoundsScratch.maxTx
         val minTy = gridBoundsScratch.minTy
         val maxTy = gridBoundsScratch.maxTy
+        if (minTx > maxTx || minTy > maxTy) return
+        val providerGen = tileProvider.cacheGeneration
+        val gridHasAnyPoint = if (
+            providerGen == memoGridProviderGen &&
+            zoom == memoGridZoom &&
+            minTx == memoGridMinTx &&
+            maxTx == memoGridMaxTx &&
+            minTy == memoGridMinTy &&
+            maxTy == memoGridMaxTy
+        ) {
+            memoGridHasAnyPoint
+        } else {
+            val computed = tileProvider.hasAnyPointForTileGrid(
+                minTx = minTx,
+                maxTx = maxTx,
+                minTy = minTy,
+                maxTy = maxTy,
+                zoom = zoom
+            )
+            memoGridProviderGen = providerGen
+            memoGridZoom = zoom
+            memoGridMinTx = minTx
+            memoGridMaxTx = maxTx
+            memoGridMinTy = minTy
+            memoGridMaxTy = maxTy
+            memoGridHasAnyPoint = computed
+            computed
+        }
+        if (!gridHasAnyPoint) return
+
         val n = 1 shl zoom
         val gen = generation.get()
-        val providerGen = tileProvider.cacheGeneration
         val projection = mapView.projection
-        val activeScope = ensureRenderScope()
         val drawAlpha = currentEffectiveDrawAlpha()
         if (effectiveDrawPaint.alpha != drawAlpha) {
             effectiveDrawPaint.alpha = drawAlpha
         }
 
+        var latN = tileYToLat(minTy, n)
         for (ty in minTy..maxTy) {
-            val latN = tileYToLat(ty, n)
             val latS = tileYToLat(ty + 1, n)
             for (tx in minTx..maxTx) {
                 val key = packTileKey(gen, providerGen, zoom, tx, ty)
@@ -1324,39 +1922,77 @@ class HeatmapOsmdroidOverlay(
                 if (cached != null && !cached.isRecycled) {
                     drawTileBitmap(canvas, projection, cached, null, latN, latS, tx, n)
                 } else if (!emptyKeys.contains(key)) {
-                    // Draw scaled parent tile from the SAME generation ONLY while exact zoom tile
-                    // is still pending (never over a tile already confirmed empty at this zoom).
-                    val drewParentFallback = drawParentFallbackIfCached(
-                        canvas, projection, gen, providerGen, zoom, tx, ty, latN, latS, n
-                    )
+                    if (!tileProvider.hasAnyPointForTile(tx, ty, zoom)) {
+                        addEmptyTileKey(key)
+                    } else {
+                        // Draw scaled parent tile from the SAME generation ONLY while exact zoom tile
+                        // is still pending (never over a tile already confirmed empty at this zoom).
+                        val drewParentFallback = drawParentFallbackIfCached(
+                            canvas, projection, gen, providerGen, zoom, tx, ty, latN, latS, n
+                        )
 
-                    if (inFlightKeys.add(key)) {
-                        activeScope.launch {
-                            try {
-                                if (!isActive || gen != generation.get() || providerGen != tileProvider.cacheGeneration) {
-                                    return@launch
-                                }
-                                val bmp = tileProvider.getTileBitmap(tx, ty, zoom)
-                                if (!isActive || gen != generation.get() || providerGen != tileProvider.cacheGeneration) {
-                                    bmp?.recycle()
-                                    return@launch
-                                }
-                                if (bmp == null) {
-                                    emptyKeys.add(key)
-                                    if (drewParentFallback) {
+                        if (inFlightKeys.add(key)) {
+                            activeScope.launch {
+                                try {
+                                    if (
+                                        !RadarHeatmapTileProvider.shouldCommitWorkerTile(
+                                            isCoroutineActive = isActive,
+                                            isOverlayDetached = isOverlayDetached,
+                                            workerGen = gen,
+                                            currentOverlayGen = generation.get(),
+                                            workerProviderGen = providerGen,
+                                            currentProviderGen = tileProvider.cacheGeneration
+                                        )
+                                    ) {
+                                        return@launch
+                                    }
+                                    val (outcome, bmp) = RadarHeatmapTileProvider.runTileRenderSafely {
+                                        tileProvider.getTileBitmap(tx, ty, zoom)
+                                    }
+                                    var shouldPostInvalidate = false
+                                    synchronized(scopeLock) {
+                                        val canCommit = RadarHeatmapTileProvider.shouldCommitWorkerTile(
+                                            isCoroutineActive = isActive,
+                                            isOverlayDetached = isOverlayDetached,
+                                            workerGen = gen,
+                                            currentOverlayGen = generation.get(),
+                                            workerProviderGen = providerGen,
+                                            currentProviderGen = tileProvider.cacheGeneration
+                                        )
+                                        if (!canCommit) {
+                                            bmp?.recycle()
+                                        } else {
+                                            when (outcome) {
+                                                RadarHeatmapTileProvider.Companion.TileRenderOutcome.RENDERED -> {
+                                                    if (bmp != null) {
+                                                        bitmapCache.put(key, bmp)
+                                                        shouldPostInvalidate = true
+                                                    }
+                                                }
+                                                RadarHeatmapTileProvider.Companion.TileRenderOutcome.EMPTY -> {
+                                                    addEmptyTileKey(key)
+                                                    if (drewParentFallback) {
+                                                        shouldPostInvalidate = true
+                                                    }
+                                                }
+                                                RadarHeatmapTileProvider.Companion.TileRenderOutcome.FAILED_TRANSIENT -> {
+                                                    bmp?.recycle()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (shouldPostInvalidate) {
                                         mapView.postInvalidate()
                                     }
-                                } else {
-                                    bitmapCache.put(key, bmp)
-                                    mapView.postInvalidate()
+                                } finally {
+                                    inFlightKeys.remove(key)
                                 }
-                            } finally {
-                                inFlightKeys.remove(key)
                             }
                         }
                     }
                 }
             }
+            latN = latS
         }
     }
 

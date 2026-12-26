@@ -216,6 +216,26 @@ data class AaVehicleDisplayConfig(
         dialogOffsetYDp = dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP)
     )
 
+    internal fun equalsNormalized(other: AaVehicleDisplayConfig): Boolean {
+        if (this === other) return true
+        return shapeOverride == other.shapeOverride &&
+            sessionBarMode == other.sessionBarMode &&
+            rightControlsLayout == other.rightControlsLayout &&
+            autoWingConfirmed == other.autoWingConfirmed &&
+            topTrimDp.coerceIn(MIN_TOP_TRIM_DP, MAX_TOP_TRIM_DP) ==
+                other.topTrimDp.coerceIn(MIN_TOP_TRIM_DP, MAX_TOP_TRIM_DP) &&
+            leftTrimDp.coerceIn(MIN_LEFT_TRIM_DP, MAX_LEFT_TRIM_DP) ==
+                other.leftTrimDp.coerceIn(MIN_LEFT_TRIM_DP, MAX_LEFT_TRIM_DP) &&
+            rightTrimDp.coerceIn(MIN_RIGHT_TRIM_DP, MAX_RIGHT_TRIM_DP) ==
+                other.rightTrimDp.coerceIn(MIN_RIGHT_TRIM_DP, MAX_RIGHT_TRIM_DP) &&
+            bottomTrimDp.coerceIn(MIN_BOTTOM_TRIM_DP, MAX_BOTTOM_TRIM_DP) ==
+                other.bottomTrimDp.coerceIn(MIN_BOTTOM_TRIM_DP, MAX_BOTTOM_TRIM_DP) &&
+            dialogOffsetXDp.coerceIn(MIN_DIALOG_OFFSET_X_DP, MAX_DIALOG_OFFSET_X_DP) ==
+                other.dialogOffsetXDp.coerceIn(MIN_DIALOG_OFFSET_X_DP, MAX_DIALOG_OFFSET_X_DP) &&
+            dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP) ==
+                other.dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP)
+    }
+
     fun resetTrimsAndOffsetsToZero(keepModeOverrides: Boolean = true): AaVehicleDisplayConfig =
         if (keepModeOverrides) {
             copy(
@@ -497,39 +517,60 @@ data class AaViewportDiagnosticsSnapshot(
      * Strictly excludes [capturedAtMs] and [isLiveSession] so repeated layout callbacks with
      * unchanged geometry do not churn observers or snoop logs.
      */
-    val geometryKey: String
-        get() {
-            val cfg = activeDisplayConfig.normalized()
-            return buildString(192) {
-                append(surfaceWidthPx).append('x').append(surfaceHeightPx)
-                append('@').append(surfaceDpi)
-                append("|vis=").append(visibleBounds.left).append(',')
-                    .append(visibleBounds.top).append(',')
-                    .append(visibleBounds.right).append(',')
-                    .append(visibleBounds.bottom)
-                append("|stb=").append(stableBounds.left).append(',')
-                    .append(stableBounds.top).append(',')
-                    .append(stableBounds.right).append(',')
-                    .append(stableBounds.bottom)
-                append("|det=").append(detectedShape.name)
-                append("|eff=").append(effectiveShape.name)
-                append("|ses=").append(effectiveSessionBarMode.name)
-                append("|rail=").append(effectiveRightControlsLayout.name)
-                append("|wing=").append(useRightWingOverhang)
-                append("|play=").append(playCompliantModeActive)
-                append("|veh=").append(activeVehicleKey)
-                append("|cfg=").append(cfg.shapeOverride.name).append('/')
-                    .append(cfg.sessionBarMode.name).append('/')
-                    .append(cfg.rightControlsLayout.name).append('/')
-                    .append(cfg.topTrimDp).append('/')
-                    .append(cfg.leftTrimDp).append('/')
-                    .append(cfg.rightTrimDp).append('/')
-                    .append(cfg.bottomTrimDp).append('/')
-                    .append(cfg.dialogOffsetXDp).append('/')
-                    .append(cfg.dialogOffsetYDp).append('/')
-                    .append(cfg.autoWingConfirmed)
-            }
+    val geometryKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val cfg = activeDisplayConfig.normalized()
+        buildString(192) {
+            append(surfaceWidthPx).append('x').append(surfaceHeightPx)
+            append('@').append(surfaceDpi)
+            append("|vis=").append(visibleBounds.left).append(',')
+                .append(visibleBounds.top).append(',')
+                .append(visibleBounds.right).append(',')
+                .append(visibleBounds.bottom)
+            append("|stb=").append(stableBounds.left).append(',')
+                .append(stableBounds.top).append(',')
+                .append(stableBounds.right).append(',')
+                .append(stableBounds.bottom)
+            append("|det=").append(detectedShape.name)
+            append("|eff=").append(effectiveShape.name)
+            append("|ses=").append(effectiveSessionBarMode.name)
+            append("|rail=").append(effectiveRightControlsLayout.name)
+            append("|wing=").append(useRightWingOverhang)
+            append("|play=").append(playCompliantModeActive)
+            append("|veh=").append(activeVehicleKey)
+            append("|cfg=").append(cfg.shapeOverride.name).append('/')
+                .append(cfg.sessionBarMode.name).append('/')
+                .append(cfg.rightControlsLayout.name).append('/')
+                .append(cfg.topTrimDp).append('/')
+                .append(cfg.leftTrimDp).append('/')
+                .append(cfg.rightTrimDp).append('/')
+                .append(cfg.bottomTrimDp).append('/')
+                .append(cfg.dialogOffsetXDp).append('/')
+                .append(cfg.dialogOffsetYDp).append('/')
+                .append(cfg.autoWingConfirmed)
         }
+    }
+
+    /**
+     * Zero-allocation structural geometry equality matching `this.geometryKey == other.geometryKey`
+     * across every field serialized into [geometryKey] while ignoring [capturedAtMs] and
+     * [isLiveSession].
+     */
+    fun hasSameGeometryAs(other: AaViewportDiagnosticsSnapshot): Boolean {
+        if (this === other) return true
+        return surfaceWidthPx == other.surfaceWidthPx &&
+            surfaceHeightPx == other.surfaceHeightPx &&
+            surfaceDpi == other.surfaceDpi &&
+            visibleBounds == other.visibleBounds &&
+            stableBounds == other.stableBounds &&
+            detectedShape == other.detectedShape &&
+            effectiveShape == other.effectiveShape &&
+            effectiveSessionBarMode == other.effectiveSessionBarMode &&
+            effectiveRightControlsLayout == other.effectiveRightControlsLayout &&
+            useRightWingOverhang == other.useRightWingOverhang &&
+            playCompliantModeActive == other.playCompliantModeActive &&
+            activeVehicleKey == other.activeVehicleKey &&
+            activeDisplayConfig.equalsNormalized(other.activeDisplayConfig)
+    }
 
     fun asDisconnectedLastSeen(): AaViewportDiagnosticsSnapshot =
         if (!isLiveSession) this else copy(isLiveSession = false)

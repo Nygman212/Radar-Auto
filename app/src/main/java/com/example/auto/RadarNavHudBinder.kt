@@ -28,6 +28,8 @@ import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.TrafficCameraAlertEngine
 import com.example.service.WzSabreBannerManager
 import com.example.state.AaDisplayShapeClass
+import com.example.state.AaDisplayShapeOverride
+import com.example.state.AaVehicleDisplayConfig
 import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.ActiveCameraAlert
 import com.example.state.ActiveNavigationState
@@ -40,8 +42,10 @@ import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
+import com.example.state.EvEfficiencyUnit
 import com.example.state.EvRangeAlertTier
 import com.example.state.EvRangeEstimator
+import com.example.state.EvTelemetryState
 import com.example.state.GpsLossMuteState
 import com.example.state.HeatMapCluster
 import com.example.state.LaserJammerState
@@ -73,11 +77,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import org.osmdroid.views.MapView
@@ -97,6 +104,8 @@ internal class RadarNavHudBinder(
 ) {
     companion object {
         private val STALE_RADAR_TAG_REGEX = Regex("\\bR\\d{1,3}\\b")
+        private val MULTI_BULLET_REGEX = Regex("\\s*•\\s*•\\s*")
+        private val EDGE_BULLET_REGEX = Regex("\\s{2,}")
         private const val TOP_LEFT_INSET_SLIDE_DURATION_MS = 180L
         internal const val POST_SURFACE_REANCHOR_DELAY_MS = 400L
         const val SESSION_ALERT_HIDE_CUSHION_MS: Long = 6_000L
@@ -401,6 +410,171 @@ internal class RadarNavHudBinder(
             )
         }
 
+        /**
+         * Pure-JVM render-key builder for static camera banner emissions, capturing both the
+         * `<= 320 m` critical threshold and live `underLimitMuted` transitions while collapsing
+         * sub-step distance ticks that format identically.
+         */
+        internal fun buildStaticCameraBannerRenderKey(
+            activeCameraAlert: ActiveCameraAlert?,
+            speedMph: Double = 0.0,
+            speedLimitMph: Int? = null,
+            settings: RadarHudSettings = RadarHudSettings(),
+            isDismissed: Boolean = false
+        ): StaticCameraBannerRenderKey {
+            if (activeCameraAlert == null ||
+                !shouldRenderStaticCameraBanner(
+                    activeCameraAlert = activeCameraAlert,
+                    settings = settings,
+                    isDismissed = isDismissed
+                )
+            ) {
+                return StaticCameraBannerRenderKey(
+                    shouldRender = false,
+                    cameraId = null,
+                    type = null,
+                    formattedDistance = null,
+                    isSuppressedByLockout = false,
+                    mrcdConfirmed = false,
+                    isWithinCritical320m = false,
+                    underLimitMuted = false
+                )
+            }
+            val cam = activeCameraAlert.camera
+            val effectiveLimit = cam.speedLimitMph ?: speedLimitMph
+            val underLimitMuted = AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
+                settings = settings,
+                currentSpeedMph = speedMph,
+                speedLimitMph = effectiveLimit
+            )
+            return StaticCameraBannerRenderKey(
+                shouldRender = true,
+                cameraId = cam.id,
+                type = cam.type,
+                formattedDistance = activeCameraAlert.formattedDistance(),
+                isSuppressedByLockout = activeCameraAlert.isSuppressedByLockout,
+                mrcdConfirmed = activeCameraAlert.mrcdConfirmed,
+                isWithinCritical320m = activeCameraAlert.distanceMeters <= 320,
+                underLimitMuted = underLimitMuted
+            )
+        }
+
+        /**
+         * Pure-JVM calm-cruise gate deciding whether `updateHudOverlay()` must refresh the alert
+         * overlay on a speed/limit tick. Returns `true` whenever any live or buffered alert,
+         * static camera, radar bogey, hotspot, or active mute countdown is present.
+         */
+        internal fun shouldRefreshTopRightAlertOnHudTick(
+            anyAlertCardVisible: Boolean = false,
+            hasPrimaryThreat: Boolean = false,
+            hasTopBanner: Boolean = false,
+            hasTrackedBogeys: Boolean = false,
+            hasActiveRadar: Boolean = false,
+            hasHotspotAlert: Boolean = false,
+            hasActiveCameraAlert: Boolean = false,
+            anyClearBufferHolding: Boolean = false,
+            muteCountdownActive: Boolean = false
+        ): Boolean =
+            anyAlertCardVisible ||
+                hasPrimaryThreat ||
+                hasTopBanner ||
+                hasTrackedBogeys ||
+                hasActiveRadar ||
+                hasHotspotAlert ||
+                hasActiveCameraAlert ||
+                anyClearBufferHolding ||
+                muteCountdownActive
+
+        /**
+         * Pure-JVM builder for [ViewportComputeInputKey] using only primitive int/bit/enum/config
+         * inputs with zero `android.graphics.Rect` fields.
+         */
+        internal fun buildViewportComputeInputKey(
+            visLeft: Int = 0,
+            visTop: Int = 0,
+            visRight: Int = 0,
+            visBottom: Int = 0,
+            stableLeft: Int = 0,
+            stableTop: Int = 0,
+            stableRight: Int = 0,
+            stableBottom: Int = 0,
+            surfaceW: Int = 0,
+            surfaceH: Int = 0,
+            surfaceDpi: Int = 0,
+            fallbackDensity: Float = 1.5f,
+            topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE,
+            playCompliant: Boolean = false,
+            displayConfig: AaVehicleDisplayConfig = AaVehicleDisplayConfig.DEFAULT,
+            shapeLatch: AaShapeLatch? = null
+        ): ViewportComputeInputKey = ViewportComputeInputKey(
+            visLeft = visLeft,
+            visTop = visTop,
+            visRight = visRight,
+            visBottom = visBottom,
+            stableLeft = stableLeft,
+            stableTop = stableTop,
+            stableRight = stableRight,
+            stableBottom = stableBottom,
+            surfaceW = surfaceW,
+            surfaceH = surfaceH,
+            surfaceDpi = surfaceDpi,
+            fallbackDensityBits = fallbackDensity.toRawBits(),
+            fontScaleBits = topHudFontScale.toRawBits(),
+            playCompliant = playCompliant,
+            displayConfig = displayConfig,
+            latchedSurfaceKey = shapeLatch?.surfaceKey?.toString().orEmpty(),
+            latchedShape = shapeLatch?.classification?.detectedShape ?: AaDisplayShapeClass.STANDARD_RECT,
+            latchedVisRight = shapeLatch?.latchedVisibleRightPx ?: 0,
+            latchedStableBounds = shapeLatch?.latchedStableBounds ?: ViewportBoundsPx.EMPTY
+        )
+
+        /**
+         * Pure-JVM semantic display-key builder for gating redundant `evTelemetryState` Turn Card
+         * refreshes when only `updatedAtMs` or sub-display floating-point values drift.
+         */
+        internal fun buildEvTurnHudDisplayKey(
+            evTelemetry: EvTelemetryState?,
+            useMetricUnits: Boolean = RadarAppState.settings.value.useMetricUnits,
+            efficiencyUnit: EvEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit(useMetricUnits),
+            nowMs: Long = System.currentTimeMillis()
+        ): EvTurnHudDisplayKey {
+            val isFresh = TurnSubPillBinder.hasActiveEvEfficiencyReadout(evTelemetry, nowMs)
+            if (!isFresh) {
+                return EvTurnHudDisplayKey(
+                    isFreshActive = false,
+                    freeDriveTelemetryText = "",
+                    freeDriveAlertTier = EvRangeAlertTier.NORMAL,
+                    arrivalPercentText = "",
+                    arrivalAlertTier = EvRangeAlertTier.NORMAL,
+                    efficiencySummaryText = ""
+                )
+            }
+            return EvTurnHudDisplayKey(
+                isFreshActive = true,
+                freeDriveTelemetryText = TurnSubPillBinder.formatFreeDriveEvTelemetry(
+                    evTelemetry = evTelemetry,
+                    useMetricUnits = useMetricUnits,
+                    nowMs = nowMs
+                ),
+                freeDriveAlertTier = TurnSubPillBinder.resolveFreeDriveEvAlertTier(
+                    evTelemetry = evTelemetry,
+                    useMetricUnits = useMetricUnits
+                ),
+                arrivalPercentText = TurnSubPillBinder.formatActiveTripArrivalEvPercent(
+                    evTelemetry = evTelemetry,
+                    nowMs = nowMs,
+                    useMetricUnits = useMetricUnits
+                ),
+                arrivalAlertTier = TurnSubPillBinder.resolveArrivalEvAlertTier(evTelemetry),
+                efficiencySummaryText = TurnSubPillBinder.formatEvEfficiencySummary(
+                    evTelemetry = evTelemetry,
+                    useMetricUnits = useMetricUnits,
+                    nowMs = nowMs,
+                    efficiencyUnit = efficiencyUnit
+                )
+            )
+        }
+
         internal fun computeWazeCompositeKeys(
             alertId: String?,
             alertType: SabreAlertType?,
@@ -422,8 +596,8 @@ internal class RadarNavHudBinder(
 
         internal fun stripStaleRadarFooterTag(text: String): String =
             text.replace(STALE_RADAR_TAG_REGEX, "")
-                .replace(Regex("\\s*•\\s*•\\s*"), " • ")
-                .replace(Regex("\\s{2,}"), " ")
+                .replace(MULTI_BULLET_REGEX, " • ")
+                .replace(EDGE_BULLET_REGEX, " ")
                 .trim()
                 .trim('•')
                 .trim()
@@ -1172,14 +1346,22 @@ internal class RadarNavHudBinder(
     private var lastLatchedStableRect: Rect? = null
     private var lastLatchHadVisibleArea: Boolean = false
     private var wingFallbackToSafeBoxActive: Boolean = false
+    private var lastViewportComputeKey: ViewportComputeInputKey? = null
+    private var lastMemoShapeLatch: AaShapeLatch? = null
+    private var lastComputedMetrics: AutoViewportMetrics? = null
     private var lastAppliedTopLeftEvExpanded: Boolean = false
     private var cachedRouteOverviewEvKey: String? = null
     private var cachedRouteOverviewEvEstimate: EvRangeEstimator.RouteEvUsageEstimate? = null
     private var cachedRouteOverviewEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
+    private val telemetrySettingsStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        SettingsStore(screen.carContext.applicationContext)
+    }
+    private val telemetryGaugePersistMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isSyncingHudSafeZones: Boolean = false
     private var isSyncingBottomHudLayout: Boolean = false
     private var isHudSafeZoneSyncPending: Boolean = false
+    private var pendingAutoTelemetrySlotSync: Boolean = false
     private var isBottomHudLayoutSyncPending: Boolean = false
     private var hasExecutedPostSurfaceReanchor: Boolean = false
     private var isPostSurfaceReanchorPending: Boolean = false
@@ -1238,15 +1420,28 @@ internal class RadarNavHudBinder(
 
     private val deferredHudSafeZoneSyncRunnable = Runnable {
         isHudSafeZoneSyncPending = false
-        if (isSyncingHudSafeZones || isSyncingBottomHudLayout) return@Runnable
-        if (screen.osmMapView == null) return@Runnable
+        if (isSyncingHudSafeZones || isSyncingBottomHudLayout) {
+            if (pendingAutoTelemetrySlotSync) {
+                scheduleDeferredHudSafeZoneSync()
+            }
+            return@Runnable
+        }
+        if (screen.osmMapView == null) {
+            pendingAutoTelemetrySlotSync = false
+            return@Runnable
+        }
         if (isHudHierarchyInLayout()) {
             scheduleDeferredHudSafeZoneSync()
             return@Runnable
         }
+        val shouldSyncTelemetrySlot = pendingAutoTelemetrySlotSync
+        pendingAutoTelemetrySlotSync = false
         isSyncingHudSafeZones = true
         try {
             syncDynamicTopClearance()
+            if (shouldSyncTelemetrySlot) {
+                syncAutoTelemetrySlotLayout()
+            }
             syncCompactBottomTickerVisibility()
             syncHudSafeZonesInternal(allowDeferBottomLayout = true)
         } finally {
@@ -1281,7 +1476,10 @@ internal class RadarNavHudBinder(
             screen.hudContainer?.isInLayout == true
     }
 
-    private fun scheduleDeferredHudSafeZoneSync() {
+    internal fun scheduleDeferredHudSafeZoneSync(includeTelemetrySlotSync: Boolean = false) {
+        if (includeTelemetrySlotSync) {
+            pendingAutoTelemetrySlotSync = true
+        }
         if (isHudSafeZoneSyncPending) return
         isHudSafeZoneSyncPending = true
         mainHandler.post(deferredHudSafeZoneSyncRunnable)
@@ -1486,32 +1684,80 @@ internal class RadarNavHudBinder(
                 }
             }
             launch {
-                RadarAppState.activeCameraAlert.drop(1).collect {
-                    updateTopRightAlertOverlay(syncBottomTicker = true)
+                val initAlert = RadarAppState.activeCameraAlert.value
+                var lastCameraBannerKey: StaticCameraBannerRenderKey? = buildStaticCameraBannerRenderKey(
+                    activeCameraAlert = initAlert,
+                    speedMph = screen.speedMph,
+                    speedLimitMph = screen.speedLimitMph,
+                    settings = RadarAppState.settings.value,
+                    isDismissed = initAlert != null &&
+                        RadarAppState.isSabreAlertDismissed(
+                            alertId = initAlert.camera.id,
+                            type = SabreAlertType.CAMERA
+                        )
+                )
+                var lastMrcdSuppressedCamId: String? = initAlert?.camera?.id?.takeIf {
+                    shouldSuppressStaticCameraBannerForLiveMrcdRf(initAlert)
+                }
+                RadarAppState.activeCameraAlert.drop(1).collect { alert ->
+                    val currentSettings = RadarAppState.settings.value
+                    val isDismissed = alert != null &&
+                        RadarAppState.isSabreAlertDismissed(
+                            alertId = alert.camera.id,
+                            type = SabreAlertType.CAMERA
+                        )
+                    val nextKey = buildStaticCameraBannerRenderKey(
+                        activeCameraAlert = alert,
+                        speedMph = screen.speedMph,
+                        speedLimitMph = screen.speedLimitMph,
+                        settings = currentSettings,
+                        isDismissed = isDismissed
+                    )
+                    val nextMrcdSuppressedCamId = alert?.camera?.id?.takeIf {
+                        shouldSuppressStaticCameraBannerForLiveMrcdRf(alert)
+                    }
+                    if (nextKey != lastCameraBannerKey || nextMrcdSuppressedCamId != lastMrcdSuppressedCamId) {
+                        lastCameraBannerKey = nextKey
+                        lastMrcdSuppressedCamId = nextMrcdSuppressedCamId
+                        updateTopRightAlertOverlay(syncBottomTicker = true)
+                    }
                 }
             }
         }
         evTelemetryStateObserverJob?.cancel()
         evTelemetryStateObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
+            var lastEvDisplayKey: EvTurnHudDisplayKey? = buildEvTurnHudDisplayKey(
+                evTelemetry = RadarAppState.evTelemetryState.value
+            )
             launch {
-                RadarAppState.evTelemetryState.drop(1).collect {
-                    updateTurnManeuverOverlay()
+                RadarAppState.evTelemetryState.drop(1).collect { evState ->
+                    val nextEvDisplayKey = buildEvTurnHudDisplayKey(evTelemetry = evState)
+                    if (nextEvDisplayKey != lastEvDisplayKey) {
+                        lastEvDisplayKey = nextEvDisplayKey
+                        updateTurnManeuverOverlay()
+                    }
                     if (screen.isRouteOverviewMode) {
                         updateRouteOverviewOverlay()
                     }
                 }
             }
             launch {
-                var lastResolvedEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit()
-                RadarAppState.activeVehicleProfile.drop(1).collect { profile ->
-                    val nextUnit = profile.resolvedEvEfficiencyUnit(
-                        RadarAppState.settings.value.useMetricUnits
-                    )
-                    if (nextUnit != lastResolvedEfficiencyUnit) {
-                        lastResolvedEfficiencyUnit = nextUnit
+                combine(
+                    RadarAppState.activeVehicleProfile.map { it.evEfficiencyUnit },
+                    RadarAppState.settings.map { it.useMetricUnits }
+                ) { pref, metric ->
+                    pref to metric
+                }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect { (pref, metric) ->
+                        lastEvDisplayKey = buildEvTurnHudDisplayKey(
+                            evTelemetry = RadarAppState.evTelemetryState.value,
+                            useMetricUnits = metric,
+                            efficiencyUnit = EvEfficiencyUnit.resolve(pref, metric)
+                        )
                         updateTurnManeuverOverlay()
                     }
-                }
             }
         }
         aaDisplayConfigObserverJob?.cancel()
@@ -1525,6 +1771,7 @@ internal class RadarNavHudBinder(
                     updateDrivingSessionOverlay()
                     updateTopRightAlertOverlay(syncBottomTicker = false)
                     updateRightActionRail()
+                    scheduleDeferredHudSafeZoneSync()
                 }
         }
         val playCompliantWazeCard = TopLeftWazeHazardHudView(carContext).apply {
@@ -1810,31 +2057,44 @@ internal class RadarNavHudBinder(
         updateTripSummaryOverlay()
         updateRouteOverviewOverlay()
         publishViewportDiagnosticsIfChanged()
-        root.post {
-            syncDynamicTopClearance()
-            syncCompactBottomTickerVisibility()
-            syncHudSafeZones()
-            if (screen.completedTripSummary != null) {
-                screen.surfaceController.frameArrivalFullRouteCamera(animate = true)
+        scheduleDeferredHudSafeZoneSync()
+        if (screen.completedTripSummary != null) {
+            root.post {
+                if (screen.completedTripSummary != null) {
+                    screen.surfaceController.frameArrivalFullRouteCamera(animate = true)
+                }
             }
         }
         scheduleOneShotPostSurfaceReanchor()
     }
 
     internal fun recomputeViewportMetrics(isStableAreaChange: Boolean = false): AutoViewportMetrics {
-        val safeW = screen.surfaceWidth.coerceAtLeast(0)
-        val safeH = screen.surfaceHeight.coerceAtLeast(0)
-        val safeDpi = screen.surfaceDpi.coerceAtLeast(0)
+        val rawW = screen.surfaceWidth
+        val rawH = screen.surfaceHeight
+        val rawDpi = screen.surfaceDpi
+        val safeW = rawW.coerceAtLeast(0)
+        val safeH = rawH.coerceAtLeast(0)
+        val safeDpi = rawDpi.coerceAtLeast(0)
         val fallbackDensity = screen.carContext.resources.displayMetrics.density
         val resolvedDensity = if (safeDpi > 0) {
             (safeDpi / 160f).coerceIn(0.75f, 4.0f)
         } else {
             fallbackDensity.coerceIn(0.75f, 4.0f)
         }
-        val currentVisible = screen.lastVisibleArea.takeIf { !it.isEmpty }
-        val currentStable = screen.lastStableArea.takeIf { !it.isEmpty }
-        val currentStableCopy = currentStable?.let { Rect(it) }
-        val hasVisibleArea = currentVisible != null
+        val rawVis = screen.lastVisibleArea
+        val rawStable = screen.lastStableArea
+        val visLeft = rawVis.left
+        val visTop = rawVis.top
+        val visRight = rawVis.right
+        val visBottom = rawVis.bottom
+        val stableLeft = rawStable.left
+        val stableTop = rawStable.top
+        val stableRight = rawStable.right
+        val stableBottom = rawStable.bottom
+
+        val hasVisibleArea = visLeft < visRight && visTop < visBottom
+        val hasStableArea = stableLeft < stableRight && stableTop < stableBottom
+        val currentStableCopy = if (hasStableArea) Rect(stableLeft, stableTop, stableRight, stableBottom) else null
         val becameVisibleForFirstTime = hasVisibleArea && !lastLatchHadVisibleArea
         val effectiveIsStableChange = isStableAreaChange ||
             lastLatchedStableRect != currentStableCopy ||
@@ -1842,21 +2102,25 @@ internal class RadarNavHudBinder(
         lastLatchedStableRect = currentStableCopy
         lastLatchHadVisibleArea = hasVisibleArea
 
-        val visibleBounds = currentVisible?.let {
+        val visibleBounds = if (hasVisibleArea) {
             ViewportBoundsPx(
-                left = it.left,
-                top = it.top,
-                right = it.right,
-                bottom = it.bottom
+                left = visLeft,
+                top = visTop,
+                right = visRight,
+                bottom = visBottom
             )
-        } ?: ViewportBoundsPx.EMPTY
-        val stableBounds = currentStable?.let {
+        } else {
+            ViewportBoundsPx.EMPTY
+        }
+        val stableBounds = if (hasStableArea) {
             ViewportBoundsPx(
-                left = it.left,
-                top = it.top,
-                right = it.right,
-                bottom = it.bottom
+                left = stableLeft,
+                top = stableTop,
+                right = stableRight,
+                bottom = stableBottom
             )
+        } else {
+            null
         }
         activeShapeLatch = AaDisplayGeometryResolver.resolveLatchedShape(
             previous = activeShapeLatch,
@@ -1868,22 +2132,68 @@ internal class RadarNavHudBinder(
             stableBounds = stableBounds,
             isStableAreaChange = effectiveIsStableChange
         )
+        val topHudFontScale = RadarAppState.topHudFontScale.value
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val aaDisplayConfig = RadarAppState.activeVehicleProfile.value.toAaDisplayConfig()
-        val computed = AutoViewportMetrics.compute(
-            surfaceWidthPx = screen.surfaceWidth,
-            surfaceHeightPx = screen.surfaceHeight,
-            surfaceDpi = screen.surfaceDpi,
-            visibleArea = screen.lastVisibleArea,
-            stableArea = screen.lastStableArea,
+        val effectiveShapeForWing = aaDisplayConfig.shapeOverride.resolve(
+            activeShapeLatch?.classification?.detectedShape ?: AaDisplayShapeClass.STANDARD_RECT
+        )
+        val willUseRightWingOverhang = effectiveShapeForWing == AaDisplayShapeClass.RIGHT_WING_TEARDROP &&
+            !playCompliant &&
+            (aaDisplayConfig.shapeOverride == AaDisplayShapeOverride.RIGHT_WING_TEARDROP ||
+                aaDisplayConfig.autoWingConfirmed)
+        if (!willUseRightWingOverhang) {
+            wingFallbackToSafeBoxActive = false
+        }
+
+        val inputKey = buildViewportComputeInputKey(
+            visLeft = visLeft,
+            visTop = visTop,
+            visRight = visRight,
+            visBottom = visBottom,
+            stableLeft = stableLeft,
+            stableTop = stableTop,
+            stableRight = stableRight,
+            stableBottom = stableBottom,
+            surfaceW = rawW,
+            surfaceH = rawH,
+            surfaceDpi = rawDpi,
             fallbackDensity = fallbackDensity,
-            topHudFontScale = RadarAppState.topHudFontScale.value,
-            playCompliantModeEnabled = RadarAppState.playCompliantAaLayoutEnabled.value,
+            topHudFontScale = topHudFontScale,
+            playCompliant = playCompliant,
+            displayConfig = aaDisplayConfig,
+            shapeLatch = activeShapeLatch
+        )
+        val cached = lastComputedMetrics
+        if (cached != null &&
+            inputKey == lastViewportComputeKey &&
+            activeShapeLatch === lastMemoShapeLatch &&
+            screen.viewportMetrics === cached
+        ) {
+            if (!cached.useRightWingOverhang) {
+                wingFallbackToSafeBoxActive = false
+            }
+            return cached
+        }
+
+        val computed = AutoViewportMetrics.compute(
+            surfaceWidthPx = rawW,
+            surfaceHeightPx = rawH,
+            surfaceDpi = rawDpi,
+            visibleArea = rawVis,
+            stableArea = rawStable,
+            fallbackDensity = fallbackDensity,
+            topHudFontScale = topHudFontScale,
+            playCompliantModeEnabled = playCompliant,
             aaDisplayConfig = aaDisplayConfig,
             shapeLatch = activeShapeLatch
         )
         if (!computed.useRightWingOverhang) {
             wingFallbackToSafeBoxActive = false
         }
+        lastViewportComputeKey = inputKey
+        lastMemoShapeLatch = activeShapeLatch
+        lastComputedMetrics = computed
         screen.viewportMetrics = computed
         return computed
     }
@@ -2191,12 +2501,7 @@ internal class RadarNavHudBinder(
         applyFrameLayoutParamsIfChanged(screen.routeOverviewOverlay, buildRouteOverviewOverlayLayoutParams())
         applyFrameLayoutParamsIfChanged(screen.incidentReportOverlay, buildIncidentReportOverlayLayoutParams())
         publishViewportDiagnosticsIfChanged()
-        screen.osmMapView?.post {
-            syncDynamicTopClearance()
-            syncAutoTelemetrySlotLayout()
-            syncCompactBottomTickerVisibility()
-            syncHudSafeZones()
-        }
+        scheduleDeferredHudSafeZoneSync(includeTelemetrySlotSync = true)
     }
 
     private fun resolveBaselineBelowTopHudPx(metrics: AutoViewportMetrics, rawBaselinePx: Int): Int {
@@ -3103,8 +3408,11 @@ internal class RadarNavHudBinder(
             if (nextGauge != null) {
                 screen.telemetryGaugeState = RadarAppState.telemetryGaugeState.value
                 screen.screenScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        SettingsStore(screen.carContext.applicationContext).saveActiveTelemetryGauge(nextGauge)
+                    telemetryGaugePersistMutex.withLock {
+                        val latestGauge = RadarAppState.telemetryGaugeState.value.activeGauge
+                        runCatching {
+                            telemetrySettingsStore.saveActiveTelemetryGauge(latestGauge)
+                        }
                     }
                 }
                 updateHudOverlay()
@@ -3282,7 +3590,7 @@ internal class RadarNavHudBinder(
         applyFrameLayoutParamsIfChanged(overlay, buildIncidentReportOverlayLayoutParams())
         overlay.applyTheme(resolveOverlayIsNight())
         overlay.visibility = View.VISIBLE
-        screen.osmMapView?.post { syncHudSafeZones() }
+        scheduleDeferredHudSafeZoneSync()
         screen.reportOverlayAutoDismissJob?.cancel()
         screen.reportOverlayAutoDismissJob = screen.screenScope.launch {
             delay(12_000L)
@@ -3296,7 +3604,7 @@ internal class RadarNavHudBinder(
         val overlay = screen.incidentReportOverlay
         if (overlay != null && overlay.visibility != View.GONE) {
             overlay.visibility = View.GONE
-            screen.osmMapView?.post { syncHudSafeZones() }
+            scheduleDeferredHudSafeZoneSync()
         }
     }
 
@@ -3922,14 +4230,14 @@ internal class RadarNavHudBinder(
             }
             if (prompt.visibility != View.GONE) {
                 prompt.visibility = View.GONE
-                screen.osmMapView?.post { syncHudSafeZones() }
+                scheduleDeferredHudSafeZoneSync()
             }
             return
         }
         prompt.updateOffer(offer = offer, isNight = resolveOverlayIsNight())
         if (prompt.visibility != View.VISIBLE) {
             prompt.visibility = View.VISIBLE
-            screen.osmMapView?.post { syncHudSafeZones() }
+            scheduleDeferredHudSafeZoneSync()
         }
     }
 
@@ -3973,10 +4281,7 @@ internal class RadarNavHudBinder(
                 screen.secondaryTurnPreviewView?.visibility = View.GONE
                 screen.thenTurnPreviewView?.visibility = View.GONE
             }
-            screen.topRightContainer?.post {
-                syncDynamicTopClearance()
-                syncHudSafeZones()
-            }
+            scheduleDeferredHudSafeZoneSync()
             return
         }
         if (stack != null && stack.visibility != View.VISIBLE) {
@@ -4106,10 +4411,7 @@ internal class RadarNavHudBinder(
                 screen.thenTurnPreviewView?.visibility = View.GONE
             }
         }
-        screen.topRightContainer?.post {
-            syncDynamicTopClearance()
-            syncHudSafeZones()
-        }
+        scheduleDeferredHudSafeZoneSync()
     }
 
     internal fun startStartupChipsTimeoutLoop() {
@@ -4178,10 +4480,7 @@ internal class RadarNavHudBinder(
         val forceGarageBanner = shouldForceGarageModeBannerInFreeDrive(screen.gpsLossMuteState)
         if (screen.isRouteOverviewMode || (!forceGarageBanner && (screen.completedTripSummary != null || !enabled))) {
             panel.visibility = View.GONE
-            screen.topRightContainer?.post {
-                syncDynamicTopClearance()
-                syncHudSafeZones()
-            }
+            scheduleDeferredHudSafeZoneSync()
             return
         }
         val useBannerOnlyCompactSwap = screen.viewportMetrics.useCompactSessionWithAlertHide ||
@@ -4223,10 +4522,7 @@ internal class RadarNavHudBinder(
             panel.visibility = targetSessionVis
         }
         updateRightActionRail()
-        screen.topRightContainer?.post {
-            syncDynamicTopClearance()
-            syncHudSafeZones()
-        }
+        scheduleDeferredHudSafeZoneSync()
     }
 
     internal fun isSessionSuppressedByAlertCushion(): Boolean =
@@ -4339,7 +4635,7 @@ internal class RadarNavHudBinder(
             if (syncBottomTicker && (wasHotspotActive || prevWazeKeys.isNotEmpty())) {
                 updateHudOverlay()
             }
-            screen.osmMapView?.post { syncHudSafeZones() }
+            scheduleDeferredHudSafeZoneSync()
             return
         }
 
@@ -4996,10 +5292,7 @@ internal class RadarNavHudBinder(
         }
 
         syncDynamicTopClearance()
-        screen.topRightContainer?.post {
-            syncDynamicTopClearance()
-            syncHudSafeZones()
-        }
+        scheduleDeferredHudSafeZoneSync()
         if (prevWazeKeys != screen.activeTopLeftWazeKeys) {
             updateDrivingSessionOverlay()
         }
@@ -5130,10 +5423,18 @@ internal class RadarNavHudBinder(
         val persistentBanner = screen.activePersistentSabreBanner
         val wazeQueue = RadarAppState.activeSabreBannerQueue.value
 
+        val hasSabreCandidate =
+            (threatState.primaryThreat?.let { it.isSabreAlert && it.id.isNotBlank() } == true) ||
+                threatState.rankedThreats.any { it.isSabreAlert && it.id.isNotBlank() } ||
+                (topBanner?.let { it.isSabreAlert && it.id.isNotBlank() } == true) ||
+                (persistentBanner?.let { it.isSabreAlert && it.id.isNotBlank() } == true) ||
+                wazeQueue.any { it.isSabreAlert && it.id.isNotBlank() }
+        if (!hasSabreCandidate) return
+
         val rawFeed = RadarAppState.rawSabreAlerts.value
         val aheadFeed = RadarAppState.filteredSabreAlerts.value
-        val aheadById = aheadFeed.associateBy { it.id }
-        val rawById = rawFeed.associateBy { it.id }
+        val aheadById by lazy(LazyThreadSafetyMode.NONE) { aheadFeed.associateBy { it.id } }
+        val rawById by lazy(LazyThreadSafetyMode.NONE) { rawFeed.associateBy { it.id } }
 
         val candidatesById = LinkedHashMap<String, WzSabreBannerManager.DisplayedWazeCandidate>()
         fun addCandidate(
@@ -5341,7 +5642,7 @@ internal class RadarNavHudBinder(
                 syncCompactBottomTickerVisibility()
             }
         }
-        screen.osmMapView?.post { syncHudSafeZones() }
+        scheduleDeferredHudSafeZoneSync()
     }
 
     internal fun shouldShowQuickReportButton(): Boolean {
@@ -5480,7 +5781,7 @@ internal class RadarNavHudBinder(
                 updateFasterRoutePromptOverlay()
                 syncCompactBottomTickerVisibility()
             }
-            screen.osmMapView?.post { syncHudSafeZones() }
+            scheduleDeferredHudSafeZoneSync()
             return
         }
         val isNight = resolveOverlayIsNight()
@@ -5524,7 +5825,7 @@ internal class RadarNavHudBinder(
         screen.rightActionRailView?.visibility = View.GONE
         screen.fasterRoutePromptView?.visibility = View.GONE
         dismissIncidentReportOverlay()
-        screen.osmMapView?.post { syncHudSafeZones() }
+        scheduleDeferredHudSafeZoneSync()
     }
 
     private fun updateRouteOverviewFallbackNoticeView(isNight: Boolean) {
@@ -5989,7 +6290,30 @@ internal class RadarNavHudBinder(
             updateTurnManeuverOverlay()
         }
         if (screen.completedTripSummary == null && !screen.isRouteOverviewMode) {
-            updateTopRightAlertOverlay(syncBottomTicker = false)
+            val anyAlertCardVisible =
+                screen.topRightAlertView?.visibility == View.VISIBLE ||
+                    screen.topLeftWazeHazardView?.visibility == View.VISIBLE ||
+                    screen.playCompliantWazeAlertView?.visibility == View.VISIBLE ||
+                    screen.hotspotCountdownAlertView?.visibility == View.VISIBLE
+            val shouldRefreshAlerts = shouldRefreshTopRightAlertOnHudTick(
+                anyAlertCardVisible = anyAlertCardVisible,
+                hasPrimaryThreat = screen.activeThreatUiState.primaryThreat != null ||
+                    screen.activeThreatUiState.rankedThreats.isNotEmpty(),
+                hasTopBanner = screen.activeTopRightBanner != null ||
+                    screen.activePersistentSabreBanner != null,
+                hasTrackedBogeys = screen.activeTrackedBogeys.isNotEmpty(),
+                hasActiveRadar = screen.activeRadar != null ||
+                    screen.activeThreatUiState.hasActiveRadarLock,
+                hasHotspotAlert = screen.activeHotspotAlert != null,
+                hasActiveCameraAlert = RadarAppState.activeCameraAlert.value != null,
+                anyClearBufferHolding = secondaryBogeyClearBuffer.isHoldingClearedAlert ||
+                    hazardAlertClearBuffer.isHoldingClearedAlert,
+                muteCountdownActive = RadarAppState.remainingInstantMuteSeconds() > 0 ||
+                    RadarAppState.remainingManualMuteSeconds() > 0
+            )
+            if (shouldRefreshAlerts) {
+                updateTopRightAlertOverlay(syncBottomTicker = false)
+            }
         }
         screen.detectorStatusPillView?.updateStatus(
             unidenState = screen.unidenState,
@@ -5997,98 +6321,102 @@ internal class RadarNavHudBinder(
             isManualScanFeedbackActive = System.currentTimeMillis() < screen.manualBleScanFeedbackUntilMs
         )
         syncAutoTelemetrySlotLayout()
+        syncCompactBottomTickerVisibility()
 
-        val themeShort = currentSettings.mapViewTheme.shortLabel.uppercase(Locale.US)
-        val primaryThreat = screen.activeThreatUiState.primaryThreat
-        val syncedRiskScore = screen.activeThreatUiState.enforcementRisk.score
-        val hasRadarLock = (screen.unidenState is UnidenConnectionState.Connected) &&
-            (screen.activeThreatUiState.hasActiveRadarLock ||
-                screen.activeRadar != null ||
-                screen.activeTrackedBogeys.isNotEmpty())
-        val inHotspotZone = primaryThreat?.category == ActiveThreatCategory.HOTSPOT ||
-            isNearActiveHeatmapZone(
-                location = RadarAppState.currentLocation.value,
-                activeHotspotAlert = screen.activeHotspotAlert,
-                rfClusters = screen.hotspotClusters,
-                sabreZones = screen.sabreHeatZones
-            )
-        val corridorLevel = when {
-            primaryThreat != null && primaryThreat.category == ActiveThreatCategory.POLICE ->
-                RadarNavScreen.Companion.CorridorStatusLevel.LIVE_ALERT
-            primaryThreat != null && primaryThreat.category == ActiveThreatCategory.HAZARD ->
-                if (primaryThreat.isCritical) {
+        if (screen.hudSabreText?.visibility == View.VISIBLE ||
+            screen.compactBottomTickerText?.visibility == View.VISIBLE
+        ) {
+            val themeShort = currentSettings.mapViewTheme.shortLabel.uppercase(Locale.US)
+            val primaryThreat = screen.activeThreatUiState.primaryThreat
+            val syncedRiskScore = screen.activeThreatUiState.enforcementRisk.score
+            val hasRadarLock = (screen.unidenState is UnidenConnectionState.Connected) &&
+                (screen.activeThreatUiState.hasActiveRadarLock ||
+                    screen.activeRadar != null ||
+                    screen.activeTrackedBogeys.isNotEmpty())
+            val inHotspotZone = primaryThreat?.category == ActiveThreatCategory.HOTSPOT ||
+                isNearActiveHeatmapZone(
+                    location = RadarAppState.currentLocation.value,
+                    activeHotspotAlert = screen.activeHotspotAlert,
+                    rfClusters = screen.hotspotClusters,
+                    sabreZones = screen.sabreHeatZones
+                )
+            val corridorLevel = when {
+                primaryThreat != null && primaryThreat.category == ActiveThreatCategory.POLICE ->
                     RadarNavScreen.Companion.CorridorStatusLevel.LIVE_ALERT
-                } else {
-                    RadarNavScreen.Companion.CorridorStatusLevel.MODERATE_RISK
-                }
-            primaryThreat != null && primaryThreat.category == ActiveThreatCategory.HOTSPOT ->
-                RadarNavScreen.Companion.CorridorStatusLevel.HOTSPOT
-            else -> resolveCorridorStatusLevel(
+                primaryThreat != null && primaryThreat.category == ActiveThreatCategory.HAZARD ->
+                    if (primaryThreat.isCritical) {
+                        RadarNavScreen.Companion.CorridorStatusLevel.LIVE_ALERT
+                    } else {
+                        RadarNavScreen.Companion.CorridorStatusLevel.MODERATE_RISK
+                    }
+                primaryThreat != null && primaryThreat.category == ActiveThreatCategory.HOTSPOT ->
+                    RadarNavScreen.Companion.CorridorStatusLevel.HOTSPOT
+                else -> resolveCorridorStatusLevel(
+                    riskScore = syncedRiskScore,
+                    riskScoreEnabled = currentSettings.riskScoreEnabled,
+                    isInHotspotZone = inHotspotZone,
+                    activeRadarBandLabel = null,
+                    nearestAlertLabel = null,
+                    nearestAlertDistanceMiles = null
+                )
+            }
+            val suppressHotspotTicker = isTopHotspotBannerActive()
+            val matchedThreatCoord = primaryThreat?.let { pt ->
+                screen.aheadAlerts.firstOrNull { it.id == pt.id }?.let { LatLngPoint(it.lat, it.lng) }
+                    ?: screen.trafficIncidents.firstOrNull { it.id == pt.id }?.let { LatLngPoint(it.lat, it.lng) }
+            }
+            val nextSabreText = formatGaugeFooterStatus(
+                themeShort = themeShort,
                 riskScore = syncedRiskScore,
                 riskScoreEnabled = currentSettings.riskScoreEnabled,
+                isMapPanned = screen.isMapPanned,
+                isInPanMode = screen.isInPanMode,
+                isAutoZoomPaused = screen.isAutoZoomPaused,
+                speedAutoZoomEnabled = currentSettings.speedAutoZoomEnabled,
+                nearestAlertLabel = null,
+                nearestAlertDistanceMiles = null,
                 isInHotspotZone = inHotspotZone,
                 activeRadarBandLabel = null,
-                nearestAlertLabel = null,
-                nearestAlertDistanceMiles = null
+                primaryThreat = primaryThreat,
+                hasActiveRadarLock = hasRadarLock,
+                suppressHotspotTicker = suppressHotspotTicker,
+                suppressRadarTicker = true,
+                driverMode = screen.driverMode,
+                standaloneLockoutCue = screen.activeStandaloneLockoutCue,
+                activeTopLeftWazeKeys = screen.activeTopLeftWazeKeys,
+                primaryThreatCoordinate = matchedThreatCoord,
+                gpsLossMuteState = screen.gpsLossMuteState
             )
-        }
-        val suppressHotspotTicker = isTopHotspotBannerActive()
-        val matchedThreatCoord = primaryThreat?.let { pt ->
-            screen.aheadAlerts.firstOrNull { it.id == pt.id }?.let { LatLngPoint(it.lat, it.lng) }
-                ?: screen.trafficIncidents.firstOrNull { it.id == pt.id }?.let { LatLngPoint(it.lat, it.lng) }
-        }
-        val nextSabreText = formatGaugeFooterStatus(
-            themeShort = themeShort,
-            riskScore = syncedRiskScore,
-            riskScoreEnabled = currentSettings.riskScoreEnabled,
-            isMapPanned = screen.isMapPanned,
-            isInPanMode = screen.isInPanMode,
-            isAutoZoomPaused = screen.isAutoZoomPaused,
-            speedAutoZoomEnabled = currentSettings.speedAutoZoomEnabled,
-            nearestAlertLabel = null,
-            nearestAlertDistanceMiles = null,
-            isInHotspotZone = inHotspotZone,
-            activeRadarBandLabel = null,
-            primaryThreat = primaryThreat,
-            hasActiveRadarLock = hasRadarLock,
-            suppressHotspotTicker = suppressHotspotTicker,
-            suppressRadarTicker = true,
-            driverMode = screen.driverMode,
-            standaloneLockoutCue = screen.activeStandaloneLockoutCue,
-            activeTopLeftWazeKeys = screen.activeTopLeftWazeKeys,
-            primaryThreatCoordinate = matchedThreatCoord,
-            gpsLossMuteState = screen.gpsLossMuteState
-        )
-        val isGarageFooterTag = screen.gpsLossMuteState.isMutedForGpsLoss &&
-            (nextSabreText.contains("GARAGE MUTE") || nextSabreText.contains("GPS-LOSS MUTE"))
-        val nextSabreColor = when {
-            isGarageFooterTag ->
-                Color.rgb(52, 211, 153)
-            nextSabreText.startsWith(themeShort) &&
-                corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.CLEAR ->
-                Color.rgb(226, 232, 240)
-            corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.HOTSPOT ||
-                corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.HIGH_RISK ||
-                corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.LIVE_ALERT ->
-                Color.rgb(255, 118, 138)
-            corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.MODERATE_RISK ->
-                Color.rgb(255, 196, 61)
-            else ->
-                Color.rgb(226, 232, 240)
-        }
-        screen.lastCompactTickerText = nextSabreText
-        screen.lastCompactTickerColor = nextSabreColor
-        val sabreStateKey = "$nextSabreText|$nextSabreColor|$suppressHotspotTicker|${screen.viewportMetrics.isCompactLowDpi}"
-        if (sabreStateKey != screen.lastHudSabreKey) {
-            screen.lastHudSabreKey = sabreStateKey
-            sabreView.text = nextSabreText
-            sabreView.setTextColor(nextSabreColor)
-            screen.compactBottomTickerText?.let { compactTicker ->
-                compactTicker.text = nextSabreText
-                compactTicker.setTextColor(nextSabreColor)
+            val isGarageFooterTag = screen.gpsLossMuteState.isMutedForGpsLoss &&
+                (nextSabreText.contains("GARAGE MUTE") || nextSabreText.contains("GPS-LOSS MUTE"))
+            val nextSabreColor = when {
+                isGarageFooterTag ->
+                    Color.rgb(52, 211, 153)
+                nextSabreText.startsWith(themeShort) &&
+                    corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.CLEAR ->
+                    Color.rgb(226, 232, 240)
+                corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.HOTSPOT ||
+                    corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.HIGH_RISK ||
+                    corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.LIVE_ALERT ->
+                    Color.rgb(255, 118, 138)
+                corridorLevel == RadarNavScreen.Companion.CorridorStatusLevel.MODERATE_RISK ->
+                    Color.rgb(255, 196, 61)
+                else ->
+                    Color.rgb(226, 232, 240)
+            }
+            screen.lastCompactTickerText = nextSabreText
+            screen.lastCompactTickerColor = nextSabreColor
+            val sabreStateKey = "$nextSabreText|$nextSabreColor|$suppressHotspotTicker|${screen.viewportMetrics.isCompactLowDpi}"
+            if (sabreStateKey != screen.lastHudSabreKey) {
+                screen.lastHudSabreKey = sabreStateKey
+                sabreView.text = nextSabreText
+                sabreView.setTextColor(nextSabreColor)
+                screen.compactBottomTickerText?.let { compactTicker ->
+                    compactTicker.text = nextSabreText
+                    compactTicker.setTextColor(nextSabreColor)
+                }
             }
         }
-        syncCompactBottomTickerVisibility()
 
         screen.hudVoiceText?.let { voiceView ->
             when (val vs = screen.voiceState) {
@@ -6120,6 +6448,7 @@ internal class RadarNavHudBinder(
         isPostSurfaceReanchorPending = false
         hasExecutedPostSurfaceReanchor = false
         isHudSafeZoneSyncPending = false
+        pendingAutoTelemetrySlotSync = false
         isBottomHudLayoutSyncPending = false
         isSyncingHudSafeZones = false
         isSyncingBottomHudLayout = false
@@ -6184,6 +6513,9 @@ internal class RadarNavHudBinder(
         lastLatchedStableRect = null
         lastLatchHadVisibleArea = false
         wingFallbackToSafeBoxActive = false
+        lastViewportComputeKey = null
+        lastMemoShapeLatch = null
+        lastComputedMetrics = null
         clearCachedRouteOverviewEvEstimate()
         lastAppliedTopLeftEvExpanded = false
         screen.hotspotCountdownAlertView?.stopFlashing()
@@ -6208,6 +6540,48 @@ internal class RadarNavHudBinder(
         screen.lastHudOverlayBanditMode = null
     }
 }
+
+internal data class ViewportComputeInputKey(
+    val visLeft: Int = 0,
+    val visTop: Int = 0,
+    val visRight: Int = 0,
+    val visBottom: Int = 0,
+    val stableLeft: Int = 0,
+    val stableTop: Int = 0,
+    val stableRight: Int = 0,
+    val stableBottom: Int = 0,
+    val surfaceW: Int = 0,
+    val surfaceH: Int = 0,
+    val surfaceDpi: Int = 0,
+    val fallbackDensityBits: Int = 1.5f.toRawBits(),
+    val fontScaleBits: Int = AutoHudTextFit.STANDARD_TEXT_SCALE.toRawBits(),
+    val playCompliant: Boolean = false,
+    val displayConfig: AaVehicleDisplayConfig = AaVehicleDisplayConfig.DEFAULT,
+    val latchedSurfaceKey: String = "",
+    val latchedShape: AaDisplayShapeClass = AaDisplayShapeClass.STANDARD_RECT,
+    val latchedVisRight: Int = 0,
+    val latchedStableBounds: ViewportBoundsPx = ViewportBoundsPx.EMPTY
+)
+
+internal data class StaticCameraBannerRenderKey(
+    val shouldRender: Boolean = false,
+    val cameraId: String? = null,
+    val type: TrafficCameraType? = null,
+    val formattedDistance: String? = null,
+    val isSuppressedByLockout: Boolean = false,
+    val mrcdConfirmed: Boolean = false,
+    val isWithinCritical320m: Boolean = false,
+    val underLimitMuted: Boolean = false
+)
+
+internal data class EvTurnHudDisplayKey(
+    val isFreshActive: Boolean = false,
+    val freeDriveTelemetryText: String = "",
+    val freeDriveAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL,
+    val arrivalPercentText: String = "",
+    val arrivalAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL,
+    val efficiencySummaryText: String = ""
+)
 
 internal data class BufferedHazardAlert(
     val alertId: String,

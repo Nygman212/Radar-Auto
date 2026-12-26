@@ -332,6 +332,12 @@ class SpeedLimitProvider(
 
     internal fun spatialCacheSizeForTest(): Int = synchronized(cacheLock) { spatialLimitCache.size }
 
+    internal fun resetJumpDebouncer() {
+        synchronized(cacheLock) {
+            jumpDebouncer.reset()
+        }
+    }
+
     fun resetQueryThrottleOnStreetUnlock() {
         lastQueryLocation = null
         lastQueryTimeMs = 0L

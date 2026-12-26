@@ -148,8 +148,11 @@ data class ActiveNavigationState(
     companion object {
         val INACTIVE: ActiveNavigationState = ActiveNavigationState()
 
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val ROAD_KEY_PUNCTUATION_REGEX = Regex("[.,]+")
+
         fun normalizeRoadName(raw: String?): String {
-            return raw?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+            return AddressDisplayFormatter.normalizeWhitespace(raw)
         }
 
         /**
@@ -216,8 +219,8 @@ data class ActiveNavigationState(
                 .ifBlank { normalizeRoadName(raw) }
             if (triState.isBlank()) return ""
             var key = triState.lowercase(Locale.US)
-                .replace(Regex("[.,]+"), "")
-                .replace(Regex("\\s+"), " ")
+                .replace(ROAD_KEY_PUNCTUATION_REGEX, "")
+                .replace(WHITESPACE_REGEX, " ")
                 .trim()
             key = LEADING_CARDINAL_REGEX.replace(key) { m ->
                 when (m.groupValues[1].lowercase(Locale.US)) {
@@ -245,7 +248,7 @@ data class ActiveNavigationState(
                     else -> m.value
                 }
             }
-            return key.replace(Regex("\\s+"), " ").trim()
+            return key.replace(WHITESPACE_REGEX, " ").trim()
         }
 
         fun isSameRoadName(first: String?, second: String?): Boolean {

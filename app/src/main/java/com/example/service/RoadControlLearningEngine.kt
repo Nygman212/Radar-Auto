@@ -24,14 +24,19 @@ import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
 import com.example.state.UpcomingRoadControl
 import kotlinx.coroutines.CancellationException
+import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
@@ -254,6 +259,8 @@ class RoadControlLearningEngine(
         const val ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS: Double = 22.0
         const val CRUISE_CONE_HALF_ANGLE_DEG: Double = 40.0
         const val MAX_UPCOMING_CONTROLS: Int = 12
+        const val SPHERICAL_METERS_PER_DEGREE_LAT: Double = 111_195.0
+        const val LOCAL_CAMERA_PREFILTER_WINDOW_METERS: Double = 980.0
 
         const val OSM_ROAD_CONTROLS_CACHE_FILENAME: String = "osm_road_controls_cache.json"
         const val IGNORED_STOP_SIGNS_FILENAME: String = "ignored_stop_signs.json"
@@ -331,166 +338,213 @@ class RoadControlLearningEngine(
             )
         }
 
+        private val sidecarWriteLocks = ConcurrentHashMap<String, Any>()
+
+        private val CONTROL_CHAR_ESCAPES: Array<String> = Array(0x20) { code ->
+            "\\u" + code.toString(16).padStart(4, '0')
+        }
+
+        private fun lockForSidecarFile(file: File): Any {
+            val canonicalKey = try {
+                file.canonicalPath
+            } catch (_: Throwable) {
+                file.absolutePath
+            }
+            return sidecarWriteLocks[canonicalKey] ?: Any().let { created ->
+                sidecarWriteLocks.putIfAbsent(canonicalKey, created) ?: created
+            }
+        }
+
+        private inline fun writeSidecarAtomically(
+            targetFile: File,
+            writePayload: (BufferedWriter) -> Unit
+        ): Boolean {
+            return try {
+                synchronized(lockForSidecarFile(targetFile)) {
+                    val parent = targetFile.parentFile
+                    if (parent != null && !parent.exists()) {
+                        parent.mkdirs()
+                    }
+                    val tmpFile = File(parent, "${targetFile.name}.${UUID.randomUUID()}.tmp")
+                    try {
+                        FileOutputStream(tmpFile).use { fos ->
+                            BufferedWriter(OutputStreamWriter(fos, StandardCharsets.UTF_8), 8192).use { writer ->
+                                writePayload(writer)
+                                writer.flush()
+                            }
+                            runCatching { fos.fd.sync() }
+                        }
+
+                        try {
+                            Files.move(
+                                tmpFile.toPath(),
+                                targetFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE
+                            )
+                            true
+                        } catch (_: Throwable) {
+                            try {
+                                Files.move(
+                                    tmpFile.toPath(),
+                                    targetFile.toPath(),
+                                    StandardCopyOption.REPLACE_EXISTING
+                                )
+                                true
+                            } catch (_: Throwable) {
+                                if (targetFile.exists()) {
+                                    targetFile.delete()
+                                }
+                                tmpFile.renameTo(targetFile)
+                            }
+                        }
+                    } finally {
+                        if (tmpFile.exists()) {
+                            runCatching { tmpFile.delete() }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        private fun clearSidecarFileAndTemps(file: File): Boolean {
+            return try {
+                synchronized(lockForSidecarFile(file)) {
+                    val prefix = "${file.name}."
+                    val parentDir = file.parentFile ?: file.absoluteFile.parentFile
+                    var allTempsCleared = true
+                    val legacyTmp = File(file.parentFile, "${file.name}.tmp")
+                    if (legacyTmp.exists() && !legacyTmp.delete() && legacyTmp.exists()) {
+                        allTempsCleared = false
+                    }
+                    if (parentDir != null && parentDir.isDirectory) {
+                        val siblings = parentDir.listFiles()
+                        if (siblings != null) {
+                            for (i in siblings.indices) {
+                                val sibling = siblings[i]
+                                val name = sibling.name
+                                if (name.startsWith(prefix) && name.endsWith(".tmp")) {
+                                    if (!sibling.delete() && sibling.exists()) {
+                                        allTempsCleared = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (file.exists()) {
+                        file.delete()
+                    }
+                    !file.exists() && allTempsCleared
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        internal fun shouldPersistMergedExternalNodes(
+            diskLoad: List<ExternalRoadControlNode>?,
+            replaceExisting: Boolean = false
+        ): Boolean = diskLoad != null || replaceExisting
+
         /**
-         * Pure-JVM atomic disk cache writer (`AUD-02`) using zero `org.json` Android stubs.
-         * Writes a versioned JSON envelope to a sibling `.tmp` file, flushes/syncs/closes, and
-         * atomically replaces [cacheFile] while cleaning up `.tmp` on any error. Never throws.
+         * Pure-JVM atomic disk cache writer (`AUD-02` / `C1-AUD-03`) using zero `org.json` Android stubs.
+         * Synchronizes per canonical path, writes a versioned JSON envelope to a unique UUID sibling
+         * `.tmp` file, flushes/syncs/closes, atomically replaces [cacheFile], and cleans up the `.tmp`
+         * sibling in `finally`. Never throws.
          */
         fun savePersistedExternalNodes(
             cacheFile: File,
             nodes: List<ExternalRoadControlNode>
         ): Boolean {
-            val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-            return try {
-                val parent = cacheFile.parentFile
-                if (parent != null && !parent.exists()) {
-                    parent.mkdirs()
-                }
-                FileOutputStream(tmpFile).use { fos ->
-                    BufferedWriter(OutputStreamWriter(fos, StandardCharsets.UTF_8)).use { writer ->
-                        writer.write("{\"version\":")
-                        writer.write(DISK_CACHE_SCHEMA_VERSION.toString())
-                        writer.write(",\"nodes\":[")
-                        var wroteFirst = false
-                        for (i in nodes.indices) {
-                            val node = nodes[i]
-                            if (node.id.isBlank()) continue
-                            if (!node.latitude.isFinite() || !node.longitude.isFinite() ||
-                                node.latitude !in -90.0..90.0 || node.longitude !in -180.0..180.0
-                            ) {
-                                continue
-                            }
-                            if (wroteFirst) {
-                                writer.append(',')
-                            } else {
-                                wroteFirst = true
-                            }
-                            writer.write("{\"id\":")
-                            writeJsonString(writer, node.id)
-                            writer.write(",\"controlType\":")
-                            writeJsonString(writer, node.controlType.name)
-                            writer.write(",\"lat\":")
-                            writer.write(node.latitude.toString())
-                            writer.write(",\"lon\":")
-                            writer.write(node.longitude.toString())
-                            writer.write(",\"roadName\":")
-                            writeJsonString(writer, node.roadName)
-                            writer.write(",\"providerId\":")
-                            writeJsonString(writer, node.providerId)
-                            writer.write(",\"sourceTag\":")
-                            writeJsonString(writer, node.sourceTag)
-                            writer.append('}')
-                        }
-                        writer.write("]}")
-                        writer.flush()
-                    }
-                    runCatching { fos.fd.sync() }
-                }
-
-                try {
-                    Files.move(
-                        tmpFile.toPath(),
-                        cacheFile.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE
-                    )
-                } catch (_: Throwable) {
-                    try {
-                        Files.move(
-                            tmpFile.toPath(),
-                            cacheFile.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING
-                        )
-                    } catch (_: Throwable) {
-                        if (cacheFile.exists()) {
-                            cacheFile.delete()
-                        }
-                        if (!tmpFile.renameTo(cacheFile)) {
-                            runCatching { tmpFile.delete() }
-                            return false
-                        }
-                    }
-                }
-                true
-            } catch (_: Throwable) {
-                runCatching { tmpFile.delete() }
-                false
-            }
-        }
-
-        /**
-         * Pure-JVM disk cache loader (`AUD-02`) backed by [MiniJsonParser] (zero `org.json`).
-         * Safely returns `emptyList()` on missing, empty, or corrupt files without throwing.
-         */
-        fun loadPersistedExternalNodes(cacheFile: File): List<ExternalRoadControlNode> {
-            return try {
-                if (!cacheFile.exists() || !cacheFile.isFile || cacheFile.length() <= 0L) {
-                    return emptyList()
-                }
-                val raw = cacheFile.readText(StandardCharsets.UTF_8)
-                if (raw.isBlank()) return emptyList()
-                val root = MiniJsonParser.parseObject(raw) ?: return emptyList()
-                val rawNodes = root["nodes"] as? List<*> ?: return emptyList()
-                if (rawNodes.isEmpty()) return emptyList()
-
-                val loaded = ArrayList<ExternalRoadControlNode>(rawNodes.size)
-                for (rawItem in rawNodes) {
-                    val map = rawItem as? Map<*, *> ?: continue
-                    val id = asTrimmedString(map["id"])
-                    if (id.isEmpty()) continue
-                    val rawType = asTrimmedString(map["controlType"])
-                    val controlType = when {
-                        rawType.equals(RoadControlType.TRAFFIC_LIGHT.name, ignoreCase = true) ->
-                            RoadControlType.TRAFFIC_LIGHT
-                        rawType.equals(RoadControlType.STOP_SIGN.name, ignoreCase = true) ->
-                            RoadControlType.STOP_SIGN
-                        else -> continue
-                    }
-                    val lat = asDouble(map["lat"] ?: map["latitude"]) ?: continue
-                    val lon = asDouble(map["lon"] ?: map["longitude"]) ?: continue
-                    if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            return writeSidecarAtomically(cacheFile) { writer ->
+                writer.write("{\"version\":")
+                writer.write(DISK_CACHE_SCHEMA_VERSION.toString())
+                writer.write(",\"nodes\":[")
+                var wroteFirst = false
+                for (i in nodes.indices) {
+                    val node = nodes[i]
+                    if (node.id.isBlank()) continue
+                    if (!node.latitude.isFinite() || !node.longitude.isFinite() ||
+                        node.latitude !in -90.0..90.0 || node.longitude !in -180.0..180.0
+                    ) {
                         continue
                     }
-                    val roadName = asTrimmedString(map["roadName"])
-                    val providerId = asTrimmedString(map["providerId"])
-                        .ifBlank { OverpassRoadControlProvider.PROVIDER_ID }
-                    val sourceTag = asTrimmedString(map["sourceTag"])
-                    loaded.add(
-                        ExternalRoadControlNode(
-                            id = id,
-                            controlType = controlType,
-                            latitude = lat,
-                            longitude = lon,
-                            roadName = roadName,
-                            providerId = providerId,
-                            sourceTag = sourceTag
-                        )
-                    )
+                    if (wroteFirst) {
+                        writer.append(',')
+                    } else {
+                        wroteFirst = true
+                    }
+                    writer.write("{\"id\":")
+                    writeJsonString(writer, node.id)
+                    writer.write(",\"controlType\":")
+                    writeJsonString(writer, node.controlType.name)
+                    writer.write(",\"lat\":")
+                    writer.write(node.latitude.toString())
+                    writer.write(",\"lon\":")
+                    writer.write(node.longitude.toString())
+                    writer.write(",\"roadName\":")
+                    writeJsonString(writer, node.roadName)
+                    writer.write(",\"providerId\":")
+                    writeJsonString(writer, node.providerId)
+                    writer.write(",\"sourceTag\":")
+                    writeJsonString(writer, node.sourceTag)
+                    writer.append('}')
                 }
-                loaded
-            } catch (_: Throwable) {
-                emptyList()
+                writer.write("]}")
             }
         }
 
         /**
-         * Explicitly removes the persisted disk cache file and any stray `.tmp` sibling file.
-         * Intended for user-initiated Clear Cache actions. Never throws.
+         * Pure-JVM zero-DOM streaming disk cache loader (`C1-OPT-06` / `C1-OPUS-01`).
+         * Returns `emptyList()` (non-null) when [cacheFile] is missing, not a regular file, zero-length,
+         * or contains a valid empty `"nodes":[]` envelope. Returns `null` when a non-empty file is
+         * corrupt or truncated, fails token parsing, contains non-empty raw `"nodes"` items that all
+         * fail validation, or throws any [Throwable] (including [OutOfMemoryError]).
          */
-        fun clearPersistedExternalNodes(cacheFile: File): Boolean {
+        fun loadPersistedExternalNodesOrNull(cacheFile: File): List<ExternalRoadControlNode>? {
             return try {
-                val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-                if (tmpFile.exists()) {
-                    tmpFile.delete()
+                if (!cacheFile.exists() || !cacheFile.isFile || cacheFile.length() == 0L) {
+                    return emptyList()
                 }
-                if (cacheFile.exists()) {
-                    cacheFile.delete()
-                }
-                !cacheFile.exists() && !tmpFile.exists()
+                val loaded = ArrayList<ExternalRoadControlNode>()
+                val validCount = parsePersistedExternalNodesStreaming(cacheFile, loaded) ?: return null
+                if (validCount == 0) emptyList() else loaded
             } catch (_: Throwable) {
-                false
+                null
             }
         }
+
+        /**
+         * Pure-JVM disk cache loader (`AUD-02`) delegating to [loadPersistedExternalNodesOrNull].
+         * Safely returns `emptyList()` on missing, empty, or corrupt files without throwing.
+         */
+        fun loadPersistedExternalNodes(cacheFile: File): List<ExternalRoadControlNode> =
+            loadPersistedExternalNodesOrNull(cacheFile) ?: emptyList()
+
+        /**
+         * Pure-JVM zero-DOM streaming node counter (`C1-OPT-06` / `C1-OPUS-01`) applying the exact
+         * same envelope and per-node validation as [loadPersistedExternalNodesOrNull] in `O(1)` heap.
+         * Safely returns `0` on missing, empty, or corrupt files.
+         */
+        fun countPersistedExternalNodes(cacheFile: File): Int {
+            return try {
+                if (!cacheFile.exists() || !cacheFile.isFile || cacheFile.length() == 0L) {
+                    return 0
+                }
+                parsePersistedExternalNodesStreaming(cacheFile, collector = null) ?: 0
+            } catch (_: Throwable) {
+                0
+            }
+        }
+
+        /**
+         * Explicitly removes the persisted disk cache file and sweeps any stray sibling `.tmp` files
+         * matching the target filename prefix. Intended for user-initiated Clear Cache actions. Never throws.
+         */
+        fun clearPersistedExternalNodes(cacheFile: File): Boolean =
+            clearSidecarFileAndTemps(cacheFile)
 
         /**
          * Pure-JVM atomic writer for `filesDir/ignored_stop_signs.json` (zero `org.json`,
@@ -500,301 +554,1288 @@ class RoadControlLearningEngine(
             file: File,
             entries: List<IgnoredStopSignEntry>
         ): Boolean {
-            val tmpFile = File(file.parentFile, "${file.name}.tmp")
-            return try {
-                val parent = file.parentFile
-                if (parent != null && !parent.exists()) {
-                    parent.mkdirs()
-                }
-                FileOutputStream(tmpFile).use { fos ->
-                    BufferedWriter(OutputStreamWriter(fos, StandardCharsets.UTF_8)).use { writer ->
-                        writer.write("{\"version\":")
-                        writer.write(IGNORED_STOP_SIGNS_SCHEMA_VERSION.toString())
-                        writer.write(",\"entries\":[")
-                        var wroteFirst = false
-                        for (i in entries.indices) {
-                            val entry = entries[i]
-                            if (entry.nodeId.isBlank()) continue
-                            if (!entry.latitude.isFinite() || !entry.longitude.isFinite() ||
-                                entry.latitude !in -90.0..90.0 || entry.longitude !in -180.0..180.0 ||
-                                !entry.headingDeg.isFinite()
-                            ) {
-                                continue
-                            }
-                            val normalizedHeading = normalizeHeadingDeg(entry.headingDeg)
-                            val safePassCount = entry.passCount.coerceAtLeast(1)
-                            val confirmed = entry.ignored || safePassCount >= AUTO_IGNORE_MIN_PASSES
-                            if (wroteFirst) {
-                                writer.append(',')
-                            } else {
-                                wroteFirst = true
-                            }
-                            writer.write("{\"nodeId\":")
-                            writeJsonString(writer, entry.nodeId)
-                            writer.write(",\"lat\":")
-                            writer.write(entry.latitude.toString())
-                            writer.write(",\"lon\":")
-                            writer.write(entry.longitude.toString())
-                            writer.write(",\"headingDeg\":")
-                            writer.write(normalizedHeading.toString())
-                            writer.write(",\"passCount\":")
-                            writer.write(safePassCount.toString())
-                            writer.write(",\"firstPassAtMs\":")
-                            writer.write(entry.firstPassAtMs.toString())
-                            writer.write(",\"lastPassAtMs\":")
-                            writer.write(entry.lastPassAtMs.toString())
-                            writer.write(",\"ignored\":")
-                            writer.write(if (confirmed) "true" else "false")
-                            writer.append('}')
-                        }
-                        writer.write("]}")
-                        writer.flush()
+            return writeSidecarAtomically(file) { writer ->
+                writer.write("{\"version\":")
+                writer.write(IGNORED_STOP_SIGNS_SCHEMA_VERSION.toString())
+                writer.write(",\"entries\":[")
+                var wroteFirst = false
+                for (i in entries.indices) {
+                    val entry = entries[i]
+                    if (entry.nodeId.isBlank()) continue
+                    if (!entry.latitude.isFinite() || !entry.longitude.isFinite() ||
+                        entry.latitude !in -90.0..90.0 || entry.longitude !in -180.0..180.0 ||
+                        !entry.headingDeg.isFinite()
+                    ) {
+                        continue
                     }
-                    runCatching { fos.fd.sync() }
-                }
-
-                try {
-                    Files.move(
-                        tmpFile.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE
-                    )
-                } catch (_: Throwable) {
-                    try {
-                        Files.move(
-                            tmpFile.toPath(),
-                            file.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING
-                        )
-                    } catch (_: Throwable) {
-                        if (file.exists()) {
-                            file.delete()
-                        }
-                        if (!tmpFile.renameTo(file)) {
-                            runCatching { tmpFile.delete() }
-                            return false
-                        }
+                    val normalizedHeading = normalizeHeadingDeg(entry.headingDeg)
+                    val safePassCount = entry.passCount.coerceAtLeast(1)
+                    val confirmed = entry.ignored || safePassCount >= AUTO_IGNORE_MIN_PASSES
+                    if (wroteFirst) {
+                        writer.append(',')
+                    } else {
+                        wroteFirst = true
                     }
+                    writer.write("{\"nodeId\":")
+                    writeJsonString(writer, entry.nodeId)
+                    writer.write(",\"lat\":")
+                    writer.write(entry.latitude.toString())
+                    writer.write(",\"lon\":")
+                    writer.write(entry.longitude.toString())
+                    writer.write(",\"headingDeg\":")
+                    writer.write(normalizedHeading.toString())
+                    writer.write(",\"passCount\":")
+                    writer.write(safePassCount.toString())
+                    writer.write(",\"firstPassAtMs\":")
+                    writer.write(entry.firstPassAtMs.toString())
+                    writer.write(",\"lastPassAtMs\":")
+                    writer.write(entry.lastPassAtMs.toString())
+                    writer.write(",\"ignored\":")
+                    writer.write(if (confirmed) "true" else "false")
+                    writer.append('}')
                 }
-                true
-            } catch (_: Throwable) {
-                runCatching { tmpFile.delete() }
-                false
+                writer.write("]}")
             }
         }
 
         /**
-         * Pure-JVM loader for `filesDir/ignored_stop_signs.json` backed by [MiniJsonParser]
-         * (zero `org.json`). Safely returns `emptyList()` on missing, empty, or corrupt files.
+         * Pure-JVM zero-DOM streaming loader for `filesDir/ignored_stop_signs.json` (`C1-OPT-06`,
+         * zero `org.json`). Safely returns `emptyList()` on missing, empty, or corrupt files.
          */
         fun loadIgnoredStopSigns(file: File): List<IgnoredStopSignEntry> {
             return try {
-                if (!file.exists() || !file.isFile || file.length() <= 0L) {
+                if (!file.exists() || !file.isFile || file.length() == 0L) {
                     return emptyList()
                 }
-                val raw = file.readText(StandardCharsets.UTF_8)
-                if (raw.isBlank()) return emptyList()
-                val root = MiniJsonParser.parseObject(raw) ?: return emptyList()
-                val rawEntries = root["entries"] as? List<*> ?: return emptyList()
-                if (rawEntries.isEmpty()) return emptyList()
-
-                val loaded = ArrayList<IgnoredStopSignEntry>(rawEntries.size)
-                for (rawItem in rawEntries) {
-                    val map = rawItem as? Map<*, *> ?: continue
-                    val nodeId = asTrimmedString(map["nodeId"] ?: map["id"])
-                    if (nodeId.isEmpty()) continue
-                    val lat = asDouble(map["lat"] ?: map["latitude"]) ?: continue
-                    val lon = asDouble(map["lon"] ?: map["longitude"]) ?: continue
-                    val headingDeg = asDouble(map["headingDeg"]) ?: continue
-                    if (!lat.isFinite() || !lon.isFinite() ||
-                        lat !in -90.0..90.0 || lon !in -180.0..180.0 ||
-                        !headingDeg.isFinite()
-                    ) {
-                        continue
+                BufferedReader(
+                    InputStreamReader(FileInputStream(file), StandardCharsets.UTF_8),
+                    STREAMING_READER_BUFFER_CHARS
+                ).use { reader ->
+                    val cursor = StreamingJsonTokenCursor(reader)
+                    if (cursor.skipWs() != '{'.code) return emptyList()
+                    cursor.nextChar()
+                    var sawEntriesArray = false
+                    val loaded = ArrayList<IgnoredStopSignEntry>()
+                    if (cursor.skipWs() == '}'.code) {
+                        cursor.nextChar()
+                        return emptyList()
                     }
-                    val passCount = (asLong(map["passCount"]) ?: 1L).toInt().coerceAtLeast(1)
-                    val firstPassAtMs = asLong(map["firstPassAtMs"]) ?: 0L
-                    val lastPassAtMs = asLong(map["lastPassAtMs"]) ?: firstPassAtMs
-                    val ignoredFlag = asBoolean(map["ignored"]) ?: (passCount >= AUTO_IGNORE_MIN_PASSES)
-                    loaded.add(
-                        IgnoredStopSignEntry(
-                            nodeId = nodeId,
-                            latitude = lat,
-                            longitude = lon,
-                            headingDeg = normalizeHeadingDeg(headingDeg),
-                            passCount = passCount,
-                            firstPassAtMs = firstPassAtMs,
-                            lastPassAtMs = lastPassAtMs,
-                            ignored = ignoredFlag || passCount >= AUTO_IGNORE_MIN_PASSES
-                        )
-                    )
+                    while (true) {
+                        val key = cursor.readString() ?: return emptyList()
+                        if (cursor.skipWs() != ':'.code) return emptyList()
+                        cursor.nextChar()
+                        if (key == "entries") {
+                            if (cursor.skipWs() != '['.code) return emptyList()
+                            cursor.nextChar()
+                            sawEntriesArray = true
+                            loaded.clear()
+                            if (cursor.skipWs() == ']'.code) {
+                                cursor.nextChar()
+                            } else {
+                                while (true) {
+                                    if (cursor.skipWs() == '{'.code) {
+                                        if (!parseIgnoredStopSignItem(cursor, loaded)) {
+                                            return emptyList()
+                                        }
+                                    } else {
+                                        if (!cursor.skipValue(depth = 2)) return emptyList()
+                                    }
+                                    when (cursor.skipWs()) {
+                                        ','.code -> cursor.nextChar()
+                                        ']'.code -> {
+                                            cursor.nextChar()
+                                            break
+                                        }
+                                        else -> return emptyList()
+                                    }
+                                }
+                            }
+                        } else {
+                            if (!cursor.skipValue(depth = 1)) return emptyList()
+                        }
+                        when (cursor.skipWs()) {
+                            ','.code -> cursor.nextChar()
+                            '}'.code -> {
+                                cursor.nextChar()
+                                break
+                            }
+                            else -> return emptyList()
+                        }
+                    }
+                    if (cursor.skipWs() != -1 || !sawEntriesArray) return emptyList()
+                    loaded
                 }
-                loaded
             } catch (_: Throwable) {
                 emptyList()
             }
         }
 
         /**
-         * Removes `ignored_stop_signs.json` and any stray sibling `.tmp` file, clearing both
-         * confirmed auto-ignores and pending single-pass records. Never throws.
+         * Removes `ignored_stop_signs.json` and sweeps any stray sibling `.tmp` files matching the
+         * target filename prefix, clearing both confirmed auto-ignores and pending single-pass records.
+         * Never throws.
          */
-        fun clearIgnoredStopSigns(file: File): Boolean {
-            return try {
-                val tmpFile = File(file.parentFile, "${file.name}.tmp")
-                if (tmpFile.exists()) {
-                    tmpFile.delete()
-                }
-                if (file.exists()) {
-                    file.delete()
-                }
-                !file.exists() && !tmpFile.exists()
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        fun clearIgnoredStopSigns(file: File): Boolean =
+            clearSidecarFileAndTemps(file)
 
         /**
          * Pure-JVM atomic writer for `filesDir/demoted_rlc_promotions.json` (zero `org.json`,
          * zero Room schema migration). Persists explicit user demotions of `IDEA-01` promoted
-         * Red-Light Cameras via sibling `.tmp` + `Files.move`. Never throws.
+         * Red-Light Cameras via per-canonical-path lock and unique UUID sibling `.tmp` + `Files.move`.
+         * Never throws.
          */
         fun saveDemotedRlcPromotions(
             file: File,
             entries: List<DemotedRlcPromotionEntry>
         ): Boolean {
-            val tmpFile = File(file.parentFile, "${file.name}.tmp")
-            return try {
-                val parent = file.parentFile
-                if (parent != null && !parent.exists()) {
-                    parent.mkdirs()
-                }
-                FileOutputStream(tmpFile).use { fos ->
-                    BufferedWriter(OutputStreamWriter(fos, StandardCharsets.UTF_8)).use { writer ->
-                        writer.write("{\"version\":")
-                        writer.write(DEMOTED_RLC_PROMOTIONS_SCHEMA_VERSION.toString())
-                        writer.write(",\"entries\":[")
-                        var wroteFirst = false
-                        for (i in entries.indices) {
-                            val entry = entries[i]
-                            val cleanId = entry.nodeId.trim()
-                            if (cleanId.isEmpty()) continue
-                            if (!entry.latitude.isFinite() || !entry.longitude.isFinite() ||
-                                entry.latitude !in -90.0..90.0 || entry.longitude !in -180.0..180.0
-                            ) {
-                                continue
-                            }
-                            if (wroteFirst) {
-                                writer.append(',')
-                            } else {
-                                wroteFirst = true
-                            }
-                            writer.write("{\"nodeId\":")
-                            writeJsonString(writer, cleanId)
-                            writer.write(",\"lat\":")
-                            writer.write(entry.latitude.toString())
-                            writer.write(",\"lon\":")
-                            writer.write(entry.longitude.toString())
-                            writer.write(",\"demotedAtMs\":")
-                            writer.write(entry.demotedAtMs.toString())
-                            writer.append('}')
-                        }
-                        writer.write("]}")
-                        writer.flush()
+            return writeSidecarAtomically(file) { writer ->
+                writer.write("{\"version\":")
+                writer.write(DEMOTED_RLC_PROMOTIONS_SCHEMA_VERSION.toString())
+                writer.write(",\"entries\":[")
+                var wroteFirst = false
+                for (i in entries.indices) {
+                    val entry = entries[i]
+                    val cleanId = entry.nodeId.trim()
+                    if (cleanId.isEmpty()) continue
+                    if (!entry.latitude.isFinite() || !entry.longitude.isFinite() ||
+                        entry.latitude !in -90.0..90.0 || entry.longitude !in -180.0..180.0
+                    ) {
+                        continue
                     }
-                    runCatching { fos.fd.sync() }
-                }
-
-                try {
-                    Files.move(
-                        tmpFile.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE
-                    )
-                } catch (_: Throwable) {
-                    try {
-                        Files.move(
-                            tmpFile.toPath(),
-                            file.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING
-                        )
-                    } catch (_: Throwable) {
-                        if (file.exists()) {
-                            file.delete()
-                        }
-                        if (!tmpFile.renameTo(file)) {
-                            runCatching { tmpFile.delete() }
-                            return false
-                        }
+                    if (wroteFirst) {
+                        writer.append(',')
+                    } else {
+                        wroteFirst = true
                     }
+                    writer.write("{\"nodeId\":")
+                    writeJsonString(writer, cleanId)
+                    writer.write(",\"lat\":")
+                    writer.write(entry.latitude.toString())
+                    writer.write(",\"lon\":")
+                    writer.write(entry.longitude.toString())
+                    writer.write(",\"demotedAtMs\":")
+                    writer.write(entry.demotedAtMs.toString())
+                    writer.append('}')
                 }
-                true
-            } catch (_: Throwable) {
-                runCatching { tmpFile.delete() }
-                false
+                writer.write("]}")
             }
         }
 
         /**
-         * Pure-JVM loader for `filesDir/demoted_rlc_promotions.json` backed by [MiniJsonParser]
-         * (zero `org.json`). Safely returns `emptyList()` on missing, empty, or corrupt files.
+         * Pure-JVM zero-DOM streaming loader for `filesDir/demoted_rlc_promotions.json` (`C1-OPT-06`,
+         * zero `org.json`). Safely returns `emptyList()` on missing, empty, or corrupt files.
          */
         fun loadDemotedRlcPromotions(file: File): List<DemotedRlcPromotionEntry> {
             return try {
-                if (!file.exists() || !file.isFile || file.length() <= 0L) {
+                if (!file.exists() || !file.isFile || file.length() == 0L) {
                     return emptyList()
                 }
-                val raw = file.readText(StandardCharsets.UTF_8)
-                if (raw.isBlank()) return emptyList()
-                val root = MiniJsonParser.parseObject(raw) ?: return emptyList()
-                val rawEntries = root["entries"] as? List<*> ?: return emptyList()
-                if (rawEntries.isEmpty()) return emptyList()
-
-                val loaded = ArrayList<DemotedRlcPromotionEntry>(rawEntries.size)
-                for (rawItem in rawEntries) {
-                    val map = rawItem as? Map<*, *> ?: continue
-                    val nodeId = asTrimmedString(map["nodeId"] ?: map["id"])
-                    if (nodeId.isEmpty()) continue
-                    val lat = asDouble(map["lat"] ?: map["latitude"]) ?: continue
-                    val lon = asDouble(map["lon"] ?: map["longitude"]) ?: continue
-                    if (!lat.isFinite() || !lon.isFinite() ||
-                        lat !in -90.0..90.0 || lon !in -180.0..180.0
-                    ) {
-                        continue
+                BufferedReader(
+                    InputStreamReader(FileInputStream(file), StandardCharsets.UTF_8),
+                    STREAMING_READER_BUFFER_CHARS
+                ).use { reader ->
+                    val cursor = StreamingJsonTokenCursor(reader)
+                    if (cursor.skipWs() != '{'.code) return emptyList()
+                    cursor.nextChar()
+                    var sawEntriesArray = false
+                    val loaded = ArrayList<DemotedRlcPromotionEntry>()
+                    if (cursor.skipWs() == '}'.code) {
+                        cursor.nextChar()
+                        return emptyList()
                     }
-                    val demotedAtMs = asLong(map["demotedAtMs"]) ?: 0L
-                    loaded.add(
-                        DemotedRlcPromotionEntry(
-                            nodeId = nodeId,
-                            latitude = lat,
-                            longitude = lon,
-                            demotedAtMs = demotedAtMs
-                        )
-                    )
+                    while (true) {
+                        val key = cursor.readString() ?: return emptyList()
+                        if (cursor.skipWs() != ':'.code) return emptyList()
+                        cursor.nextChar()
+                        if (key == "entries") {
+                            if (cursor.skipWs() != '['.code) return emptyList()
+                            cursor.nextChar()
+                            sawEntriesArray = true
+                            loaded.clear()
+                            if (cursor.skipWs() == ']'.code) {
+                                cursor.nextChar()
+                            } else {
+                                while (true) {
+                                    if (cursor.skipWs() == '{'.code) {
+                                        if (!parseDemotedRlcPromotionItem(cursor, loaded)) {
+                                            return emptyList()
+                                        }
+                                    } else {
+                                        if (!cursor.skipValue(depth = 2)) return emptyList()
+                                    }
+                                    when (cursor.skipWs()) {
+                                        ','.code -> cursor.nextChar()
+                                        ']'.code -> {
+                                            cursor.nextChar()
+                                            break
+                                        }
+                                        else -> return emptyList()
+                                    }
+                                }
+                            }
+                        } else {
+                            if (!cursor.skipValue(depth = 1)) return emptyList()
+                        }
+                        when (cursor.skipWs()) {
+                            ','.code -> cursor.nextChar()
+                            '}'.code -> {
+                                cursor.nextChar()
+                                break
+                            }
+                            else -> return emptyList()
+                        }
+                    }
+                    if (cursor.skipWs() != -1 || !sawEntriesArray) return emptyList()
+                    loaded
                 }
-                loaded
             } catch (_: Throwable) {
                 emptyList()
             }
         }
 
         /**
-         * Removes `demoted_rlc_promotions.json` and any stray sibling `.tmp` file. Never throws.
+         * Removes `demoted_rlc_promotions.json` and sweeps any stray sibling `.tmp` files matching
+         * the target filename prefix. Never throws.
          */
-        fun clearDemotedRlcPromotions(file: File): Boolean {
-            return try {
-                val tmpFile = File(file.parentFile, "${file.name}.tmp")
-                if (tmpFile.exists()) {
-                    tmpFile.delete()
+        fun clearDemotedRlcPromotions(file: File): Boolean =
+            clearSidecarFileAndTemps(file)
+
+        private const val STREAMING_READER_BUFFER_CHARS: Int = 8192
+
+        private enum class ItemParseOutcome {
+            SYNTAX_ERROR,
+            INVALID,
+            VALID
+        }
+
+        private enum class FieldReadStatus {
+            SYNTAX_ERROR,
+            NULL_VALUE,
+            PRESENT_VALID,
+            PRESENT_INVALID
+        }
+
+        private fun parsePersistedExternalNodesStreaming(
+            cacheFile: File,
+            collector: MutableList<ExternalRoadControlNode>?
+        ): Int? {
+            BufferedReader(
+                InputStreamReader(FileInputStream(cacheFile), StandardCharsets.UTF_8),
+                STREAMING_READER_BUFFER_CHARS
+            ).use { reader ->
+                val cursor = StreamingJsonTokenCursor(reader)
+                if (cursor.skipWs() != '{'.code) return null
+                cursor.nextChar()
+                if (cursor.skipWs() == '}'.code) {
+                    cursor.nextChar()
+                    return null
                 }
-                if (file.exists()) {
-                    file.delete()
+                var sawNodesArray = false
+                var rawItemCount = 0
+                var validCount = 0
+                while (true) {
+                    val key = cursor.readString() ?: return null
+                    if (cursor.skipWs() != ':'.code) return null
+                    cursor.nextChar()
+                    if (key == "nodes") {
+                        if (cursor.skipWs() != '['.code) return null
+                        cursor.nextChar()
+                        sawNodesArray = true
+                        rawItemCount = 0
+                        validCount = 0
+                        collector?.clear()
+                        if (cursor.skipWs() == ']'.code) {
+                            cursor.nextChar()
+                        } else {
+                            while (true) {
+                                rawItemCount++
+                                if (cursor.skipWs() == '{'.code) {
+                                    when (parseExternalNodeItem(cursor, collector)) {
+                                        ItemParseOutcome.SYNTAX_ERROR -> return null
+                                        ItemParseOutcome.VALID -> validCount++
+                                        ItemParseOutcome.INVALID -> Unit
+                                    }
+                                } else {
+                                    if (!cursor.skipValue(depth = 2)) return null
+                                }
+                                when (cursor.skipWs()) {
+                                    ','.code -> cursor.nextChar()
+                                    ']'.code -> {
+                                        cursor.nextChar()
+                                        break
+                                    }
+                                    else -> return null
+                                }
+                            }
+                        }
+                    } else {
+                        if (!cursor.skipValue(depth = 1)) return null
+                    }
+                    when (cursor.skipWs()) {
+                        ','.code -> cursor.nextChar()
+                        '}'.code -> {
+                            cursor.nextChar()
+                            break
+                        }
+                        else -> return null
+                    }
                 }
-                !file.exists() && !tmpFile.exists()
-            } catch (_: Throwable) {
-                false
+                if (cursor.skipWs() != -1 || !sawNodesArray) return null
+                if (rawItemCount > 0 && validCount == 0) return null
+                return validCount
+            }
+        }
+
+        private fun parseExternalNodeItem(
+            cursor: StreamingJsonTokenCursor,
+            collector: MutableList<ExternalRoadControlNode>?
+        ): ItemParseOutcome {
+            if (cursor.skipWs() != '{'.code) return ItemParseOutcome.SYNTAX_ERROR
+            cursor.nextChar()
+            if (cursor.skipWs() == '}'.code) {
+                cursor.nextChar()
+                return ItemParseOutcome.INVALID
+            }
+            val captureOptionalStrings = collector != null
+            var hasPrimaryId = false
+            var primaryId = ""
+            var hasAliasNodeId = false
+            var aliasNodeId = ""
+            var controlTypeRaw = ""
+
+            var hasPrimaryLat = false
+            var primaryLatValid = false
+            var primaryLat = 0.0
+            var hasAliasLatitude = false
+            var aliasLatitudeValid = false
+            var aliasLatitude = 0.0
+
+            var hasPrimaryLon = false
+            var primaryLonValid = false
+            var primaryLon = 0.0
+            var hasAliasLongitude = false
+            var aliasLongitudeValid = false
+            var aliasLongitude = 0.0
+
+            var roadName = ""
+            var providerId = ""
+            var sourceTag = ""
+
+            while (true) {
+                val key = cursor.readString() ?: return ItemParseOutcome.SYNTAX_ERROR
+                if (cursor.skipWs() != ':'.code) return ItemParseOutcome.SYNTAX_ERROR
+                cursor.nextChar()
+                when (key) {
+                    "id" -> when (cursor.readTrimmedStringField(depth = 2, capture = true)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryId = false
+                            primaryId = ""
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryId = true
+                            primaryId = cursor.parsedString
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryId = true
+                            primaryId = ""
+                        }
+                    }
+                    "nodeId" -> when (cursor.readTrimmedStringField(depth = 2, capture = true)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasNodeId = false
+                            aliasNodeId = ""
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasNodeId = true
+                            aliasNodeId = cursor.parsedString
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasNodeId = true
+                            aliasNodeId = ""
+                        }
+                    }
+                    "controlType" -> when (cursor.readTrimmedStringField(depth = 2, capture = true)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.PRESENT_VALID -> controlTypeRaw = cursor.parsedString
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> controlTypeRaw = ""
+                    }
+                    "lat" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryLat = false
+                            primaryLatValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryLat = true
+                            primaryLatValid = true
+                            primaryLat = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryLat = true
+                            primaryLatValid = false
+                        }
+                    }
+                    "latitude" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasLatitude = false
+                            aliasLatitudeValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasLatitude = true
+                            aliasLatitudeValid = true
+                            aliasLatitude = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasLatitude = true
+                            aliasLatitudeValid = false
+                        }
+                    }
+                    "lon" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryLon = false
+                            primaryLonValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryLon = true
+                            primaryLonValid = true
+                            primaryLon = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryLon = true
+                            primaryLonValid = false
+                        }
+                    }
+                    "longitude" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasLongitude = false
+                            aliasLongitudeValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasLongitude = true
+                            aliasLongitudeValid = true
+                            aliasLongitude = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasLongitude = true
+                            aliasLongitudeValid = false
+                        }
+                    }
+                    "roadName" -> when (cursor.readTrimmedStringField(depth = 2, capture = captureOptionalStrings)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.PRESENT_VALID -> roadName = cursor.parsedString
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> roadName = ""
+                    }
+                    "providerId" -> when (cursor.readTrimmedStringField(depth = 2, capture = captureOptionalStrings)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.PRESENT_VALID -> providerId = cursor.parsedString
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> providerId = ""
+                    }
+                    "sourceTag" -> when (cursor.readTrimmedStringField(depth = 2, capture = captureOptionalStrings)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.PRESENT_VALID -> sourceTag = cursor.parsedString
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> sourceTag = ""
+                    }
+                    else -> {
+                        if (!cursor.skipValue(depth = 3)) return ItemParseOutcome.SYNTAX_ERROR
+                    }
+                }
+                when (cursor.skipWs()) {
+                    ','.code -> cursor.nextChar()
+                    '}'.code -> {
+                        cursor.nextChar()
+                        break
+                    }
+                    else -> return ItemParseOutcome.SYNTAX_ERROR
+                }
+            }
+
+            val id = primaryId.ifEmpty { aliasNodeId }
+            if (id.isEmpty()) return ItemParseOutcome.INVALID
+            val controlType = when {
+                controlTypeRaw.equals(RoadControlType.TRAFFIC_LIGHT.name, ignoreCase = true) ->
+                    RoadControlType.TRAFFIC_LIGHT
+                controlTypeRaw.equals(RoadControlType.STOP_SIGN.name, ignoreCase = true) ->
+                    RoadControlType.STOP_SIGN
+                else -> return ItemParseOutcome.INVALID
+            }
+            val latValid = if (hasPrimaryLat) primaryLatValid else (hasAliasLatitude && aliasLatitudeValid)
+            val lonValid = if (hasPrimaryLon) primaryLonValid else (hasAliasLongitude && aliasLongitudeValid)
+            if (!latValid || !lonValid) return ItemParseOutcome.INVALID
+            val lat = if (hasPrimaryLat) primaryLat else aliasLatitude
+            val lon = if (hasPrimaryLon) primaryLon else aliasLongitude
+            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+                return ItemParseOutcome.INVALID
+            }
+            if (collector != null) {
+                collector.add(
+                    ExternalRoadControlNode(
+                        id = id,
+                        controlType = controlType,
+                        latitude = lat,
+                        longitude = lon,
+                        roadName = roadName,
+                        providerId = providerId.ifBlank { OverpassRoadControlProvider.PROVIDER_ID },
+                        sourceTag = sourceTag
+                    )
+                )
+            }
+            return ItemParseOutcome.VALID
+        }
+
+        private fun parseIgnoredStopSignItem(
+            cursor: StreamingJsonTokenCursor,
+            collector: MutableList<IgnoredStopSignEntry>
+        ): Boolean {
+            if (cursor.skipWs() != '{'.code) return false
+            cursor.nextChar()
+            if (cursor.skipWs() == '}'.code) {
+                cursor.nextChar()
+                return true
+            }
+            var hasPrimaryNodeId = false
+            var primaryNodeId = ""
+            var hasAliasId = false
+            var aliasId = ""
+
+            var hasPrimaryLat = false
+            var primaryLatValid = false
+            var primaryLat = 0.0
+            var hasAliasLatitude = false
+            var aliasLatitudeValid = false
+            var aliasLatitude = 0.0
+
+            var hasPrimaryLon = false
+            var primaryLonValid = false
+            var primaryLon = 0.0
+            var hasAliasLongitude = false
+            var aliasLongitudeValid = false
+            var aliasLongitude = 0.0
+
+            var headingValid = false
+            var headingDeg = 0.0
+
+            var hasPassCount = false
+            var passCountRaw = 1L
+            var hasFirstPassAtMs = false
+            var firstPassAtMs = 0L
+            var hasLastPassAtMs = false
+            var lastPassAtMs = 0L
+            var hasIgnoredFlag = false
+            var ignoredFlag = false
+
+            while (true) {
+                val key = cursor.readString() ?: return false
+                if (cursor.skipWs() != ':'.code) return false
+                cursor.nextChar()
+                when (key) {
+                    "nodeId" -> when (cursor.readTrimmedStringField(depth = 2, capture = true)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryNodeId = false
+                            primaryNodeId = ""
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryNodeId = true
+                            primaryNodeId = cursor.parsedString
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryNodeId = true
+                            primaryNodeId = ""
+                        }
+                    }
+                    "id" -> when (cursor.readTrimmedStringField(depth = 2, capture = true)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasId = false
+                            aliasId = ""
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasId = true
+                            aliasId = cursor.parsedString
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasId = true
+                            aliasId = ""
+                        }
+                    }
+                    "lat" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryLat = false
+                            primaryLatValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryLat = true
+                            primaryLatValid = true
+                            primaryLat = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryLat = true
+                            primaryLatValid = false
+                        }
+                    }
+                    "latitude" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasLatitude = false
+                            aliasLatitudeValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasLatitude = true
+                            aliasLatitudeValid = true
+                            aliasLatitude = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasLatitude = true
+                            aliasLatitudeValid = false
+                        }
+                    }
+                    "lon" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryLon = false
+                            primaryLonValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryLon = true
+                            primaryLonValid = true
+                            primaryLon = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryLon = true
+                            primaryLonValid = false
+                        }
+                    }
+                    "longitude" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasLongitude = false
+                            aliasLongitudeValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasLongitude = true
+                            aliasLongitudeValid = true
+                            aliasLongitude = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasLongitude = true
+                            aliasLongitudeValid = false
+                        }
+                    }
+                    "headingDeg" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.PRESENT_VALID -> {
+                            headingValid = true
+                            headingDeg = cursor.parsedDouble
+                        }
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> {
+                            headingValid = false
+                        }
+                    }
+                    "passCount" -> when (cursor.readLongField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPassCount = true
+                            passCountRaw = cursor.parsedLong
+                        }
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> {
+                            hasPassCount = false
+                        }
+                    }
+                    "firstPassAtMs" -> when (cursor.readLongField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasFirstPassAtMs = true
+                            firstPassAtMs = cursor.parsedLong
+                        }
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> {
+                            hasFirstPassAtMs = false
+                        }
+                    }
+                    "lastPassAtMs" -> when (cursor.readLongField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasLastPassAtMs = true
+                            lastPassAtMs = cursor.parsedLong
+                        }
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> {
+                            hasLastPassAtMs = false
+                        }
+                    }
+                    "ignored" -> when (cursor.readBooleanField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasIgnoredFlag = true
+                            ignoredFlag = cursor.parsedBoolean
+                        }
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> {
+                            hasIgnoredFlag = false
+                        }
+                    }
+                    else -> {
+                        if (!cursor.skipValue(depth = 3)) return false
+                    }
+                }
+                when (cursor.skipWs()) {
+                    ','.code -> cursor.nextChar()
+                    '}'.code -> {
+                        cursor.nextChar()
+                        break
+                    }
+                    else -> return false
+                }
+            }
+
+            val nodeId = primaryNodeId.ifEmpty { aliasId }
+            if (nodeId.isEmpty() || !headingValid) return true
+            val latValid = if (hasPrimaryLat) primaryLatValid else (hasAliasLatitude && aliasLatitudeValid)
+            val lonValid = if (hasPrimaryLon) primaryLonValid else (hasAliasLongitude && aliasLongitudeValid)
+            if (!latValid || !lonValid) return true
+            val lat = if (hasPrimaryLat) primaryLat else aliasLatitude
+            val lon = if (hasPrimaryLon) primaryLon else aliasLongitude
+            if (!lat.isFinite() || !lon.isFinite() ||
+                lat !in -90.0..90.0 || lon !in -180.0..180.0 ||
+                !headingDeg.isFinite()
+            ) {
+                return true
+            }
+            val passCount = (if (hasPassCount) passCountRaw else 1L).toInt().coerceAtLeast(1)
+            val resolvedFirstPass = if (hasFirstPassAtMs) firstPassAtMs else 0L
+            val resolvedLastPass = if (hasLastPassAtMs) lastPassAtMs else resolvedFirstPass
+            val resolvedIgnored = if (hasIgnoredFlag) ignoredFlag else (passCount >= AUTO_IGNORE_MIN_PASSES)
+            collector.add(
+                IgnoredStopSignEntry(
+                    nodeId = nodeId,
+                    latitude = lat,
+                    longitude = lon,
+                    headingDeg = normalizeHeadingDeg(headingDeg),
+                    passCount = passCount,
+                    firstPassAtMs = resolvedFirstPass,
+                    lastPassAtMs = resolvedLastPass,
+                    ignored = resolvedIgnored || passCount >= AUTO_IGNORE_MIN_PASSES
+                )
+            )
+            return true
+        }
+
+        private fun parseDemotedRlcPromotionItem(
+            cursor: StreamingJsonTokenCursor,
+            collector: MutableList<DemotedRlcPromotionEntry>
+        ): Boolean {
+            if (cursor.skipWs() != '{'.code) return false
+            cursor.nextChar()
+            if (cursor.skipWs() == '}'.code) {
+                cursor.nextChar()
+                return true
+            }
+            var hasPrimaryNodeId = false
+            var primaryNodeId = ""
+            var hasAliasId = false
+            var aliasId = ""
+
+            var hasPrimaryLat = false
+            var primaryLatValid = false
+            var primaryLat = 0.0
+            var hasAliasLatitude = false
+            var aliasLatitudeValid = false
+            var aliasLatitude = 0.0
+
+            var hasPrimaryLon = false
+            var primaryLonValid = false
+            var primaryLon = 0.0
+            var hasAliasLongitude = false
+            var aliasLongitudeValid = false
+            var aliasLongitude = 0.0
+
+            var hasDemotedAtMs = false
+            var demotedAtMs = 0L
+
+            while (true) {
+                val key = cursor.readString() ?: return false
+                if (cursor.skipWs() != ':'.code) return false
+                cursor.nextChar()
+                when (key) {
+                    "nodeId" -> when (cursor.readTrimmedStringField(depth = 2, capture = true)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryNodeId = false
+                            primaryNodeId = ""
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryNodeId = true
+                            primaryNodeId = cursor.parsedString
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryNodeId = true
+                            primaryNodeId = ""
+                        }
+                    }
+                    "id" -> when (cursor.readTrimmedStringField(depth = 2, capture = true)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasId = false
+                            aliasId = ""
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasId = true
+                            aliasId = cursor.parsedString
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasId = true
+                            aliasId = ""
+                        }
+                    }
+                    "lat" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryLat = false
+                            primaryLatValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryLat = true
+                            primaryLatValid = true
+                            primaryLat = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryLat = true
+                            primaryLatValid = false
+                        }
+                    }
+                    "latitude" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasLatitude = false
+                            aliasLatitudeValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasLatitude = true
+                            aliasLatitudeValid = true
+                            aliasLatitude = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasLatitude = true
+                            aliasLatitudeValid = false
+                        }
+                    }
+                    "lon" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasPrimaryLon = false
+                            primaryLonValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasPrimaryLon = true
+                            primaryLonValid = true
+                            primaryLon = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasPrimaryLon = true
+                            primaryLonValid = false
+                        }
+                    }
+                    "longitude" -> when (cursor.readDoubleField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.NULL_VALUE -> {
+                            hasAliasLongitude = false
+                            aliasLongitudeValid = false
+                        }
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasAliasLongitude = true
+                            aliasLongitudeValid = true
+                            aliasLongitude = cursor.parsedDouble
+                        }
+                        FieldReadStatus.PRESENT_INVALID -> {
+                            hasAliasLongitude = true
+                            aliasLongitudeValid = false
+                        }
+                    }
+                    "demotedAtMs" -> when (cursor.readLongField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return false
+                        FieldReadStatus.PRESENT_VALID -> {
+                            hasDemotedAtMs = true
+                            demotedAtMs = cursor.parsedLong
+                        }
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> {
+                            hasDemotedAtMs = false
+                        }
+                    }
+                    else -> {
+                        if (!cursor.skipValue(depth = 3)) return false
+                    }
+                }
+                when (cursor.skipWs()) {
+                    ','.code -> cursor.nextChar()
+                    '}'.code -> {
+                        cursor.nextChar()
+                        break
+                    }
+                    else -> return false
+                }
+            }
+
+            val nodeId = primaryNodeId.ifEmpty { aliasId }
+            if (nodeId.isEmpty()) return true
+            val latValid = if (hasPrimaryLat) primaryLatValid else (hasAliasLatitude && aliasLatitudeValid)
+            val lonValid = if (hasPrimaryLon) primaryLonValid else (hasAliasLongitude && aliasLongitudeValid)
+            if (!latValid || !lonValid) return true
+            val lat = if (hasPrimaryLat) primaryLat else aliasLatitude
+            val lon = if (hasPrimaryLon) primaryLon else aliasLongitude
+            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+                return true
+            }
+            collector.add(
+                DemotedRlcPromotionEntry(
+                    nodeId = nodeId,
+                    latitude = lat,
+                    longitude = lon,
+                    demotedAtMs = if (hasDemotedAtMs) demotedAtMs else 0L
+                )
+            )
+            return true
+        }
+
+        private class StreamingJsonTokenCursor(private val reader: BufferedReader) {
+            companion object {
+                private const val NO_CHAR = -2
+                private const val MAX_DEPTH = 64
+                private const val INITIAL_BUFFER_CAPACITY = 128
+                private const val MAX_REUSED_BUFFER_CAPACITY = 65_536
+            }
+
+            private var peeked: Int = NO_CHAR
+            private var tokenBuffer = StringBuilder(INITIAL_BUFFER_CAPACITY)
+
+            var lastNumberIsFloating: Boolean = false
+                private set
+            var parsedString: String = ""
+                private set
+            var parsedDouble: Double = 0.0
+                private set
+            var parsedLong: Long = 0L
+                private set
+            var parsedBoolean: Boolean = false
+                private set
+
+            fun peek(): Int {
+                if (peeked == NO_CHAR) {
+                    peeked = reader.read()
+                }
+                return peeked
+            }
+
+            fun nextChar(): Int {
+                val current = peeked
+                return if (current != NO_CHAR) {
+                    peeked = NO_CHAR
+                    current
+                } else {
+                    reader.read()
+                }
+            }
+
+            fun skipWs(): Int {
+                while (true) {
+                    when (val ch = peek()) {
+                        ' '.code, '\t'.code, '\n'.code, '\r'.code -> {
+                            peeked = NO_CHAR
+                        }
+                        else -> return ch
+                    }
+                }
+            }
+
+            private fun prepareBuffer(): StringBuilder {
+                if (tokenBuffer.capacity() > MAX_REUSED_BUFFER_CAPACITY) {
+                    tokenBuffer = StringBuilder(INITIAL_BUFFER_CAPACITY)
+                } else {
+                    tokenBuffer.setLength(0)
+                }
+                return tokenBuffer
+            }
+
+            private fun finishBufferString(): String {
+                val built = tokenBuffer.toString()
+                if (tokenBuffer.capacity() > MAX_REUSED_BUFFER_CAPACITY) {
+                    tokenBuffer = StringBuilder(INITIAL_BUFFER_CAPACITY)
+                } else {
+                    tokenBuffer.setLength(0)
+                }
+                return built
+            }
+
+            fun readString(): String? = scanString(capture = true)
+
+            fun skipString(): Boolean = scanString(capture = false) != null
+
+            private fun scanString(capture: Boolean): String? {
+                if (skipWs() != '"'.code) return null
+                nextChar()
+                val buf = if (capture) prepareBuffer() else null
+                while (true) {
+                    val ch = nextChar()
+                    if (ch < 0) return null
+                    when {
+                        ch == '"'.code -> return if (capture) finishBufferString() else ""
+                        ch == '\\'.code -> {
+                            when (nextChar()) {
+                                '"'.code -> buf?.append('"')
+                                '\\'.code -> buf?.append('\\')
+                                '/'.code -> buf?.append('/')
+                                'b'.code -> buf?.append('\b')
+                                'f'.code -> buf?.append('\u000C')
+                                'n'.code -> buf?.append('\n')
+                                'r'.code -> buf?.append('\r')
+                                't'.code -> buf?.append('\t')
+                                'u'.code -> {
+                                    val d0 = hexVal(nextChar()); if (d0 < 0) return null
+                                    val d1 = hexVal(nextChar()); if (d1 < 0) return null
+                                    val d2 = hexVal(nextChar()); if (d2 < 0) return null
+                                    val d3 = hexVal(nextChar()); if (d3 < 0) return null
+                                    val codeUnit = (d0 shl 12) or (d1 shl 8) or (d2 shl 4) or d3
+                                    buf?.append(codeUnit.toChar())
+                                }
+                                else -> return null
+                            }
+                        }
+                        ch < 0x20 -> return null
+                        else -> buf?.append(ch.toChar())
+                    }
+                }
+            }
+
+            private fun hexVal(ch: Int): Int = when (ch) {
+                in '0'.code..'9'.code -> ch - '0'.code
+                in 'a'.code..'f'.code -> ch - 'a'.code + 10
+                in 'A'.code..'F'.code -> ch - 'A'.code + 10
+                else -> -1
+            }
+
+            fun consumeLiteral(literal: String): Boolean {
+                skipWs()
+                for (i in 0 until literal.length) {
+                    if (nextChar() != literal[i].code) return false
+                }
+                return true
+            }
+
+            fun readRawNumberToken(): String? {
+                val first = skipWs()
+                if (first != '-'.code && first !in '0'.code..'9'.code) return null
+                val buf = prepareBuffer()
+                if (first == '-'.code) {
+                    buf.append('-')
+                    nextChar()
+                }
+                val leadDigit = peek()
+                if (leadDigit !in '0'.code..'9'.code) return null
+                if (leadDigit == '0'.code) {
+                    buf.append('0')
+                    nextChar()
+                    if (peek() in '0'.code..'9'.code) return null
+                } else {
+                    while (peek() in '0'.code..'9'.code) {
+                        buf.append(nextChar().toChar())
+                    }
+                }
+                var isFloating = false
+                if (peek() == '.'.code) {
+                    isFloating = true
+                    buf.append('.')
+                    nextChar()
+                    if (peek() !in '0'.code..'9'.code) return null
+                    while (peek() in '0'.code..'9'.code) {
+                        buf.append(nextChar().toChar())
+                    }
+                }
+                val exp = peek()
+                if (exp == 'e'.code || exp == 'E'.code) {
+                    isFloating = true
+                    buf.append(nextChar().toChar())
+                    val sign = peek()
+                    if (sign == '+'.code || sign == '-'.code) {
+                        buf.append(nextChar().toChar())
+                    }
+                    if (peek() !in '0'.code..'9'.code) return null
+                    while (peek() in '0'.code..'9'.code) {
+                        buf.append(nextChar().toChar())
+                    }
+                }
+                lastNumberIsFloating = isFloating
+                return finishBufferString()
+            }
+
+            fun readTrimmedStringField(depth: Int, capture: Boolean): FieldReadStatus {
+                return when (skipWs()) {
+                    'n'.code -> if (consumeLiteral("null")) FieldReadStatus.NULL_VALUE else FieldReadStatus.SYNTAX_ERROR
+                    '"'.code -> if (capture) {
+                        val str = readString() ?: return FieldReadStatus.SYNTAX_ERROR
+                        parsedString = str.trim()
+                        FieldReadStatus.PRESENT_VALID
+                    } else {
+                        if (!skipString()) FieldReadStatus.SYNTAX_ERROR else {
+                            parsedString = ""
+                            FieldReadStatus.PRESENT_VALID
+                        }
+                    }
+                    else -> if (!skipValue(depth + 1)) FieldReadStatus.SYNTAX_ERROR else {
+                        parsedString = ""
+                        FieldReadStatus.PRESENT_INVALID
+                    }
+                }
+            }
+
+            fun readDoubleField(depth: Int): FieldReadStatus {
+                return when (skipWs()) {
+                    'n'.code -> if (consumeLiteral("null")) FieldReadStatus.NULL_VALUE else FieldReadStatus.SYNTAX_ERROR
+                    '-'.code, in '0'.code..'9'.code -> {
+                        val token = readRawNumberToken() ?: return FieldReadStatus.SYNTAX_ERROR
+                        val d = token.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return FieldReadStatus.SYNTAX_ERROR
+                        parsedDouble = d
+                        FieldReadStatus.PRESENT_VALID
+                    }
+                    '"'.code -> {
+                        val str = readString() ?: return FieldReadStatus.SYNTAX_ERROR
+                        val d = str.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+                        if (d != null) {
+                            parsedDouble = d
+                            FieldReadStatus.PRESENT_VALID
+                        } else {
+                            FieldReadStatus.PRESENT_INVALID
+                        }
+                    }
+                    else -> if (!skipValue(depth + 1)) FieldReadStatus.SYNTAX_ERROR else FieldReadStatus.PRESENT_INVALID
+                }
+            }
+
+            fun readLongField(depth: Int): FieldReadStatus {
+                return when (skipWs()) {
+                    'n'.code -> if (consumeLiteral("null")) FieldReadStatus.NULL_VALUE else FieldReadStatus.SYNTAX_ERROR
+                    '-'.code, in '0'.code..'9'.code -> {
+                        val token = readRawNumberToken() ?: return FieldReadStatus.SYNTAX_ERROR
+                        val l = if (!lastNumberIsFloating) {
+                            token.toLongOrNull() ?: token.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
+                        } else {
+                            token.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
+                        } ?: return FieldReadStatus.SYNTAX_ERROR
+                        parsedLong = l
+                        FieldReadStatus.PRESENT_VALID
+                    }
+                    '"'.code -> {
+                        val str = readString() ?: return FieldReadStatus.SYNTAX_ERROR
+                        val l = str.trim().toLongOrNull()
+                        if (l != null) {
+                            parsedLong = l
+                            FieldReadStatus.PRESENT_VALID
+                        } else {
+                            FieldReadStatus.PRESENT_INVALID
+                        }
+                    }
+                    else -> if (!skipValue(depth + 1)) FieldReadStatus.SYNTAX_ERROR else FieldReadStatus.PRESENT_INVALID
+                }
+            }
+
+            fun readBooleanField(depth: Int): FieldReadStatus {
+                return when (skipWs()) {
+                    'n'.code -> if (consumeLiteral("null")) FieldReadStatus.NULL_VALUE else FieldReadStatus.SYNTAX_ERROR
+                    't'.code -> if (consumeLiteral("true")) {
+                        parsedBoolean = true
+                        FieldReadStatus.PRESENT_VALID
+                    } else {
+                        FieldReadStatus.SYNTAX_ERROR
+                    }
+                    'f'.code -> if (consumeLiteral("false")) {
+                        parsedBoolean = false
+                        FieldReadStatus.PRESENT_VALID
+                    } else {
+                        FieldReadStatus.SYNTAX_ERROR
+                    }
+                    '"'.code -> {
+                        val str = readString() ?: return FieldReadStatus.SYNTAX_ERROR
+                        when {
+                            str.equals("true", ignoreCase = true) -> {
+                                parsedBoolean = true
+                                FieldReadStatus.PRESENT_VALID
+                            }
+                            str.equals("false", ignoreCase = true) -> {
+                                parsedBoolean = false
+                                FieldReadStatus.PRESENT_VALID
+                            }
+                            else -> FieldReadStatus.PRESENT_INVALID
+                        }
+                    }
+                    else -> if (!skipValue(depth + 1)) FieldReadStatus.SYNTAX_ERROR else FieldReadStatus.PRESENT_INVALID
+                }
+            }
+
+            fun skipValue(depth: Int = 0): Boolean {
+                if (depth > MAX_DEPTH) return false
+                return when (skipWs()) {
+                    '{'.code -> skipObject(depth + 1)
+                    '['.code -> skipArray(depth + 1)
+                    '"'.code -> skipString()
+                    't'.code -> consumeLiteral("true")
+                    'f'.code -> consumeLiteral("false")
+                    'n'.code -> consumeLiteral("null")
+                    '-'.code, in '0'.code..'9'.code -> {
+                        val token = readRawNumberToken() ?: return false
+                        if (lastNumberIsFloating) {
+                            token.toDoubleOrNull()?.isFinite() == true
+                        } else {
+                            token.toLongOrNull() != null || token.toDoubleOrNull()?.isFinite() == true
+                        }
+                    }
+                    else -> false
+                }
+            }
+
+            private fun skipObject(depth: Int): Boolean {
+                if (depth > MAX_DEPTH) return false
+                if (skipWs() != '{'.code) return false
+                nextChar()
+                if (skipWs() == '}'.code) {
+                    nextChar()
+                    return true
+                }
+                while (true) {
+                    if (!skipString()) return false
+                    if (skipWs() != ':'.code) return false
+                    nextChar()
+                    if (!skipValue(depth)) return false
+                    when (skipWs()) {
+                        ','.code -> nextChar()
+                        '}'.code -> {
+                            nextChar()
+                            return true
+                        }
+                        else -> return false
+                    }
+                }
+            }
+
+            private fun skipArray(depth: Int): Boolean {
+                if (depth > MAX_DEPTH) return false
+                if (skipWs() != '['.code) return false
+                nextChar()
+                if (skipWs() == ']'.code) {
+                    nextChar()
+                    return true
+                }
+                while (true) {
+                    if (!skipValue(depth)) return false
+                    when (skipWs()) {
+                        ','.code -> nextChar()
+                        ']'.code -> {
+                            nextChar()
+                            return true
+                        }
+                        else -> return false
+                    }
+                }
             }
         }
 
@@ -891,6 +1932,80 @@ class RoadControlLearningEngine(
         }
 
         /**
+         * Pure-JVM helper returning the confirmed auto-ignored [IgnoredStopSignEntry] subset
+         * whose heading matches [headingDeg] within [headingToleranceDeg] (`35 deg`).
+         */
+        fun resolveHeadingMatchedIgnoredStopSigns(
+            ignoredEntries: List<IgnoredStopSignEntry>,
+            headingDeg: Double?,
+            headingToleranceDeg: Double = AUTO_IGNORE_HEADING_TOLERANCE_DEG
+        ): List<IgnoredStopSignEntry> {
+            if (ignoredEntries.isEmpty() || headingDeg == null || !headingDeg.isFinite()) {
+                return emptyList()
+            }
+            val safeHeadingTol = if (headingToleranceDeg.isFinite()) {
+                headingToleranceDeg.coerceIn(1.0, 90.0)
+            } else {
+                AUTO_IGNORE_HEADING_TOLERANCE_DEG
+            }
+            val normalizedHeading = normalizeHeadingDeg(headingDeg)
+            var matched: ArrayList<IgnoredStopSignEntry>? = null
+            for (i in ignoredEntries.indices) {
+                val entry = ignoredEntries[i]
+                if (!entry.isConfirmedIgnored || !entry.headingDeg.isFinite()) continue
+                if (angularDifferenceDeg(normalizedHeading, entry.headingDeg) <= safeHeadingTol) {
+                    val list = matched ?: ArrayList<IgnoredStopSignEntry>(4).also { matched = it }
+                    list.add(entry)
+                }
+            }
+            return matched ?: emptyList()
+        }
+
+        internal fun filterExternalNodesWithActiveIgnoredEntries(
+            externalNodes: List<ExternalRoadControlNode>,
+            activeHeadingMatchedIgnoredEntries: List<IgnoredStopSignEntry>,
+            matchRadiusMeters: Double = AUTO_IGNORE_MATCH_RADIUS_METERS
+        ): List<ExternalRoadControlNode> {
+            if (externalNodes.isEmpty() || activeHeadingMatchedIgnoredEntries.isEmpty()) {
+                return externalNodes
+            }
+            val safeRadius = if (matchRadiusMeters.isFinite()) {
+                matchRadiusMeters.coerceAtLeast(0.0)
+            } else {
+                AUTO_IGNORE_MATCH_RADIUS_METERS
+            }
+            return externalNodes.filter { node ->
+                if (node.controlType != RoadControlType.STOP_SIGN ||
+                    !node.latitude.isFinite() ||
+                    !node.longitude.isFinite()
+                ) {
+                    true
+                } else {
+                    val targetPt = LatLngPoint(node.latitude, node.longitude)
+                    var isIgnored = false
+                    for (i in activeHeadingMatchedIgnoredEntries.indices) {
+                        val entry = activeHeadingMatchedIgnoredEntries[i]
+                        if (node.id.isNotBlank() && entry.nodeId == node.id) {
+                            isIgnored = true
+                            break
+                        }
+                        if (entry.latitude.isFinite() && entry.longitude.isFinite()) {
+                            val dist = AheadFilter.haversineMeters(
+                                targetPt,
+                                LatLngPoint(entry.latitude, entry.longitude)
+                            )
+                            if (dist.isFinite() && dist <= safeRadius) {
+                                isIgnored = true
+                                break
+                            }
+                        }
+                    }
+                    !isIgnored
+                }
+            }
+        }
+
+        /**
          * Pure-JVM filter suppressing confirmed directionally auto-ignored external OSM
          * [RoadControlType.STOP_SIGN] nodes for [headingDeg] while never filtering
          * [RoadControlType.TRAFFIC_LIGHT] nodes.
@@ -903,17 +2018,14 @@ class RoadControlLearningEngine(
             if (externalNodes.isEmpty() || ignoredEntries.isEmpty() || headingDeg == null || !headingDeg.isFinite()) {
                 return externalNodes
             }
-            val hasConfirmed = ignoredEntries.any { it.isConfirmedIgnored }
-            if (!hasConfirmed) return externalNodes
-            return externalNodes.filter { node ->
-                node.controlType != RoadControlType.STOP_SIGN || !isStopSignIgnoredForHeading(
-                    nodeId = node.id,
-                    latitude = node.latitude,
-                    longitude = node.longitude,
-                    headingDeg = headingDeg,
-                    ignoredEntries = ignoredEntries
-                )
-            }
+            val activeMatched = resolveHeadingMatchedIgnoredStopSigns(
+                ignoredEntries = ignoredEntries,
+                headingDeg = headingDeg
+            )
+            return filterExternalNodesWithActiveIgnoredEntries(
+                externalNodes = externalNodes,
+                activeHeadingMatchedIgnoredEntries = activeMatched
+            )
         }
 
         /**
@@ -1160,11 +2272,18 @@ class RoadControlLearningEngine(
                 return false
             }
 
-            val nonStopExternalIds = HashSet<String>()
-            for (idx in externalNodes.indices) {
-                val ext = externalNodes[idx]
-                if (ext.controlType != RoadControlType.STOP_SIGN && ext.id.isNotBlank()) {
-                    nonStopExternalIds.add(ext.id)
+            val nonStopExternalIds: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+                if (externalNodes.isEmpty()) {
+                    emptySet()
+                } else {
+                    val ids = HashSet<String>()
+                    for (idx in externalNodes.indices) {
+                        val ext = externalNodes[idx]
+                        if (ext.controlType != RoadControlType.STOP_SIGN && ext.id.isNotBlank()) {
+                            ids.add(ext.id)
+                        }
+                    }
+                    ids
                 }
             }
 
@@ -1522,10 +2641,10 @@ class RoadControlLearningEngine(
 
         /**
          * Pure-JVM `O(N)` Add-Only / Replace merger for external road-control nodes (`AUD-10`):
-         * - **Fail-closed:** Returns [existing] untouched whenever [incoming] is empty in both modes.
-         * - **Replace (`replaceExisting = true`):** Returns [incoming] deduplicated via
+         * - Fail-closed: Returns [existing] untouched whenever [incoming] is empty in both modes.
+         * - Replace (`replaceExisting = true`): Returns [incoming] deduplicated via
          *   [OverpassRoadControlProvider.dedupeExternalRoadControlNodes].
-         * - **Add-Only (`replaceExisting = false`):** Combines [existing] + [incoming], collapsing
+         * - Add-Only (`replaceExisting = false`): Combines [existing] + [incoming], collapsing
          *   exact `(id, controlType)` pairs first (preserving existing coordinates/order while
          *   upgrading blank `roadName` when [incoming] supplies a non-blank name), then delegates
          *   spatial deduplication to [OverpassRoadControlProvider.dedupeExternalRoadControlNodes].
@@ -1591,9 +2710,9 @@ class RoadControlLearningEngine(
             } else {
                 LOOKAHEAD_METERS + 100.0
             }
-            val latDelta = safeWindowMeters / 111_320.0
+            val latDelta = safeWindowMeters / SPHERICAL_METERS_PER_DEGREE_LAT
             val cosLat = cos(Math.toRadians(abs(centerLat).coerceAtMost(85.0))).coerceAtLeast(0.05)
-            val lonDelta = safeWindowMeters / (111_320.0 * cosLat)
+            val lonDelta = safeWindowMeters / (SPHERICAL_METERS_PER_DEGREE_LAT * cosLat)
             val minLat = centerLat - latDelta
             val maxLat = centerLat + latDelta
             val minLon = centerLon - lonDelta
@@ -1605,6 +2724,44 @@ class RoadControlLearningEngine(
                 if (!node.latitude.isFinite() || !node.longitude.isFinite()) continue
                 if (node.latitude in minLat..maxLat && node.longitude in minLon..maxLon) {
                     filtered.add(node)
+                }
+            }
+            return filtered
+        }
+
+        /**
+         * Pure-JVM lat/lon bounding-window pre-filter (`C2-OPT-26`) restricting merged
+         * [TrafficCamera] entries once per tick to the local `+-980 m` window before
+         * 75 m RLC corroboration and 28 m signal-intersection stop-sign suppression.
+         */
+        fun filterTrafficCamerasWithinBoundingWindow(
+            trafficCameras: List<TrafficCamera>,
+            centerLat: Double,
+            centerLon: Double,
+            windowMeters: Double = LOCAL_CAMERA_PREFILTER_WINDOW_METERS
+        ): List<TrafficCamera> {
+            if (trafficCameras.isEmpty() || !centerLat.isFinite() || !centerLon.isFinite()) {
+                return emptyList()
+            }
+            val safeWindowMeters = if (windowMeters.isFinite()) {
+                windowMeters.coerceAtLeast(0.0)
+            } else {
+                LOCAL_CAMERA_PREFILTER_WINDOW_METERS
+            }
+            val latDelta = safeWindowMeters / SPHERICAL_METERS_PER_DEGREE_LAT
+            val cosLat = cos(Math.toRadians(abs(centerLat).coerceAtMost(85.0))).coerceAtLeast(0.05)
+            val lonDelta = safeWindowMeters / (SPHERICAL_METERS_PER_DEGREE_LAT * cosLat)
+            val minLat = centerLat - latDelta
+            val maxLat = centerLat + latDelta
+            val minLon = centerLon - lonDelta
+            val maxLon = centerLon + lonDelta
+
+            val filtered = ArrayList<TrafficCamera>()
+            for (i in trafficCameras.indices) {
+                val cam = trafficCameras[i]
+                if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+                if (cam.lat in minLat..maxLat && cam.lng in minLon..maxLon) {
+                    filtered.add(cam)
                 }
             }
             return filtered
@@ -1785,7 +2942,7 @@ class RoadControlLearningEngine(
          * Pure-JVM post-success throttle decision helper (`AUD-04` / `[P0-FREEZE-5]`):
          * - When [forceRefresh] is `true` and [currentPoint] has finite coordinates, returns `true`
          *   immediately, bypassing both [lastSuccess] (location/radius/TTL) and [lastFailureAtMs]
-         *   (exponential failure backoff) so repeat manual **Sync Now** taps always execute a fresh pull.
+         *   (exponential failure backoff) so repeat manual Sync Now taps always execute a fresh pull.
          * - Otherwise suppresses retries during the effective backoff window after a failed attempt,
          *   and triggers a refresh when no prior success exists, when [sanitizedRadiusMi] upgrades
          *   above [OsmRefreshThrottleSnapshot.radiusMi], when [ttlMs] has elapsed, or when
@@ -2181,60 +3338,36 @@ class RoadControlLearningEngine(
 
         private fun writeJsonString(writer: BufferedWriter, value: String) {
             writer.append('"')
-            for (i in value.indices) {
-                when (val ch = value[i]) {
-                    '"' -> writer.write("\\\"")
-                    '\\' -> writer.write("\\\\")
-                    '\b' -> writer.write("\\b")
-                    '\u000C' -> writer.write("\\f")
-                    '\n' -> writer.write("\\n")
-                    '\r' -> writer.write("\\r")
-                    '\t' -> writer.write("\\t")
-                    else -> {
-                        if (ch.code < 0x20) {
-                            writer.write("\\u")
-                            val hex = ch.code.toString(16).padStart(4, '0')
-                            writer.write(hex)
-                        } else {
-                            writer.write(ch.code)
-                        }
+            var lastFlush = 0
+            val len = value.length
+            for (i in 0 until len) {
+                val ch = value[i]
+                val escaped: String? = when (ch) {
+                    '"' -> "\\\""
+                    '\\' -> "\\\\"
+                    '\b' -> "\\b"
+                    '\u000C' -> "\\f"
+                    '\n' -> "\\n"
+                    '\r' -> "\\r"
+                    '\t' -> "\\t"
+                    else -> if (ch.code < 0x20) {
+                        CONTROL_CHAR_ESCAPES[ch.code]
+                    } else {
+                        null
                     }
                 }
+                if (escaped != null) {
+                    if (i > lastFlush) {
+                        writer.write(value, lastFlush, i - lastFlush)
+                    }
+                    writer.write(escaped)
+                    lastFlush = i + 1
+                }
+            }
+            if (len > lastFlush) {
+                writer.write(value, lastFlush, len - lastFlush)
             }
             writer.append('"')
-        }
-
-        private fun asTrimmedString(value: Any?): String = when (value) {
-            is String -> value.trim()
-            else -> ""
-        }
-
-        private fun asDouble(value: Any?): Double? = when (value) {
-            is Double -> value.takeIf { it.isFinite() }
-            is Long -> value.toDouble()
-            is Int -> value.toDouble()
-            is Number -> value.toDouble().takeIf { it.isFinite() }
-            is String -> value.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
-            else -> null
-        }
-
-        private fun asLong(value: Any?): Long? = when (value) {
-            is Long -> value
-            is Int -> value.toLong()
-            is Double -> value.takeIf { it.isFinite() }?.toLong()
-            is Number -> value.toLong()
-            is String -> value.trim().toLongOrNull()
-            else -> null
-        }
-
-        private fun asBoolean(value: Any?): Boolean? = when (value) {
-            is Boolean -> value
-            is String -> when {
-                value.equals("true", ignoreCase = true) -> true
-                value.equals("false", ignoreCase = true) -> false
-                else -> null
-            }
-            else -> null
         }
 
         private fun normalizeHeadingDeg(deg: Double): Double {
@@ -2542,12 +3675,27 @@ class RoadControlLearningEngine(
          *
          * Display-only: never mutates Room overrides, tombstones, RLC corroboration, or the OSM disk cache.
          */
+        private val UPCOMING_CONTROL_CLUSTER_PRIORITY_COMPARATOR: Comparator<UpcomingRoadControl> =
+            Comparator { a, b ->
+                val srcCmp = roadControlSourcePriority(a.source).compareTo(roadControlSourcePriority(b.source))
+                if (srcCmp != 0) return@Comparator srcCmp
+                val distCmp = a.distanceMeters.compareTo(b.distanceMeters)
+                if (distCmp != 0) return@Comparator distCmp
+                val blankCmp = a.roadName.isBlank().compareTo(b.roadName.isBlank())
+                if (blankCmp != 0) return@Comparator blankCmp
+                a.id.compareTo(b.id)
+            }
+
+        private val UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR: Comparator<UpcomingRoadControl> =
+            Comparator { a, b -> a.distanceMeters.compareTo(b.distanceMeters) }
+
         fun clusterActiveRouteUpcomingRoadControls(
             controls: List<UpcomingRoadControl>,
             trafficLightClusterMeters: Double = ACTIVE_ROUTE_TRAFFIC_LIGHT_CLUSTER_METERS,
             stopSignClusterMeters: Double = ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS
         ): List<UpcomingRoadControl> {
-            if (controls.size <= 1) return controls.sortedBy { it.distanceMeters }
+            if (controls.isEmpty()) return emptyList()
+            if (controls.size == 1) return controls
             val safeTrafficLightRadius = if (trafficLightClusterMeters.isFinite()) {
                 trafficLightClusterMeters.coerceAtLeast(0.0)
             } else {
@@ -2559,14 +3707,7 @@ class RoadControlLearningEngine(
                 ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS
             }
 
-            val prioritized = controls.sortedWith(
-                compareBy<UpcomingRoadControl>(
-                    { roadControlSourcePriority(it.source) },
-                    { it.distanceMeters },
-                    { it.roadName.isBlank() },
-                    { it.id }
-                )
-            )
+            val prioritized = controls.sortedWith(UPCOMING_CONTROL_CLUSTER_PRIORITY_COMPARATOR)
 
             val representatives = ArrayList<UpcomingRoadControl>(prioritized.size)
             for (i in prioritized.indices) {
@@ -2579,12 +3720,14 @@ class RoadControlLearningEngine(
                     representatives.add(candidate)
                     continue
                 }
+                val maxLatDeltaDeg = (radiusMeters / SPHERICAL_METERS_PER_DEGREE_LAT) + 1e-5
                 val candidatePt = LatLngPoint(candidate.latitude, candidate.longitude)
                 var mergedIntoExisting = false
                 for (j in representatives.indices) {
                     val existing = representatives[j]
                     if (existing.controlType != candidate.controlType) continue
                     if (!existing.latitude.isFinite() || !existing.longitude.isFinite()) continue
+                    if (abs(candidate.latitude - existing.latitude) > maxLatDeltaDeg) continue
                     val dist = AheadFilter.haversineMeters(
                         candidatePt,
                         LatLngPoint(existing.latitude, existing.longitude)
@@ -2599,7 +3742,7 @@ class RoadControlLearningEngine(
                 }
             }
 
-            return representatives.sortedBy { it.distanceMeters }
+            return representatives.sortedWith(UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR)
         }
 
         private data class DominantSignalAnchor(
@@ -2906,28 +4049,20 @@ class RoadControlLearningEngine(
             return filtered
         }
 
-        /**
-         * Pure-JVM next-leg sharp-turn stop-sign reveal gate (Prospect St -> Vermont Ave fix):
-         * Returns `false` (deferring display) when the active route path between [carPt] and
-         * [stopPt] traverses an upcoming turn vertex of `>= minSharpTurnDeg` (`45.0°`) while the
-         * vehicle is still `> revealDistanceToTurnMeters` (`35.0 m`) before that corner AND
-         * [carHeadingDeg] is not yet aligned within `<= 35.0°` of the post-turn leg tangent.
-         *
-         * Straight / slight-bend (`< 45.0°`) current-leg stop signs return `true` at full lookahead.
-         */
-        fun isStopSignOnCurrentApproachBeforeSharpTurn(
+        internal class PrecomputedRouteTurnGeometry(
+            val pts: List<LatLngPoint>,
+            val cumDist: DoubleArray,
+            val segBearings: DoubleArray,
+            val carSegIdx: Int,
+            val carProgressMeters: Double
+        )
+
+        internal fun precomputeRouteTurnGeometry(
             carPt: LatLngPoint,
-            stopPt: LatLngPoint,
-            carHeadingDeg: Double?,
-            routePoints: List<LatLngPoint>,
-            revealDistanceToTurnMeters: Double = NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS,
-            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG
-        ): Boolean {
-            if (routePoints.size < 3 ||
-                !carPt.lat.isFinite() || !carPt.lng.isFinite() ||
-                !stopPt.lat.isFinite() || !stopPt.lng.isFinite()
-            ) {
-                return true
+            routePoints: List<LatLngPoint>
+        ): PrecomputedRouteTurnGeometry? {
+            if (routePoints.size < 3 || !carPt.lat.isFinite() || !carPt.lng.isFinite()) {
+                return null
             }
             val pts = ArrayList<LatLngPoint>(routePoints.size)
             for (i in routePoints.indices) {
@@ -2937,18 +4072,7 @@ class RoadControlLearningEngine(
                     pts.add(p)
                 }
             }
-            if (pts.size < 3) return true
-
-            val safeRevealMeters = if (revealDistanceToTurnMeters.isFinite()) {
-                revealDistanceToTurnMeters.coerceAtLeast(0.0)
-            } else {
-                NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS
-            }
-            val safeMinTurnDeg = if (minSharpTurnDeg.isFinite()) {
-                minSharpTurnDeg.coerceIn(10.0, 175.0)
-            } else {
-                NEXT_LEG_TURN_ANGLE_MIN_DEG
-            }
+            if (pts.size < 3) return null
 
             val segCount = pts.size - 1
             val cumDist = DoubleArray(pts.size)
@@ -2969,6 +4093,43 @@ class RoadControlLearningEngine(
                     carProgressMeters = cumDist[i] + t * (cumDist[i + 1] - cumDist[i])
                 }
             }
+
+            return PrecomputedRouteTurnGeometry(
+                pts = pts,
+                cumDist = cumDist,
+                segBearings = segBearings,
+                carSegIdx = carSegIdx,
+                carProgressMeters = carProgressMeters
+            )
+        }
+
+        internal fun isStopSignOnCurrentApproachBeforeSharpTurn(
+            stopPt: LatLngPoint,
+            carHeadingDeg: Double?,
+            precomputedTurns: PrecomputedRouteTurnGeometry,
+            revealDistanceToTurnMeters: Double = NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS,
+            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG
+        ): Boolean {
+            if (!stopPt.lat.isFinite() || !stopPt.lng.isFinite()) {
+                return true
+            }
+            val safeRevealMeters = if (revealDistanceToTurnMeters.isFinite()) {
+                revealDistanceToTurnMeters.coerceAtLeast(0.0)
+            } else {
+                NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS
+            }
+            val safeMinTurnDeg = if (minSharpTurnDeg.isFinite()) {
+                minSharpTurnDeg.coerceIn(10.0, 175.0)
+            } else {
+                NEXT_LEG_TURN_ANGLE_MIN_DEG
+            }
+
+            val pts = precomputedTurns.pts
+            val cumDist = precomputedTurns.cumDist
+            val segBearings = precomputedTurns.segBearings
+            val segCount = segBearings.size
+            val carSegIdx = precomputedTurns.carSegIdx
+            val carProgressMeters = precomputedTurns.carProgressMeters
 
             var stopSegIdx = 0
             var bestStopLateral = Double.MAX_VALUE
@@ -3024,6 +4185,39 @@ class RoadControlLearningEngine(
             }
 
             return true
+        }
+
+        /**
+         * Pure-JVM next-leg sharp-turn stop-sign reveal gate (Prospect St -> Vermont Ave fix):
+         * Returns `false` (deferring display) when the active route path between [carPt] and
+         * [stopPt] traverses an upcoming turn vertex of `>= minSharpTurnDeg` (`45.0°`) while the
+         * vehicle is still `> revealDistanceToTurnMeters` (`35.0 m`) before that corner AND
+         * [carHeadingDeg] is not yet aligned within `<= 35.0°` of the post-turn leg tangent.
+         *
+         * Straight / slight-bend (`< 45.0°`) current-leg stop signs return `true` at full lookahead.
+         */
+        fun isStopSignOnCurrentApproachBeforeSharpTurn(
+            carPt: LatLngPoint,
+            stopPt: LatLngPoint,
+            carHeadingDeg: Double?,
+            routePoints: List<LatLngPoint>,
+            revealDistanceToTurnMeters: Double = NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS,
+            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG
+        ): Boolean {
+            if (routePoints.size < 3 ||
+                !carPt.lat.isFinite() || !carPt.lng.isFinite() ||
+                !stopPt.lat.isFinite() || !stopPt.lng.isFinite()
+            ) {
+                return true
+            }
+            val precomputed = precomputeRouteTurnGeometry(carPt, routePoints) ?: return true
+            return isStopSignOnCurrentApproachBeforeSharpTurn(
+                stopPt = stopPt,
+                carHeadingDeg = carHeadingDeg,
+                precomputedTurns = precomputed,
+                revealDistanceToTurnMeters = revealDistanceToTurnMeters,
+                minSharpTurnDeg = minSharpTurnDeg
+            )
         }
 
         private fun isIntelPackEncounter(encounter: AlertEncounter): Boolean {
@@ -3400,7 +4594,50 @@ class RoadControlLearningEngine(
         }
     }
 
+    internal class PublishGenerationGate {
+        var generation: Long = 0L
+            private set
+        private var hasCommittedPublish: Boolean = false
+        private var lastCommittedExternalNodesRef: List<ExternalRoadControlNode>? = null
+        private var lastCommittedActiveIgnoredEntries: List<IgnoredStopSignEntry> = emptyList()
+        private var lastCommittedVisibleCount: Int = -1
+
+        fun bumpGeneration(): Long {
+            generation += 1L
+            return generation
+        }
+
+        fun shouldShortCircuitRemap(
+            cachedExternalNodesRef: List<ExternalRoadControlNode>,
+            activeHeadingMatchedIgnoredEntries: List<IgnoredStopSignEntry>,
+            currentPublishedCount: Int = lastCommittedVisibleCount
+        ): Boolean {
+            return hasCommittedPublish &&
+                lastCommittedExternalNodesRef === cachedExternalNodesRef &&
+                lastCommittedVisibleCount == currentPublishedCount &&
+                lastCommittedActiveIgnoredEntries == activeHeadingMatchedIgnoredEntries
+        }
+
+        fun tryCommitPublish(
+            ticketGeneration: Long,
+            cachedExternalNodesRef: List<ExternalRoadControlNode>,
+            activeHeadingMatchedIgnoredEntries: List<IgnoredStopSignEntry>,
+            publishedVisibleCount: Int
+        ): Boolean {
+            if (ticketGeneration != generation) {
+                return false
+            }
+            hasCommittedPublish = true
+            lastCommittedExternalNodesRef = cachedExternalNodesRef
+            lastCommittedActiveIgnoredEntries = activeHeadingMatchedIgnoredEntries
+            lastCommittedVisibleCount = publishedVisibleCount
+            return true
+        }
+    }
+
     private val externalCacheLock = Any()
+    private val publishGenerationGate = PublishGenerationGate()
+    private var externalPublishGeneration: Long = 0L
 
     @Volatile private var lastCruiseHeadingDeg: Double? = null
     @Volatile private var cachedLearnedEntities: List<LearnedRoadControlEntity> = emptyList()
@@ -3412,6 +4649,52 @@ class RoadControlLearningEngine(
     @Volatile private var lastOsmRefreshFailureAtMs: Long = 0L
     @Volatile private var consecutiveOsmRefreshFailures: Int = 0
     @Volatile private var lastFetchResult: RoadControlFetchResult? = null
+    @Volatile private var externalDiskCacheHydratedCleanly: Boolean = false
+
+    internal fun isExternalDiskCacheHydratedCleanly(): Boolean = externalDiskCacheHydratedCleanly
+
+    internal fun markExternalDiskCacheHydrated(clean: Boolean) {
+        externalDiskCacheHydratedCleanly = clean
+    }
+
+    internal fun reconcileWithDiskBeforePersist(
+        cacheFile: File,
+        replaceExisting: Boolean = false
+    ): List<ExternalRoadControlNode>? {
+        if (externalDiskCacheHydratedCleanly || replaceExisting) {
+            return currentCachedExternalNodes()
+        }
+        val diskNodes = loadPersistedExternalNodesOrNull(cacheFile) ?: return null
+        var cacheChanged = false
+        val merged = synchronized(externalCacheLock) {
+            val current = cachedExternalNodes
+            val combined = when {
+                diskNodes.isEmpty() -> current
+                current.isEmpty() -> {
+                    cacheChanged = true
+                    diskNodes
+                }
+                else -> {
+                    cacheChanged = true
+                    mergeExternalRoadControlNodes(
+                        existing = diskNodes,
+                        incoming = current,
+                        replaceExisting = false
+                    )
+                }
+            }
+            cachedExternalNodes = combined
+            if (cacheChanged) {
+                externalPublishGeneration = publishGenerationGate.bumpGeneration()
+            }
+            externalDiskCacheHydratedCleanly = true
+            combined
+        }
+        if (cacheChanged) {
+            publishVisibleOsmRoadControls(lastCruiseHeadingDeg)
+        }
+        return merged
+    }
 
     fun currentProvider(): RoadControlSourceProvider = sourceProvider
 
@@ -3429,6 +4712,7 @@ class RoadControlLearningEngine(
     fun setIgnoredStopSigns(entries: List<IgnoredStopSignEntry>) {
         synchronized(externalCacheLock) {
             ignoredStopSigns = entries
+            externalPublishGeneration = publishGenerationGate.bumpGeneration()
         }
         publishVisibleOsmRoadControls(lastCruiseHeadingDeg)
     }
@@ -3440,6 +4724,7 @@ class RoadControlLearningEngine(
                 false
             } else {
                 ignoredStopSigns = entries
+                externalPublishGeneration = publishGenerationGate.bumpGeneration()
                 true
             }
         }
@@ -3449,20 +4734,14 @@ class RoadControlLearningEngine(
         return hydrated
     }
 
-    private data class StopSignApproachSpeedObservation(
-        val minSpeedMph: Double,
-        val lastUpdatedAtMs: Long
-    )
-
-    private val stopSignApproachSpeedByNodeId = HashMap<String, StopSignApproachSpeedObservation>()
     private val activeStopSignObservations = LinkedHashMap<String, StopSignApproachObservation>()
 
     fun clearIgnoredStopSignsInMemory() {
         synchronized(externalCacheLock) {
             ignoredStopSigns = emptyList()
             lastPublishedFilterHeadingDeg = null
-            stopSignApproachSpeedByNodeId.clear()
             activeStopSignObservations.clear()
+            externalPublishGeneration = publishGenerationGate.bumpGeneration()
         }
         publishVisibleOsmRoadControls(lastCruiseHeadingDeg)
     }
@@ -3502,6 +4781,7 @@ class RoadControlLearningEngine(
             activeStopSignObservations.putAll(nextObs)
             if (evalResult.changed) {
                 ignoredStopSigns = evalResult.updatedEntries
+                externalPublishGeneration = publishGenerationGate.bumpGeneration()
             }
             evalResult
         }
@@ -3560,15 +4840,45 @@ class RoadControlLearningEngine(
     )
 
     private fun publishVisibleOsmRoadControls(headingDeg: Double?) {
-        val visible = synchronized(externalCacheLock) {
-            lastPublishedFilterHeadingDeg = headingDeg
-            filterExternalNodesForHeading(
-                externalNodes = cachedExternalNodes,
-                headingDeg = headingDeg,
-                ignoredEntries = ignoredStopSigns
+        val ticketGen: Long
+        val cachedExternalNodesRef: List<ExternalRoadControlNode>
+        val activeHeadingMatchedIgnoredEntries: List<IgnoredStopSignEntry>
+        synchronized(externalCacheLock) {
+            ticketGen = publishGenerationGate.bumpGeneration()
+            externalPublishGeneration = ticketGen
+            cachedExternalNodesRef = cachedExternalNodes
+            activeHeadingMatchedIgnoredEntries = resolveHeadingMatchedIgnoredStopSigns(
+                ignoredEntries = ignoredStopSigns,
+                headingDeg = headingDeg
             )
+            if (publishGenerationGate.shouldShortCircuitRemap(
+                    cachedExternalNodesRef = cachedExternalNodesRef,
+                    activeHeadingMatchedIgnoredEntries = activeHeadingMatchedIgnoredEntries,
+                    currentPublishedCount = RadarAppState.cachedOsmRoadControls.value.size
+                )
+            ) {
+                lastPublishedFilterHeadingDeg = headingDeg
+                return
+            }
         }
-        RadarAppState.updateCachedOsmRoadControls(visible.map { it.toCachedOsmRoadControl() })
+        val visible = filterExternalNodesWithActiveIgnoredEntries(
+            externalNodes = cachedExternalNodesRef,
+            activeHeadingMatchedIgnoredEntries = activeHeadingMatchedIgnoredEntries
+        )
+        val mapped = visible.map { it.toCachedOsmRoadControl() }
+        synchronized(externalCacheLock) {
+            if (!publishGenerationGate.tryCommitPublish(
+                    ticketGeneration = ticketGen,
+                    cachedExternalNodesRef = cachedExternalNodesRef,
+                    activeHeadingMatchedIgnoredEntries = activeHeadingMatchedIgnoredEntries,
+                    publishedVisibleCount = mapped.size
+                )
+            ) {
+                return
+            }
+            lastPublishedFilterHeadingDeg = headingDeg
+            RadarAppState.updateCachedOsmRoadControls(mapped)
+        }
     }
 
     fun resetOsmRefreshThrottle() {
@@ -3585,6 +4895,7 @@ class RoadControlLearningEngine(
     fun updateCachedExternalNodes(nodes: List<ExternalRoadControlNode>) {
         synchronized(externalCacheLock) {
             cachedExternalNodes = nodes
+            externalPublishGeneration = publishGenerationGate.bumpGeneration()
         }
         publishVisibleOsmRoadControls(lastCruiseHeadingDeg)
     }
@@ -3601,6 +4912,7 @@ class RoadControlLearningEngine(
                 false
             } else {
                 cachedExternalNodes = nodes
+                externalPublishGeneration = publishGenerationGate.bumpGeneration()
                 true
             }
         }
@@ -3718,14 +5030,14 @@ class RoadControlLearningEngine(
 
         lastFetchResult = result
         if (result.success && result.nodes.isNotEmpty()) {
-            val mergedNodes = synchronized(externalCacheLock) {
+            synchronized(externalCacheLock) {
                 val merged = mergeExternalRoadControlNodes(
                     existing = cachedExternalNodes,
                     incoming = result.nodes,
                     replaceExisting = replaceExisting
                 )
                 cachedExternalNodes = merged
-                merged
+                externalPublishGeneration = publishGenerationGate.bumpGeneration()
             }
             publishVisibleOsmRoadControls(lastCruiseHeadingDeg)
             if (centerLat.isFinite() && centerLon.isFinite()) {
@@ -3836,13 +5148,21 @@ class RoadControlLearningEngine(
             headingDeg = carHeading,
             ignoredEntries = ignoredStopSigns
         )
+        val localTrafficCameras = filterTrafficCamerasWithinBoundingWindow(
+            trafficCameras = trafficCameras,
+            centerLat = location.latitude,
+            centerLon = location.longitude,
+            windowMeters = LOCAL_CAMERA_PREFILTER_WINDOW_METERS
+        )
 
         val resolved = resolveEffectiveRoadControls(
             externalNodes = directionallyVisibleExternalNodes,
             localOverrides = cachedLearnedEntities,
-            trafficCameras = trafficCameras
+            trafficCameras = localTrafficCameras
         )
 
+        var hoistedRouteTurnGeometry: PrecomputedRouteTurnGeometry? = null
+        var hoistedRouteTurnGeometryComputed = routePoints.size < 3
         val upcoming = ArrayList<UpcomingRoadControl>(resolved.size)
         for (item in resolved) {
             val nodePt = LatLngPoint(item.latitude, item.longitude)
@@ -3870,16 +5190,21 @@ class RoadControlLearningEngine(
             ) {
                 continue
             }
-            if (routePoints.size >= 2 &&
-                item.controlType == RoadControlType.STOP_SIGN &&
-                !isStopSignOnCurrentApproachBeforeSharpTurn(
-                    carPt = carPt,
-                    stopPt = nodePt,
-                    carHeadingDeg = carHeading,
-                    routePoints = routePoints
-                )
-            ) {
-                continue
+            if (routePoints.size >= 2 && item.controlType == RoadControlType.STOP_SIGN) {
+                if (!hoistedRouteTurnGeometryComputed) {
+                    hoistedRouteTurnGeometry = precomputeRouteTurnGeometry(carPt, routePoints)
+                    hoistedRouteTurnGeometryComputed = true
+                }
+                val precomputedTurns = hoistedRouteTurnGeometry
+                if (precomputedTurns != null &&
+                    !isStopSignOnCurrentApproachBeforeSharpTurn(
+                        stopPt = nodePt,
+                        carHeadingDeg = carHeading,
+                        precomputedTurns = precomputedTurns
+                    )
+                ) {
+                    continue
+                }
             }
             upcoming.add(
                 UpcomingRoadControl(
@@ -3899,7 +5224,7 @@ class RoadControlLearningEngine(
         val precedenceFiltered = filterSubordinateCrossStreetStopSigns(
             candidates = upcoming,
             resolvedControls = resolved,
-            trafficCameras = trafficCameras,
+            trafficCameras = localTrafficCameras,
             carPt = carPt,
             carHeadingDeg = carHeading,
             routePoints = routePoints,
@@ -3910,7 +5235,7 @@ class RoadControlLearningEngine(
         val displayControls = if (routePoints.size >= 2) {
             clusterActiveRouteUpcomingRoadControls(precedenceFiltered)
         } else {
-            precedenceFiltered.sortedBy { it.distanceMeters }
+            precedenceFiltered.sortedWith(UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR)
         }
 
         val surfaced = displayControls.take(MAX_UPCOMING_CONTROLS)

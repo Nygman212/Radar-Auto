@@ -23,6 +23,47 @@ enum class AutoMuteOrigin(val label: String) {
     LEGACY_MIGRATED("Migrated")
 }
 
+private val ALERT_SOURCE_BY_NAME: Map<String, AlertSource> =
+    AlertSource.entries.associateBy { it.name }
+
+private val RADAR_BAND_BY_NAME: Map<String, RadarBand> =
+    RadarBand.entries.associateBy { it.name }
+
+private val RADAR_DIRECTION_BY_NAME: Map<String, RadarDirection> =
+    RadarDirection.entries.associateBy { it.name }
+
+private val ALERT_CLASS_TAG_BY_NAME: Map<String, AlertClassTag> =
+    AlertClassTag.entries.associateBy { it.name }
+
+private val AUTO_MUTE_ORIGIN_BY_NAME: Map<String, AutoMuteOrigin> =
+    AutoMuteOrigin.entries.associateBy { it.name }
+
+private fun parseAlertClassTagsCsv(csv: String): List<AlertClassTag> {
+    val len = csv.length
+    if (len == 0) return emptyList()
+    var result: ArrayList<AlertClassTag>? = null
+    var cursor = 0
+    while (cursor <= len) {
+        val commaIdx = csv.indexOf(',', cursor)
+        val rawEnd = if (commaIdx < 0) len else commaIdx
+        var start = cursor
+        var end = rawEnd
+        while (start < end && csv[start].isWhitespace()) start++
+        while (end > start && csv[end - 1].isWhitespace()) end--
+        if (start < end) {
+            val token = if (start == 0 && end == len) csv else csv.substring(start, end)
+            val tag = ALERT_CLASS_TAG_BY_NAME[token]
+            if (tag != null) {
+                val list = result ?: ArrayList<AlertClassTag>(2).also { result = it }
+                list.add(tag)
+            }
+        }
+        if (commaIdx < 0) break
+        cursor = commaIdx + 1
+    }
+    return result ?: emptyList()
+}
+
 /**
  * Unified persistent alert encounter ledger stored in local SQLite (Room).
  * Records both Uniden R8 radar hits (pinned at peak-signal GPS) and SABRE road alerts
@@ -80,20 +121,14 @@ data class AlertHistoryEntity(
     val mrcdConfirmed: Boolean = false
 ) {
     fun alertSource(): AlertSource =
-        AlertSource.entries.firstOrNull { it.name == source } ?: AlertSource.RADAR
+        ALERT_SOURCE_BY_NAME[source] ?: AlertSource.RADAR
 
     fun toAlertEncounter(): AlertEncounter? {
-        if (alertSource() != AlertSource.RADAR) return null
-        val band = RadarBand.entries.firstOrNull { it.name == radarBand } ?: RadarBand.UNKNOWN
-        val startDir = RadarDirection.entries.firstOrNull { it.name == direction } ?: RadarDirection.UNKNOWN
-        val finalDir = RadarDirection.entries.firstOrNull { it.name == endDirection } ?: startDir
-        val tags = if (tagsCsv.isBlank()) {
-            emptyList()
-        } else {
-            tagsCsv.split(',').mapNotNull { token ->
-                AlertClassTag.entries.firstOrNull { it.name == token.trim() }
-            }
-        }
+        if (source == AlertSource.SABRE.name) return null
+        val band = if (radarBand != null) RADAR_BAND_BY_NAME[radarBand] ?: RadarBand.UNKNOWN else RadarBand.UNKNOWN
+        val startDir = if (direction != null) RADAR_DIRECTION_BY_NAME[direction] ?: RadarDirection.UNKNOWN else RadarDirection.UNKNOWN
+        val finalDir = if (endDirection != null) RADAR_DIRECTION_BY_NAME[endDirection] ?: startDir else startDir
+        val tags = parseAlertClassTagsCsv(tagsCsv)
         val safeMaxBars = maxBars.coerceAtLeast(1)
         val resolvedPeakTen = if (peakStrengthTen in 1..10) {
             peakStrengthTen
@@ -252,16 +287,16 @@ data class AutoMuteZoneEntity(
     val mrcdConfirmed: Boolean = false
 ) {
     fun alertSource(): AlertSource =
-        AlertSource.entries.firstOrNull { it.name == source } ?: AlertSource.RADAR
+        ALERT_SOURCE_BY_NAME[source] ?: AlertSource.RADAR
 
     fun resolvedRadarBand(): RadarBand? =
-        radarBand?.let { name -> RadarBand.entries.firstOrNull { it.name == name } }
+        if (radarBand != null) RADAR_BAND_BY_NAME[radarBand] else null
 
     fun resolvedSabreType(): SabreAlertType? =
         sabreType?.let { name -> SabreAlertType.entries.firstOrNull { it.name == name } }
 
     fun resolvedOrigin(): AutoMuteOrigin =
-        AutoMuteOrigin.entries.firstOrNull { it.name == origin } ?: AutoMuteOrigin.MANUAL_HEATMAP
+        AUTO_MUTE_ORIGIN_BY_NAME[origin] ?: AutoMuteOrigin.MANUAL_HEATMAP
 
     fun toGeoLockoutRule(): GeoLockoutRule? {
         if (alertSource() != AlertSource.RADAR) return null
@@ -338,7 +373,7 @@ data class RejectedSuggestionEntity(
     val rejectedAtMs: Long = System.currentTimeMillis()
 ) {
     fun resolvedRadarBand(): RadarBand =
-        RadarBand.entries.firstOrNull { it.name == radarBand } ?: RadarBand.K
+        RADAR_BAND_BY_NAME[radarBand] ?: RadarBand.K
 }
 
 /**

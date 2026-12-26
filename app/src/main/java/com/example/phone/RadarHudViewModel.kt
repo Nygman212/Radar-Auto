@@ -666,52 +666,15 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             settingsStore.settingsFlow.collect { saved ->
-                val activeProfile = RadarAppState.activeVehicleProfile.value
-                val effectiveProfile = if (RadarAppState.connectedVehicleIdentity.value != null ||
-                    !activeProfile.isStandaloneDefault
-                ) {
-                    activeProfile
-                } else {
-                    RadarAppState.vehicleProfiles.value[VehicleProfile.DEFAULT_STANDALONE_ID]
-                        ?: RadarAppState.vehicleProfiles.value[VehicleProfile.PRESET_MACH_E_ID]
-                        ?: RadarAppState.vehicleProfiles.value.values.firstOrNull()
-                }
+                val gpsPreserved = RadarAppState.preserveFresherInMemoryGpsFix(
+                    loaded = saved,
+                    currentInMemory = RadarAppState.settings.value
+                )
+                val effectiveProfile = RadarAppState.resolveEffectiveProfileForSettingsProjection()
                 val merged = if (effectiveProfile != null) {
-                    val appearance = effectiveProfile.toAvatarAppearance()
-                    saved.copy(
-                        vehicleAvatarModel = appearance.model,
-                        vehiclePaintColor = appearance.paintColor,
-                        vehicleStripeStyle = appearance.effectiveStripeStyle,
-                        mustangBodyStyle = appearance.mustangBodyStyle,
-                        convertibleSoftTopColor = appearance.convertibleSoftTopColor,
-                        convertibleInteriorColor = appearance.convertibleInteriorColor,
-                        convertibleRoofMode = appearance.convertibleRoofMode,
-                        convertibleMinTempF = appearance.clampedConvertibleMinTempF,
-                        flexRoofFinish = appearance.flexRoofFinish,
-                        flexRoofRails = appearance.flexRoofRails,
-                        lucidRoofStyle = appearance.lucidRoofStyle,
-                        lucidRoofArchTrim = appearance.lucidRoofArchTrim,
-                        mysteryVehicleVariant = appearance.mysteryVehicleVariant,
-                        mysteryTestAnimationsEnabled = appearance.mysteryTestAnimationsEnabled,
-                        genericRoofStyle = appearance.genericRoofStyle,
-                        sunroofPanelType = appearance.sunroofPanelType,
-                        roofCargoBoxStyle = appearance.roofCargoBoxStyle,
-                        headlightTemp = appearance.headlightTemp,
-                        pickupCabStyle = appearance.pickupCabStyle,
-                        pickupBedLength = appearance.pickupBedLength,
-                        specialModEnabled = appearance.specialModEnabled,
-                        riderHelmetColor = appearance.riderHelmetColor,
-                        customBodyColorHex = appearance.customBodyColorHex,
-                        customStripeColorHex = appearance.customStripeColorHex,
-                        paintFinish = appearance.paintFinish,
-                        reactiveBrakeLightsEnabled = appearance.reactiveBrakeLightsEnabled,
-                        reactiveAlertHaloMode = appearance.reactiveAlertHaloMode,
-                        reactiveSlipstreamEnabled = appearance.reactiveSlipstreamEnabled,
-                        reactiveSlipstreamMinMph = appearance.clampedReactiveSlipstreamMinMph,
-                        clusterTelemetryMode = effectiveProfile.clusterTelemetryMode
-                    )
+                    RadarAppState.projectProfileAppearanceOntoSettings(gpsPreserved, effectiveProfile)
                 } else {
-                    saved
+                    gpsPreserved
                 }
                 RadarAppState.updateSettings(merged)
             }
@@ -1361,26 +1324,38 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 val nowMs = result.fetchedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
                 if (result.success && result.nodes.isNotEmpty()) {
                     val cacheFile = roadControlDiskCacheFile()
-                    val existingDiskNodes = RoadControlLearningEngine.loadPersistedExternalNodes(cacheFile)
-                    val existingNodes = if (existingDiskNodes.isNotEmpty()) {
-                        existingDiskNodes
-                    } else {
-                        RadarAppState.cachedOsmRoadControls.value.map { cached ->
-                            ExternalRoadControlNode(
-                                id = cached.id,
-                                controlType = cached.controlType,
-                                latitude = cached.latitude,
-                                longitude = cached.longitude,
-                                roadName = cached.roadName
+                    val diskLoad = RoadControlLearningEngine.loadPersistedExternalNodesOrNull(cacheFile)
+                    val inMemoryNodes = RadarAppState.cachedOsmRoadControls.value.map { cached ->
+                        ExternalRoadControlNode(
+                            id = cached.id,
+                            controlType = cached.controlType,
+                            latitude = cached.latitude,
+                            longitude = cached.longitude,
+                            roadName = cached.roadName
+                        )
+                    }
+                    val existingNodes = when {
+                        !diskLoad.isNullOrEmpty() && inMemoryNodes.isNotEmpty() ->
+                            RoadControlLearningEngine.mergeExternalRoadControlNodes(
+                                existing = diskLoad,
+                                incoming = inMemoryNodes,
+                                replaceExisting = false
                             )
-                        }
+                        !diskLoad.isNullOrEmpty() -> diskLoad
+                        else -> inMemoryNodes
                     }
                     val mergedNodes = RoadControlLearningEngine.mergeExternalRoadControlNodes(
                         existing = existingNodes,
                         incoming = result.nodes,
                         replaceExisting = false
                     )
-                    RoadControlLearningEngine.savePersistedExternalNodes(cacheFile, mergedNodes)
+                    if (RoadControlLearningEngine.shouldPersistMergedExternalNodes(
+                            diskLoad = diskLoad,
+                            replaceExisting = false
+                        )
+                    ) {
+                        RoadControlLearningEngine.savePersistedExternalNodes(cacheFile, mergedNodes)
+                    }
                     RadarAppState.updateCachedOsmRoadControls(
                         mergedNodes.map { it.toCachedOsmRoadControl() }
                     )

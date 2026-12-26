@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import android.content.Context
 import com.example.service.MapTileCacheManager
+import com.example.service.MasterBackupManager
 import com.example.service.NavigatorHolder
 import com.example.state.DEFAULT_MAP_TILE_CACHE_MAX_MB
 import com.example.state.RadarAppState
@@ -45,6 +46,9 @@ class RadarHudApplication : Application() {
         val favoritesStore = com.example.state.FavoriteDestinationsStore(this)
         val settingsVersionBeforeLoad = RadarAppState.currentSettingsVersion()
         appScope.launch {
+            runCatching {
+                MasterBackupManager.sweepOrphanedRestoreStagesOnStartup(this@RadarHudApplication)
+            }
             runCatching {
                 com.example.service.OsmCameraSyncLogger.init(this@RadarHudApplication)
             }

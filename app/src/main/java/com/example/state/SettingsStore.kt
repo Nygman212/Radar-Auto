@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -239,16 +240,35 @@ class SettingsStore(private val context: Context) {
             booleanPreferencesKey(UNIFIED_SETTINGS_MIGRATED_V105_KEY_NAME)
     }
 
-    private fun decodeForgottenPresetIds(raw: String?): Set<String> {
-        if (raw.isNullOrBlank()) return emptySet()
-        return raw.split(',')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toSet()
+    internal data class GaragePrefsRawInput(
+        val vehicleProfilesJson: String? = null,
+        val forgottenVehiclePresetIdsRaw: String? = null,
+        val garageInitialized: Boolean = false,
+        val legacyAvatarModelRaw: String? = null,
+        val legacyPaintColorRaw: String? = null,
+        val legacyStripeStyleRaw: String? = null
+    ) {
+        val isGarageAlreadyInitialized: Boolean
+            get() = garageInitialized ||
+                !vehicleProfilesJson.isNullOrBlank() ||
+                !forgottenVehiclePresetIdsRaw.isNullOrBlank()
     }
+
+    private fun decodeForgottenPresetIds(raw: String?): Set<String> =
+        decodeForgottenPresetIdsPure(raw)
 
     private fun encodeForgottenPresetIds(ids: Set<String>): String =
         ids.filter { it.isNotBlank() }.sorted().joinToString(",")
+
+    private fun extractGaragePrefsRawInput(prefs: Preferences): GaragePrefsRawInput =
+        GaragePrefsRawInput(
+            vehicleProfilesJson = prefs[Keys.VEHICLE_PROFILES_JSON],
+            forgottenVehiclePresetIdsRaw = prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS],
+            garageInitialized = prefs[Keys.GARAGE_INITIALIZED] == true,
+            legacyAvatarModelRaw = prefs[Keys.VEHICLE_AVATAR_MODEL],
+            legacyPaintColorRaw = prefs[Keys.VEHICLE_PAINT_COLOR],
+            legacyStripeStyleRaw = prefs[Keys.VEHICLE_STRIPE_STYLE]
+        )
 
     internal fun isGarageAlreadyInitialized(prefs: Preferences): Boolean {
         if (prefs[Keys.GARAGE_INITIALIZED] == true) return true
@@ -257,16 +277,18 @@ class SettingsStore(private val context: Context) {
         return false
     }
 
-    val vehicleProfilesFlow: Flow<Map<String, VehicleProfile>> = context.radarSettingsDataStore.data.map { prefs ->
-        val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
-        val legacyColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
+    private fun decodeAndHydrateVehicleProfiles(
+        raw: GaragePrefsRawInput
+    ): Map<String, VehicleProfile> {
+        val legacyModel = VehicleAvatarModel.fromStorageName(raw.legacyAvatarModelRaw)
+        val legacyColor = raw.legacyPaintColorRaw?.let { VehiclePaintColor.fromStorageName(it) }
         val legacyStripe = VehicleStripeStyle.normalizeForModel(
             model = legacyModel,
-            stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+            stripe = VehicleStripeStyle.fromStorageName(raw.legacyStripeStyleRaw)
         )
-        val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
-        val forgotten = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
-        val alreadyInitialized = isGarageAlreadyInitialized(prefs)
+        val decoded = VehicleProfileJsonCodec.decode(raw.vehicleProfilesJson)
+        val forgotten = decodeForgottenPresetIds(raw.forgottenVehiclePresetIdsRaw)
+        val alreadyInitialized = raw.isGarageAlreadyInitialized
         val ensured = VehicleProfileClassifier.ensureBaseProfiles(
             stored = decoded,
             legacyModel = legacyModel,
@@ -281,8 +303,15 @@ class SettingsStore(private val context: Context) {
             forgottenPresets = forgotten,
             isGarageInitialized = alreadyInitialized
         )
-        ensured
+        return ensured
     }
+
+    val vehicleProfilesFlow: Flow<Map<String, VehicleProfile>> =
+        context.radarSettingsDataStore.data
+            .map { prefs -> extractGaragePrefsRawInput(prefs) }
+            .distinctUntilChanged()
+            .map { raw -> decodeAndHydrateVehicleProfiles(raw) }
+            .distinctUntilChanged()
 
     private fun parseSettingsFromPreferences(prefs: Preferences): RadarHudSettings {
         val rawAppTheme = prefs[Keys.APP_THEME_MODE]
@@ -604,39 +633,30 @@ class SettingsStore(private val context: Context) {
             )
         }
 
-        val isHighwayZoomMigrated = prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] == true
-        val rawEnthusiastJson = if (isHighwayZoomMigrated) {
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON]
+        val enthusiastLegacy = if (activeMode == DriverMode.ENTHUSIAST) {
+            null
         } else {
-            rewriteProfileSnapshotHighwayZoomToTight(prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON])
-        }
-        val rawStandardJson = if (isHighwayZoomMigrated) {
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON]
-        } else {
-            rewriteProfileSnapshotHighwayZoomToTight(prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON])
-        }
-
-        val enthusiastLegacy = rawEnthusiastJson?.let { raw ->
-            readIsolatedEnthusiastTurnTolerances(
-                prefs = prefs,
-                base = DriverModeSilo.mergeProfileOntoGlobalState(
-                    profileSnapshot = DriverModeSilo.decodeProfileSnapshot(raw, liveSettings),
-                    currentGlobal = liveSettings
+            val isHighwayZoomMigrated = prefs[Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98] == true
+            val rawEnthusiastJson = if (isHighwayZoomMigrated) {
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON]
+            } else {
+                rewriteProfileSnapshotHighwayZoomToTight(prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON])
+            }
+            rawEnthusiastJson?.let { raw ->
+                readIsolatedEnthusiastTurnTolerances(
+                    prefs = prefs,
+                    base = DriverModeSilo.mergeProfileOntoGlobalState(
+                        profileSnapshot = DriverModeSilo.decodeProfileSnapshot(raw, liveSettings),
+                        currentGlobal = liveSettings
+                    )
                 )
-            )
-        }
-        val standardLegacy = rawStandardJson?.let { raw ->
-            DriverModeSilo.mergeProfileOntoGlobalState(
-                profileSnapshot = DriverModeSilo.decodeProfileSnapshot(raw, liveSettings),
-                currentGlobal = liveSettings
-            )
+            }
         }
 
         val unifiedSettings = DriverModeSilo.migrateToUnifiedSettings(
             activeMode = activeMode,
             liveSettings = liveSettings,
-            enthusiastProfile = enthusiastLegacy,
-            standardProfile = standardLegacy
+            enthusiastProfile = enthusiastLegacy
         )
 
         return DriverModeProfilesState(
@@ -661,15 +681,21 @@ class SettingsStore(private val context: Context) {
         )
     }
 
-    val aiModelOverridesFlow: Flow<AiModelOverrides> = context.radarSettingsDataStore.data.map { prefs ->
-        parseAiModelOverridesFromPreferences(prefs)
-    }
+    val aiModelOverridesFlow: Flow<AiModelOverrides> = context.radarSettingsDataStore.data
+        .map { prefs -> parseAiModelOverridesFromPreferences(prefs) }
+        .distinctUntilChanged()
 
-    val aiCopilotModelIdFlow: Flow<String> = aiModelOverridesFlow.map { it.normalizedCopilotModelId }
+    val aiCopilotModelIdFlow: Flow<String> = aiModelOverridesFlow
+        .map { it.normalizedCopilotModelId }
+        .distinctUntilChanged()
 
-    val aiTaggingModelIdFlow: Flow<String> = aiModelOverridesFlow.map { it.normalizedTaggingModelId }
+    val aiTaggingModelIdFlow: Flow<String> = aiModelOverridesFlow
+        .map { it.normalizedTaggingModelId }
+        .distinctUntilChanged()
 
-    val aiKeyTierFlow: Flow<AiKeyTier> = aiModelOverridesFlow.map { it.aiKeyTier }
+    val aiKeyTierFlow: Flow<AiKeyTier> = aiModelOverridesFlow
+        .map { it.aiKeyTier }
+        .distinctUntilChanged()
 
     private fun parseBanditModePreferencesFromPreferences(prefs: Preferences): BanditModePreferences {
         return BanditModePreferences(
@@ -686,19 +712,29 @@ class SettingsStore(private val context: Context) {
         )
     }
 
-    val banditModePreferencesFlow: Flow<BanditModePreferences> = context.radarSettingsDataStore.data.map { prefs ->
-        parseBanditModePreferencesFromPreferences(prefs)
-    }
+    val banditModePreferencesFlow: Flow<BanditModePreferences> = context.radarSettingsDataStore.data
+        .map { prefs -> parseBanditModePreferencesFromPreferences(prefs) }
+        .distinctUntilChanged()
 
-    val banditModeEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditModeEnabled }
+    val banditModeEnabledFlow: Flow<Boolean> = banditModePreferencesFlow
+        .map { it.banditModeEnabled }
+        .distinctUntilChanged()
 
-    val banditCarAvatarEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditCarAvatarEnabled }
+    val banditCarAvatarEnabledFlow: Flow<Boolean> = banditModePreferencesFlow
+        .map { it.banditCarAvatarEnabled }
+        .distinctUntilChanged()
 
-    val banditAlertFlashesEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditAlertFlashesEnabled }
+    val banditAlertFlashesEnabledFlow: Flow<Boolean> = banditModePreferencesFlow
+        .map { it.banditAlertFlashesEnabled }
+        .distinctUntilChanged()
 
-    val banditVoicePromptsEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditVoicePromptsEnabled }
+    val banditVoicePromptsEnabledFlow: Flow<Boolean> = banditModePreferencesFlow
+        .map { it.banditVoicePromptsEnabled }
+        .distinctUntilChanged()
 
-    val banditRogerBeepEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditRogerBeepEnabled }
+    val banditRogerBeepEnabledFlow: Flow<Boolean> = banditModePreferencesFlow
+        .map { it.banditRogerBeepEnabled }
+        .distinctUntilChanged()
 
     private fun parseCockpitThemeStateFromPreferences(
         prefs: Preferences
@@ -724,9 +760,9 @@ class SettingsStore(private val context: Context) {
     }
 
     val cockpitThemeStateFlow: Flow<com.example.theme.CockpitThemeState> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            parseCockpitThemeStateFromPreferences(prefs)
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> parseCockpitThemeStateFromPreferences(prefs) }
+            .distinctUntilChanged()
 
     private fun parsePitWallPreferencesFromPreferences(
         prefs: Preferences
@@ -746,21 +782,29 @@ class SettingsStore(private val context: Context) {
     }
 
     val pitWallPreferencesFlow: Flow<com.example.theme.PitWallPreferences> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            parsePitWallPreferencesFromPreferences(prefs)
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> parsePitWallPreferencesFromPreferences(prefs) }
+            .distinctUntilChanged()
 
     val pitWallCarAvatarEnabledFlow: Flow<Boolean> =
-        pitWallPreferencesFlow.map { it.pitWallCarAvatarEnabled }
+        pitWallPreferencesFlow
+            .map { it.pitWallCarAvatarEnabled }
+            .distinctUntilChanged()
 
     val pitWallRaceClassFlow: Flow<com.example.theme.PitWallRaceClass> =
-        pitWallPreferencesFlow.map { it.pitWallRaceClass }
+        pitWallPreferencesFlow
+            .map { it.pitWallRaceClass }
+            .distinctUntilChanged()
 
     val pitWallLiveryIndexFlow: Flow<Int> =
-        pitWallPreferencesFlow.map { it.clampedLiveryIndex }
+        pitWallPreferencesFlow
+            .map { it.clampedLiveryIndex }
+            .distinctUntilChanged()
 
     val pitWallCarNumberFlow: Flow<String> =
-        pitWallPreferencesFlow.map { it.sanitizedCustomCarNumber }
+        pitWallPreferencesFlow
+            .map { it.sanitizedCustomCarNumber }
+            .distinctUntilChanged()
 
     private fun parseTopHudFontScaleFromPreferences(prefs: Preferences): Float {
         return TopHudFontScale.snap(
@@ -769,9 +813,9 @@ class SettingsStore(private val context: Context) {
     }
 
     val topHudFontScaleFlow: Flow<Float> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            parseTopHudFontScaleFromPreferences(prefs)
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> parseTopHudFontScaleFromPreferences(prefs) }
+            .distinctUntilChanged()
 
     private fun parsePlayCompliantAaLayoutEnabledFromPreferences(prefs: Preferences): Boolean {
         return if (com.example.BuildConfig.IS_PLAY_STORE) {
@@ -782,54 +826,83 @@ class SettingsStore(private val context: Context) {
     }
 
     val playCompliantAaLayoutEnabledFlow: Flow<Boolean> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> parsePlayCompliantAaLayoutEnabledFromPreferences(prefs) }
+            .distinctUntilChanged()
 
     val use24HourTimeFlow: Flow<Boolean> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            prefs[Keys.USE_24_HOUR_TIME] ?: false
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> prefs[Keys.USE_24_HOUR_TIME] ?: false }
+            .distinctUntilChanged()
 
     val diagnosticExportSanitizedFlow: Flow<Boolean> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            prefs[Keys.DIAGNOSTIC_EXPORT_SANITIZED] ?: true
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> prefs[Keys.DIAGNOSTIC_EXPORT_SANITIZED] ?: true }
+            .distinctUntilChanged()
 
-    private fun parseLastSeenAaViewportDiagnosticsFromPreferences(
-        prefs: Preferences
+    private fun decodeLastSeenAaViewportDiagnostics(
+        rawJson: String?
     ): AaViewportDiagnosticsSnapshot? {
-        val decoded = AaViewportDiagnosticsSnapshot.JsonCodec.decode(
-            prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON]
-        )?.takeIf { it.hasValidSurface }?.asDisconnectedLastSeen()
+        val decoded = AaViewportDiagnosticsSnapshot.JsonCodec.decode(rawJson)
+            ?.takeIf { it.hasValidSurface }
+            ?.asDisconnectedLastSeen()
         syncPersistedViewportGeometryKeyFromDisk(decoded?.geometryKey)
         return decoded
     }
 
+    private fun parseLastSeenAaViewportDiagnosticsFromPreferences(
+        prefs: Preferences
+    ): AaViewportDiagnosticsSnapshot? =
+        decodeLastSeenAaViewportDiagnostics(prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON])
+
     val lastSeenAaViewportDiagnosticsFlow: Flow<AaViewportDiagnosticsSnapshot?> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            parseLastSeenAaViewportDiagnosticsFromPreferences(prefs).also { loaded ->
-                RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(loaded)
+        context.radarSettingsDataStore.data
+            .map { prefs -> prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON] }
+            .distinctUntilChanged()
+            .map { rawJson ->
+                decodeLastSeenAaViewportDiagnostics(rawJson).also { loaded ->
+                    RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(loaded)
+                }
             }
-        }
+            .distinctUntilChanged()
 
     suspend fun saveLastSeenAaViewportDiagnostics(snapshot: AaViewportDiagnosticsSnapshot) {
         if (!snapshot.hasValidSurface) return
         val toPersist = snapshot.asDisconnectedLastSeen()
-        val encoded = AaViewportDiagnosticsSnapshot.JsonCodec.encode(toPersist)
+        val targetKey = toPersist.geometryKey
+        val alreadyPersistedFast = synchronized(viewportPersistLock) {
+            if (targetKey == lastPersistedGeometryKey && !viewportWriteMutex.isLocked) {
+                viewportDebounceJob?.cancel()
+                viewportDebounceJob = null
+                pendingViewportSnapshot = null
+                true
+            } else {
+                false
+            }
+        }
+        if (alreadyPersistedFast) {
+            RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(toPersist)
+            return
+        }
         viewportWriteMutex.withLock {
-            synchronized(viewportPersistLock) {
-                if (pendingViewportSnapshot?.geometryKey == toPersist.geometryKey) {
+            val skipDiskWrite = synchronized(viewportPersistLock) {
+                if (pendingViewportSnapshot?.geometryKey == targetKey ||
+                    targetKey == lastPersistedGeometryKey
+                ) {
                     viewportDebounceJob?.cancel()
                     viewportDebounceJob = null
                     pendingViewportSnapshot = null
                 }
+                targetKey == lastPersistedGeometryKey
             }
-            context.radarSettingsDataStore.edit { prefs ->
-                prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON] = encoded
-            }
-            synchronized(viewportPersistLock) {
-                lastPersistedGeometryKey = toPersist.geometryKey
+            if (!skipDiskWrite) {
+                val encoded = AaViewportDiagnosticsSnapshot.JsonCodec.encode(toPersist)
+                context.radarSettingsDataStore.edit { prefs ->
+                    prefs[Keys.LAST_SEEN_AA_VIEWPORT_JSON] = encoded
+                }
+                synchronized(viewportPersistLock) {
+                    lastPersistedGeometryKey = targetKey
+                }
             }
         }
         RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(toPersist)
@@ -894,28 +967,26 @@ class SettingsStore(private val context: Context) {
     suspend fun ensureUnifiedSettingsMigratedOnce(): UnifiedSettingsMigrationResult {
         val current = context.radarSettingsDataStore.data.first()
         if (current[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true) {
-            val live = parseSettingsFromPreferences(current)
             return UnifiedSettingsMigrationResult(
                 didMigrate = false,
-                migratedSettings = live,
+                migratedSettings = RadarAppState.settings.value,
                 markMigratedFlag = true
             )
         }
         var result = UnifiedSettingsMigrationResult(
             didMigrate = false,
-            migratedSettings = RadarHudSettings(),
+            migratedSettings = RadarAppState.settings.value,
             markMigratedFlag = true
         )
         context.radarSettingsDataStore.edit { prefs ->
-            val alreadyMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
-            val live = parseSettingsFromPreferences(prefs)
-            if (alreadyMigrated) {
+            if (prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true) {
                 result = UnifiedSettingsMigrationResult(
                     didMigrate = false,
-                    migratedSettings = live,
+                    migratedSettings = RadarAppState.settings.value,
                     markMigratedFlag = true
                 )
             } else {
+                val live = parseSettingsFromPreferences(prefs)
                 val modeState = parseDriverModeProfilesFromPreferences(prefs, live)
                 val unified = modeState.unifiedSettings
                 if (!hasOnlyMigrationKeys(prefs)) {
@@ -936,6 +1007,18 @@ class SettingsStore(private val context: Context) {
         return result
     }
 
+    private fun projectSettingsForInMemoryUpdate(
+        itUnified: RadarHudSettings
+    ): RadarHudSettings {
+        val gpsPreserved = RadarAppState.preserveFresherInMemoryGpsFix(
+            loaded = itUnified,
+            currentInMemory = RadarAppState.settings.value
+        )
+        return RadarAppState.resolveEffectiveProfileForSettingsProjection()?.let {
+            RadarAppState.projectProfileAppearanceOntoSettings(gpsPreserved, it)
+        } ?: gpsPreserved
+    }
+
     suspend fun saveUse24HourTime(enabled: Boolean): Boolean {
         var updatedSettings: RadarHudSettings? = null
         var updatedModeState: DriverModeProfilesState? = null
@@ -943,11 +1026,11 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.USE_24_HOUR_TIME] = enabled
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
-            updatedSettings = currentLive
+            updatedSettings = currentModeState.unifiedSettings
             updatedModeState = currentModeState
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(it)) }
         return enabled
     }
 
@@ -958,11 +1041,11 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.GARAGE_MUTE_ALLOW_KA] = enabled
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
-            updatedSettings = currentLive
+            updatedSettings = currentModeState.unifiedSettings
             updatedModeState = currentModeState
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(it)) }
         return enabled
     }
 
@@ -973,11 +1056,11 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.GARAGE_MUTE_ALLOW_LASER] = enabled
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
-            updatedSettings = currentLive
+            updatedSettings = currentModeState.unifiedSettings
             updatedModeState = currentModeState
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(it)) }
         return enabled
     }
 
@@ -988,11 +1071,11 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.GARAGE_MUTE_ALLOW_POP] = enabled
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
-            updatedSettings = currentLive
+            updatedSettings = currentModeState.unifiedSettings
             updatedModeState = currentModeState
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(it)) }
         return enabled
     }
 
@@ -1021,11 +1104,11 @@ class SettingsStore(private val context: Context) {
             }
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
-            updatedSettings = currentLive
+            updatedSettings = currentModeState.unifiedSettings
             updatedModeState = currentModeState
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(it)) }
         return updatedExemptIds
     }
 
@@ -1033,19 +1116,26 @@ class SettingsStore(private val context: Context) {
         var updatedSettings: RadarHudSettings? = null
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
             prefs[Keys.TWISTY_ROUTE_ENABLED] = enabled
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val unified = currentModeState.unifiedSettings.copy(twistyRouteEnabled = enabled)
+            if (!wasMigrated) {
+                writeSettingsToPreferences(prefs, unified)
+                writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            }
             prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
-            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
             updatedSettings = unified
             updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { itUnified ->
+            RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(itUnified))
+        }
         return enabled
     }
 
@@ -1053,19 +1143,26 @@ class SettingsStore(private val context: Context) {
         var updatedSettings: RadarHudSettings? = null
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
             prefs[Keys.TWISTY_WINDINGNESS] = level.name
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val unified = currentModeState.unifiedSettings.copy(twistyWindingness = level)
+            if (!wasMigrated) {
+                writeSettingsToPreferences(prefs, unified)
+                writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            }
             prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
-            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
             updatedSettings = unified
             updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { itUnified ->
+            RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(itUnified))
+        }
         return level
     }
 
@@ -1073,19 +1170,26 @@ class SettingsStore(private val context: Context) {
         var updatedSettings: RadarHudSettings? = null
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
             prefs[Keys.TWISTY_HILLINESS] = level.name
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val unified = currentModeState.unifiedSettings.copy(twistyHilliness = level)
+            if (!wasMigrated) {
+                writeSettingsToPreferences(prefs, unified)
+                writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            }
             prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
-            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
             updatedSettings = unified
             updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { itUnified ->
+            RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(itUnified))
+        }
         return level
     }
 
@@ -1093,19 +1197,26 @@ class SettingsStore(private val context: Context) {
         var updatedSettings: RadarHudSettings? = null
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
             prefs[Keys.TWISTY_MAX_DETOUR_CAP] = cap.name
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val unified = currentModeState.unifiedSettings.copy(twistyMaxDetourCap = cap)
+            if (!wasMigrated) {
+                writeSettingsToPreferences(prefs, unified)
+                writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            }
             prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
-            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
             updatedSettings = unified
             updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { itUnified ->
+            RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(itUnified))
+        }
         return cap
     }
 
@@ -1114,19 +1225,26 @@ class SettingsStore(private val context: Context) {
         var updatedSettings: RadarHudSettings? = null
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
             prefs[Keys.MAP_TILE_CACHE_MAX_MB] = sanitized
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val unified = currentModeState.unifiedSettings.copy(mapTileCacheMaxMb = sanitized)
+            if (!wasMigrated) {
+                writeSettingsToPreferences(prefs, unified)
+                writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            }
             prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
-            val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
             updatedSettings = unified
             updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
-        updatedSettings?.let { RadarAppState.updateSettings(it) }
+        updatedSettings?.let { itUnified ->
+            RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(itUnified))
+        }
         return sanitized
     }
 
@@ -1141,6 +1259,7 @@ class SettingsStore(private val context: Context) {
             RadarAppState.updateDriverModeState(state)
             state
         }
+        .distinctUntilChanged()
 
     val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data
         .onStart {
@@ -1151,60 +1270,63 @@ class SettingsStore(private val context: Context) {
             val liveSettings = parseSettingsFromPreferences(prefs)
             val modeState = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
             RadarAppState.updateDriverModeState(modeState)
-        if (!RadarAppState.isAiModelOverridesHydrated()) {
-            RadarAppState.updateAiModelOverrides(parseAiModelOverridesFromPreferences(prefs))
+            if (!RadarAppState.isAiModelOverridesHydrated()) {
+                RadarAppState.updateAiModelOverrides(parseAiModelOverridesFromPreferences(prefs))
+            }
+            if (!RadarAppState.isBanditModePreferencesHydrated()) {
+                RadarAppState.updateBanditModePreferences(parseBanditModePreferencesFromPreferences(prefs))
+            }
+            if (!RadarAppState.isCockpitThemeStateHydrated()) {
+                RadarAppState.updateCockpitThemeState(parseCockpitThemeStateFromPreferences(prefs))
+            }
+            if (!RadarAppState.isPitWallPreferencesHydrated()) {
+                RadarAppState.updatePitWallPreferences(parsePitWallPreferencesFromPreferences(prefs))
+            }
+            if (!RadarAppState.isTopHudFontScaleHydrated()) {
+                RadarAppState.updateTopHudFontScale(parseTopHudFontScaleFromPreferences(prefs))
+            }
+            if (!RadarAppState.isPlayCompliantAaLayoutEnabledHydrated()) {
+                RadarAppState.updatePlayCompliantAaLayoutEnabled(
+                    parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
+                )
+            }
+            if (!RadarAppState.isParkedVehiclePinsHydrated()) {
+                RadarAppState.hydrateParkedVehiclePins(
+                    ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+                )
+            }
+            if (RadarAppState.aaViewportDiagnostics.value == null) {
+                RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(
+                    parseLastSeenAaViewportDiagnosticsFromPreferences(prefs)
+                )
+            }
+            modeState.unifiedSettings
         }
-        if (!RadarAppState.isBanditModePreferencesHydrated()) {
-            RadarAppState.updateBanditModePreferences(parseBanditModePreferencesFromPreferences(prefs))
-        }
-        if (!RadarAppState.isCockpitThemeStateHydrated()) {
-            RadarAppState.updateCockpitThemeState(parseCockpitThemeStateFromPreferences(prefs))
-        }
-        if (!RadarAppState.isPitWallPreferencesHydrated()) {
-            RadarAppState.updatePitWallPreferences(parsePitWallPreferencesFromPreferences(prefs))
-        }
-        if (!RadarAppState.isTopHudFontScaleHydrated()) {
-            RadarAppState.updateTopHudFontScale(parseTopHudFontScaleFromPreferences(prefs))
-        }
-        if (!RadarAppState.isPlayCompliantAaLayoutEnabledHydrated()) {
-            RadarAppState.updatePlayCompliantAaLayoutEnabled(
-                parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
-            )
-        }
-        if (!RadarAppState.isParkedVehiclePinsHydrated()) {
-            RadarAppState.hydrateParkedVehiclePins(
-                ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
-            )
-        }
-        if (RadarAppState.aaViewportDiagnostics.value == null) {
-            RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(
-                parseLastSeenAaViewportDiagnosticsFromPreferences(prefs)
-            )
-        }
-        modeState.unifiedSettings
-    }
+        .distinctUntilChanged()
 
     /**
-     * Flushes any pending debounced Android Auto viewport snapshot to DataStore and pushes
-     * restored DataStore state (`settingsFlow`, `driverModeStateFlow`, `vehicleProfilesFlow`,
-     * and auxiliary preferences) directly into [RadarAppState].
+     * Cancels any stale pre-restore pending Android Auto viewport debounce, ensures one-time
+     * preferences migrations have run on the restored store, and reads restored DataStore state
+     * once to rehydrate vehicles, projected settings, driver mode, auxiliary preferences, and
+     * restored `[LAST SEEN]` viewport diagnostics into [RadarAppState].
      */
     suspend fun flushPendingViewportAndRehydrateAfterRestore() {
-        val appCtx = resolveAppContext(context)
-        flushPendingLastSeenAaViewport(appCtx)
-        val restoredSettings = settingsFlow.first()
-        val restoredDriverMode = driverModeStateFlow.first()
-        val restoredVehicles = vehicleProfilesFlow.first()
+        cancelPendingLastSeenAaViewportForRestore()
+        viewportWriteMutex.withLock {
+            cancelPendingLastSeenAaViewportForRestore()
+        }
+        ensureHighwayZoomDefaultTightMigratedOnce()
+        ensureUnifiedSettingsMigratedOnce()
         val prefs = context.radarSettingsDataStore.data.first()
-        val forgotten = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
-        val garageInit = isGarageAlreadyInitialized(prefs)
+        decodeAndHydrateVehicleProfiles(extractGaragePrefsRawInput(prefs))
+        val liveSettings = parseSettingsFromPreferences(prefs)
+        val restoredDriverMode = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
+        val restoredSettings = restoredDriverMode.unifiedSettings
         RadarAppState.updateDriverModeState(restoredDriverMode)
-        RadarAppState.updateSettings(restoredSettings)
-        RadarAppState.updateVehicleProfiles(
-            profiles = restoredVehicles,
-            forgottenPresets = forgotten,
-            isGarageInitialized = garageInit
-        )
+        val projectedRestoredSettings = RadarAppState.resolveEffectiveProfileForSettingsProjection()?.let {
+            RadarAppState.projectProfileAppearanceOntoSettings(restoredSettings, it)
+        } ?: restoredSettings
+        RadarAppState.updateSettings(projectedRestoredSettings)
         RadarAppState.updateAiModelOverrides(parseAiModelOverridesFromPreferences(prefs))
         RadarAppState.updateBanditModePreferences(parseBanditModePreferencesFromPreferences(prefs))
         RadarAppState.updateCockpitThemeState(parseCockpitThemeStateFromPreferences(prefs))
@@ -1225,7 +1347,7 @@ class SettingsStore(private val context: Context) {
         synchronized(viewportPersistLock) {
             lastPersistedGeometryKey = restoredViewport?.geometryKey
         }
-        RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(restoredViewport)
+        RadarAppState.rehydrateRestoredLastSeenAaViewportDiagnostics(restoredViewport)
     }
 
     private fun writeSettingsToPreferences(
@@ -1465,6 +1587,7 @@ class SettingsStore(private val context: Context) {
         )
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val activeMode = currentModeState.activeMode
@@ -1477,9 +1600,11 @@ class SettingsStore(private val context: Context) {
                 updatedSettings = normalizedSettings
             )
             writeEnthusiastTurnTolerancesToPreferences(prefs, nextModeState.enthusiastProfile)
-            val encodedUnified = DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encodedUnified
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encodedUnified
+            if (!wasMigrated) {
+                val encodedUnified = DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encodedUnified
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encodedUnified
+            }
             updatedModeState = nextModeState
         }
         updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
@@ -1499,6 +1624,7 @@ class SettingsStore(private val context: Context) {
         var appliedSettings = RadarAppState.settings.value
         var appliedModeState = RadarAppState.driverModeProfiles.value
         context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
             val activeUnified = currentModeState.unifiedSettings
@@ -1522,18 +1648,26 @@ class SettingsStore(private val context: Context) {
             writeEnthusiastTurnTolerancesToPreferences(prefs, normalizedTarget)
             prefs[Keys.ACTIVE_DRIVER_MODE] = targetMode.name
             prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
-            val encodedUnified = DriverModeSilo.encodeProfileSnapshot(normalizedTarget)
-            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encodedUnified
-            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encodedUnified
+            if (!wasMigrated) {
+                val encodedUnified = DriverModeSilo.encodeProfileSnapshot(normalizedTarget)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encodedUnified
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encodedUnified
+            }
             appliedSettings = normalizedTarget
             appliedModeState = nextModeState.copy(
                 enthusiastProfile = normalizedTarget,
                 standardProfile = normalizedTarget
             )
         }
-        RadarAppState.updateDriverModeState(appliedModeState)
-        RadarAppState.updateSettings(appliedSettings)
-        return appliedSettings
+        val projectedSettings = projectSettingsForInMemoryUpdate(appliedSettings)
+        RadarAppState.updateDriverModeState(
+            appliedModeState.copy(
+                enthusiastProfile = projectedSettings,
+                standardProfile = projectedSettings
+            )
+        )
+        RadarAppState.updateSettings(projectedSettings)
+        return projectedSettings
     }
 
     suspend fun getVehicleProfiles(): Map<String, VehicleProfile> {
@@ -2078,10 +2212,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.LAST_VALID_GPS_LAT] = lat
             prefs[Keys.LAST_VALID_GPS_LNG] = lng
         }
-        val current = RadarAppState.settings.value
-        if (current.lastValidGpsLat != lat || current.lastValidGpsLng != lng) {
-            RadarAppState.updateSettings(current.copy(lastValidGpsLat = lat, lastValidGpsLng = lng))
-        }
+        RadarAppState.updateLastValidGpsFixInMemory(lat, lng)
     }
 
     suspend fun savePreferredR8Address(
@@ -2744,9 +2875,9 @@ class SettingsStore(private val context: Context) {
     }
 
     val trafficCameraDbStatusFlow: Flow<TrafficCameraDbStatus> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            parseTrafficCameraDbStatus(prefs)
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> parseTrafficCameraDbStatus(prefs) }
+            .distinctUntilChanged()
 
     suspend fun getTrafficCameraDbStatus(): TrafficCameraDbStatus {
         val status = trafficCameraDbStatusFlow.first()
@@ -2870,12 +3001,16 @@ class SettingsStore(private val context: Context) {
      * and `false` ONLY on a genuinely fresh install.
      */
     val hasCompletedFirstInstallSetupFlow: Flow<Boolean> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            resolveFirstInstallSetupCompleted(prefs)
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> resolveFirstInstallSetupCompleted(prefs) }
+            .distinctUntilChanged()
 
     suspend fun getHasCompletedFirstInstallSetup(): Boolean {
         val prefs = context.radarSettingsDataStore.data.first()
+        return hydrateFirstInstallSetupFromPreferences(prefs)
+    }
+
+    private suspend fun hydrateFirstInstallSetupFromPreferences(prefs: Preferences): Boolean {
         val resolvedFromPrefs = resolveFirstInstallSetupCompleted(prefs)
         if (resolvedFromPrefs) {
             if (prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] != true) {
@@ -2902,6 +3037,30 @@ class SettingsStore(private val context: Context) {
         return false
     }
 
+    /**
+     * Cold-start single-snapshot DataStore metadata hydrator (`C2-OPT-15`) reading
+     * `radarSettingsDataStore.data.first()` once to hydrate [TrafficCameraDbStatus],
+     * `roadControlLastSyncEpochMs`, and `firstInstallSetupCompleted`, returning the persisted
+     * `lastPerformanceTripSessionId` (or `null` when unset/blank).
+     */
+    suspend fun hydrateServiceStartupMetadata(): String? {
+        val prefs = context.radarSettingsDataStore.data.first()
+        RadarAppState.updateTrafficCameraDbStatus(parseTrafficCameraDbStatus(prefs))
+        val persistedRoadControlLastSync = (prefs[Keys.ROAD_CONTROL_LAST_SYNC_MS] ?: 0L)
+            .coerceAtLeast(0L)
+        if (persistedRoadControlLastSync > 0L) {
+            updateRoadControlCacheSyncState { current ->
+                if (current.lastSyncEpochMs == 0L) {
+                    current.copy(lastSyncEpochMs = persistedRoadControlLastSync)
+                } else {
+                    current
+                }
+            }
+        }
+        hydrateFirstInstallSetupFromPreferences(prefs)
+        return prefs[Keys.LAST_PERFORMANCE_TRIP_SESSION_ID]?.trim()?.ifBlank { null }
+    }
+
     suspend fun markFirstInstallSetupCompleted() {
         context.radarSettingsDataStore.edit { prefs ->
             prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] = true
@@ -2915,14 +3074,13 @@ class SettingsStore(private val context: Context) {
         }
         // Any previously saved key in radar_hud_settings (including Garage vehicle profiles,
         // driver mode, preferences, or GPS fixes) indicates an existing/upgrading install.
-        val priorKeys = prefs.asMap().keys.filterNot {
-            it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP ||
-                it == Keys.GARAGE_INITIALIZED ||
-                it == Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 ||
-                it == Keys.UNIFIED_SETTINGS_MIGRATED_V105 ||
-                it == Keys.LAST_SEEN_AA_VIEWPORT_JSON
+        return prefs.asMap().keys.any { key ->
+            key != Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP &&
+                key != Keys.GARAGE_INITIALIZED &&
+                key != Keys.HIGHWAY_ZOOM_DEFAULT_TIGHT_MIGRATED_V98 &&
+                key != Keys.UNIFIED_SETTINGS_MIGRATED_V105 &&
+                key != Keys.LAST_SEEN_AA_VIEWPORT_JSON
         }
-        return priorKeys.isNotEmpty()
     }
 
     private suspend fun hasExistingPersistedUserData(): Boolean {
@@ -2960,11 +3118,15 @@ class SettingsStore(private val context: Context) {
      * never overwrite or clear parked vehicle pins.
      */
     val parkedVehiclePinsFlow: Flow<Map<String, ParkedVehiclePin>> =
-        context.radarSettingsDataStore.data.map { prefs ->
-            val decoded = ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
-            RadarAppState.hydrateParkedVehiclePins(decoded)
-            decoded
-        }
+        context.radarSettingsDataStore.data
+            .map { prefs -> prefs[Keys.PARKED_VEHICLE_PINS_JSON] }
+            .distinctUntilChanged()
+            .map { rawJson ->
+                val decoded = ParkedVehiclePinJsonCodec.decode(rawJson)
+                RadarAppState.hydrateParkedVehiclePins(decoded)
+                decoded
+            }
+            .distinctUntilChanged()
 
     suspend fun getParkedVehiclePins(): Map<String, ParkedVehiclePin> =
         parkedVehiclePinsFlow.first()
@@ -3170,13 +3332,53 @@ class SettingsStore(private val context: Context) {
             }
         }
 
-        fun resetLastSeenAaViewportPersisterForTest() {
+        /**
+         * Cancels any pending pre-restore debounced Android Auto viewport write and clears cached
+         * geometry deduplication state so stale pre-restore state is never flushed over freshly
+         * restored DataStore preferences.
+         */
+        fun cancelPendingLastSeenAaViewportForRestore() {
             synchronized(viewportPersistLock) {
                 viewportDebounceJob?.cancel()
                 viewportDebounceJob = null
                 pendingViewportSnapshot = null
                 lastPersistedGeometryKey = null
             }
+        }
+
+        fun resetLastSeenAaViewportPersisterForTest() {
+            cancelPendingLastSeenAaViewportForRestore()
+        }
+
+        /**
+         * Pure-JVM single-pass cursor decoder for comma-delimited forgotten vehicle preset IDs
+         * without intermediate `split(',')` list allocations.
+         */
+        fun decodeForgottenPresetIdsPure(raw: String?): Set<String> {
+            if (raw == null || raw.isEmpty()) return emptySet()
+            val len = raw.length
+            var result: LinkedHashSet<String>? = null
+            var i = 0
+            while (i < len) {
+                var end = i
+                while (end < len && raw[end] != ',') {
+                    end++
+                }
+                var tokenStart = i
+                while (tokenStart < end && raw[tokenStart].isWhitespace()) {
+                    tokenStart++
+                }
+                var tokenEnd = end
+                while (tokenEnd > tokenStart && raw[tokenEnd - 1].isWhitespace()) {
+                    tokenEnd--
+                }
+                if (tokenStart < tokenEnd) {
+                    val set = result ?: LinkedHashSet<String>(4).also { result = it }
+                    set.add(raw.substring(tokenStart, tokenEnd))
+                }
+                i = end + 1
+            }
+            return result ?: emptySet()
         }
 
         internal fun pendingLastSeenAaViewportForTest(): AaViewportDiagnosticsSnapshot? =
@@ -3209,14 +3411,10 @@ class SettingsStore(private val context: Context) {
          */
         fun rewriteProfileSnapshotHighwayZoomToTight(rawJson: String?): String? {
             if (rawJson.isNullOrBlank()) return rawJson
-            return if (HIGHWAY_ZOOM_JSON_FIELD_REGEX.containsMatchIn(rawJson)) {
-                HIGHWAY_ZOOM_JSON_FIELD_REGEX.replace(
-                    rawJson,
-                    """"highwayFollowZoomMode":"${HighwayFollowZoomMode.TIGHT.name}""""
-                )
-            } else {
-                rawJson
-            }
+            return HIGHWAY_ZOOM_JSON_FIELD_REGEX.replace(
+                rawJson,
+                """"highwayFollowZoomMode":"${HighwayFollowZoomMode.TIGHT.name}""""
+            )
         }
 
         /**

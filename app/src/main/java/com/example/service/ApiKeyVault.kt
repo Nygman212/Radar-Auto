@@ -21,6 +21,7 @@ import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.KeyStoreException
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
@@ -169,6 +170,17 @@ object ApiKeyVault {
     @Volatile
     private var hasTestBuildConfigOverride: Boolean = false
 
+    private val cachedBuildConfigGeminiApiKey: String? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        sanitizeApiKey(readOptionalBuildConfigString("GEMINI_API_KEY"))
+    }
+
+    private val cachedBuildConfigTomTomApiKey: String? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        sanitizeApiKey(readOptionalBuildConfigString("TOMTOM_API_KEY"))
+    }
+
+    @Volatile
+    private var cachedRedactionSecrets: List<String> = emptyList()
+
     private val validationHttpClient: OkHttpClient by lazy {
         SharedHttpClient.clientWithTimeouts(
             connectTimeoutSec = 6L,
@@ -176,7 +188,12 @@ object ApiKeyVault {
         )
     }
 
-    private val _state = MutableStateFlow(buildSnapshotLocked())
+    private val _state = MutableStateFlow(
+        run {
+            refreshRedactionSecretsLocked()
+            buildSnapshotLocked()
+        }
+    )
     val state: StateFlow<ApiKeyVaultState> = _state.asStateFlow()
 
     /**
@@ -224,6 +241,8 @@ object ApiKeyVault {
                 publishStateLocked()
                 hydratedNonBlankTomTom =
                     sanitizeApiKey(loaded.tomTomApiKey) != null || buildConfigTomTomApiKey() != null
+            } else {
+                refreshRedactionSecretsLocked()
             }
         }
         if (hydratedNonBlankTomTom) {
@@ -277,23 +296,19 @@ object ApiKeyVault {
             BuildConfig::class.java.getField(fieldName).get(null) as? String
         }.getOrNull()
 
-    fun buildConfigGeminiApiKey(): String? {
-        val raw = if (hasTestBuildConfigOverride) {
-            testBuildConfigGeminiOverride
+    fun buildConfigGeminiApiKey(): String? =
+        if (hasTestBuildConfigOverride) {
+            sanitizeApiKey(testBuildConfigGeminiOverride)
         } else {
-            readOptionalBuildConfigString("GEMINI_API_KEY")
+            cachedBuildConfigGeminiApiKey
         }
-        return sanitizeApiKey(raw)
-    }
 
-    fun buildConfigTomTomApiKey(): String? {
-        val raw = if (hasTestBuildConfigOverride) {
-            testBuildConfigTomTomOverride
+    fun buildConfigTomTomApiKey(): String? =
+        if (hasTestBuildConfigOverride) {
+            sanitizeApiKey(testBuildConfigTomTomOverride)
         } else {
-            readOptionalBuildConfigString("TOMTOM_API_KEY")
+            cachedBuildConfigTomTomApiKey
         }
-        return sanitizeApiKey(raw)
-    }
 
     fun effectiveGeminiApiKey(): String? {
         ensureInitialized()
@@ -531,17 +546,20 @@ object ApiKeyVault {
      */
     fun redactSecrets(text: String): String {
         if (text.isEmpty()) return text
-        val secrets = collectActiveSecretsForRedaction()
-        var out = text
+        val secrets = cachedRedactionSecrets
+        var result = text
         for (secret in secrets) {
-            if (out.contains(secret)) {
-                out = out.replace(secret, REDACTED_TOKEN)
+            if (result.contains(secret)) {
+                result = result.replace(secret, REDACTED_TOKEN)
             }
         }
-        out = QUERY_KEY_REGEX.replace(out, "$1$REDACTED_TOKEN")
-        out = HEADER_KEY_REGEX.replace(out, "$1$REDACTED_TOKEN")
-        out = BEARER_AUTH_REGEX.replace(out, "$1$REDACTED_TOKEN")
-        return out
+        if (!result.contains('=') && !result.contains(':')) {
+            return result
+        }
+        result = QUERY_KEY_REGEX.replace(result, "$1$REDACTED_TOKEN")
+        result = HEADER_KEY_REGEX.replace(result, "$1$REDACTED_TOKEN")
+        result = BEARER_AUTH_REGEX.replace(result, "$1$REDACTED_TOKEN")
+        return result
     }
 
     /**
@@ -833,19 +851,26 @@ object ApiKeyVault {
         }
     }
 
-    private fun collectActiveSecretsForRedaction(): List<String> {
+    private fun buildRedactionSecretsLocked(): List<String> {
         val raw = LinkedHashSet<String>()
-        synchronized(lock) {
-            sanitizeApiKey(currentPayload.geminiApiKey)?.let { raw.add(it) }
-            sanitizeApiKey(currentPayload.tomTomApiKey)?.let { raw.add(it) }
-            sanitizeApiKey(currentPayload.overpassApiKey)?.let { raw.add(it) }
-            currentPayload.customKeys.forEach { entry ->
-                sanitizeApiKey(entry.key)?.let { raw.add(it) }
-            }
+        sanitizeApiKey(currentPayload.geminiApiKey)?.let { raw.add(it) }
+        sanitizeApiKey(currentPayload.tomTomApiKey)?.let { raw.add(it) }
+        sanitizeApiKey(currentPayload.overpassApiKey)?.let { raw.add(it) }
+        currentPayload.customKeys.forEach { entry ->
+            sanitizeApiKey(entry.key)?.let { raw.add(it) }
         }
         buildConfigGeminiApiKey()?.let { raw.add(it) }
         buildConfigTomTomApiKey()?.let { raw.add(it) }
-        return raw.filter { it.length >= 4 }.sortedByDescending { it.length }
+        val filtered = raw.filter { it.length >= 4 }
+        return if (filtered.isEmpty()) {
+            emptyList()
+        } else {
+            Collections.unmodifiableList(filtered.sortedByDescending { it.length })
+        }
+    }
+
+    private fun refreshRedactionSecretsLocked() {
+        cachedRedactionSecrets = buildRedactionSecretsLocked()
     }
 
     private fun resolveSecretKeyLocked(): SecretKey {
@@ -1053,6 +1078,7 @@ object ApiKeyVault {
     }
 
     private fun publishStateLocked() {
+        refreshRedactionSecretsLocked()
         revisionCounter.incrementAndGet()
         _state.value = buildSnapshotLocked()
     }

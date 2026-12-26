@@ -1396,23 +1396,34 @@ object MasterBackupCodec {
         writer.write("\"")
     }
 
-    private class JsonTokenReader(private val reader: Reader) {
+    internal class JsonTokenReader(private val reader: Reader) {
         private var peeked: Int = -2
+        private var scratch: StringBuilder = StringBuilder(128)
 
-        private fun peek(): Int {
+        internal fun scratchCapacityForTest(): Int = scratch.capacity()
+
+        private fun consumeScratchToken(sb: StringBuilder): String {
+            val token = sb.toString()
+            if (sb.capacity() > 65_536) {
+                scratch = StringBuilder(128)
+            }
+            return token
+        }
+
+        internal fun peek(): Int {
             if (peeked == -2) {
                 peeked = reader.read()
             }
             return peeked
         }
 
-        private fun next(): Int {
+        internal fun next(): Int {
             val ch = peek()
             peeked = -2
             return ch
         }
 
-        private fun skipWhitespace() {
+        internal fun skipWhitespace() {
             while (true) {
                 when (peek()) {
                     ' '.code, '\t'.code, '\n'.code, '\r'.code -> next()
@@ -1486,14 +1497,15 @@ object MasterBackupCodec {
 
         fun readString(): String {
             expectChar('"')
-            val sb = StringBuilder()
+            val sb = scratch
+            sb.setLength(0)
             while (true) {
                 val c = next()
                 if (c == -1) {
                     throw IllegalArgumentException("Unterminated JSON string")
                 }
                 if (c == '"'.code) {
-                    return sb.toString()
+                    return consumeScratchToken(sb)
                 }
                 if (c == '\\'.code) {
                     when (val esc = next()) {
@@ -1531,9 +1543,10 @@ object MasterBackupCodec {
             }
         }
 
-        private fun readNumberToken(): String {
+        internal fun readNumberToken(): String {
             skipWhitespace()
-            val sb = StringBuilder()
+            val sb = scratch
+            sb.setLength(0)
             while (true) {
                 val c = peek()
                 if (c in '0'.code..'9'.code ||
@@ -1551,7 +1564,7 @@ object MasterBackupCodec {
             if (sb.isEmpty()) {
                 throw IllegalArgumentException("Expected JSON number")
             }
-            return sb.toString()
+            return consumeScratchToken(sb)
         }
 
         fun readInt(): Int = readNumberToken().toIntOrNull()

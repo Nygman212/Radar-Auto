@@ -37,6 +37,74 @@ data class CarHardwareLocationSample(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+private fun DestinationTravelEstimateSnapshot?.hasSameSemanticEstimateAs(
+    other: DestinationTravelEstimateSnapshot?
+): Boolean {
+    if (this === other) return true
+    if (this == null || other == null) return false
+    if (remainingMeters != other.remainingMeters ||
+        remainingSeconds != other.remainingSeconds ||
+        trafficDelaySeconds != other.trafficDelaySeconds ||
+        historicDurationSeconds != other.historicDurationSeconds ||
+        noTrafficDurationSeconds != other.noTrafficDurationSeconds
+    ) {
+        return false
+    }
+    val etaDelta = if (etaEpochMs >= other.etaEpochMs) {
+        etaEpochMs - other.etaEpochMs
+    } else {
+        other.etaEpochMs - etaEpochMs
+    }
+    return etaDelta in 0L until 1_000L
+}
+
+// Semantic navigation equality across steps, lane guidance, road, distances, remaining seconds,
+// and < 1,000 ms destinationEtaEpochMs delta while ignoring updatedAtEpochMs.
+fun ActiveNavigationState.hasSameSemanticNavigationAs(other: ActiveNavigationState): Boolean {
+    if (this === other) return true
+    if (isActive != other.isActive ||
+        isRerouting != other.isRerouting ||
+        activeStepIndex != other.activeStepIndex ||
+        remainingManeuverDistanceMeters != other.remainingManeuverDistanceMeters ||
+        destinationRemainingMeters != other.destinationRemainingMeters ||
+        destinationRemainingSeconds != other.destinationRemainingSeconds
+    ) {
+        return false
+    }
+    val etaDelta = if (destinationEtaEpochMs >= other.destinationEtaEpochMs) {
+        destinationEtaEpochMs - other.destinationEtaEpochMs
+    } else {
+        other.destinationEtaEpochMs - destinationEtaEpochMs
+    }
+    if (etaDelta !in 0L until 1_000L) {
+        return false
+    }
+    return currentRoad == other.currentRoad &&
+        destination == other.destination &&
+        activeStep == other.activeStep &&
+        nextStep == other.nextStep &&
+        thenStep == other.thenStep &&
+        laneGuidance == other.laneGuidance &&
+        destinationTravelEstimate.hasSameSemanticEstimateAs(other.destinationTravelEstimate) &&
+        activeStepPreview == other.activeStepPreview &&
+        steps == other.steps
+}
+
+internal fun BandIntensitySnapshot.hasSameDisplayMeterAs(other: BandIntensitySnapshot): Boolean =
+    this.copy(updatedAtMs = 0L) == other.copy(updatedAtMs = 0L)
+
+internal fun RadarBandDashboardState.hasSameDisplayMeterAs(
+    other: RadarBandDashboardState
+): Boolean {
+    if (this === other) return true
+    return laserActive == other.laserActive &&
+        laserDirection == other.laserDirection &&
+        bogeyCount == other.bogeyCount &&
+        xBand.hasSameDisplayMeterAs(other.xBand) &&
+        kBand.hasSameDisplayMeterAs(other.kBand) &&
+        kaBand.hasSameDisplayMeterAs(other.kaBand)
+}
+
 /**
  * Shared singleton repository bridging the ForegroundService, Uniden BLE client,
  * SABRE ingestion/AheadFilter, Android Auto CarAppService screens, and Phone Compose UI.
@@ -100,6 +168,9 @@ object RadarAppState {
     private val _activeVehicleProfile = MutableStateFlow(VehicleProfile.presetMachE())
     val activeVehicleProfile: StateFlow<VehicleProfile> = _activeVehicleProfile.asStateFlow()
 
+    @Volatile
+    private var hasExplicitActiveVehicleProfile: Boolean = false
+
     private val _connectedVehicleIdentity = MutableStateFlow<VehicleIdentity?>(null)
     val connectedVehicleIdentity: StateFlow<VehicleIdentity?> = _connectedVehicleIdentity.asStateFlow()
 
@@ -113,6 +184,14 @@ object RadarAppState {
 
     private val _activeRadarAlert = MutableStateFlow<UnidenAlert?>(null)
     val activeRadarAlert: StateFlow<UnidenAlert?> = _activeRadarAlert.asStateFlow()
+
+    private val bandDashboardLock = Any()
+
+    @Volatile
+    private var bandDashboardRecord: RadarBandDashboardState = RadarBandDashboardState()
+
+    @Volatile
+    private var lastBandDashboardPublishedAtMs: Long = 0L
 
     private val _bandDashboardState = MutableStateFlow(RadarBandDashboardState())
     val bandDashboardState: StateFlow<RadarBandDashboardState> = _bandDashboardState.asStateFlow()
@@ -153,6 +232,9 @@ object RadarAppState {
 
     private val _scannedBleDevices = MutableStateFlow<List<ScannedBleDevice>>(emptyList())
     val scannedBleDevices: StateFlow<List<ScannedBleDevice>> = _scannedBleDevices.asStateFlow()
+
+    @Volatile
+    private var lastTelemetryStatsLiveDataPublishedAtMs: Long = 0L
 
     private val _telemetryStats = MutableStateFlow(TelemetryStats())
     val telemetryStats: StateFlow<TelemetryStats> = _telemetryStats.asStateFlow()
@@ -509,7 +591,7 @@ object RadarAppState {
         val live = if (snapshot.isLiveSession) snapshot else snapshot.copy(isLiveSession = true)
         synchronized(aaViewportDiagnosticsLock) {
             val current = _aaViewportDiagnostics.value
-            if (current?.isLiveSession == true && current.geometryKey == live.geometryKey) {
+            if (current?.isLiveSession == true && current.hasSameGeometryAs(live)) {
                 return false
             }
             _aaViewportDiagnostics.value = live
@@ -517,19 +599,22 @@ object RadarAppState {
         }
     }
 
-    /**
-     * Marks any active `[LIVE]` Android Auto viewport snapshot as disconnected `[LAST SEEN]`
-     * and flushes any pending debounced viewport persistence immediately off-Main.
-     */
+    // Marks any active [LIVE] Android Auto viewport snapshot as disconnected [LAST SEEN]
+    // and flushes pending debounced viewport persistence only when needed.
     fun markAaViewportDisconnected() {
-        synchronized(aaViewportDiagnosticsLock) {
+        val transitionedFromLive = synchronized(aaViewportDiagnosticsLock) {
             val current = _aaViewportDiagnostics.value
             if (current?.isLiveSession == true) {
                 _aaViewportDiagnostics.value = current.asDisconnectedLastSeen()
+                true
+            } else {
+                false
             }
         }
-        appContext?.let { ctx ->
-            SettingsStore.flushPendingLastSeenAaViewportAsync(ctx)
+        if (transitionedFromLive || SettingsStore.pendingLastSeenAaViewportForTest() != null) {
+            appContext?.let { ctx ->
+                SettingsStore.flushPendingLastSeenAaViewportAsync(ctx)
+            }
         }
     }
 
@@ -550,6 +635,22 @@ object RadarAppState {
                 return true
             }
             return false
+        }
+    }
+
+    /**
+     * Rehydrates [aaViewportDiagnostics] after a Master Backup restore, preserving an active
+     * `[LIVE]` Android Auto projection session while replacing any stale pre-restore `[LAST SEEN]`
+     * snapshot (or clearing to `null` when absent or invalid in the restored backup).
+     */
+    fun rehydrateRestoredLastSeenAaViewportDiagnostics(
+        restored: AaViewportDiagnosticsSnapshot?
+    ) {
+        val sanitized = restored?.takeIf { it.hasValidSurface }?.asDisconnectedLastSeen()
+        synchronized(aaViewportDiagnosticsLock) {
+            val current = _aaViewportDiagnostics.value
+            if (current?.isLiveSession == true) return
+            _aaViewportDiagnostics.value = sanitized
         }
     }
 
@@ -630,7 +731,13 @@ object RadarAppState {
     ): Boolean {
         return synchronized(passengerMotionLockMonitor) {
             if (!_carSessionActive.value) {
-                clearPassengerMotionLockStateLocked(clearOverride = true)
+                if (!_isPassengerMotionLocked.value &&
+                    passengerMotionLastValidSpeedMs == 0L &&
+                    passengerMotionConsecutiveAboveTicks == 0
+                ) {
+                    return@synchronized false
+                }
+                clearPassengerMotionLockStateLocked(clearOverride = false)
                 return@synchronized false
             }
             val validSpeed = speedMph.isFinite() && speedMph >= 0.0
@@ -722,7 +829,9 @@ object RadarAppState {
                     passengerMotionConsecutiveAboveTicks = 0
                 }
             }
-            _isPassengerMotionLocked.value = locked
+            if (locked != wasLocked) {
+                _isPassengerMotionLocked.value = locked
+            }
             locked
         }
     }
@@ -730,7 +839,13 @@ object RadarAppState {
     fun evaluatePassengerMotionLockStaleness(nowMs: Long = System.currentTimeMillis()): Boolean {
         return synchronized(passengerMotionLockMonitor) {
             if (!_carSessionActive.value) {
-                clearPassengerMotionLockStateLocked(clearOverride = true)
+                if (!_isPassengerMotionLocked.value &&
+                    passengerMotionLastValidSpeedMs == 0L &&
+                    passengerMotionConsecutiveAboveTicks == 0
+                ) {
+                    return@synchronized false
+                }
+                clearPassengerMotionLockStateLocked(clearOverride = false)
                 return@synchronized false
             }
             val wasLocked = _isPassengerMotionLocked.value
@@ -763,7 +878,9 @@ object RadarAppState {
                 passengerMotionConsecutiveAboveTicks = 0
                 lowSpeedHoldSinceMs = null
             }
-            _isPassengerMotionLocked.value = locked
+            if (locked != wasLocked) {
+                _isPassengerMotionLocked.value = locked
+            }
             locked
         }
     }
@@ -980,8 +1097,16 @@ object RadarAppState {
     private val _evTelemetryState = MutableStateFlow(EvTelemetryState())
     val evTelemetryState: StateFlow<EvTelemetryState> = _evTelemetryState.asStateFlow()
 
+    private const val EV_NAV_RECOMPUTE_MIN_DELTA_METERS: Int = 16
+    private const val EV_TRIP_RECOMPUTE_MIN_DELTA_MILES: Double = 0.01
+
     private val carHardwareLocationLock = Any()
     private val evTelemetryLock = Any()
+    @Volatile
+    private var evLastRecomputedNavActive: Boolean = false
+    @Volatile
+    private var evLastRecomputedNavRemainingMeters: Int = 0
+    private var evLastRecomputedSessionMiles: Double = 0.0
     private var rawCarBatteryPercent: Float? = null
     private var rawCarRangeRemainingMeters: Float? = null
     private var rawCarEnergyIsLow: Boolean? = null
@@ -1235,8 +1360,10 @@ object RadarAppState {
     val ephemeralSimulationEncountersLiveData: LiveData<List<AlertEncounter>> = _ephemeralSimulationEncountersLiveData
 
     fun updateSimulationLoopActive(active: Boolean) {
-        _isSimulationLoopActive.value = active
-        _isSimulationLoopActiveLiveData.setOrPost(active)
+        if (_isSimulationLoopActive.value != active) {
+            _isSimulationLoopActive.value = active
+            _isSimulationLoopActiveLiveData.setOrPost(active)
+        }
         if (!active) {
             updateEphemeralSimulationEncounters(emptyList())
         }
@@ -1292,6 +1419,9 @@ object RadarAppState {
     }
 
     fun dispatch(command: RadarCommand): Boolean {
+        if (command === RadarCommand.FinishCarApp) {
+            return _commands.tryEmit(command)
+        }
         val queuedColdStart = synchronized(pendingNavCommandLock) {
             if (!_serviceRunning.value || !commandCollectorAttached) {
                 when (command) {
@@ -1308,6 +1438,15 @@ object RadarAppState {
                         if (pendingColdStartCommands.none { it === RadarCommand.StopGuidance }) {
                             enqueueColdStartCommandLocked(command)
                         }
+                    }
+                    RadarCommand.SilenceAudio,
+                    RadarCommand.AutoConnectR8,
+                    RadarCommand.PollSabreNow,
+                    RadarCommand.NotifyTelemetryTripResumed -> {
+                        if (pendingColdStartCommands.any { it === command }) {
+                            return@synchronized true
+                        }
+                        enqueueColdStartCommandLocked(command)
                     }
                     else -> {
                         enqueueColdStartCommandLocked(command)
@@ -1389,11 +1528,14 @@ object RadarAppState {
     const val INSTANT_MUTE_DURATION_MS = MAX_MUTE_DURATION_MS
 
     fun setServiceRunning(running: Boolean) {
-        _serviceRunning.value = running
+        val wasRunning = _serviceRunning.getAndUpdate { running }
         if (running) {
             _userStoppedService.value = false
         } else {
             setCommandCollectorAttached(false)
+            if (wasRunning) {
+                clearPassengerOverride()
+            }
         }
     }
 
@@ -1561,7 +1703,8 @@ object RadarAppState {
     }
 
     fun updateEnforcementRisk(risk: EnforcementRiskState) {
-        if (_enforcementRisk.value != risk) {
+        val prev = _enforcementRisk.value
+        if (risk.copy(updatedAtMs = prev.updatedAtMs) != prev) {
             _enforcementRisk.value = risk
             _enforcementRiskLiveData.setOrPost(risk)
         }
@@ -1696,6 +1839,7 @@ object RadarAppState {
                         lastSessionAlertsParsed = 0L,
                         lastSessionPacketsReceived = 0L
                     )
+                    lastTelemetryStatsLiveDataPublishedAtMs = 0L
                     _telemetryStats.value = freshSessionStats
                     _telemetryStatsLiveData.setOrPost(freshSessionStats)
                 }
@@ -1775,33 +1919,48 @@ object RadarAppState {
         forgottenPresets: Set<String>? = null,
         isGarageInitialized: Boolean? = null
     ) {
-        if (forgottenPresets != null) {
-            forgottenVehiclePresetIds = forgottenPresets
+        val resolvedForgotten = forgottenPresets ?: forgottenVehiclePresetIds
+        val resolvedGarageInit = isGarageInitialized ?: (garageInitialized || profiles.isNotEmpty())
+        val currentProfiles = _vehicleProfiles.value
+        val currentActive = _activeVehicleProfile.value
+        if (hasExplicitActiveVehicleProfile &&
+            profiles.isNotEmpty() &&
+            profiles == currentProfiles &&
+            resolvedForgotten == forgottenVehiclePresetIds &&
+            resolvedGarageInit == garageInitialized &&
+            currentProfiles[currentActive.id] == currentActive
+        ) {
+            return
         }
-        if (isGarageInitialized != null) {
-            garageInitialized = isGarageInitialized
-        } else if (profiles.isNotEmpty()) {
-            garageInitialized = true
-        }
-        val activeId = _activeVehicleProfile.value.id
+        forgottenVehiclePresetIds = resolvedForgotten
+        garageInitialized = resolvedGarageInit
+        val activeId = currentActive.id
         val ensured = VehicleProfileClassifier.ensureBaseProfiles(
             stored = profiles,
             forgottenPresetIds = forgottenVehiclePresetIds,
             activeProfileId = activeId,
             isGarageInitialized = garageInitialized
         )
-        _vehicleProfiles.value = ensured
-        synchronized(evTelemetryLock) {
-            recordProfileEvCachesLocked(ensured.values)
+        if (_vehicleProfiles.value != ensured) {
+            _vehicleProfiles.value = ensured
         }
         val nextActive = ensured[activeId]
             ?: ensured[VehicleProfile.PRESET_MACH_E_ID]
             ?: ensured[VehicleProfile.DEFAULT_STANDALONE_ID]
             ?: ensured.values.firstOrNull()
-        if (nextActive != null && nextActive != _activeVehicleProfile.value) {
-            applyActiveVehicleProfile(nextActive)
+        if (nextActive != null && (nextActive != _activeVehicleProfile.value || !hasExplicitActiveVehicleProfile)) {
+            applyActiveVehicleProfileInternal(
+                profile = nextActive,
+                extraProfilesForEvCache = ensured.values
+            )
         } else {
-            recomputeEvTelemetry()
+            synchronized(evTelemetryLock) {
+                recordProfileEvCachesLocked(ensured.values)
+                recomputeEvTelemetryLocked()
+            }
+            if (nextActive != null && projectProfileAppearanceOntoSettings(_settings.value, nextActive) != _settings.value) {
+                applyInternalSettingsProjection { projectProfileAppearanceOntoSettings(it, nextActive) }
+            }
         }
     }
 
@@ -1819,7 +1978,10 @@ object RadarAppState {
     }
 
     fun updateConnectedVehicleIdentity(identity: VehicleIdentity?) {
-        _connectedVehicleIdentity.value = identity?.takeIf { it.hasVehicleSignal }
+        val clean = identity?.takeIf { it.hasVehicleSignal }
+        if (_connectedVehicleIdentity.value != clean) {
+            _connectedVehicleIdentity.value = clean
+        }
     }
 
     fun updateCarHardwareModelInfo(make: String?, model: String?, year: Int?) {
@@ -1841,6 +2003,12 @@ object RadarAppState {
     }
 
     fun updateCarHardwareEnergyProfile(isElectric: Boolean?) {
+        if (_isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         synchronized(evTelemetryLock) {
             if (_carHardwareIsElectric.value != isElectric) {
                 _carHardwareIsElectric.value = isElectric
@@ -1915,9 +2083,6 @@ object RadarAppState {
                     activeBatteryPercent = rawCarBatteryPercent
                 )
             ) {
-                if (evTripStartBatteryPercent == null && rawCarBatteryPercent != null) {
-                    evTripStartBatteryPercent = rawCarBatteryPercent
-                }
                 evLastObservedTripMiles = _activeTrip.value.distanceMiles.coerceAtLeast(0.0)
                 evSmoothedArrivalPercent = null
                 recomputeEvTelemetryLocked()
@@ -1936,6 +2101,12 @@ object RadarAppState {
         isLow: Boolean?,
         updatedAtMs: Long = System.currentTimeMillis()
     ) {
+        if (_isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         synchronized(evTelemetryLock) {
             val cleanBatt = batteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
             val cleanRangeMeters = rangeRemainingMeters?.takeIf { it.isFinite() && it >= 0f }
@@ -1970,6 +2141,7 @@ object RadarAppState {
                     evSessionAccumulatedMiles = 0.0
                     evTripStartDistanceMiles = 0.0
                     evLastObservedTripMiles = tripMiles
+                    evLastRecomputedSessionMiles = 0.0
                     evSmoothedArrivalPercent = null
                     evSmoothedRecentWindowMiPerKwh = null
                     evRecentEfficiencySamples = emptyList()
@@ -2009,6 +2181,7 @@ object RadarAppState {
             evSmoothedRecentWindowMiPerKwh = null
             evSessionAccumulatedMiles = 0.0
             evLastObservedTripMiles = 0.0
+            evLastRecomputedSessionMiles = 0.0
             evRecentEfficiencySamples = emptyList()
             evRecentEfficiencySamplesVersion = 0L
             evLastEvaluatedRecentSamplesVersion = -1L
@@ -2330,12 +2503,75 @@ object RadarAppState {
             previousRecentWindowMiPerKwh = evSmoothedRecentWindowMiPerKwh,
             advanceRecentWindowEma = advanceRecentWindowEma
         )
+        val navSnapshot = _activeNavigationState.value
+        evLastRecomputedNavActive = navSnapshot.isActive
+        evLastRecomputedNavRemainingMeters = if (navSnapshot.isActive) {
+            navSnapshot.destinationRemainingMeters.coerceAtLeast(0)
+        } else {
+            0
+        }
+        evLastRecomputedSessionMiles = evSessionAccumulatedMiles
         evLastEvaluatedRecentSamplesVersion = evRecentEfficiencySamplesVersion
         evSmoothedArrivalPercent = computed.smoothedArrivalPercent
         evSmoothedRecentWindowMiPerKwh = computed.state.recentWindowMiPerKwh
-        if (_evTelemetryState.value != computed.state) {
+        if (shouldPublishEvTelemetry(prevState, computed.state)) {
             _evTelemetryState.value = computed.state
         }
+    }
+
+    internal fun shouldPublishEvTelemetry(
+        published: EvTelemetryState,
+        candidate: EvTelemetryState,
+        heartbeatIntervalMs: Long = 60_000L
+    ): Boolean {
+        if (kotlin.math.abs(candidate.updatedAtMs - published.updatedAtMs) >= heartbeatIntervalMs) {
+            return true
+        }
+        if (published.isElectricSourceActive != candidate.isElectricSourceActive ||
+            published.freeDriveAlertTier != candidate.freeDriveAlertTier ||
+            published.arrivalAlertTier != candidate.arrivalAlertTier ||
+            published.estimatedArrivalPercent != candidate.estimatedArrivalPercent ||
+            published.tripBatteryUsedPercent != candidate.tripBatteryUsedPercent
+        ) {
+            return true
+        }
+        fun socDiffers(a: Float?, b: Float?): Boolean {
+            if (a == null && b == null) return false
+            if (a == null || b == null) return true
+            if (!a.isFinite() || !b.isFinite()) return a != b
+            return kotlin.math.round(a) != kotlin.math.round(b) ||
+                kotlin.math.abs(a - b) >= 0.25f
+        }
+        fun rangeMilesDiffers(a: Double?, b: Double?): Boolean {
+            if (a == null && b == null) return false
+            if (a == null || b == null) return true
+            if (!a.isFinite() || !b.isFinite()) return a != b
+            if (kotlin.math.round(a) != kotlin.math.round(b)) return true
+            val aKm = kotlin.math.round(a * EvRangeEstimator.KM_PER_MILE)
+            val bKm = kotlin.math.round(b * EvRangeEstimator.KM_PER_MILE)
+            return aKm != bKm || kotlin.math.abs(a - b) >= 0.25
+        }
+        fun efficiencyDiffers(a: Double?, b: Double?): Boolean {
+            if (a == null && b == null) return false
+            if (a == null || b == null) return true
+            if (!a.isFinite() || !b.isFinite()) return a != b
+            return kotlin.math.round(a * 10.0) != kotlin.math.round(b * 10.0) ||
+                kotlin.math.abs(a - b) >= 0.05
+        }
+        fun miPerPctDiffers(a: Double?, b: Double?): Boolean {
+            if (a == null && b == null) return false
+            if (a == null || b == null) return true
+            if (!a.isFinite() || !b.isFinite()) return a != b
+            return kotlin.math.abs(a - b) >= 0.05
+        }
+        return socDiffers(published.batteryPercent, candidate.batteryPercent) ||
+            socDiffers(published.tripStartBatteryPercent, candidate.tripStartBatteryPercent) ||
+            socDiffers(published.lastKnownBatteryPercent, candidate.lastKnownBatteryPercent) ||
+            rangeMilesDiffers(published.currentRangeMiles, candidate.currentRangeMiles) ||
+            rangeMilesDiffers(published.estimatedArrivalRangeMiles, candidate.estimatedArrivalRangeMiles) ||
+            efficiencyDiffers(published.tripAvgMiPerKwh, candidate.tripAvgMiPerKwh) ||
+            efficiencyDiffers(published.recentWindowMiPerKwh, candidate.recentWindowMiPerKwh) ||
+            miPerPctDiffers(published.effectiveMilesPerPercent, candidate.effectiveMilesPerPercent)
     }
 
     fun updateAmbientWeather(snapshot: AmbientWeatherSnapshot?) {
@@ -2344,18 +2580,35 @@ object RadarAppState {
     }
 
     fun applyActiveVehicleProfile(profile: VehicleProfile) {
+        applyActiveVehicleProfileInternal(
+            profile = profile,
+            extraProfilesForEvCache = null
+        )
+    }
+
+    private fun applyActiveVehicleProfileInternal(
+        profile: VehicleProfile,
+        extraProfilesForEvCache: Collection<VehicleProfile>?
+    ) {
         val appearance = profile.toAvatarAppearance()
         val normalized = profile
             .withAvatarAppearance(appearance)
             .withEvConfig(profile.toEvConfig())
+        var prevActive = _activeVehicleProfile.value
+        var wasExplicit = false
+        var profileChanged = false
         synchronized(evTelemetryLock) {
-            val profileChanged = _activeVehicleProfile.value.id != normalized.id
+            prevActive = _activeVehicleProfile.value
+            wasExplicit = hasExplicitActiveVehicleProfile
+            profileChanged = prevActive.id != normalized.id
             _activeVehicleProfile.value = normalized
+            hasExplicitActiveVehicleProfile = true
             if (profileChanged) {
                 evTripStartBatteryPercent = null
                 evTripStartDistanceMiles = 0.0
                 evSessionAccumulatedMiles = 0.0
                 evLastObservedTripMiles = 0.0
+                evLastRecomputedSessionMiles = 0.0
                 evLastBatteryPercent = null
                 evSmoothedArrivalPercent = null
                 evRecentEfficiencySamples = emptyList()
@@ -2363,51 +2616,43 @@ object RadarAppState {
                 evRecentEfficiencySamplesVersion = 0L
                 evLastEvaluatedRecentSamplesVersion = -1L
             }
+            if (extraProfilesForEvCache != null) {
+                recordProfileEvCachesLocked(extraProfilesForEvCache)
+            }
             recordProfileEvCachesLocked(listOf(normalized))
             recomputeEvTelemetryLocked()
         }
-        synchronized(parkedVehiclePinsLock) {
-            publishActiveParkedVehiclePinLocked(normalized.id)
+        val skipPinsAndSettingsProjection = !profileChanged &&
+            prevActive.clusterTelemetryMode == normalized.clusterTelemetryMode &&
+            prevActive.toAvatarAppearance() == appearance
+        if (!skipPinsAndSettingsProjection) {
+            synchronized(parkedVehiclePinsLock) {
+                publishActiveParkedVehiclePinLocked(normalized.id)
+            }
         }
         if (normalized.homeGarageOrientationPrompted &&
             _homeGarageOrientationPromptVehicleId.value == normalized.id
         ) {
             _homeGarageOrientationPromptVehicleId.value = null
         }
-        val cur = _settings.value
-        val projected = cur.copy(
-            vehicleAvatarModel = appearance.model,
-            vehiclePaintColor = appearance.paintColor,
-            vehicleStripeStyle = appearance.effectiveStripeStyle,
-            mustangBodyStyle = appearance.mustangBodyStyle,
-            convertibleSoftTopColor = appearance.convertibleSoftTopColor,
-            convertibleInteriorColor = appearance.convertibleInteriorColor,
-            convertibleRoofMode = appearance.convertibleRoofMode,
-            convertibleMinTempF = appearance.clampedConvertibleMinTempF,
-            flexRoofFinish = appearance.flexRoofFinish,
-            flexRoofRails = appearance.flexRoofRails,
-            lucidRoofStyle = appearance.lucidRoofStyle,
-            lucidRoofArchTrim = appearance.lucidRoofArchTrim,
-            genericRoofStyle = appearance.genericRoofStyle,
-            sunroofPanelType = appearance.sunroofPanelType,
-            roofCargoBoxStyle = appearance.roofCargoBoxStyle,
-            headlightTemp = appearance.headlightTemp,
-            pickupCabStyle = appearance.pickupCabStyle,
-            pickupBedLength = appearance.pickupBedLength,
-            specialModEnabled = appearance.specialModEnabled,
-            riderHelmetColor = appearance.riderHelmetColor,
-            mysteryVehicleVariant = appearance.mysteryVehicleVariant,
-            mysteryTestAnimationsEnabled = appearance.mysteryTestAnimationsEnabled,
-            clusterTelemetryMode = normalized.clusterTelemetryMode
-        )
-        if (projected != cur) {
-            updateSettings(projected)
+        if (!skipPinsAndSettingsProjection ||
+            (!wasExplicit && projectProfileAppearanceOntoSettings(_settings.value, normalized) != _settings.value)
+        ) {
+            applyInternalSettingsProjection { projectProfileAppearanceOntoSettings(it, normalized) }
         }
     }
 
+    internal fun hasSameAlertDisplayTelemetry(a: UnidenAlert?, b: UnidenAlert?): Boolean {
+        if (a === b) return true
+        if (a == null || b == null) return false
+        return a.copy(timestampMs = b.timestampMs) == b
+    }
+
     fun updateActiveRadarAlert(alert: UnidenAlert?) {
-        _activeRadarAlert.value = alert
-        _activeRadarAlertLiveData.setOrPost(alert)
+        if (!hasSameAlertDisplayTelemetry(_activeRadarAlert.value, alert)) {
+            _activeRadarAlert.value = alert
+            _activeRadarAlertLiveData.setOrPost(alert)
+        }
         if (alert != null) {
             val resolvedHwReason = alert.hardwareMuteReason
                 ?: com.example.uniden.UnidenPacketParser.decodeR8wField7MuteState(alert.hardwareMuteCode).second
@@ -2477,8 +2722,13 @@ object RadarAppState {
         }
     }
 
-    private fun updateBandDashboardForAlert(alert: UnidenAlert, nowMs: Long = alert.timestampMs) {
-        val current = _bandDashboardState.value
+    internal fun computeNextBandDashboardState(
+        current: RadarBandDashboardState,
+        alert: UnidenAlert,
+        nowMs: Long = alert.timestampMs,
+        r8Muted: Boolean = false,
+        activeBogeyCount: Int = 0
+    ): RadarBandDashboardState {
         val staleWindowMs = 4_500L
         fun decayIfStale(snap: BandIntensitySnapshot): BandIntensitySnapshot {
             return if (snap.isActive && (nowMs - snap.updatedAtMs) > staleWindowMs) {
@@ -2495,14 +2745,15 @@ object RadarAppState {
         )
 
         fun updateSnap(existing: BandIntensitySnapshot): BandIntensitySnapshot {
+            val clampedBars = alert.signalBars.coerceIn(1, alert.maxBars.coerceAtLeast(1))
             return if (existing.band == normalizedBand) {
                 existing.copy(
-                    signalBars = alert.signalBars.coerceIn(1, alert.maxBars),
+                    signalBars = clampedBars,
                     maxBars = alert.maxBars,
-                    peakBars = maxOf(existing.peakBars, alert.signalBars.coerceIn(1, alert.maxBars)),
+                    peakBars = maxOf(existing.peakBars, clampedBars),
                     frequencyGhz = alert.frequencyGhz ?: existing.frequencyGhz,
                     direction = alert.direction,
-                    isMuted = alert.isMuted || _r8Muted.value,
+                    isMuted = alert.isMuted || r8Muted,
                     isActive = true,
                     updatedAtMs = nowMs
                 )
@@ -2516,38 +2767,87 @@ object RadarAppState {
         val nextKa = updateSnap(current.kaBand)
         val laserNow = alert.band == RadarBand.LASER
         val activeCount = listOf(nextX.isActive, nextK.isActive, nextKa.isActive, laserNow).count { it }
-        val next = RadarBandDashboardState(
+        return RadarBandDashboardState(
             xBand = nextX,
             kBand = nextK,
             kaBand = nextKa,
             laserActive = laserNow,
             laserDirection = if (laserNow) alert.direction else current.laserDirection,
-            bogeyCount = maxOf(_activeBogeyCount.value, activeCount),
+            bogeyCount = maxOf(activeBogeyCount, activeCount),
             updatedAtMs = nowMs
         )
-        _bandDashboardState.value = next
-        _bandDashboardStateLiveData.setOrPost(next)
+    }
+
+    internal fun shouldPublishBandDashboard(
+        published: RadarBandDashboardState,
+        next: RadarBandDashboardState,
+        lastPublishedAtMs: Long,
+        nowMs: Long,
+        heartbeatIntervalMs: Long = 1_000L
+    ): Boolean =
+        !published.hasSameDisplayMeterAs(next) ||
+            kotlin.math.abs(nowMs - lastPublishedAtMs) >= heartbeatIntervalMs
+
+    private fun updateBandDashboardForAlert(alert: UnidenAlert, nowMs: Long = alert.timestampMs) {
+        synchronized(bandDashboardLock) {
+            val next = computeNextBandDashboardState(
+                current = bandDashboardRecord,
+                alert = alert,
+                nowMs = nowMs,
+                r8Muted = _r8Muted.value,
+                activeBogeyCount = _activeBogeyCount.value
+            )
+            bandDashboardRecord = next
+            val published = _bandDashboardState.value
+            if (shouldPublishBandDashboard(
+                    published = published,
+                    next = next,
+                    lastPublishedAtMs = lastBandDashboardPublishedAtMs,
+                    nowMs = nowMs
+                )
+            ) {
+                lastBandDashboardPublishedAtMs = nowMs
+                _bandDashboardState.value = next
+                _bandDashboardStateLiveData.setOrPost(next)
+            }
+        }
     }
 
     private fun clearActiveBandDashboardSignals() {
-        val current = _bandDashboardState.value
-        if (!current.hasAnyActiveBand) return
-        val cleared = current.copy(
-            xBand = current.xBand.copy(signalBars = 0, isActive = false),
-            kBand = current.kBand.copy(signalBars = 0, isActive = false),
-            kaBand = current.kaBand.copy(signalBars = 0, isActive = false),
-            laserActive = false,
-            bogeyCount = 0,
-            updatedAtMs = System.currentTimeMillis()
-        )
-        _bandDashboardState.value = cleared
-        _bandDashboardStateLiveData.setOrPost(cleared)
+        synchronized(bandDashboardLock) {
+            val current = bandDashboardRecord
+            val published = _bandDashboardState.value
+            if (!current.hasAnyActiveBand &&
+                !published.hasAnyActiveBand &&
+                current.bogeyCount == 0 &&
+                published.bogeyCount == 0
+            ) {
+                return
+            }
+            val nowMs = System.currentTimeMillis()
+            val cleared = current.copy(
+                xBand = current.xBand.copy(signalBars = 0, isActive = false),
+                kBand = current.kBand.copy(signalBars = 0, isActive = false),
+                kaBand = current.kaBand.copy(signalBars = 0, isActive = false),
+                laserActive = false,
+                bogeyCount = 0,
+                updatedAtMs = nowMs
+            )
+            bandDashboardRecord = cleared
+            lastBandDashboardPublishedAtMs = nowMs
+            _bandDashboardState.value = cleared
+            _bandDashboardStateLiveData.setOrPost(cleared)
+        }
     }
 
     fun resetBandDashboardState() {
-        val reset = RadarBandDashboardState()
-        _bandDashboardState.value = reset
-        _bandDashboardStateLiveData.setOrPost(reset)
+        synchronized(bandDashboardLock) {
+            val reset = RadarBandDashboardState()
+            bandDashboardRecord = reset
+            lastBandDashboardPublishedAtMs = 0L
+            _bandDashboardState.value = reset
+            _bandDashboardStateLiveData.setOrPost(reset)
+        }
     }
 
     fun updateDetectorGpsPois(pois: List<DetectorGpsPoi>) {
@@ -2671,10 +2971,13 @@ object RadarAppState {
             suppressionReason
         }
         _activeAlertSuppressionReason.value = effectiveSuppressionReason
-        if (bogeys != _bandDashboardState.value.bogeyCount) {
-            val updated = _bandDashboardState.value.copy(bogeyCount = bogeys)
-            _bandDashboardState.value = updated
-            _bandDashboardStateLiveData.setOrPost(updated)
+        synchronized(bandDashboardLock) {
+            bandDashboardRecord = bandDashboardRecord.copy(bogeyCount = bogeys)
+            if (bogeys != _bandDashboardState.value.bogeyCount) {
+                val updated = bandDashboardRecord
+                _bandDashboardState.value = updated
+                _bandDashboardStateLiveData.setOrPost(updated)
+            }
         }
     }
 
@@ -3210,21 +3513,31 @@ object RadarAppState {
     }
 
     fun updateUpcomingHotspotWarning(warning: Pair<HeatMapCluster, Double>?) {
-        _upcomingHotspotWarning.value = warning
         val nextAlert = warning?.let { (cluster, distMi) ->
             UpcomingHotspotAlert(cluster = cluster, distanceMeters = distMi * 1609.344)
         }
-        if (_activeHotspotAlert.value != nextAlert) {
-            _activeHotspotAlert.value = nextAlert
-            _activeHotspotAlertLiveData.setOrPost(nextAlert)
+        val prev = _activeHotspotAlert.value
+        if (prev?.cluster == nextAlert?.cluster && prev?.distanceFeet == nextAlert?.distanceFeet) {
+            if (warning == null && _upcomingHotspotWarning.value != null) {
+                _upcomingHotspotWarning.value = null
+            }
+            return
         }
+        _upcomingHotspotWarning.value = warning
+        _activeHotspotAlert.value = nextAlert
+        _activeHotspotAlertLiveData.setOrPost(nextAlert)
     }
 
     fun updateActiveHotspotAlert(alert: UpcomingHotspotAlert?) {
-        if (_activeHotspotAlert.value != alert) {
-            _activeHotspotAlert.value = alert
-            _activeHotspotAlertLiveData.setOrPost(alert)
+        val prev = _activeHotspotAlert.value
+        if (prev?.cluster == alert?.cluster && prev?.distanceFeet == alert?.distanceFeet) {
+            if (alert == null && _upcomingHotspotWarning.value != null) {
+                _upcomingHotspotWarning.value = null
+            }
+            return
         }
+        _activeHotspotAlert.value = alert
+        _activeHotspotAlertLiveData.setOrPost(alert)
         val pair = alert?.let { it.cluster to it.distanceMiles }
         if (_upcomingHotspotWarning.value != pair) {
             _upcomingHotspotWarning.value = pair
@@ -3711,16 +4024,36 @@ object RadarAppState {
         _scannedBleDevices.value = devices
     }
 
-    fun recordTelemetryPacket(isAlert: Boolean) {
-        val updated = _telemetryStats.value.let { current ->
-            current.copy(
-                packetsReceived = current.packetsReceived + 1L,
-                alertsParsed = if (isAlert) current.alertsParsed + 1L else current.alertsParsed,
-                lastPacketMs = System.currentTimeMillis()
-            )
-        }
+    internal fun shouldPublishTelemetryStatsLiveData(
+        previousPacketsReceived: Long,
+        lastPublishedAtMs: Long,
+        nowMs: Long,
+        publishIntervalMs: Long = 1_000L
+    ): Boolean =
+        previousPacketsReceived == 0L ||
+            kotlin.math.abs(nowMs - lastPublishedAtMs) >= publishIntervalMs
+
+    fun recordTelemetryPacket(
+        isAlert: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val current = _telemetryStats.value
+        val previousPackets = current.packetsReceived
+        val updated = current.copy(
+            packetsReceived = previousPackets + 1L,
+            alertsParsed = if (isAlert) current.alertsParsed + 1L else current.alertsParsed,
+            lastPacketMs = nowMs
+        )
         _telemetryStats.value = updated
-        _telemetryStatsLiveData.setOrPost(updated)
+        if (shouldPublishTelemetryStatsLiveData(
+                previousPacketsReceived = previousPackets,
+                lastPublishedAtMs = lastTelemetryStatsLiveDataPublishedAtMs,
+                nowMs = nowMs
+            )
+        ) {
+            lastTelemetryStatsLiveDataPublishedAtMs = nowMs
+            _telemetryStatsLiveData.setOrPost(updated)
+        }
     }
 
     fun updateTelemetryRssi(rssi: Int) {
@@ -3731,6 +4064,7 @@ object RadarAppState {
 
     fun resetTelemetryStats() {
         val reset = TelemetryStats()
+        lastTelemetryStatsLiveDataPublishedAtMs = 0L
         _telemetryStats.value = reset
         _telemetryStatsLiveData.setOrPost(reset)
     }
@@ -3758,6 +4092,7 @@ object RadarAppState {
                 current.lastSessionPacketsReceived
             }
         )
+        lastTelemetryStatsLiveDataPublishedAtMs = 0L
         _telemetryStats.value = preserved
         _telemetryStatsLiveData.setOrPost(preserved)
     }
@@ -3865,9 +4200,28 @@ object RadarAppState {
         _lastSabrePollMs.value = System.currentTimeMillis()
     }
 
+    internal fun resolveRawLocationSpeedWrite(
+        applyRawSpeed: Boolean,
+        hasSpeed: Boolean,
+        rawMph: Double,
+        currentMph: Double
+    ): Double? {
+        return if (
+            applyRawSpeed &&
+            hasSpeed &&
+            rawMph.isFinite() &&
+            (!currentMph.isFinite() || kotlin.math.abs(currentMph - rawMph) > 1e-4)
+        ) {
+            rawMph
+        } else {
+            null
+        }
+    }
+
     fun updateLocation(
         location: Location,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        applyRawSpeed: Boolean = true
     ) {
         val isSimActive = _isSimulationLoopActive.value ||
             com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
@@ -3879,11 +4233,20 @@ object RadarAppState {
             recordLivePhoneGnssFix(location)
         }
         _currentLocation.value = location
-        val resolvedSpeedMph = if (location.hasSpeed()) {
-            val mph = location.speed * 2.23693629
-            _currentSpeedMph.value = mph
-            _currentSpeedMphLiveData.setOrPost(mph)
-            mph
+        val hasLocSpeed = location.hasSpeed()
+        val rawLocationMph = if (hasLocSpeed) location.speed * 2.23693629 else Double.NaN
+        val speedToWrite = resolveRawLocationSpeedWrite(
+            applyRawSpeed = applyRawSpeed,
+            hasSpeed = hasLocSpeed,
+            rawMph = rawLocationMph,
+            currentMph = _currentSpeedMph.value
+        )
+        if (speedToWrite != null) {
+            _currentSpeedMph.value = speedToWrite
+            _currentSpeedMphLiveData.setOrPost(speedToWrite)
+        }
+        val resolvedSpeedMph = if (hasLocSpeed && rawLocationMph.isFinite()) {
+            rawLocationMph
         } else {
             _currentSpeedMph.value
         }
@@ -4025,17 +4388,34 @@ object RadarAppState {
         } else {
             state
         }
+        val prev = _activeNavigationState.value
+        if (prev.hasSameSemanticNavigationAs(normalizedState)) {
+            return
+        }
         _activeNavigationState.value = normalizedState
         _activeNavigationStateLiveData.setOrPost(normalizedState)
-        recomputeEvTelemetry()
+        val nextRemainingMeters = if (normalizedState.isActive) {
+            normalizedState.destinationRemainingMeters.coerceAtLeast(0)
+        } else {
+            0
+        }
+        val deltaRemainingMeters = nextRemainingMeters - evLastRecomputedNavRemainingMeters
+        if (normalizedState.isActive != evLastRecomputedNavActive ||
+            kotlin.math.abs(deltaRemainingMeters) >= EV_NAV_RECOMPUTE_MIN_DELTA_METERS
+        ) {
+            recomputeEvTelemetry()
+        }
     }
 
     fun clearActiveNavigationState() {
-        if (_activeNavigationState.value != ActiveNavigationState.INACTIVE) {
+        val prev = _activeNavigationState.value
+        if (prev != ActiveNavigationState.INACTIVE) {
             _activeNavigationState.value = ActiveNavigationState.INACTIVE
             _activeNavigationStateLiveData.setOrPost(ActiveNavigationState.INACTIVE)
         }
-        recomputeEvTelemetry()
+        if (prev.isActive || evLastRecomputedNavActive) {
+            recomputeEvTelemetry()
+        }
     }
 
     private fun syncActiveNavigationSnapshot() {
@@ -4068,6 +4448,15 @@ object RadarAppState {
         } else {
             preview
         }
+        if (_navStepPreview.value == normalizedPreview) {
+            if (_activeDestination.value == null &&
+                normalizedPreview == null &&
+                _activeNavigationState.value != ActiveNavigationState.INACTIVE
+            ) {
+                clearActiveNavigationState()
+            }
+            return
+        }
         _navStepPreview.value = normalizedPreview
         _navStepPreviewLiveData.setOrPost(normalizedPreview)
         if (_activeDestination.value != null) {
@@ -4094,6 +4483,15 @@ object RadarAppState {
             0
         } else {
             stepIndex.coerceIn(0, plan.steps.lastIndex)
+        }
+        if (_activeRoutePlan.value == plan && _activeRouteStepIndex.value == safeIdx) {
+            if (plan == null &&
+                _activeDestination.value == null &&
+                _activeNavigationState.value != ActiveNavigationState.INACTIVE
+            ) {
+                clearActiveNavigationState()
+            }
+            return
         }
         _activeRoutePlan.value = plan
         _activeRouteStepIndex.value = safeIdx
@@ -4135,42 +4533,195 @@ object RadarAppState {
 
     internal fun currentSettingsVersion(): Long = settingsMutationVersion.get()
 
-    internal fun hydrateSettingsIfUnchanged(expectedVersion: Long, loaded: RadarHudSettings): Boolean {
-        if (settingsMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
-            val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
-            val effectiveScale = if (topHudFontScaleHydrated) {
-                _topHudFontScale.value
-            } else {
-                TopHudFontScale.snap(loaded.topHudFontScale)
-            }
-            val effectivePlayCompliant = if (com.example.BuildConfig.IS_PLAY_STORE) {
-                true
-            } else if (playCompliantAaLayoutEnabledHydrated) {
-                _playCompliantAaLayoutEnabled.value
-            } else {
-                loaded.playCompliantAaLayoutEnabled
-            }
-            val normalizedLoaded = loaded.copy(
-                topHudFontScale = effectiveScale,
-                playCompliantAaLayoutEnabled = effectivePlayCompliant
-            )
-            _settings.value = normalizedLoaded
-            if (!topHudFontScaleHydrated) {
-                applyTopHudFontScaleInternal(effectiveScale)
-            }
-            if (!playCompliantAaLayoutEnabledHydrated) {
-                applyPlayCompliantAaLayoutEnabledInternal(effectivePlayCompliant)
-            }
-            _driverModeProfiles.update { current ->
-                DriverModeSilo.recordSettingsEdit(current, normalizedLoaded)
-            }
-            _mapStyleModeLiveData.setOrPost(normalizedLoaded.mapStyleMode)
-            _mapViewThemeLiveData.setOrPost(normalizedLoaded.mapViewTheme)
-            val nextDark = resolveCurrentMapThemeDark(normalizedLoaded, _carDarkMode.value)
-            refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
-            return true
+    internal fun resolveEffectiveProfileForSettingsProjection(
+        activeProfile: VehicleProfile = _activeVehicleProfile.value,
+        connectedIdentity: VehicleIdentity? = _connectedVehicleIdentity.value,
+        profiles: Map<String, VehicleProfile> = _vehicleProfiles.value
+    ): VehicleProfile? {
+        return if (connectedIdentity != null || !activeProfile.isStandaloneDefault) {
+            activeProfile
+        } else {
+            profiles[VehicleProfile.DEFAULT_STANDALONE_ID]
+                ?: profiles[VehicleProfile.PRESET_MACH_E_ID]
+                ?: profiles.values.firstOrNull()
         }
-        return false
+    }
+
+    internal fun projectProfileAppearanceOntoSettings(
+        saved: RadarHudSettings,
+        profile: VehicleProfile
+    ): RadarHudSettings {
+        val appearance = profile.toAvatarAppearance()
+        return saved.copy(
+            vehicleAvatarModel = appearance.model,
+            vehiclePaintColor = appearance.paintColor,
+            vehicleStripeStyle = appearance.effectiveStripeStyle,
+            mustangBodyStyle = appearance.mustangBodyStyle,
+            convertibleSoftTopColor = appearance.convertibleSoftTopColor,
+            convertibleInteriorColor = appearance.convertibleInteriorColor,
+            convertibleRoofMode = appearance.convertibleRoofMode,
+            convertibleMinTempF = appearance.clampedConvertibleMinTempF,
+            flexRoofFinish = appearance.flexRoofFinish,
+            flexRoofRails = appearance.flexRoofRails,
+            lucidRoofStyle = appearance.lucidRoofStyle,
+            lucidRoofArchTrim = appearance.lucidRoofArchTrim,
+            mysteryVehicleVariant = appearance.mysteryVehicleVariant,
+            mysteryTestAnimationsEnabled = appearance.mysteryTestAnimationsEnabled,
+            genericRoofStyle = appearance.genericRoofStyle,
+            sunroofPanelType = appearance.sunroofPanelType,
+            roofCargoBoxStyle = appearance.roofCargoBoxStyle,
+            headlightTemp = appearance.headlightTemp,
+            pickupCabStyle = appearance.pickupCabStyle,
+            pickupBedLength = appearance.pickupBedLength,
+            specialModEnabled = appearance.specialModEnabled,
+            riderHelmetColor = appearance.riderHelmetColor,
+            customBodyColorHex = appearance.customBodyColorHex,
+            customStripeColorHex = appearance.customStripeColorHex,
+            paintFinish = appearance.paintFinish,
+            reactiveBrakeLightsEnabled = appearance.reactiveBrakeLightsEnabled,
+            reactiveAlertHaloMode = appearance.reactiveAlertHaloMode,
+            reactiveSlipstreamEnabled = appearance.reactiveSlipstreamEnabled,
+            reactiveSlipstreamMinMph = appearance.clampedReactiveSlipstreamMinMph,
+            clusterTelemetryMode = profile.clusterTelemetryMode
+        )
+    }
+
+    internal fun preserveFresherInMemoryGpsFix(
+        loaded: RadarHudSettings,
+        currentInMemory: RadarHudSettings
+    ): RadarHudSettings {
+        val memLat = currentInMemory.lastValidGpsLat?.takeIf { it.isFinite() }
+        val memLng = currentInMemory.lastValidGpsLng?.takeIf { it.isFinite() }
+        if (memLat == null || memLng == null) return loaded
+        if (loaded.lastValidGpsLat == memLat && loaded.lastValidGpsLng == memLng) return loaded
+        return loaded.copy(
+            lastValidGpsLat = memLat,
+            lastValidGpsLng = memLng
+        )
+    }
+
+    internal fun applyInternalSettingsProjection(
+        transform: (RadarHudSettings) -> RadarHudSettings
+    ): RadarHudSettings {
+        var previous = _settings.value
+        var applied = previous
+        _settings.update { current ->
+            previous = current
+            transform(current).also { applied = it }
+        }
+        _driverModeProfiles.update { currentModeState ->
+            DriverModeSilo.recordSettingsEdit(currentModeState, _settings.value)
+        }
+        if (previous.mapStyleMode != applied.mapStyleMode) {
+            _mapStyleModeLiveData.setOrPost(applied.mapStyleMode)
+        }
+        if (previous.mapViewTheme != applied.mapViewTheme) {
+            _mapViewThemeLiveData.setOrPost(applied.mapViewTheme)
+        }
+        val prevDark = resolveCurrentMapThemeDark(previous, _carDarkMode.value)
+        val nextDark = resolveCurrentMapThemeDark(applied, _carDarkMode.value)
+        refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
+        return applied
+    }
+
+    internal fun updateLastValidGpsFixInMemory(lat: Double, lng: Double) {
+        if (!lat.isFinite() || !lng.isFinite()) return
+        val current = _settings.value
+        if (current.lastValidGpsLat == lat && current.lastValidGpsLng == lng) return
+        applyInternalSettingsProjection { settings ->
+            if (settings.lastValidGpsLat == lat && settings.lastValidGpsLng == lng) {
+                settings
+            } else {
+                settings.copy(lastValidGpsLat = lat, lastValidGpsLng = lng)
+            }
+        }
+    }
+
+    internal fun hydrateSettingsIfUnchanged(expectedVersion: Long, loaded: RadarHudSettings): Boolean {
+        val targetVersion = expectedVersion + 1L
+        if (!settingsMutationVersion.compareAndSet(expectedVersion, targetVersion)) {
+            return false
+        }
+        val effectiveScale = if (topHudFontScaleHydrated) {
+            TopHudFontScale.snap(_topHudFontScale.value)
+        } else {
+            TopHudFontScale.snap(loaded.topHudFontScale)
+        }
+        val effectivePlayCompliant = if (com.example.BuildConfig.IS_PLAY_STORE) {
+            true
+        } else if (playCompliantAaLayoutEnabledHydrated) {
+            _playCompliantAaLayoutEnabled.value
+        } else {
+            loaded.playCompliantAaLayoutEnabled
+        }
+        val normalizedLoaded = loaded.copy(
+            vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
+                model = loaded.vehicleAvatarModel,
+                stripe = loaded.vehicleStripeStyle
+            ),
+            topHudFontScale = effectiveScale,
+            playCompliantAaLayoutEnabled = effectivePlayCompliant
+        )
+        var previous = _settings.value
+        var hydratedSnapshot: RadarHudSettings? = null
+        _settings.update { current ->
+            if (settingsMutationVersion.get() != targetVersion) {
+                hydratedSnapshot = null
+                return@update current
+            }
+            previous = current
+            val withGps = preserveFresherInMemoryGpsFix(normalizedLoaded, current)
+            val resolved = if (hasExplicitActiveVehicleProfile) {
+                projectProfileAppearanceOntoSettings(withGps, _activeVehicleProfile.value)
+            } else {
+                withGps
+            }
+            hydratedSnapshot = resolved
+            resolved
+        }
+        val applied = hydratedSnapshot
+        if (applied == null || settingsMutationVersion.get() != targetVersion) {
+            return false
+        }
+        if (!topHudFontScaleHydrated && _topHudFontScale.value != effectiveScale) {
+            _topHudFontScale.value = effectiveScale
+            _topHudFontScaleLiveData.setOrPost(effectiveScale)
+        }
+        if (!playCompliantAaLayoutEnabledHydrated && _playCompliantAaLayoutEnabled.value != effectivePlayCompliant) {
+            _playCompliantAaLayoutEnabled.value = effectivePlayCompliant
+            _playCompliantAaLayoutEnabledLiveData.setOrPost(effectivePlayCompliant)
+        }
+        _driverModeProfiles.update { currentModeState ->
+            DriverModeSilo.recordSettingsEdit(currentModeState, _settings.value)
+        }
+        if (previous.mapStyleMode != applied.mapStyleMode) {
+            _mapStyleModeLiveData.setOrPost(applied.mapStyleMode)
+        }
+        if (previous.mapViewTheme != applied.mapViewTheme) {
+            _mapViewThemeLiveData.setOrPost(applied.mapViewTheme)
+        }
+        val prevDark = resolveCurrentMapThemeDark(previous, _carDarkMode.value)
+        val nextDark = resolveCurrentMapThemeDark(applied, _carDarkMode.value)
+        refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
+        val curGauge = _telemetryGaugeState.value
+        val syncedGauge = curGauge.copy(
+            slotMode = applied.telemetrySlotMode,
+            activeGauge = applied.activeTelemetryGauge,
+            tripMode = applied.telemetryTripMode,
+            showOnAndroidAuto = applied.showTelemetryGaugeOnAuto,
+            cometTailSeconds = applied.gForceCometTailSeconds.coerceIn(
+                TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
+                TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
+            ),
+            calibrationLatOffsetG = applied.gForceCalibrationLatOffset,
+            calibrationLongOffsetG = applied.gForceCalibrationLongOffset
+        )
+        if (syncedGauge != curGauge) {
+            _telemetryGaugeState.value = syncedGauge
+            _telemetryGaugeStateLiveData.setOrPost(syncedGauge)
+            TelemetryRenderDataHub.notifyListeners()
+        }
+        return true
     }
 
     fun updateDriverModeState(state: DriverModeProfilesState) {
@@ -4193,12 +4744,12 @@ object RadarAppState {
     }
 
     fun updateSettings(newSettings: RadarHudSettings) {
-        val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
+        val prev = _settings.value
         val snappedTopScale = TopHudFontScale.snap(newSettings.topHudFontScale)
         val effectivePlayCompliant = if (com.example.BuildConfig.IS_PLAY_STORE) {
             true
         } else if (playCompliantAaLayoutEnabledHydrated &&
-            newSettings.playCompliantAaLayoutEnabled == _settings.value.playCompliantAaLayoutEnabled
+            newSettings.playCompliantAaLayoutEnabled == prev.playCompliantAaLayoutEnabled
         ) {
             _playCompliantAaLayoutEnabled.value
         } else {
@@ -4212,6 +4763,17 @@ object RadarAppState {
             topHudFontScale = snappedTopScale,
             playCompliantAaLayoutEnabled = effectivePlayCompliant
         )
+        val clampedNormalized = normalized.copy(
+            mapTileCacheMaxMb = normalized.clampedMapTileCacheMaxMb
+        )
+        val currentModeProfiles = _driverModeProfiles.value
+        if (normalized == prev &&
+            currentModeProfiles.enthusiastProfile == clampedNormalized &&
+            currentModeProfiles.standardProfile == clampedNormalized
+        ) {
+            return
+        }
+        val prevDark = resolveCurrentMapThemeDark(prev, _carDarkMode.value)
         settingsMutationVersion.incrementAndGet()
         _settings.value = normalized
         if (_topHudFontScale.value != snappedTopScale) {
@@ -4227,8 +4789,12 @@ object RadarAppState {
         _driverModeProfiles.update { current ->
             DriverModeSilo.recordSettingsEdit(current, normalized)
         }
-        _mapStyleModeLiveData.setOrPost(normalized.mapStyleMode)
-        _mapViewThemeLiveData.setOrPost(normalized.mapViewTheme)
+        if (prev.mapStyleMode != normalized.mapStyleMode) {
+            _mapStyleModeLiveData.setOrPost(normalized.mapStyleMode)
+        }
+        if (prev.mapViewTheme != normalized.mapViewTheme) {
+            _mapViewThemeLiveData.setOrPost(normalized.mapViewTheme)
+        }
         val nextDark = resolveCurrentMapThemeDark(normalized, _carDarkMode.value)
         refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
         val curGauge = _telemetryGaugeState.value
@@ -4388,6 +4954,7 @@ object RadarAppState {
         reason: TelemetryTripEndReason,
         nowMs: Long = System.currentTimeMillis()
     ) {
+        clearPassengerOverride()
         val cur = _telemetryGaugeState.value
         updateTelemetryGaugeState(
             cur.copy(
@@ -4718,11 +5285,17 @@ object RadarAppState {
      * always render from the exact same threat list and distance calculation.
      */
     fun updateActiveThreatUiState(state: ActiveThreatUiState) {
-        if (_activeThreatUiState.value != state) {
+        val prev = _activeThreatUiState.value
+        val sameThreatUi = state.copy(
+            updatedAtMs = prev.updatedAtMs,
+            enforcementRisk = state.enforcementRisk.copy(updatedAtMs = prev.enforcementRisk.updatedAtMs)
+        ) == prev
+        if (!sameThreatUi) {
             _activeThreatUiState.value = state
             _activeThreatUiStateLiveData.setOrPost(state)
         }
-        if (_enforcementRisk.value != state.enforcementRisk) {
+        val prevRisk = _enforcementRisk.value
+        if (state.enforcementRisk.copy(updatedAtMs = prevRisk.updatedAtMs) != prevRisk) {
             _enforcementRisk.value = state.enforcementRisk
             _enforcementRiskLiveData.setOrPost(state.enforcementRisk)
         }
@@ -4848,7 +5421,22 @@ object RadarAppState {
     }
 
     fun updateActiveTrip(trip: ActiveTripTelemetry) {
+        val prev = _activeTrip.value
         _activeTrip.value = trip
+        if (_isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
+        if (trip.distanceMeters == prev.distanceMeters &&
+            trip.isActive == prev.isActive &&
+            trip.startedAtMs == prev.startedAtMs
+        ) {
+            return
+        }
+        val nonDistanceStateChanged =
+            trip.isActive != prev.isActive || trip.startedAtMs != prev.startedAtMs
         synchronized(evTelemetryLock) {
             val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
             val (nextAccumMiles, nextObservedTripMiles) = advanceEvSessionMiles(
@@ -4859,10 +5447,12 @@ object RadarAppState {
             evSessionAccumulatedMiles = nextAccumMiles
             evLastObservedTripMiles = nextObservedTripMiles
 
+            var baselineAnchoredNow = false
             if (evTripStartBatteryPercent == null && rawCarBatteryPercent != null && trip.isActive) {
                 evTripStartBatteryPercent = rawCarBatteryPercent
                 evTripStartDistanceMiles = evSessionAccumulatedMiles
                 evLastBatteryPercent = rawCarBatteryPercent
+                baselineAnchoredNow = true
                 if (evRecentEfficiencySamples.isEmpty()) {
                     appendEvEfficiencySampleLocked(
                         sessionDistanceMiles = evSessionAccumulatedMiles,
@@ -4875,7 +5465,14 @@ object RadarAppState {
             if (trip.startedAtMs > 0L) {
                 evLastTripStartedAtMs = trip.startedAtMs
             }
-            recomputeEvTelemetryLocked()
+            val milesSinceLastRecompute =
+                kotlin.math.abs(evSessionAccumulatedMiles - evLastRecomputedSessionMiles)
+            if (nonDistanceStateChanged ||
+                baselineAnchoredNow ||
+                (milesSinceLastRecompute + 1e-9) >= EV_TRIP_RECOMPUTE_MIN_DELTA_MILES
+            ) {
+                recomputeEvTelemetryLocked()
+            }
         }
     }
 
@@ -5436,6 +6033,7 @@ object RadarAppState {
     }
 
     fun resetSessionLifecycleForTest() {
+        hasExplicitActiveVehicleProfile = false
         _carSessionActive.value = false
         _carWasConnectedInSession.value = false
         synchronized(aaViewportDiagnosticsLock) {
@@ -5550,6 +6148,10 @@ object RadarAppState {
         }
         synchronized(evTelemetryLock) {
             _carHardwareIsElectric.value = null
+            evLastRecomputedNavActive = false
+            evLastRecomputedNavRemainingMeters = 0
+            evLastRecomputedSessionMiles = 0.0
+            pendingCompletedTripEvBatteryUsedPercent = null
             rawCarBatteryPercent = null
             rawCarRangeRemainingMeters = null
             rawCarEnergyIsLow = null
@@ -5570,6 +6172,11 @@ object RadarAppState {
             evCachedRollingMiPerPctByProfileId.clear()
             _evTelemetryState.value = EvTelemetryState()
         }
+        _activeTrip.value = ActiveTripTelemetry()
+        _navStepPreview.value = null
+        _navStepPreviewLiveData.setOrPost(null)
+        _activeNavigationState.value = ActiveNavigationState.INACTIVE
+        _activeNavigationStateLiveData.setOrPost(ActiveNavigationState.INACTIVE)
         synchronized(parkedVehiclePinsLock) {
             parkedVehiclePinsByVehicleId.clear()
             parkedVehiclePinsHydrated = false
@@ -5595,6 +6202,7 @@ object RadarAppState {
         synchronized(pendingNavCommandLock) {
             pendingColdStartCommands.clear()
         }
+        lastTelemetryStatsLiveDataPublishedAtMs = 0L
         updateActiveRouteStepState(null, 0)
         resetBandDashboardState()
     }
@@ -5908,6 +6516,7 @@ object RadarAppState {
     }
 
     fun updateGpsLossZones(zones: List<GpsLossZone>) {
+        if (_gpsLossZones.value == zones) return
         _gpsLossZones.value = zones
     }
 
@@ -6143,8 +6752,12 @@ object RadarAppState {
         ) {
             return
         }
-        _currentSpeedMph.value = speedMph
-        _currentSpeedMphLiveData.setOrPost(speedMph)
+        if (speedMph.isFinite() &&
+            (!_currentSpeedMph.value.isFinite() || kotlin.math.abs(_currentSpeedMph.value - speedMph) > 1e-4)
+        ) {
+            _currentSpeedMph.value = speedMph
+            _currentSpeedMphLiveData.setOrPost(speedMph)
+        }
         if (_speedLimitMph.value != speedLimitMph) {
             _speedLimitMph.value = speedLimitMph
             _speedLimitMphLiveData.setOrPost(speedLimitMph)

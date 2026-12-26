@@ -86,11 +86,14 @@ import com.example.service.MapsConfig
 import com.example.service.RouteBreadcrumbRepository
 import com.example.service.TomTomRoadSnapper
 import com.example.service.TrafficCameraRepository
+import com.example.service.VoiceAlertPolicy
 import com.example.service.WzSabreBannerManager
 import java.util.WeakHashMap
+import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DeadReckoningState
 import com.example.state.DetectorGpsPoi
 import com.example.state.LatLngPoint
+import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
 import com.example.state.MysteryAnimationFrame
 import com.example.state.OpenRoutePlan
@@ -105,9 +108,11 @@ import com.example.state.RoadControlType
 import com.example.state.RouteDestination
 import com.example.state.SabreAlertType
 import com.example.state.TelemetryRenderDataHub
+import com.example.state.ThreatRouteSegment
 import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
 import com.example.state.UpcomingRoadControl
+import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -135,7 +140,9 @@ import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -204,20 +211,35 @@ internal object PhoneNavigateMapAlertFilter {
         "ZONE_"
     )
 
+    private const val FEET_TO_METERS: Double = 0.3048
+    private const val PASSED_BEARING_DELTA_DEG: Double = 100.0
+    private const val ROUTE_CORRIDOR_LATERAL_MAX_METERS: Double = 90.0
+
     fun isHistoricalOrHeatmapAlert(alert: RoadAlert): Boolean {
-        val sourceUpper = alert.source.trim().uppercase(Locale.US)
-        if (HISTORICAL_OR_HEATMAP_SOURCE_TOKENS.any { token -> sourceUpper.contains(token) }) {
-            return true
+        val source = alert.source
+        for (i in 0 until HISTORICAL_OR_HEATMAP_SOURCE_TOKENS.size) {
+            if (source.contains(HISTORICAL_OR_HEATMAP_SOURCE_TOKENS[i], ignoreCase = true)) {
+                return true
+            }
         }
-        val idUpper = alert.id.trim().uppercase(Locale.US)
-        if (HISTORICAL_OR_HEATMAP_ID_PREFIXES.any { prefix -> idUpper.startsWith(prefix) }) {
-            return true
+        val id = alert.id
+        var idStartIdx = 0
+        while (idStartIdx < id.length && id[idStartIdx].isWhitespace()) {
+            idStartIdx++
         }
-        val subtypeUpper = alert.rawSubtype.trim().uppercase(Locale.US)
-        if (subtypeUpper.contains("HEATMAP") || subtypeUpper.contains("HISTORICAL")) {
-            return true
+        for (i in 0 until HISTORICAL_OR_HEATMAP_ID_PREFIXES.size) {
+            if (id.startsWith(
+                    prefix = HISTORICAL_OR_HEATMAP_ID_PREFIXES[i],
+                    startIndex = idStartIdx,
+                    ignoreCase = true
+                )
+            ) {
+                return true
+            }
         }
-        return false
+        val subtype = alert.rawSubtype
+        return subtype.contains("HEATMAP", ignoreCase = true) ||
+            subtype.contains("HISTORICAL", ignoreCase = true)
     }
 
     fun isExpiredOrStale(alert: RoadAlert, nowEpochMs: Long): Boolean {
@@ -246,26 +268,405 @@ internal object PhoneNavigateMapAlertFilter {
         if (!isRouteInProgress || alerts.isEmpty()) return emptyList()
         val effectiveProjection = routeProjection
             ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
-        return alerts.filter { alert ->
-            if (!alert.lat.isFinite() || !alert.lng.isFinite()) return@filter false
-            if (alert.lat == 0.0 && alert.lng == 0.0) return@filter false
-            if (isHistoricalOrHeatmapAlert(alert)) return@filter false
-            if (isExpiredOrStale(alert, nowEpochMs)) return@filter false
-            if (isUnderCar(alert.lat, alert.lng, carPoint)) return@filter false
-            if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                    eventLat = alert.lat,
-                    eventLng = alert.lng,
-                    carPoint = carPoint,
-                    carHeadingDeg = carHeadingDeg,
-                    routePoints = routePoints,
-                    routeProjection = effectiveProjection,
-                    eventKey = alert.id
-                )
-            ) {
-                return@filter false
-            }
-            true
+        val hasValidCarPoint = carPoint != null && carPoint.lat.isFinite() && carPoint.lng.isFinite()
+        val validHeadingDeg = carHeadingDeg?.takeIf { it.isFinite() }
+        val cullFeet = WzSabreMarkerDrawables.PASSED_CULL_FEET.coerceAtLeast(0.0)
+        val thresholdMeters = cullFeet * FEET_TO_METERS
+        val hasRouteCorridor = routePoints.size >= 2 ||
+            (effectiveProjection != null && effectiveProjection.route.size >= 2)
+        val carRouteProgressMeters: Double? = if (hasValidCarPoint &&
+            effectiveProjection != null &&
+            effectiveProjection.route.size >= 2
+        ) {
+            effectiveProjection.projectCarWindowed(carPoint!!)?.first
+        } else {
+            null
         }
+
+        val result = ArrayList<RoadAlert>(alerts.size)
+        for (i in 0 until alerts.size) {
+            val alert = alerts[i]
+            if (!alert.lat.isFinite() || !alert.lng.isFinite()) continue
+            if (alert.lat == 0.0 && alert.lng == 0.0) continue
+            if (isExpiredOrStale(alert, nowEpochMs)) continue
+            if (isHistoricalOrHeatmapAlert(alert)) continue
+
+            if (hasValidCarPoint) {
+                val carPt = carPoint!!
+                val alertPt = LatLngPoint(alert.lat, alert.lng)
+                val distMeters = AheadFilter.haversineMeters(carPt, alertPt)
+                if (distMeters <= UNDER_CAR_CLEARANCE_METERS) continue
+
+                var computedBearingDeltaDeg = Double.NaN
+                // C4-OPT-07: Check O(1) heading-cone passed-beyond-150ft BEFORE signedRouteAheadMeters.
+                if (validHeadingDeg != null && distMeters > thresholdMeters) {
+                    val bearingToEvent = VoiceAlertPolicy.initialBearingDegrees(
+                        carPt.lat,
+                        carPt.lng,
+                        alert.lat,
+                        alert.lng
+                    )
+                    computedBearingDeltaDeg = VoiceAlertPolicy.angularDeltaDegrees(
+                        validHeadingDeg,
+                        bearingToEvent
+                    )
+                    if (computedBearingDeltaDeg > PASSED_BEARING_DELTA_DEG) {
+                        continue
+                    }
+                }
+
+                var onRouteCorridor = false
+                if (hasRouteCorridor) {
+                    val signed: Pair<Double, Double>? = if (
+                        effectiveProjection != null &&
+                        effectiveProjection.route.size >= 2
+                    ) {
+                        if (carRouteProgressMeters == null) {
+                            null
+                        } else {
+                            val targetProj = if (alert.id.isNotBlank()) {
+                                effectiveProjection.projectEventCached(alert.id, alertPt)
+                            } else {
+                                effectiveProjection.projectUncached(alertPt)
+                            }
+                            targetProj?.let { (targetProgress, targetLateral) ->
+                                (targetProgress - carRouteProgressMeters) to targetLateral
+                            }
+                        }
+                    } else {
+                        AheadFilter.signedRouteAheadMeters(
+                            carPt = carPt,
+                            targetPt = alertPt,
+                            route = routePoints,
+                            routeProjection = null,
+                            targetKey = alert.id
+                        )
+                    }
+                    if (signed != null) {
+                        val (aheadMeters, eventLateralMeters) = signed
+                        if (eventLateralMeters <= ROUTE_CORRIDOR_LATERAL_MAX_METERS) {
+                            onRouteCorridor = true
+                            if (aheadMeters < -thresholdMeters ||
+                                (aheadMeters < 0.0 && (-aheadMeters / FEET_TO_METERS) > cullFeet)
+                            ) {
+                                continue
+                            }
+                        }
+                    }
+                }
+
+                if (!onRouteCorridor &&
+                    validHeadingDeg != null &&
+                    (distMeters / FEET_TO_METERS) > cullFeet
+                ) {
+                    val deltaDeg = if (computedBearingDeltaDeg.isFinite()) {
+                        computedBearingDeltaDeg
+                    } else {
+                        val bearingToEvent = VoiceAlertPolicy.initialBearingDegrees(
+                            carPt.lat,
+                            carPt.lng,
+                            alert.lat,
+                            alert.lng
+                        )
+                        VoiceAlertPolicy.angularDeltaDegrees(validHeadingDeg, bearingToEvent)
+                    }
+                    if (deltaDeg > PASSED_BEARING_DELTA_DEG) {
+                        continue
+                    }
+                }
+            }
+            result.add(alert)
+        }
+        return result
+    }
+}
+
+/**
+ * Single-pass pure-JVM Phone Map visibility & fade-alpha resolver achieving exact parity with
+ * [WzSabreMarkerDrawables.isEventCulledAfterPassing] + [WzSabreMarkerDrawables.computePassedEventOpacity]:
+ * - Honors `mrcdVerified == true` immunity (returns [baseAlpha] coerced to `0f..1f`, i.e. `1f`).
+ * - Performs at most ONE [RouteProjectionCache.projectEventCached] lookup per event.
+ * - Culls (`null`) on-corridor events `> 150 ft` behind along the route (including hairpins).
+ * - Applies smooth `50 ft -> 150 ft` route-behind / heading-behind fade alpha and `> 150 ft` +
+ *   `deltaDeg > 100` straight-line bearing cull, returning `null` once opacity drops `<= minVisibleAlpha`.
+ */
+internal fun resolvePhoneEventAlphaIfVisible(
+    eventLat: Double,
+    eventLng: Double,
+    carPoint: LatLngPoint?,
+    carHeadingDeg: Double?,
+    routePoints: List<LatLngPoint> = emptyList(),
+    routeProjection: RouteProjectionCache? = null,
+    eventKey: String? = null,
+    mrcdVerified: Boolean = false,
+    baseAlpha: Float = 1.0f,
+    minVisibleAlpha: Float = 0.01f,
+    precomputedCarRouteProgressMeters: Double? = null,
+    precomputedDistanceToCarMeters: Double? = null
+): Float? {
+    if (!eventLat.isFinite() || !eventLng.isFinite()) return null
+    val clampedBase = baseAlpha.coerceIn(0f, 1f)
+    if (mrcdVerified) {
+        return if (clampedBase > minVisibleAlpha) clampedBase else null
+    }
+    if (clampedBase <= minVisibleAlpha) return null
+    if (carPoint == null || !carPoint.lat.isFinite() || !carPoint.lng.isFinite()) {
+        return clampedBase
+    }
+
+    val fadeStartFeet = WzSabreMarkerDrawables.PASSED_FADE_START_FEET
+    val cullFeet = WzSabreMarkerDrawables.PASSED_CULL_FEET.coerceAtLeast(0.0)
+    val feetToMeters = 0.3048
+    val thresholdMeters = cullFeet * feetToMeters
+    val passedBearingDeltaDeg = 100.0
+    val corridorLateralMaxMeters = 90.0
+    val eventPt = LatLngPoint(eventLat, eventLng)
+
+    val signed: Pair<Double, Double>? = when {
+        routeProjection != null && routeProjection.route.size >= 2 -> {
+            val carProgress = precomputedCarRouteProgressMeters
+                ?: routeProjection.projectCarWindowed(carPoint)?.first
+            if (carProgress == null) {
+                null
+            } else {
+                val targetProj = if (!eventKey.isNullOrBlank()) {
+                    routeProjection.projectEventCached(eventKey, eventPt)
+                } else {
+                    routeProjection.projectUncached(eventPt)
+                }
+                targetProj?.let { (targetProgress, targetLateral) ->
+                    (targetProgress - carProgress) to targetLateral
+                }
+            }
+        }
+        routePoints.size >= 2 -> AheadFilter.signedRouteAheadMeters(
+            carPt = carPoint,
+            targetPt = eventPt,
+            route = routePoints,
+            routeProjection = null,
+            targetKey = eventKey
+        )
+        else -> null
+    }
+
+    var onRouteCorridor = false
+    var behindFeet = 0.0
+    if (signed != null) {
+        val (aheadMeters, eventLateralMeters) = signed
+        if (eventLateralMeters <= corridorLateralMaxMeters) {
+            onRouteCorridor = true
+            if (aheadMeters < -thresholdMeters ||
+                (aheadMeters < 0.0 && (-aheadMeters / feetToMeters) > cullFeet)
+            ) {
+                return null
+            }
+            if (aheadMeters < 0.0) {
+                behindFeet = -aheadMeters / feetToMeters
+            }
+        }
+    }
+
+    if (carHeadingDeg != null && carHeadingDeg.isFinite()) {
+        val distMeters = precomputedDistanceToCarMeters
+            ?: AheadFilter.haversineMeters(carPoint, eventPt)
+        if (onRouteCorridor) {
+            if (distMeters > thresholdMeters) {
+                val bearingToEvent = VoiceAlertPolicy.initialBearingDegrees(
+                    carPoint.lat,
+                    carPoint.lng,
+                    eventLat,
+                    eventLng
+                )
+                val deltaDeg = VoiceAlertPolicy.angularDeltaDegrees(carHeadingDeg, bearingToEvent)
+                if (deltaDeg > passedBearingDeltaDeg) {
+                    return null
+                }
+            }
+        } else if (distMeters > 0.0) {
+            val distFeet = distMeters / feetToMeters
+            if (distFeet > fadeStartFeet || distMeters > thresholdMeters) {
+                val bearingToEvent = VoiceAlertPolicy.initialBearingDegrees(
+                    carPoint.lat,
+                    carPoint.lng,
+                    eventLat,
+                    eventLng
+                )
+                val deltaDeg = VoiceAlertPolicy.angularDeltaDegrees(carHeadingDeg, bearingToEvent)
+                if (deltaDeg > passedBearingDeltaDeg) {
+                    if (distMeters > thresholdMeters || distFeet > cullFeet) {
+                        return null
+                    }
+                    behindFeet = distFeet
+                }
+            }
+        }
+    }
+
+    if (behindFeet > cullFeet) return null
+    val alpha = if (behindFeet <= fadeStartFeet) {
+        clampedBase
+    } else {
+        val progress = ((behindFeet - fadeStartFeet) / (cullFeet - fadeStartFeet))
+            .toFloat()
+            .coerceIn(0f, 1f)
+        (clampedBase * (1f - progress)).coerceIn(0f, 1f)
+    }
+    return if (alpha > minVisibleAlpha) alpha else null
+}
+
+internal fun resolveEffectivePhonePromotedRlcCameras(
+    trafficCameras: List<TrafficCamera>,
+    promotedRlcCameras: List<TrafficCamera>
+): List<TrafficCamera> {
+    var inlinePromoted: ArrayList<TrafficCamera>? = null
+    for (i in 0 until trafficCameras.size) {
+        val cam = trafficCameras[i]
+        if (cam.id.startsWith("idea01_rlc_") &&
+            promotedRlcCameras.none { p -> p.id == cam.id }
+        ) {
+            if (inlinePromoted == null) {
+                inlinePromoted = ArrayList(2)
+            }
+            inlinePromoted.add(cam)
+        }
+    }
+    val extra = inlinePromoted ?: return promotedRlcCameras
+    return if (promotedRlcCameras.isEmpty()) extra else promotedRlcCameras + extra
+}
+
+/**
+ * Order-exact, 1-second TTL-bucketed (`nowMs / 1_000L`) camera merge memoizer for Phone Map:
+ * - [resolveMergedBase] memoizes `mergedCachedAndLiveCameras(..., liveSabreAlerts = emptyList())`
+ *   keyed on `(trafficCamerasRef, detectorGpsPoisRef, effectivePromotedRef, nowMs / 1_000L)`.
+ * - [resolveMergedWithLive] memoizes the full `mergedCachedAndLiveCameras` pipeline (`35m -> 40m -> 45m`
+ *   merge order, never merging live SABRE cameras onto a pre-merged base) keyed on
+ *   `(trafficCamerasRef, detectorGpsPoisRef, effectivePromotedRef, liveClassifiedCameras, nowMs / 1_000L)`.
+ */
+internal class PhoneCameraMergeMemo {
+    private var baseTrafficCamerasRef: List<TrafficCamera>? = null
+    private var baseDetectorPoisRef: List<DetectorGpsPoi>? = null
+    private var baseEffectivePromotedRef: List<TrafficCamera>? = null
+    private var baseNowSecBucket: Long = Long.MIN_VALUE
+    private var cachedBaseResult: List<TrafficCamera> = emptyList()
+
+    private var liveTrafficCamerasRef: List<TrafficCamera>? = null
+    private var liveDetectorPoisRef: List<DetectorGpsPoi>? = null
+    private var liveEffectivePromotedRef: List<TrafficCamera>? = null
+    private var liveClassifiedCamerasKey: List<TrafficCamera> = emptyList()
+    private var liveNowSecBucket: Long = Long.MIN_VALUE
+    private var cachedLiveResult: List<TrafficCamera>? = null
+
+    var baseMergeComputeCount: Int = 0
+        private set
+    var liveMergeComputeCount: Int = 0
+        private set
+
+    fun resolveMergedBase(
+        trafficCameras: List<TrafficCamera>,
+        detectorGpsPois: List<DetectorGpsPoi>,
+        effectivePromoted: List<TrafficCamera>,
+        nowMs: Long
+    ): List<TrafficCamera> {
+        val nowSecBucket = nowMs / 1_000L
+        if (baseTrafficCamerasRef === trafficCameras &&
+            baseDetectorPoisRef === detectorGpsPois &&
+            baseEffectivePromotedRef === effectivePromoted &&
+            baseNowSecBucket == nowSecBucket
+        ) {
+            return cachedBaseResult
+        }
+        val merged = if (trafficCameras.isEmpty() &&
+            detectorGpsPois.isEmpty() &&
+            effectivePromoted.isEmpty()
+        ) {
+            emptyList()
+        } else {
+            baseMergeComputeCount++
+            TrafficCameraRepository.mergedCachedAndLiveCameras(
+                cachedCameras = trafficCameras,
+                liveSabreAlerts = emptyList(),
+                nowMs = nowMs,
+                detectorGpsPois = detectorGpsPois,
+                promotedRlcCameras = effectivePromoted
+            )
+        }
+        baseTrafficCamerasRef = trafficCameras
+        baseDetectorPoisRef = detectorGpsPois
+        baseEffectivePromotedRef = effectivePromoted
+        baseNowSecBucket = nowSecBucket
+        cachedBaseResult = merged
+        return merged
+    }
+
+    fun resolveMergedWithLive(
+        trafficCameras: List<TrafficCamera>,
+        detectorGpsPois: List<DetectorGpsPoi>,
+        effectivePromoted: List<TrafficCamera>,
+        liveSabreAlerts: List<RoadAlert>,
+        nowMs: Long
+    ): List<TrafficCamera> {
+        val nowSecBucket = nowMs / 1_000L
+        val bucketEpochMs = nowSecBucket * 1_000L
+        var classifiedCameras: ArrayList<TrafficCamera>? = null
+        var liveCameraAlerts: ArrayList<RoadAlert>? = null
+        for (i in 0 until liveSabreAlerts.size) {
+            val alert = liveSabreAlerts[i]
+            val cam = TrafficCameraRepository.classifySabreCamera(alert, bucketEpochMs) ?: continue
+            if (classifiedCameras == null) {
+                classifiedCameras = ArrayList(2)
+                liveCameraAlerts = ArrayList(2)
+            }
+            classifiedCameras.add(cam)
+            liveCameraAlerts!!.add(alert)
+        }
+        val liveKey: List<TrafficCamera> = classifiedCameras ?: emptyList()
+        if (liveKey.isEmpty()) {
+            return resolveMergedBase(
+                trafficCameras = trafficCameras,
+                detectorGpsPois = detectorGpsPois,
+                effectivePromoted = effectivePromoted,
+                nowMs = nowMs
+            )
+        }
+        val existingLive = cachedLiveResult
+        if (existingLive != null &&
+            liveTrafficCamerasRef === trafficCameras &&
+            liveDetectorPoisRef === detectorGpsPois &&
+            liveEffectivePromotedRef === effectivePromoted &&
+            liveNowSecBucket == nowSecBucket &&
+            liveClassifiedCamerasKey == liveKey
+        ) {
+            return existingLive
+        }
+        liveMergeComputeCount++
+        val merged = TrafficCameraRepository.mergedCachedAndLiveCameras(
+            cachedCameras = trafficCameras,
+            liveSabreAlerts = liveCameraAlerts!!,
+            nowMs = nowMs,
+            detectorGpsPois = detectorGpsPois,
+            promotedRlcCameras = effectivePromoted
+        )
+        liveTrafficCamerasRef = trafficCameras
+        liveDetectorPoisRef = detectorGpsPois
+        liveEffectivePromotedRef = effectivePromoted
+        liveClassifiedCamerasKey = liveKey
+        liveNowSecBucket = nowSecBucket
+        cachedLiveResult = merged
+        return merged
+    }
+
+    fun clear() {
+        baseTrafficCamerasRef = null
+        baseDetectorPoisRef = null
+        baseEffectivePromotedRef = null
+        baseNowSecBucket = Long.MIN_VALUE
+        cachedBaseResult = emptyList()
+        liveTrafficCamerasRef = null
+        liveDetectorPoisRef = null
+        liveEffectivePromotedRef = null
+        liveClassifiedCamerasKey = emptyList()
+        liveNowSecBucket = Long.MIN_VALUE
+        cachedLiveResult = null
     }
 }
 
@@ -286,34 +687,40 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
     carHeadingDeg: Double? = null,
     routePoints: List<LatLngPoint> = emptyList(),
     promotedRlcCameras: List<TrafficCamera> = emptyList(),
-    routeProjection: RouteProjectionCache? = null
+    routeProjection: RouteProjectionCache? = null,
+    preMergedCameras: List<TrafficCamera>? = null
 ): List<TrafficCamera> {
     if (!redLightCamEnabled) return emptyList()
-    val inlinePromoted = trafficCameras.filter { cam ->
-        cam.id.startsWith("idea01_rlc_") &&
-            promotedRlcCameras.none { p -> p.id == cam.id }
+    val merged = preMergedCameras ?: run {
+        val effectivePromoted = resolveEffectivePhonePromotedRlcCameras(
+            trafficCameras = trafficCameras,
+            promotedRlcCameras = promotedRlcCameras
+        )
+        if (trafficCameras.isEmpty() &&
+            detectorGpsPois.isEmpty() &&
+            filteredSabreAlerts.isEmpty() &&
+            effectivePromoted.isEmpty()
+        ) {
+            return emptyList()
+        }
+        TrafficCameraRepository.mergedCachedAndLiveCameras(
+            cachedCameras = trafficCameras,
+            liveSabreAlerts = filteredSabreAlerts,
+            detectorGpsPois = detectorGpsPois,
+            promotedRlcCameras = effectivePromoted
+        )
     }
-    val effectivePromoted = when {
-        inlinePromoted.isEmpty() -> promotedRlcCameras
-        promotedRlcCameras.isEmpty() -> inlinePromoted
-        else -> promotedRlcCameras + inlinePromoted
-    }
-    if (trafficCameras.isEmpty() &&
-        detectorGpsPois.isEmpty() &&
-        filteredSabreAlerts.isEmpty() &&
-        effectivePromoted.isEmpty()
-    ) {
-        return emptyList()
-    }
-    val merged = TrafficCameraRepository.mergedCachedAndLiveCameras(
-        cachedCameras = trafficCameras,
-        liveSabreAlerts = filteredSabreAlerts,
-        detectorGpsPois = detectorGpsPois,
-        promotedRlcCameras = effectivePromoted
-    )
     if (merged.isEmpty()) return emptyList()
     val effectiveProjection = routeProjection
         ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
+    val carRouteProgressMeters = if (carPoint != null &&
+        effectiveProjection != null &&
+        effectiveProjection.route.size >= 2
+    ) {
+        effectiveProjection.projectCarWindowed(carPoint)?.first
+    } else {
+        null
+    }
     val activeRlc = ArrayList<TrafficCamera>(merged.size)
     for (i in 0 until merged.size) {
         val cam = merged[i]
@@ -322,28 +729,20 @@ internal fun resolvePhoneActiveRlcCamerasForRoadControlFilter(
         ) {
             continue
         }
-        if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                eventLat = cam.lat,
-                eventLng = cam.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints,
-                routeProjection = effectiveProjection,
-                eventKey = cam.id
-            )
-        ) {
-            continue
-        }
-        val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+        val alpha = resolvePhoneEventAlphaIfVisible(
             eventLat = cam.lat,
             eventLng = cam.lng,
             carPoint = carPoint,
             carHeadingDeg = carHeadingDeg,
             routePoints = routePoints,
             routeProjection = effectiveProjection,
-            eventKey = cam.id
+            eventKey = cam.id,
+            mrcdVerified = cam.mrcdVerified,
+            baseAlpha = 1.0f,
+            minVisibleAlpha = 0.01f,
+            precomputedCarRouteProgressMeters = carRouteProgressMeters
         )
-        if (fadeAlpha <= 0.01f) continue
+        if (alpha == null) continue
         activeRlc.add(cam)
     }
     return activeRlc
@@ -372,7 +771,8 @@ internal fun isPhoneCameraDuplicatedByLiveSabreMarker(
     carHeadingDeg: Double? = null,
     routePoints: List<LatLngPoint> = emptyList(),
     dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
-    routeProjection: RouteProjectionCache? = null
+    routeProjection: RouteProjectionCache? = null,
+    precomputedCarRouteProgressMeters: Double? = null
 ): Boolean {
     if (cam.mrcdVerified) return false
     if (filteredSabreAlerts.isEmpty()) return false
@@ -382,43 +782,58 @@ internal fun isPhoneCameraDuplicatedByLiveSabreMarker(
     } else {
         PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS
     }
-    val effectiveProjection = routeProjection
-        ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
+    // C4-OPT-07: Fast latitude pre-reject (~0.0004 deg at 45 m, guaranteed >= safeRadius / 111_000 m)
+    // before Haversine, string classification, or route projection.
+    val latPreRejectDeg = if (safeRadius <= PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS) {
+        0.00041
+    } else {
+        safeRadius / 111_000.0
+    }
+    var effectiveProjection: RouteProjectionCache? = routeProjection
+    var projectionInitialized = routeProjection != null
+    var carRouteProgress: Double? = precomputedCarRouteProgressMeters
+    var carProgressComputed = precomputedCarRouteProgressMeters != null
     val camPt = LatLngPoint(cam.lat, cam.lng)
+
     for (i in 0 until filteredSabreAlerts.size) {
         val alert = filteredSabreAlerts[i]
         if (!alert.lat.isFinite() || !alert.lng.isFinite()) continue
+        if (abs(cam.lat - alert.lat) > latPreRejectDeg) continue
         val isSabreCam = alert.type == SabreAlertType.CAMERA ||
             TrafficCameraRepository.classifySabreCamera(alert) != null ||
             alert.rawSubtype.contains("CAMERA", ignoreCase = true) ||
             alert.label.contains("Camera", ignoreCase = true)
         if (!isSabreCam) continue
-        if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                eventLat = alert.lat,
-                eventLng = alert.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints,
-                routeProjection = effectiveProjection,
-                eventKey = alert.id
-            )
-        ) {
-            continue
-        }
-        if (WzSabreMarkerDrawables.computePassedEventOpacity(
-                eventLat = alert.lat,
-                eventLng = alert.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints,
-                routeProjection = effectiveProjection,
-                eventKey = alert.id
-            ) <= 0.01f
-        ) {
-            continue
-        }
         val dist = AheadFilter.haversineMeters(camPt, LatLngPoint(alert.lat, alert.lng))
-        if (dist.isFinite() && dist <= safeRadius) {
+        if (!dist.isFinite() || dist > safeRadius) continue
+
+        if (!projectionInitialized) {
+            effectiveProjection = if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
+            projectionInitialized = true
+        }
+        if (!carProgressComputed) {
+            carRouteProgress = if (carPoint != null &&
+                effectiveProjection != null &&
+                effectiveProjection.route.size >= 2
+            ) {
+                effectiveProjection.projectCarWindowed(carPoint)?.first
+            } else {
+                null
+            }
+            carProgressComputed = true
+        }
+        val visibleAlpha = resolvePhoneEventAlphaIfVisible(
+            eventLat = alert.lat,
+            eventLng = alert.lng,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg,
+            routePoints = routePoints,
+            routeProjection = effectiveProjection,
+            eventKey = alert.id,
+            minVisibleAlpha = 0.01f,
+            precomputedCarRouteProgressMeters = carRouteProgress
+        )
+        if (visibleAlpha != null) {
             return true
         }
     }
@@ -445,72 +860,225 @@ internal fun resolvePhoneRenderableTrafficCameras(
     routePoints: List<LatLngPoint> = emptyList(),
     dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
     maxCount: Int = MAX_PHONE_CAMERA_MARKER_POOL_SIZE,
-    routeProjection: RouteProjectionCache? = null
+    routeProjection: RouteProjectionCache? = null,
+    preMergedBase: List<TrafficCamera>? = null
 ): List<TrafficCamera> {
     if (!isRouteInProgress || (!speedCamEnabled && !redLightCamEnabled) || maxCount <= 0) {
         return emptyList()
     }
-    val inlinePromoted = trafficCameras.filter { cam ->
-        cam.id.startsWith("idea01_rlc_") &&
-            promotedRlcCameras.none { p -> p.id == cam.id }
+    val outCameras = ArrayList<TrafficCamera>(minOf(maxCount, 32))
+    resolvePhoneRenderableTrafficCamerasInto(
+        isRouteInProgress = isRouteInProgress,
+        trafficCameras = trafficCameras,
+        promotedRlcCameras = promotedRlcCameras,
+        detectorGpsPois = detectorGpsPois,
+        activePhoneRlcCameras = activePhoneRlcCameras,
+        filteredSabreAlerts = filteredSabreAlerts,
+        speedCamEnabled = speedCamEnabled,
+        redLightCamEnabled = redLightCamEnabled,
+        carPoint = carPoint,
+        carHeadingDeg = carHeadingDeg,
+        routePoints = routePoints,
+        dedupRadiusMeters = dedupRadiusMeters,
+        maxCount = maxCount,
+        routeProjection = routeProjection,
+        preMergedBase = preMergedBase,
+        outCameras = outCameras,
+        outAlphas = null
+    )
+    return outCameras
+}
+
+internal fun resolvePhoneRenderableTrafficCamerasInto(
+    isRouteInProgress: Boolean,
+    trafficCameras: List<TrafficCamera>,
+    promotedRlcCameras: List<TrafficCamera> = emptyList(),
+    detectorGpsPois: List<DetectorGpsPoi> = emptyList(),
+    activePhoneRlcCameras: List<TrafficCamera> = emptyList(),
+    filteredSabreAlerts: List<RoadAlert> = emptyList(),
+    speedCamEnabled: Boolean,
+    redLightCamEnabled: Boolean,
+    carPoint: LatLngPoint? = null,
+    carHeadingDeg: Double? = null,
+    routePoints: List<LatLngPoint> = emptyList(),
+    dedupRadiusMeters: Double = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
+    maxCount: Int = MAX_PHONE_CAMERA_MARKER_POOL_SIZE,
+    routeProjection: RouteProjectionCache? = null,
+    preMergedBase: List<TrafficCamera>? = null,
+    outCameras: MutableList<TrafficCamera>,
+    outAlphas: FloatArray? = null
+) {
+    outCameras.clear()
+    if (!isRouteInProgress || (!speedCamEnabled && !redLightCamEnabled) || maxCount <= 0) {
+        return
     }
-    val effectivePromoted = when {
-        inlinePromoted.isEmpty() -> promotedRlcCameras
-        promotedRlcCameras.isEmpty() -> inlinePromoted
-        else -> promotedRlcCameras + inlinePromoted
-    }
-    val mergedBase = if (trafficCameras.isEmpty() &&
-        detectorGpsPois.isEmpty() &&
-        effectivePromoted.isEmpty()
-    ) {
-        emptyList()
-    } else {
-        TrafficCameraRepository.mergedCachedAndLiveCameras(
-            cachedCameras = trafficCameras,
-            liveSabreAlerts = emptyList(),
-            detectorGpsPois = detectorGpsPois,
-            promotedRlcCameras = effectivePromoted
+    val mergedBase = preMergedBase ?: run {
+        val effectivePromoted = resolveEffectivePhonePromotedRlcCameras(
+            trafficCameras = trafficCameras,
+            promotedRlcCameras = promotedRlcCameras
         )
+        if (trafficCameras.isEmpty() &&
+            detectorGpsPois.isEmpty() &&
+            effectivePromoted.isEmpty()
+        ) {
+            emptyList()
+        } else {
+            TrafficCameraRepository.mergedCachedAndLiveCameras(
+                cachedCameras = trafficCameras,
+                liveSabreAlerts = emptyList(),
+                detectorGpsPois = detectorGpsPois,
+                promotedRlcCameras = effectivePromoted
+            )
+        }
     }
+    if (mergedBase.isEmpty() && activePhoneRlcCameras.isEmpty()) return
+
     val safeRadius = if (dedupRadiusMeters.isFinite() && dedupRadiusMeters > 0.0) {
         dedupRadiusMeters
     } else {
         PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS
     }
-    val combinedCandidates = ArrayList<TrafficCamera>(mergedBase.size + activePhoneRlcCameras.size)
+    val totalCapacity = mergedBase.size + activePhoneRlcCameras.size
+    val combinedCandidates = ArrayList<TrafficCamera>(totalCapacity)
+
+    // Determine cos(lat)-scaled spatial cell size across finite coordinates (falling back to
+    // linear scan only for extreme polar > 85 deg or antimeridian > 179.5 deg coordinates).
+    var maxAbsLat = 0.0
+    var useLinearSpatialFallback = safeRadius > 50_000.0
+    fun inspectLatLngForGrid(lat: Double, lng: Double) {
+        if (!lat.isFinite() || !lng.isFinite()) return
+        val absLat = abs(lat)
+        if (absLat > 85.0 || abs(lng) > 179.5) {
+            useLinearSpatialFallback = true
+        } else if (absLat > maxAbsLat) {
+            maxAbsLat = absLat
+        }
+    }
     for (i in 0 until activePhoneRlcCameras.size) {
-        combinedCandidates.add(activePhoneRlcCameras[i])
+        val c = activePhoneRlcCameras[i]
+        inspectLatLngForGrid(c.lat, c.lng)
     }
     for (i in 0 until mergedBase.size) {
-        val candidate = mergedBase[i]
-        val existingIdx = combinedCandidates.indexOfFirst { existing ->
-            (existing.id.isNotBlank() && existing.id == candidate.id) ||
-                (existing.type == candidate.type &&
-                    existing.lat.isFinite() && existing.lng.isFinite() &&
-                    candidate.lat.isFinite() && candidate.lng.isFinite() &&
-                    AheadFilter.haversineMeters(
-                        LatLngPoint(existing.lat, existing.lng),
-                        LatLngPoint(candidate.lat, candidate.lng)
-                    ) <= safeRadius)
+        val c = mergedBase[i]
+        inspectLatLngForGrid(c.lat, c.lng)
+    }
+
+    val latCellDeg = maxOf(1e-5, safeRadius / 111_000.0)
+    val minCosLat = cos(Math.toRadians(maxAbsLat.coerceIn(0.0, 85.0))).coerceAtLeast(0.08)
+    val lngCellDeg = maxOf(1e-5, safeRadius / (111_000.0 * minCosLat))
+    val firstIndexById = HashMap<String, Int>(totalCapacity)
+    val spatialGrid = if (useLinearSpatialFallback) {
+        null
+    } else {
+        HashMap<Long, ArrayList<Int>>(totalCapacity)
+    }
+
+    fun gridCellKey(cx: Int, cy: Int): Long =
+        (cx.toLong() shl 32) xor (cy.toLong() and 0xFFFF_FFFFL)
+
+    fun registerCandidateInIndex(cam: TrafficCamera, index: Int) {
+        if (cam.id.isNotBlank() && !firstIndexById.containsKey(cam.id)) {
+            firstIndexById[cam.id] = index
         }
-        if (existingIdx >= 0) {
-            val prior = combinedCandidates[existingIdx]
+        if (spatialGrid != null && cam.lat.isFinite() && cam.lng.isFinite()) {
+            val cx = floor(cam.lat / latCellDeg).toInt()
+            val cy = floor(cam.lng / lngCellDeg).toInt()
+            spatialGrid.getOrPut(gridCellKey(cx, cy)) { ArrayList(2) }.add(index)
+        }
+    }
+
+    for (i in 0 until activePhoneRlcCameras.size) {
+        val rlc = activePhoneRlcCameras[i]
+        val idx = combinedCandidates.size
+        combinedCandidates.add(rlc)
+        registerCandidateInIndex(rlc, idx)
+    }
+
+    for (i in 0 until mergedBase.size) {
+        val candidate = mergedBase[i]
+        var minMatchIdx = Int.MAX_VALUE
+        if (candidate.id.isNotBlank()) {
+            firstIndexById[candidate.id]?.let { idIdx ->
+                minMatchIdx = idIdx
+            }
+        }
+        if (minMatchIdx > 0 && candidate.lat.isFinite() && candidate.lng.isFinite()) {
+            val candidatePt = LatLngPoint(candidate.lat, candidate.lng)
+            if (spatialGrid != null) {
+                val cx = floor(candidate.lat / latCellDeg).toInt()
+                val cy = floor(candidate.lng / lngCellDeg).toInt()
+                for (dx in -1..1) {
+                    for (dy in -1..1) {
+                        val bucket = spatialGrid[gridCellKey(cx + dx, cy + dy)] ?: continue
+                        for (b in 0 until bucket.size) {
+                            val idx = bucket[b]
+                            // Bucket indices are strictly ascending; once idx >= minMatchIdx no later entry can beat it.
+                            if (idx >= minMatchIdx) break
+                            val existing = combinedCandidates[idx]
+                            if (existing.type == candidate.type &&
+                                AheadFilter.haversineMeters(
+                                    LatLngPoint(existing.lat, existing.lng),
+                                    candidatePt
+                                ) <= safeRadius
+                            ) {
+                                minMatchIdx = idx
+                                break
+                            }
+                        }
+                    }
+                }
+            } else {
+                val scanLimit = minOf(combinedCandidates.size, minMatchIdx)
+                for (idx in 0 until scanLimit) {
+                    val existing = combinedCandidates[idx]
+                    if (existing.type == candidate.type &&
+                        existing.lat.isFinite() &&
+                        existing.lng.isFinite() &&
+                        AheadFilter.haversineMeters(
+                            LatLngPoint(existing.lat, existing.lng),
+                            candidatePt
+                        ) <= safeRadius
+                    ) {
+                        minMatchIdx = idx
+                        break
+                    }
+                }
+            }
+        }
+
+        if (minMatchIdx != Int.MAX_VALUE) {
+            val prior = combinedCandidates[minMatchIdx]
             if (!prior.mrcdVerified && candidate.mrcdVerified) {
-                combinedCandidates[existingIdx] = prior.copy(
+                combinedCandidates[minMatchIdx] = prior.copy(
                     mrcdVerified = true,
                     promotedFromRoadControlId = prior.promotedFromRoadControlId
                         ?: candidate.promotedFromRoadControlId
                 )
             }
         } else {
+            val newIdx = combinedCandidates.size
             combinedCandidates.add(candidate)
+            registerCandidateInIndex(candidate, newIdx)
         }
     }
-    if (combinedCandidates.isEmpty()) return emptyList()
+    if (combinedCandidates.isEmpty()) return
 
     val effectiveProjection = routeProjection
         ?: if (routePoints.size >= 2) RouteProjectionCache(routePoints) else null
-    val eligible = ArrayList<TrafficCamera>(combinedCandidates.size)
+    val hasValidCarPoint = carPoint != null && carPoint.lat.isFinite() && carPoint.lng.isFinite()
+    val carRouteProgressMeters = if (hasValidCarPoint &&
+        effectiveProjection != null &&
+        effectiveProjection.route.size >= 2
+    ) {
+        effectiveProjection.projectCarWindowed(carPoint!!)?.first
+    } else {
+        null
+    }
+
+    val eligibleCameras = ArrayList<TrafficCamera>(combinedCandidates.size)
+    val eligibleAlphas = FloatArray(combinedCandidates.size)
+    val eligibleDistances = if (hasValidCarPoint) DoubleArray(combinedCandidates.size) else null
+
     for (i in 0 until combinedCandidates.size) {
         val cam = combinedCandidates[i]
         if (cam.id.isBlank()) continue
@@ -529,56 +1097,76 @@ internal fun resolvePhoneRenderableTrafficCameras(
                 carHeadingDeg = carHeadingDeg,
                 routePoints = routePoints,
                 dedupRadiusMeters = safeRadius,
-                routeProjection = effectiveProjection
-            )
-        ) {
-            continue
-        }
-        if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                eventLat = cam.lat,
-                eventLng = cam.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints,
                 routeProjection = effectiveProjection,
-                eventKey = cam.id
+                precomputedCarRouteProgressMeters = carRouteProgressMeters
             )
         ) {
             continue
         }
-        val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+        val precomputedDist = if (hasValidCarPoint) {
+            AheadFilter.haversineMeters(carPoint!!, LatLngPoint(cam.lat, cam.lng))
+        } else {
+            null
+        }
+        val fadeAlpha = resolvePhoneEventAlphaIfVisible(
             eventLat = cam.lat,
             eventLng = cam.lng,
             carPoint = carPoint,
             carHeadingDeg = carHeadingDeg,
             routePoints = routePoints,
             routeProjection = effectiveProjection,
-            eventKey = cam.id
-        )
-        if (fadeAlpha <= 0.01f) continue
-        eligible.add(cam)
+            eventKey = cam.id,
+            mrcdVerified = cam.mrcdVerified,
+            baseAlpha = 1.0f,
+            minVisibleAlpha = 0.01f,
+            precomputedCarRouteProgressMeters = carRouteProgressMeters,
+            precomputedDistanceToCarMeters = precomputedDist
+        ) ?: continue
+
+        val slot = eligibleCameras.size
+        eligibleCameras.add(cam)
+        eligibleAlphas[slot] = fadeAlpha
+        if (eligibleDistances != null && precomputedDist != null) {
+            eligibleDistances[slot] = precomputedDist
+        }
     }
-    if (eligible.size > maxCount) {
-        eligible.sortWith { a, b ->
-            if (a.mrcdVerified != b.mrcdVerified) {
-                if (a.mrcdVerified) -1 else 1
-            } else if (carPoint != null) {
-                val da = AheadFilter.haversineMeters(carPoint, LatLngPoint(a.lat, a.lng))
-                val db = AheadFilter.haversineMeters(carPoint, LatLngPoint(b.lat, b.lng))
-                da.compareTo(db)
-            } else {
-                val aRlc = a.type == TrafficCameraType.RED_LIGHT_CAMERA || a.type == TrafficCameraType.COMBINED
-                val bRlc = b.type == TrafficCameraType.RED_LIGHT_CAMERA || b.type == TrafficCameraType.COMBINED
-                if (aRlc != bRlc) {
-                    if (aRlc) -1 else 1
-                } else {
-                    0
-                }
+
+    val eligibleCount = eligibleCameras.size
+    if (eligibleCount <= maxCount) {
+        for (i in 0 until eligibleCount) {
+            outCameras.add(eligibleCameras[i])
+            if (outAlphas != null && i < outAlphas.size) {
+                outAlphas[i] = eligibleAlphas[i]
             }
         }
-        return ArrayList(eligible.subList(0, maxCount))
+        return
     }
-    return eligible
+
+    val orderIndices = Array(eligibleCount) { it }
+    orderIndices.sortWith { idxA, idxB ->
+        val a = eligibleCameras[idxA]
+        val b = eligibleCameras[idxB]
+        if (a.mrcdVerified != b.mrcdVerified) {
+            if (a.mrcdVerified) -1 else 1
+        } else if (eligibleDistances != null) {
+            eligibleDistances[idxA].compareTo(eligibleDistances[idxB])
+        } else {
+            val aRlc = a.type == TrafficCameraType.RED_LIGHT_CAMERA || a.type == TrafficCameraType.COMBINED
+            val bRlc = b.type == TrafficCameraType.RED_LIGHT_CAMERA || b.type == TrafficCameraType.COMBINED
+            if (aRlc != bRlc) {
+                if (aRlc) -1 else 1
+            } else {
+                0
+            }
+        }
+    }
+    for (i in 0 until maxCount) {
+        val srcIdx = orderIndices[i]
+        outCameras.add(eligibleCameras[srcIdx])
+        if (outAlphas != null && i < outAlphas.size) {
+            outAlphas[i] = eligibleAlphas[srcIdx]
+        }
+    }
 }
 internal const val PHONE_COMPACT_CAR_MIN_DP = 24f
 internal const val PHONE_COMPACT_CAR_MAX_DP = 28f
@@ -726,6 +1314,24 @@ internal data class RoadControlDrawableCacheKey(
     val sizePx: Int
 )
 
+internal typealias PhoneRoadControlDrawableKey = RoadControlDrawableCacheKey
+
+/**
+ * Canonicalizes [RoadControlDrawableCacheKey] across parameters that do not alter
+ * [createPhoneRoadControlDrawable] bitmap rendering (`useDarkMap = false`, `isUserLocked = false`).
+ */
+internal fun canonicalPhoneRoadControlDrawableKey(
+    type: RoadControlType,
+    sizePx: Int,
+    isLearned: Boolean
+): PhoneRoadControlDrawableKey = RoadControlDrawableCacheKey(
+    controlType = type,
+    useDarkMap = false,
+    isUserLocked = false,
+    isLearned = isLearned,
+    sizePx = sizePx
+)
+
 internal data class SabreDrawableCacheKey(
     val alertType: SabreAlertType,
     val subtypeBucket: String,
@@ -734,11 +1340,236 @@ internal data class SabreDrawableCacheKey(
     val sizePx: Int
 )
 
+/**
+ * Canonicalizes [SabreDrawableCacheKey] by [WzSabreMarkerDrawables.visualKindFor] (`POLICE_SIREN`
+ * vs `WARNING_TRIANGLE`) with `subtypeBucket = ""` and `useDarkMap = false` so identical marker
+ * bitmaps are shared across subtypes and day/night map toggles without String allocations.
+ */
+internal fun canonicalPhoneSabreDrawableKey(
+    alertType: SabreAlertType,
+    isDismissed: Boolean,
+    markerSizePx: Int
+): SabreDrawableCacheKey {
+    val canonicalType = when (WzSabreMarkerDrawables.visualKindFor(alertType)) {
+        WzSabreMarkerDrawables.MarkerVisualKind.POLICE_SIREN -> SabreAlertType.POLICE
+        WzSabreMarkerDrawables.MarkerVisualKind.WARNING_TRIANGLE -> SabreAlertType.HAZARD
+    }
+    return SabreDrawableCacheKey(
+        alertType = canonicalType,
+        subtypeBucket = "",
+        useDarkMap = false,
+        dismissed = isDismissed,
+        sizePx = markerSizePx
+    )
+}
+
 internal data class PhoneCameraDrawableCacheKey(
     val cameraType: TrafficCameraType,
     val mrcdVerified: Boolean,
     val sizePx: Int
 )
+
+internal const val PHONE_CAR_POSE_LAT_LNG_EPSILON_DEG: Double = 1e-6
+internal const val PHONE_CAR_POSE_HEADING_EPSILON_DEG: Float = 0.25f
+
+/**
+ * Pure-JVM z-order check returning `true` only when `carMarker` is not already seated at its
+ * target overlay slot (`firstRoutePillIdx - 1` when route callout pills exist, else `overlayCount - 1`).
+ */
+internal fun shouldReorderCarMarkerToTargetSlot(
+    overlayCount: Int,
+    currentCarIdx: Int,
+    firstRoutePillIdx: Int
+): Boolean {
+    if (overlayCount <= 0 || currentCarIdx !in 0 until overlayCount) return true
+    val targetIdx = if (firstRoutePillIdx in 0 until overlayCount) {
+        firstRoutePillIdx - 1
+    } else {
+        overlayCount - 1
+    }
+    return currentCarIdx != targetIdx
+}
+
+internal fun isPhoneCarPoseUnchanged(
+    prevLat: Double,
+    prevLng: Double,
+    prevRotationDeg: Float,
+    nextLat: Double,
+    nextLng: Double,
+    nextRotationDeg: Float,
+    latLngEpsilonDeg: Double = PHONE_CAR_POSE_LAT_LNG_EPSILON_DEG,
+    headingEpsilonDeg: Float = PHONE_CAR_POSE_HEADING_EPSILON_DEG
+): Boolean {
+    if (!prevLat.isFinite() || !prevLng.isFinite() || !prevRotationDeg.isFinite()) return false
+    if (!nextLat.isFinite() || !nextLng.isFinite() || !nextRotationDeg.isFinite()) return false
+    if (abs(nextLat - prevLat) >= latLngEpsilonDeg) return false
+    if (abs(nextLng - prevLng) >= latLngEpsilonDeg) return false
+    var rotDiff = abs((nextRotationDeg - prevRotationDeg) % 360f)
+    if (rotDiff > 180f) rotDiff = 360f - rotDiff
+    return rotDiff < headingEpsilonDeg
+}
+
+internal data class PhoneCarAvatarDrawableCacheKey(
+    val markerIdentity: Int,
+    val scaledAvatarPx: Int,
+    val densityDpi: Int,
+    val avatarAppearance: VehicleAvatarAppearance,
+    val convertibleTopDown: Boolean,
+    val vehicleHeadlightsOn: Boolean,
+    val isDeadReckoning: Boolean,
+    val runtimeThemeSignature: String,
+    val ambientWeather: AmbientWeatherSnapshot?,
+    val hasLiveBogeyOrPoliceAlert: Boolean,
+    val alertFlashesAllowed: Boolean,
+    val themeAlertFlashOn: Boolean,
+    val mysteryFrame: MysteryAnimationFrame,
+    val banditRenderState: BanditAvatarRenderState,
+    val reactiveEffects: ReactiveAvatarEffectsState,
+    val isPitWallActive: Boolean = false
+)
+
+internal class PhoneCarAvatarRenderCacheState {
+    var lastStyledMarker: Marker? = null
+    var lastExclusionOverlay: Overlay? = null
+    var lastDrawableKey: PhoneCarAvatarDrawableCacheKey? = null
+    var lastDrawable: Drawable? = null
+    var hasAppliedPose: Boolean = false
+    var lastAppliedLat: Double = Double.NaN
+    var lastAppliedLng: Double = Double.NaN
+    var lastAppliedRotationDeg: Float = Float.NaN
+
+    fun resetPose() {
+        hasAppliedPose = false
+        lastExclusionOverlay = null
+        lastAppliedLat = Double.NaN
+        lastAppliedLng = Double.NaN
+        lastAppliedRotationDeg = Float.NaN
+    }
+
+    fun clear() {
+        lastStyledMarker = null
+        lastDrawableKey = null
+        lastDrawable = null
+        resetPose()
+    }
+}
+
+internal data class PhoneAlternativePlanSignature(
+    val pointsSignature: Long,
+    val pointsSize: Int,
+    val totalDistanceMeters: Int,
+    val totalDurationSeconds: Int,
+    val trafficSectionsHash: Int
+)
+
+internal data class PhoneRouteOverlaySignature(
+    val resolvedActivePointsSignature: Long,
+    val resolvedActivePointsSize: Int,
+    val alternativePlanSignatures: List<PhoneAlternativePlanSignature>,
+    val selectedRouteIndex: Int,
+    val threatRouteSegmentsHash: Int,
+    val isRouteOverviewMode: Boolean,
+    val isDarkMap: Boolean,
+    val mapStyleMode: MapStyleMode,
+    val destinationPlaceId: String?,
+    val destinationLatBits: Long,
+    val destinationLngBits: Long,
+    val densityBucket: Int,
+    val activeRouteColorArgb: Int,
+    val hasActiveRoute: Boolean,
+    val fallbackStartLatBits: Long = 0L,
+    val fallbackStartLngBits: Long = 0L
+)
+
+internal fun resolvePhoneActiveRoutePoints(
+    routeAlternatives: List<OpenRoutePlan>,
+    selectedRouteIndex: Int,
+    fallbackRoutePoints: List<LatLngPoint>
+): List<LatLngPoint> {
+    val clampedSelectedIdx = if (routeAlternatives.isNotEmpty()) {
+        selectedRouteIndex.coerceIn(0, routeAlternatives.lastIndex)
+    } else {
+        0
+    }
+    val activePlan = routeAlternatives.getOrNull(clampedSelectedIdx)
+    return activePlan?.points?.takeIf { it.size >= 2 } ?: fallbackRoutePoints
+}
+
+internal const val PHONE_ACTIVE_ROUTE_DEFAULT_CYAN_ARGB: Int = 0xFF00E5FF.toInt()
+
+internal fun computePhoneRouteOverlaySignature(
+    rawActivePts: List<LatLngPoint>,
+    routeAlternatives: List<OpenRoutePlan>,
+    selectedRouteIndex: Int,
+    threatRouteSegments: List<ThreatRouteSegment> = emptyList(),
+    isRouteOverviewMode: Boolean = true,
+    isDarkMap: Boolean,
+    mapStyleMode: MapStyleMode,
+    activeDestination: RouteDestination?,
+    density: Float,
+    activeRouteColorArgb: Int = PHONE_ACTIVE_ROUTE_DEFAULT_CYAN_ARGB,
+    hasActiveRoute: Boolean = routeAlternatives.isNotEmpty() || rawActivePts.size >= 2 || activeDestination != null,
+    fallbackStartPoint: LatLngPoint? = null
+): PhoneRouteOverlaySignature {
+    val altSignatures = if (routeAlternatives.isEmpty()) {
+        emptyList()
+    } else {
+        ArrayList<PhoneAlternativePlanSignature>(routeAlternatives.size).apply {
+            for (i in 0 until routeAlternatives.size) {
+                val plan = routeAlternatives[i]
+                var trafficHash = plan.trafficSections.size
+                for (t in 0 until plan.trafficSections.size) {
+                    val sec = plan.trafficSections[t]
+                    trafficHash = 31 * trafficHash + sec.startPointIndex
+                    trafficHash = 31 * trafficHash + sec.endPointIndex
+                    trafficHash = 31 * trafficHash + sec.delaySeconds
+                }
+                add(
+                    PhoneAlternativePlanSignature(
+                        pointsSignature = RouteProjectionCache.computeRouteSignature(plan.points),
+                        pointsSize = plan.points.size,
+                        totalDistanceMeters = plan.totalDistanceMeters,
+                        totalDurationSeconds = plan.totalDurationSeconds,
+                        trafficSectionsHash = trafficHash
+                    )
+                )
+            }
+        }
+    }
+    var threatHash = threatRouteSegments.size
+    for (i in 0 until threatRouteSegments.size) {
+        val seg = threatRouteSegments[i]
+        threatHash = 31 * threatHash + RouteProjectionCache.computeRouteSignature(seg.points).hashCode()
+        threatHash = 31 * threatHash + seg.points.size
+        threatHash = 31 * threatHash + seg.riskTier.ordinal
+        threatHash = 31 * threatHash + (seg.reason?.hashCode() ?: 0)
+    }
+    val clampedSelectedIdx = if (routeAlternatives.isNotEmpty()) {
+        selectedRouteIndex.coerceIn(0, routeAlternatives.lastIndex)
+    } else {
+        0
+    }
+    val densityBucket = (density.coerceAtLeast(1f) * 100f).roundToInt()
+    val effectiveFallbackStart = if (rawActivePts.isEmpty() && hasActiveRoute) fallbackStartPoint else null
+    return PhoneRouteOverlaySignature(
+        resolvedActivePointsSignature = RouteProjectionCache.computeRouteSignature(rawActivePts),
+        resolvedActivePointsSize = rawActivePts.size,
+        alternativePlanSignatures = altSignatures,
+        selectedRouteIndex = clampedSelectedIdx,
+        threatRouteSegmentsHash = threatHash,
+        isRouteOverviewMode = isRouteOverviewMode,
+        isDarkMap = isDarkMap,
+        mapStyleMode = mapStyleMode,
+        destinationPlaceId = activeDestination?.placeId,
+        destinationLatBits = activeDestination?.lat?.toRawBits() ?: 0L,
+        destinationLngBits = activeDestination?.lng?.toRawBits() ?: 0L,
+        densityBucket = densityBucket,
+        activeRouteColorArgb = activeRouteColorArgb,
+        hasActiveRoute = hasActiveRoute,
+        fallbackStartLatBits = effectiveFallbackStart?.lat?.toRawBits() ?: 0L,
+        fallbackStartLngBits = effectiveFallbackStart?.lng?.toRawBits() ?: 0L
+    )
+}
 
 internal class PooledRoadControlLayerState {
     val pool = ArrayList<Marker>(MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
@@ -1255,12 +2086,15 @@ internal fun RouteOverviewMapCanvas(
     val breadcrumbOverlays = remember { mutableListOf<Polyline>() }
     var lastBreadcrumbSignature by remember { mutableStateOf<Int?>(null) }
     val routeOverlays = remember { mutableListOf<Overlay>() }
+    val lastRouteOverlaySignatureHolder = remember { arrayOfNulls<PhoneRouteOverlaySignature>(1) }
     val routeGeometryCleanCache = remember {
         CarMapOverlayRenderer.PlannedRouteGeometryCleanCache(maxEntries = 12)
     }
     val sabrePoolState = remember { PooledSabreLayerState() }
     val roadControlPoolState = remember { PooledRoadControlLayerState() }
     val cameraPoolState = remember { PooledPhoneCameraLayerState() }
+    val cameraMergeMemo = remember { PhoneCameraMergeMemo() }
+    val carAvatarCacheState = remember { PhoneCarAvatarRenderCacheState() }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
     var parkedPinMarker by remember { mutableStateOf<Marker?>(null) }
     var parkedPinDrawableCache by remember { mutableStateOf<Triple<Boolean, Int, Drawable>?>(null) }
@@ -1408,8 +2242,10 @@ internal fun RouteOverviewMapCanvas(
                 mapView.overlays.remove(marker)
             }
             carMarker = null
+            carAvatarCacheState.clear()
             routeOverlays.forEach { mapView.overlays.remove(it) }
             routeOverlays.clear()
+            lastRouteOverlaySignatureHolder[0] = null
             routeGeometryCleanCache.clear()
             breadcrumbOverlays.forEach { mapView.overlays.remove(it) }
             breadcrumbOverlays.clear()
@@ -1417,6 +2253,7 @@ internal fun RouteOverviewMapCanvas(
             roadControlPoolState.dispose(mapView)
             sabrePoolState.dispose(mapView)
             cameraPoolState.dispose(mapView)
+            cameraMergeMemo.clear()
             labelsTileOverlay?.let { existing ->
                 runCatching { existing.onDetach(mapView) }
                 mapView.overlays.remove(existing)
@@ -1434,10 +2271,13 @@ internal fun RouteOverviewMapCanvas(
         if (!shouldKeepMapActive) {
             headingSession.reset()
             previousLocation = null
+            carAvatarCacheState.resetPose()
+            lastRouteOverlaySignatureHolder[0] = null
             lastBreadcrumbSignature = null
             roadControlPoolState.lastSignature = null
             sabrePoolState.lastSignature = null
             cameraPoolState.lastSignature = null
+            cameraMergeMemo.clear()
             runCatching {
                 mapView.setUseDataConnection(false)
                 mapView.onPause()
@@ -1493,6 +2333,7 @@ internal fun RouteOverviewMapCanvas(
 
     // Render shared top-down vehicle avatar puck (matching model, paint, stripes, headlights & DR badge)
     val vehicleHeadlightsOn = remember(
+        shouldKeepMapActive,
         settings.machEHeadlightMode,
         settings.headlightSolarOffsetMinutes,
         useDarkMap,
@@ -1502,15 +2343,19 @@ internal fun RouteOverviewMapCanvas(
         settings.lastValidGpsLng,
         ambientWeather?.isPrecipitating
     ) {
-        MachEHeadlightController.shouldEnableHeadlights(
-            mode = settings.machEHeadlightMode,
-            offsetMinutes = settings.headlightSolarOffsetMinutes,
-            location = currentLocation,
-            carIsDarkMode = useDarkMap,
-            persistedLatitude = settings.lastValidGpsLat,
-            persistedLongitude = settings.lastValidGpsLng,
-            isPrecipitating = ambientWeather?.isPrecipitating == true
-        )
+        if (!shouldKeepMapActive) {
+            false
+        } else {
+            MachEHeadlightController.shouldEnableHeadlights(
+                mode = settings.machEHeadlightMode,
+                offsetMinutes = settings.headlightSolarOffsetMinutes,
+                location = currentLocation,
+                carIsDarkMode = useDarkMap,
+                persistedLatitude = settings.lastValidGpsLat,
+                persistedLongitude = settings.lastValidGpsLng,
+                isPrecipitating = ambientWeather?.isPrecipitating == true
+            )
+        }
     }
 
     val liveSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
@@ -1546,24 +2391,27 @@ internal fun RouteOverviewMapCanvas(
     }
     val currentCarHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         ?: headingSession.currentHeadingDeg?.toDouble()
-    var cachedRouteProjection by remember { mutableStateOf<RouteProjectionCache?>(null) }
-    val routeProjection = remember(routePoints) {
-        if (routePoints.size < 2) {
-            cachedRouteProjection = null
+    val cachedRouteProjectionHolder = remember { arrayOfNulls<RouteProjectionCache>(1) }
+    val routeProjection = remember(shouldKeepMapActive, routePoints) {
+        if (!shouldKeepMapActive) {
+            null
+        } else if (routePoints.size < 2) {
+            cachedRouteProjectionHolder[0] = null
             null
         } else {
             val sig = RouteProjectionCache.computeRouteSignature(routePoints)
-            val existing = cachedRouteProjection
+            val existing = cachedRouteProjectionHolder[0]
             if (existing != null && existing.routeSignature == sig && existing.route.size == routePoints.size) {
                 existing
             } else {
                 RouteProjectionCache(route = routePoints, routeSignature = sig).also {
-                    cachedRouteProjection = it
+                    cachedRouteProjectionHolder[0] = it
                 }
             }
         }
     }
     val filteredPhoneMapAlerts = remember(
+        shouldKeepMapActive,
         isRouteInProgress,
         sabreAlerts,
         currentCarPoint,
@@ -1572,41 +2420,107 @@ internal fun RouteOverviewMapCanvas(
         routeProjection,
         alertClockEpochMs
     ) {
-        PhoneNavigateMapAlertFilter.filterActiveRouteAlerts(
-            isRouteInProgress = isRouteInProgress,
-            alerts = sabreAlerts,
-            carPoint = currentCarPoint,
-            carHeadingDeg = currentCarHeadingDeg,
-            routePoints = routePoints,
-            nowEpochMs = alertClockEpochMs,
-            routeProjection = routeProjection
-        )
+        if (!shouldKeepMapActive || !isRouteInProgress) {
+            emptyList()
+        } else {
+            PhoneNavigateMapAlertFilter.filterActiveRouteAlerts(
+                isRouteInProgress = true,
+                alerts = sabreAlerts,
+                carPoint = currentCarPoint,
+                carHeadingDeg = currentCarHeadingDeg,
+                routePoints = routePoints,
+                nowEpochMs = alertClockEpochMs,
+                routeProjection = routeProjection
+            )
+        }
     }
-    val activePhoneRlcCameras = remember(
+    val cameraMergeNowMs = remember(shouldKeepMapActive, liveCarTickSec) {
+        if (shouldKeepMapActive) System.currentTimeMillis() else 0L
+    }
+    val effectivePromotedRlcCameras = remember(
+        shouldKeepMapActive,
+        trafficCameras,
+        promotedRlcCameras
+    ) {
+        if (!shouldKeepMapActive) {
+            emptyList()
+        } else {
+            resolveEffectivePhonePromotedRlcCameras(
+                trafficCameras = trafficCameras,
+                promotedRlcCameras = promotedRlcCameras
+            )
+        }
+    }
+    val preMergedBaseCameras = remember(
+        shouldKeepMapActive,
+        isRouteInProgress,
+        settings.speedCameraAlertsEnabled,
+        settings.redLightCameraAlertsEnabled,
+        trafficCameras,
+        detectorGpsPois,
+        effectivePromotedRlcCameras,
+        cameraMergeNowMs
+    ) {
+        if (!shouldKeepMapActive ||
+            !isRouteInProgress ||
+            (!settings.speedCameraAlertsEnabled && !settings.redLightCameraAlertsEnabled)
+        ) {
+            emptyList()
+        } else {
+            cameraMergeMemo.resolveMergedBase(
+                trafficCameras = trafficCameras,
+                detectorGpsPois = detectorGpsPois,
+                effectivePromoted = effectivePromotedRlcCameras,
+                nowMs = cameraMergeNowMs
+            )
+        }
+    }
+    val preMergedLiveCamerasForRlc = remember(
+        shouldKeepMapActive,
         isRouteInProgress,
         settings.redLightCameraAlertsEnabled,
         trafficCameras,
-        promotedRlcCameras,
         detectorGpsPois,
+        effectivePromotedRlcCameras,
         filteredPhoneMapAlerts,
+        cameraMergeNowMs
+    ) {
+        if (!shouldKeepMapActive || !isRouteInProgress || !settings.redLightCameraAlertsEnabled) {
+            emptyList()
+        } else {
+            cameraMergeMemo.resolveMergedWithLive(
+                trafficCameras = trafficCameras,
+                detectorGpsPois = detectorGpsPois,
+                effectivePromoted = effectivePromotedRlcCameras,
+                liveSabreAlerts = filteredPhoneMapAlerts,
+                nowMs = cameraMergeNowMs
+            )
+        }
+    }
+    val activePhoneRlcCameras = remember(
+        shouldKeepMapActive,
+        isRouteInProgress,
+        settings.redLightCameraAlertsEnabled,
+        preMergedLiveCamerasForRlc,
         currentCarPoint,
         currentCarHeadingDeg,
         routePoints,
         routeProjection
     ) {
-        if (!isRouteInProgress) {
+        if (!shouldKeepMapActive || !isRouteInProgress || !settings.redLightCameraAlertsEnabled) {
             emptyList()
         } else {
             resolvePhoneActiveRlcCamerasForRoadControlFilter(
                 trafficCameras = trafficCameras,
                 detectorGpsPois = detectorGpsPois,
                 filteredSabreAlerts = filteredPhoneMapAlerts,
-                redLightCamEnabled = settings.redLightCameraAlertsEnabled,
+                redLightCamEnabled = true,
                 carPoint = currentCarPoint,
                 carHeadingDeg = currentCarHeadingDeg,
                 routePoints = routePoints,
                 promotedRlcCameras = promotedRlcCameras,
-                routeProjection = routeProjection
+                routeProjection = routeProjection,
+                preMergedCameras = preMergedLiveCamerasForRlc
             )
         }
     }
@@ -1625,13 +2539,14 @@ internal fun RouteOverviewMapCanvas(
         }
     }
     val hasLiveBogeyOrPoliceAlert = remember(
+        shouldKeepMapActive,
         isRouteInProgress,
         activeRadarAlert,
         activeThreatUiState,
         bandDashboard,
         filteredPhoneMapAlerts
     ) {
-        if (!isRouteInProgress) {
+        if (!shouldKeepMapActive || !isRouteInProgress) {
             false
         } else {
             MysteryAnimationFrame.hasActiveBogeyOrPoliceAlert(
@@ -1662,13 +2577,14 @@ internal fun RouteOverviewMapCanvas(
         }
     }
     val hasLiveReactiveAlert = remember(
+        shouldKeepMapActive,
         isRouteInProgress,
         activeRadarAlert,
         activeThreatUiState,
         bandDashboard,
         filteredPhoneMapAlerts
     ) {
-        if (!isRouteInProgress) {
+        if (!shouldKeepMapActive || !isRouteInProgress) {
             false
         } else {
             ReactiveAvatarEffectsState.hasActiveBogeyOrSabreAlert(
@@ -1836,31 +2752,6 @@ internal fun RouteOverviewMapCanvas(
             delay(intervalMs)
         }
     }
-    val pitWallRainLightState = remember(
-        runtimeTheme.isPitWallVectorAvatarActive,
-        isPitWallWetTrack,
-        hasPitWallBogeyOrGhostTail,
-        alertFlashesAllowed,
-        pitWallRainLightNowMs
-    ) {
-        if (!runtimeTheme.isPitWallVectorAvatarActive) {
-            com.example.overlays.PitWallVehicleAvatarRenderer.RainLightRenderState(
-                mode = com.example.overlays.PitWallVehicleAvatarRenderer.RainLightMode.OFF,
-                intensityBucket = 0
-            )
-        } else {
-            com.example.overlays.PitWallVehicleAvatarRenderer.resolveRainLightState(
-                isWetTrack = isPitWallWetTrack,
-                hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
-                alertFlashesAllowed = alertFlashesAllowed,
-                nowMs = if (pitWallRainLightNowMs > 0L) {
-                    pitWallRainLightNowMs
-                } else {
-                    System.currentTimeMillis()
-                }
-            )
-        }
-    }
 
     val needsThemeAlertFlash = remember(runtimeTheme, hasLiveBogeyOrPoliceAlert, alertFlashesAllowed, shouldKeepMapActive) {
         shouldKeepMapActive && com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
@@ -1910,74 +2801,16 @@ internal fun RouteOverviewMapCanvas(
     ) {
         if (!shouldKeepMapActive) return@LaunchedEffect
         val loc = latestCurrentLocation ?: return@LaunchedEffect
-        val geo = GeoPoint(loc.latitude, loc.longitude)
-        val avatarPoint = LatLngPoint(loc.latitude, loc.longitude)
-        (labelsTileOverlay as? TomTomVectorLabelOverlay)?.updateVehicleAvatarExclusion(
-            location = avatarPoint,
-            radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
-        )
-        // Compact ~0.65x (24-28 dp) live car icon, scaled down to 0.75x at overview zoom < 13.0
-        val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val normalizedCarScale = activeMapIconScale.coerceIn(0.8f, 1.3f)
-        val compactCarDp = (26f * (0.85f + 0.15f * normalizedCarScale))
-            .coerceIn(PHONE_COMPACT_CAR_MIN_DP, PHONE_COMPACT_CAR_MAX_DP)
-        val overviewScaledCarDp = compactCarDp * phoneCarOverviewScale
-        val scaledPhoneAvatarPx = (overviewScaledCarDp * phoneDensity).roundToInt().coerceAtLeast(18)
-        val customThemeDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
-            context = context,
-            runtimeTheme = runtimeTheme,
-            pixelSizePx = scaledPhoneAvatarPx,
-            headlightsOn = vehicleHeadlightsOn,
-            weather = ambientWeather,
-            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
-            alertFlashOn = themeAlertFlashOn,
-            alertFlashesAllowed = alertFlashesAllowed
-        )
-        val pitWallDrawable = if (customThemeDrawable == null) {
-            com.example.auto.CarMapOverlayRenderer.resolveEphemeralPitWallDrawable(
-                context = context,
-                runtimeTheme = runtimeTheme,
-                pixelSizePx = scaledPhoneAvatarPx,
-                headlightsOn = vehicleHeadlightsOn,
-                headlightTemp = avatarAppearance.headlightTemp,
-                isWetTrack = isPitWallWetTrack,
-                hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
-                alertFlashesAllowed = alertFlashesAllowed,
-                isBraking = liveReactiveEffects.brakeLightsActive,
-                normalizePadding = false,
-                nowMs = if (pitWallRainLightNowMs > 0L) {
-                    pitWallRainLightNowMs
-                } else {
-                    System.currentTimeMillis()
-                }
-            )
-        } else {
-            null
-        }
-        val avatarIcon = customThemeDrawable ?: pitWallDrawable ?: MachEVehicleDrawable.createWithPixelSize(
-            context = context,
-            sizePx = scaledPhoneAvatarPx,
-            headlightsOn = vehicleHeadlightsOn,
-            model = avatarAppearance.model,
-            paintColor = avatarAppearance.effectivePaintColor,
-            stripeStyle = avatarAppearance.effectiveStripeStyle,
-            isDeadReckoning = deadReckoningState.isActive,
-            appearance = avatarAppearance,
-            convertibleTopDown = convertibleTopDown,
-            mysteryAnimationFrame = liveMysteryFrame,
-            normalizePadding = false,
-            banditRenderState = liveBanditRenderState,
-            reactiveEffects = liveReactiveEffects
-        )
+        var isNewCarMarker = false
         val marker = carMarker ?: Marker(mapView).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             isFlat = true
             setInfoWindow(null)
             mapView.overlays.add(this)
             carMarker = this
+            isNewCarMarker = true
         }
-        marker.icon = avatarIcon
-        marker.position = geo
+
         val rawBearing = when {
             loc.hasBearing() -> loc.bearing
             previousLocation != null && previousLocation!!.distanceTo(loc) >= 3f ->
@@ -1989,27 +2822,181 @@ internal fun RouteOverviewMapCanvas(
             speedMps = if (loc.hasSpeed()) loc.speed else 0f
         )
         previousLocation = Location(loc)
-        marker.rotation = -smoothedHeading
+        val targetLat = loc.latitude
+        val targetLng = loc.longitude
+        val targetRotationDeg = -smoothedHeading
 
-        // Ensure vehicle marker stays above route polylines and parked pin (beneath alternative callout pills)
-        mapView.overlays.remove(marker)
-        val firstPillOverlay = routeOverlays.firstOrNull { it is Marker && !it.title.isNullOrBlank() }
-        val pillOverlayIdx = firstPillOverlay?.let { mapView.overlays.indexOf(it) } ?: -1
-        if (pillOverlayIdx >= 0) {
-            mapView.overlays.add(pillOverlayIdx, marker)
-        } else {
-            mapView.overlays.add(marker)
+        val poseUnchanged = !isNewCarMarker &&
+            carAvatarCacheState.lastStyledMarker === marker &&
+            carAvatarCacheState.hasAppliedPose &&
+            marker.position != null &&
+            isPhoneCarPoseUnchanged(
+                prevLat = carAvatarCacheState.lastAppliedLat,
+                prevLng = carAvatarCacheState.lastAppliedLng,
+                prevRotationDeg = carAvatarCacheState.lastAppliedRotationDeg,
+                nextLat = targetLat,
+                nextLng = targetLng,
+                nextRotationDeg = targetRotationDeg
+            )
+        val poseChanged = !poseUnchanged
+        if (poseChanged || carAvatarCacheState.lastExclusionOverlay !== labelsTileOverlay) {
+            (labelsTileOverlay as? TomTomVectorLabelOverlay)?.updateVehicleAvatarExclusion(
+                location = LatLngPoint(targetLat, targetLng),
+                radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
+            )
+            carAvatarCacheState.lastExclusionOverlay = labelsTileOverlay
+        }
+        if (poseChanged) {
+            val existingPos = marker.position
+            if (isNewCarMarker || existingPos == null) {
+                marker.position = GeoPoint(targetLat, targetLng)
+            } else {
+                existingPos.setCoords(targetLat, targetLng)
+            }
+            marker.rotation = targetRotationDeg
+            carAvatarCacheState.hasAppliedPose = true
+            carAvatarCacheState.lastAppliedLat = targetLat
+            carAvatarCacheState.lastAppliedLng = targetLng
+            carAvatarCacheState.lastAppliedRotationDeg = targetRotationDeg
         }
 
+        // Compact ~0.65x (24-28 dp) live car icon, scaled down to 0.75x at overview zoom < 13.0
+        val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val normalizedCarScale = activeMapIconScale.coerceIn(0.8f, 1.3f)
+        val compactCarDp = (26f * (0.85f + 0.15f * normalizedCarScale))
+            .coerceIn(PHONE_COMPACT_CAR_MIN_DP, PHONE_COMPACT_CAR_MAX_DP)
+        val overviewScaledCarDp = compactCarDp * phoneCarOverviewScale
+        val scaledPhoneAvatarPx = (overviewScaledCarDp * phoneDensity).roundToInt().coerceAtLeast(18)
+
+        val isPitWallVectorActive = !runtimeTheme.hasCustomVehicleArtwork &&
+            runtimeTheme.isPitWallVectorAvatarActive
+        val markerIdentity = System.identityHashCode(marker)
+        val candidateIconKey = if (!isPitWallVectorActive) {
+            PhoneCarAvatarDrawableCacheKey(
+                markerIdentity = markerIdentity,
+                scaledAvatarPx = scaledPhoneAvatarPx,
+                densityDpi = context.resources.displayMetrics.densityDpi,
+                avatarAppearance = avatarAppearance,
+                convertibleTopDown = convertibleTopDown,
+                vehicleHeadlightsOn = vehicleHeadlightsOn,
+                isDeadReckoning = deadReckoningState.isActive,
+                runtimeThemeSignature = runtimeTheme.signature,
+                ambientWeather = ambientWeather,
+                hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+                alertFlashesAllowed = alertFlashesAllowed,
+                themeAlertFlashOn = themeAlertFlashOn,
+                mysteryFrame = liveMysteryFrame,
+                banditRenderState = liveBanditRenderState,
+                reactiveEffects = liveReactiveEffects,
+                isPitWallActive = false
+            )
+        } else {
+            null
+        }
+
+        val canSkipIconAssignment = !isNewCarMarker &&
+            !isPitWallVectorActive &&
+            candidateIconKey != null &&
+            carAvatarCacheState.lastStyledMarker === marker &&
+            carAvatarCacheState.lastDrawableKey == candidateIconKey &&
+            carAvatarCacheState.lastDrawable != null
+        val iconChanged: Boolean
+        if (canSkipIconAssignment) {
+            iconChanged = false
+        } else {
+            val customThemeDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
+                context = context,
+                runtimeTheme = runtimeTheme,
+                pixelSizePx = scaledPhoneAvatarPx,
+                headlightsOn = vehicleHeadlightsOn,
+                weather = ambientWeather,
+                hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+                alertFlashOn = themeAlertFlashOn,
+                alertFlashesAllowed = alertFlashesAllowed
+            )
+            val pitWallDrawable = if (customThemeDrawable == null) {
+                com.example.auto.CarMapOverlayRenderer.resolveEphemeralPitWallDrawable(
+                    context = context,
+                    runtimeTheme = runtimeTheme,
+                    pixelSizePx = scaledPhoneAvatarPx,
+                    headlightsOn = vehicleHeadlightsOn,
+                    headlightTemp = avatarAppearance.headlightTemp,
+                    isWetTrack = isPitWallWetTrack,
+                    hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
+                    alertFlashesAllowed = alertFlashesAllowed,
+                    isBraking = liveReactiveEffects.brakeLightsActive,
+                    normalizePadding = false,
+                    nowMs = if (pitWallRainLightNowMs > 0L) {
+                        pitWallRainLightNowMs
+                    } else {
+                        System.currentTimeMillis()
+                    }
+                )
+            } else {
+                null
+            }
+            val avatarIcon = customThemeDrawable ?: pitWallDrawable ?: MachEVehicleDrawable.createWithPixelSize(
+                context = context,
+                sizePx = scaledPhoneAvatarPx,
+                headlightsOn = vehicleHeadlightsOn,
+                model = avatarAppearance.model,
+                paintColor = avatarAppearance.effectivePaintColor,
+                stripeStyle = avatarAppearance.effectiveStripeStyle,
+                isDeadReckoning = deadReckoningState.isActive,
+                appearance = avatarAppearance,
+                convertibleTopDown = convertibleTopDown,
+                mysteryAnimationFrame = liveMysteryFrame,
+                normalizePadding = false,
+                banditRenderState = liveBanditRenderState,
+                reactiveEffects = liveReactiveEffects
+            )
+            marker.icon = avatarIcon
+            carAvatarCacheState.lastStyledMarker = marker
+            if (candidateIconKey != null) {
+                carAvatarCacheState.lastDrawableKey = candidateIconKey
+                carAvatarCacheState.lastDrawable = avatarIcon
+            } else {
+                carAvatarCacheState.lastDrawableKey = null
+                carAvatarCacheState.lastDrawable = null
+            }
+            iconChanged = true
+        }
+
+        // Ensure vehicle marker stays above route polylines and parked pin (beneath alternative callout pills)
+        val overlays = mapView.overlays
+        val firstPillOverlay = routeOverlays.firstOrNull { it is Marker && !it.title.isNullOrBlank() }
+        val firstPillIdx = firstPillOverlay?.let { overlays.indexOf(it) } ?: -1
+        val currentCarIdx = overlays.indexOf(marker)
+        val zOrderChanged = shouldReorderCarMarkerToTargetSlot(
+            overlayCount = overlays.size,
+            currentCarIdx = currentCarIdx,
+            firstRoutePillIdx = firstPillIdx
+        )
+        if (zOrderChanged) {
+            if (currentCarIdx >= 0) {
+                overlays.remove(marker)
+            }
+            val refreshedPillIdx = firstPillOverlay?.let { overlays.indexOf(it) } ?: -1
+            if (refreshedPillIdx >= 0) {
+                overlays.add(refreshedPillIdx, marker)
+            } else {
+                overlays.add(marker)
+            }
+        }
+
+        var didInitialCenter = false
         if (!hasActiveRoute && !initialIdleCentered) {
             initialIdleCentered = true
+            didInitialCenter = true
             isProgrammaticCameraMove.set(true)
             mapView.controller.setZoom(14.2)
-            mapView.controller.setCenter(geo)
+            mapView.controller.setCenter(GeoPoint(targetLat, targetLng))
             phoneCarOverviewScale = resolvePhoneCarOverviewScale(14.2)
             mapView.post { isProgrammaticCameraMove.set(false) }
         }
-        mapView.invalidate()
+        if (isNewCarMarker || poseChanged || zOrderChanged || iconChanged || didInitialCenter) {
+            mapView.invalidate()
+        }
     }
 
     // Render 7-day #22D3EE breadcrumb polylines (matching Free-Drive styling/opacity)
@@ -2038,8 +3025,8 @@ internal fun RouteOverviewMapCanvas(
             isSatelliteOrHybrid = isSatelliteOrHybrid
         )
         val nextSig = 31 * baseSig + densityBucket
-        val overlays = mapView.overlays
-        val allAttached = breadcrumbOverlays.all { it in overlays }
+        val backingOverlays = mapView.overlayManager.overlays()
+        val allAttached = breadcrumbOverlays.all { it in backingOverlays }
         if (lastBreadcrumbSignature == nextSig && allAttached) {
             return@LaunchedEffect
         }
@@ -2047,7 +3034,7 @@ internal fun RouteOverviewMapCanvas(
 
         val hadOverlays = breadcrumbOverlays.isNotEmpty()
         if (hadOverlays) {
-            overlays.removeAll(breadcrumbOverlays)
+            backingOverlays.removeAll(breadcrumbOverlays)
             breadcrumbOverlays.clear()
         }
 
@@ -2077,7 +3064,7 @@ internal fun RouteOverviewMapCanvas(
             return@LaunchedEffect
         }
 
-        val minInsertIndex = labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+        val minInsertIndex = labelsTileOverlay?.let { backingOverlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
         val casingColorArgb = CarMapOverlayRenderer.breadcrumbCasingColor(isSatelliteOrHybrid)
         val subSegmentTiers = ArrayList<Int>(chains.size)
         val subSegmentGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
@@ -2100,8 +3087,8 @@ internal fun RouteOverviewMapCanvas(
             }
         }
 
-        var cursor = minInsertIndex.coerceIn(0, overlays.size)
-        // Render dark outer contrast casings first, then #22D3EE / repeat-tier cores above them.
+        // Build dark outer contrast casings first, then #22D3EE / repeat-tier cores above them,
+        // calling setInfoWindow(null) on every Polyline before a single contiguous COW addAll.
         for (i in subSegmentGeoLists.indices) {
             val geoPts = subSegmentGeoLists[i]
             if (geoPts.size < 2) continue
@@ -2122,8 +3109,6 @@ internal fun RouteOverviewMapCanvas(
                 }
             }
             breadcrumbOverlays.add(casingPoly)
-            overlays.add(cursor.coerceIn(0, overlays.size), casingPoly)
-            cursor++
         }
         for (i in subSegmentGeoLists.indices) {
             val geoPts = subSegmentGeoLists[i]
@@ -2153,8 +3138,12 @@ internal fun RouteOverviewMapCanvas(
                 }
             }
             breadcrumbOverlays.add(corePoly)
-            overlays.add(cursor.coerceIn(0, overlays.size), corePoly)
-            cursor++
+        }
+        if (breadcrumbOverlays.isNotEmpty()) {
+            backingOverlays.addAll(
+                minInsertIndex.coerceIn(0, backingOverlays.size),
+                breadcrumbOverlays
+            )
         }
         mapView.invalidate()
     }
@@ -2299,35 +3288,41 @@ internal fun RouteOverviewMapCanvas(
                 redLightCamEnabled = settings.redLightCameraAlertsEnabled,
                 radiusMeters = CarMapOverlayRenderer.RLC_TRAFFIC_LIGHT_REPLACEMENT_RADIUS_METERS
             )
+            val carRouteProgressMeters = if (carPoint != null &&
+                routeProjection != null &&
+                routeProjection.route.size >= 2
+            ) {
+                routeProjection.projectCarWindowed(carPoint)?.first
+            } else {
+                null
+            }
             val limit = minOf(rlcFilteredControls.size, MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
             for (i in 0 until limit) {
                 val rc = rlcFilteredControls[i]
-                if (PhoneNavigateMapAlertFilter.isUnderCar(rc.latitude, rc.longitude, carPoint)) {
-                    continue
+                if (!rc.latitude.isFinite() || !rc.longitude.isFinite()) continue
+                val distToCarMeters = if (carPoint != null) {
+                    AheadFilter.haversineMeters(carPoint, LatLngPoint(rc.latitude, rc.longitude))
+                } else {
+                    null
                 }
-                if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                        eventLat = rc.latitude,
-                        eventLng = rc.longitude,
-                        carPoint = carPoint,
-                        carHeadingDeg = carHeadingDeg,
-                        routePoints = routePoints,
-                        routeProjection = routeProjection,
-                        eventKey = rc.id
-                    )
+                if (distToCarMeters != null &&
+                    distToCarMeters <= PhoneNavigateMapAlertFilter.UNDER_CAR_CLEARANCE_METERS
                 ) {
                     continue
                 }
-                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                val fadeAlpha = resolvePhoneEventAlphaIfVisible(
                     eventLat = rc.latitude,
                     eventLng = rc.longitude,
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = routePoints,
-                    baseAlpha = 0.92f,
                     routeProjection = routeProjection,
-                    eventKey = rc.id
-                )
-                if (fadeAlpha <= 0.01f) continue
+                    eventKey = rc.id,
+                    baseAlpha = 0.92f,
+                    minVisibleAlpha = 0.01f,
+                    precomputedCarRouteProgressMeters = carRouteProgressMeters,
+                    precomputedDistanceToCarMeters = distToCarMeters
+                ) ?: continue
                 val slotIdx = visibleControls.size
                 visibleControls.add(rc)
                 visibleAlphas[slotIdx] = fadeAlpha
@@ -2429,14 +3424,12 @@ internal fun RouteOverviewMapCanvas(
             val roadSuffix = rc.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
             marker.snippet = "${rc.source.label}$roadSuffix"
 
-            val drawableKey = RoadControlDrawableCacheKey(
-                controlType = rc.controlType,
-                useDarkMap = useDarkMap,
-                isUserLocked = isUserLocked,
-                isLearned = isLearned,
-                sizePx = sizePx
+            val drawableKey = canonicalPhoneRoadControlDrawableKey(
+                type = rc.controlType,
+                sizePx = sizePx,
+                isLearned = isLearned
             )
-            if (marker.relatedObject != drawableKey || marker.icon == null) {
+            if (marker.relatedObject != drawableKey) {
                 marker.icon = roadControlPoolState.getOrCreateDrawable(drawableKey) {
                     createPhoneRoadControlDrawable(
                         context = context,
@@ -2504,22 +3497,31 @@ internal fun RouteOverviewMapCanvas(
             val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
             val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
                 ?: headingSession.currentHeadingDeg?.toDouble()
+            val carRouteProgressMeters = if (carPoint != null &&
+                routeProjection != null &&
+                routeProjection.route.size >= 2
+            ) {
+                routeProjection.projectCarWindowed(carPoint)?.first
+            } else {
+                null
+            }
             val limit = minOf(filteredPhoneMapAlerts.size, MAX_SABRE_MARKER_POOL_SIZE)
             for (i in 0 until limit) {
                 val alert = filteredPhoneMapAlerts[i]
                 val isDismissed = alert.id in dismissedSabreAlertIds
                 val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                val fadeAlpha = resolvePhoneEventAlphaIfVisible(
                     eventLat = alert.lat,
                     eventLng = alert.lng,
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = routePoints,
-                    baseAlpha = baseAlpha,
                     routeProjection = routeProjection,
-                    eventKey = alert.id
-                )
-                if (fadeAlpha <= 0f) continue
+                    eventKey = alert.id,
+                    baseAlpha = baseAlpha,
+                    minVisibleAlpha = 0f,
+                    precomputedCarRouteProgressMeters = carRouteProgressMeters
+                ) ?: continue
                 val slotIdx = visibleAlerts.size
                 visibleAlerts.add(alert)
                 visibleAlphas[slotIdx] = fadeAlpha
@@ -2631,14 +3633,12 @@ internal fun RouteOverviewMapCanvas(
                 hazardIconScale = normalizedScale
             )
             val sizePx = (sizeDp * density).roundToInt().coerceIn(18, 360)
-            val drawableKey = SabreDrawableCacheKey(
+            val drawableKey = canonicalPhoneSabreDrawableKey(
                 alertType = alert.type,
-                subtypeBucket = alert.rawSubtype.trim().uppercase(Locale.US),
-                useDarkMap = useDarkMap,
-                dismissed = isDismissed,
-                sizePx = sizePx
+                isDismissed = isDismissed,
+                markerSizePx = sizePx
             )
-            if (marker.relatedObject != drawableKey || marker.icon == null) {
+            if (marker.relatedObject != drawableKey) {
                 marker.icon = sabrePoolState.getOrCreateDrawable(drawableKey) {
                     WzSabreMarkerDrawables.createMarkerDrawable(
                         context = context,
@@ -2690,6 +3690,7 @@ internal fun RouteOverviewMapCanvas(
         trafficCameras,
         promotedRlcCameras,
         detectorGpsPois,
+        preMergedBaseCameras,
         activePhoneRlcCameras,
         filteredPhoneMapAlerts,
         activeHazardIconScale,
@@ -2717,7 +3718,9 @@ internal fun RouteOverviewMapCanvas(
         val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
             ?: headingSession.currentHeadingDeg?.toDouble()
 
-        val resolvedCameras = resolvePhoneRenderableTrafficCameras(
+        val visibleCameras = cameraPoolState.visibleCamerasScratch
+        val visibleAlphas = cameraPoolState.visibleAlphasScratch
+        resolvePhoneRenderableTrafficCamerasInto(
             isRouteInProgress = isRouteInProgress,
             trafficCameras = trafficCameras,
             promotedRlcCameras = promotedRlcCameras,
@@ -2731,29 +3734,11 @@ internal fun RouteOverviewMapCanvas(
             routePoints = routePoints,
             dedupRadiusMeters = PHONE_CAMERA_SABRE_DEDUP_RADIUS_METERS,
             maxCount = MAX_PHONE_CAMERA_MARKER_POOL_SIZE,
-            routeProjection = routeProjection
+            routeProjection = routeProjection,
+            preMergedBase = preMergedBaseCameras,
+            outCameras = visibleCameras,
+            outAlphas = visibleAlphas
         )
-
-        val visibleCameras = cameraPoolState.visibleCamerasScratch
-        val visibleAlphas = cameraPoolState.visibleAlphasScratch
-        visibleCameras.clear()
-        val limit = minOf(resolvedCameras.size, MAX_PHONE_CAMERA_MARKER_POOL_SIZE)
-        for (i in 0 until limit) {
-            val cam = resolvedCameras[i]
-            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                eventLat = cam.lat,
-                eventLng = cam.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints,
-                routeProjection = routeProjection,
-                eventKey = cam.id
-            )
-            if (fadeAlpha <= 0.01f) continue
-            val slotIdx = visibleCameras.size
-            visibleCameras.add(cam)
-            visibleAlphas[slotIdx] = fadeAlpha
-        }
 
         var nextSig = if (isRouteInProgress) 1 else 0
         nextSig = 31 * nextSig + if (settings.speedCameraAlertsEnabled) 1 else 0
@@ -2911,20 +3896,22 @@ internal fun RouteOverviewMapCanvas(
         AndroidColor.rgb(0, 229, 255)
     }
 
+    val threatRouteSegments by RadarAppState.threatRouteSegments.collectAsStateWithLifecycle()
+
     LaunchedEffect(
         mapView,
         routeAlternatives,
         selectedRouteIndex,
         routePoints,
-        activeDestination?.placeId,
+        threatRouteSegments,
+        activeDestination,
         useDarkMap,
+        settings.mapStyleMode,
         activeRouteColorArgb,
+        hasActiveRoute,
         shouldKeepMapActive
     ) {
         if (!shouldKeepMapActive) return@LaunchedEffect
-        routeOverlays.forEach { mapView.overlays.remove(it) }
-        routeOverlays.clear()
-
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val clampedSelectedIdx = if (routeAlternatives.isNotEmpty()) {
             selectedRouteIndex.coerceIn(0, routeAlternatives.lastIndex)
@@ -2932,7 +3919,43 @@ internal fun RouteOverviewMapCanvas(
             0
         }
         val activePlan = routeAlternatives.getOrNull(clampedSelectedIdx)
-        val rawActivePts = activePlan?.points?.takeIf { it.size >= 2 } ?: routePoints
+        val rawActivePts = resolvePhoneActiveRoutePoints(
+            routeAlternatives = routeAlternatives,
+            selectedRouteIndex = selectedRouteIndex,
+            fallbackRoutePoints = routePoints
+        )
+        val fallbackStartPt = if (rawActivePts.isEmpty() && hasActiveRoute) {
+            currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+        } else {
+            null
+        }
+        val nextRouteSig = computePhoneRouteOverlaySignature(
+            rawActivePts = rawActivePts,
+            routeAlternatives = routeAlternatives,
+            selectedRouteIndex = selectedRouteIndex,
+            threatRouteSegments = threatRouteSegments,
+            isRouteOverviewMode = !tripCompleted,
+            isDarkMap = useDarkMap,
+            mapStyleMode = settings.mapStyleMode,
+            activeDestination = activeDestination,
+            density = density,
+            activeRouteColorArgb = activeRouteColorArgb,
+            hasActiveRoute = hasActiveRoute,
+            fallbackStartPoint = fallbackStartPt
+        )
+        val backingOverlays = mapView.overlayManager.overlays()
+        if (lastRouteOverlaySignatureHolder[0] == nextRouteSig &&
+            routeOverlays.all { it in backingOverlays }
+        ) {
+            return@LaunchedEffect
+        }
+        lastRouteOverlaySignatureHolder[0] = nextRouteSig
+
+        if (routeOverlays.isNotEmpty()) {
+            backingOverlays.removeAll(routeOverlays)
+            routeOverlays.clear()
+        }
+
         val activePts = routeGeometryCleanCache.getOrClean(
             rawPoints = rawActivePts,
             minSizeToClean = 4
@@ -3114,7 +4137,9 @@ internal fun RouteOverviewMapCanvas(
             }
         }
 
-        routeOverlays.forEach { mapView.overlays.add(it) }
+        if (routeOverlays.isNotEmpty()) {
+            backingOverlays.addAll(routeOverlays)
+        }
 
         // Enforce strict Z-order above route polylines and beneath callout pills:
         // routePolylines < roadControls < sabreAlerts < phoneCameras < parkedPin < carMarker < calloutPills

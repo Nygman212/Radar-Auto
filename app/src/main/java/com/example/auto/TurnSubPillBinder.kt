@@ -1839,13 +1839,13 @@ class TopLeftCascadingTurnStackView(
         val effDensity = metrics.surfaceDensity.coerceAtLeast(1f)
         val stableH = metrics.stableRect.height()
 
-        maxConstrainedWidthPx = resolveConstrainedWidthPx(
+        val nextMaxWidth = resolveConstrainedWidthPx(
             metrics = metrics,
             expandForEvTelemetry = expandForEvTelemetry,
             playCompliantClamp = playCompliantClamp
         )
 
-        if (stableH > 0) {
+        val nextMaxHeight = if (stableH > 0) {
             val topOffsetInsideStable = (metrics.topContainerTopMarginPx - metrics.stableRect.top)
                 .coerceAtLeast((8f * effDensity).roundToInt())
             val stableBottomInset = (metrics.surfaceHeightPx - metrics.stableRect.bottom).coerceAtLeast(0)
@@ -1858,10 +1858,15 @@ class TopLeftCascadingTurnStackView(
             val minClearancePx = (MIN_BOTTOM_CLEARANCE_DP * effDensity).roundToInt()
             val availableAboveBottomControls =
                 stableH - topOffsetInsideStable - bottomFloatInsideStable - bottomControlsH - minClearancePx
-            maxConstrainedHeightPx = availableAboveBottomControls.coerceAtLeast((92f * effDensity).roundToInt())
+            availableAboveBottomControls.coerceAtLeast((92f * effDensity).roundToInt())
         } else {
-            maxConstrainedHeightPx = 0
+            0
         }
+        if (nextMaxWidth == maxConstrainedWidthPx && nextMaxHeight == maxConstrainedHeightPx) {
+            return
+        }
+        maxConstrainedWidthPx = nextMaxWidth
+        maxConstrainedHeightPx = nextMaxHeight
         requestLayout()
     }
 
