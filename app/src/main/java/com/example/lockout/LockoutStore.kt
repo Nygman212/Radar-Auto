@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val Context.lockoutDataStore: DataStore<Preferences> by preferencesDataStore(
+internal val Context.lockoutDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "radar_geo_lockouts"
 )
 

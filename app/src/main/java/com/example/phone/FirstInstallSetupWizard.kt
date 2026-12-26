@@ -1,5 +1,8 @@
 package com.example.phone
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +28,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
@@ -124,6 +128,23 @@ internal fun FirstInstallSetupWizard(
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    val masterBackupState by viewModel.masterBackupState.collectAsStateWithLifecycle()
+    val wizardRestoreLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.restoreMasterBackupFromUri(
+                uri = uri,
+                restoreApiKeysIfPresent = true,
+                markFirstInstallComplete = true
+            ) { result ->
+                if (result.isSuccess) {
+                    onFinished()
+                }
+            }
+        }
+    }
+
     val commitAndFinish: () -> Unit = {
         if (selectedMode != activeDriverMode) {
             viewModel.setDriverMode(selectedMode)
@@ -211,6 +232,74 @@ internal fun FirstInstallSetupWizard(
             }
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.cardElevated,
+                border = BorderStroke(1.dp, colors.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("first_install_wizard_restore_backup_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.master_backup_wizard_restore_prompt),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            wizardRestoreLauncher.launch(MASTER_BACKUP_OPEN_MIME_TYPES)
+                        },
+                        enabled = !masterBackupState.isWorking,
+                        border = BorderStroke(1.dp, colors.accent),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("first_install_wizard_restore_backup_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FileDownload,
+                            contentDescription = stringResource(R.string.master_backup_restore_cd),
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (masterBackupState.isWorking) {
+                                stringResource(R.string.master_backup_restoring_button)
+                            } else {
+                                stringResource(R.string.master_backup_wizard_restore_button)
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.accent,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (masterBackupState.isError && !masterBackupState.statusMessage.isNullOrBlank()) {
+                Text(
+                    text = masterBackupState.statusMessage.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.dangerAccent,
+                    modifier = Modifier.testTag("first_install_wizard_restore_error_text")
+                )
+            }
 
             // 1. Driving Mode: Standard vs. Enthusiast
             Text(

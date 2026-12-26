@@ -619,6 +619,14 @@ internal fun SettingsTripsAndStorageContent(
             .testTag("section_trips_and_storage"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        SettingsMasterBackupCard(
+            viewModel = viewModel,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
         SettingsMapTileCacheCard(
             viewModel = viewModel,
             embeddedInAccordion = true,

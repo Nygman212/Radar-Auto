@@ -481,6 +481,51 @@ object ApiKeyVault {
     }
 
     /**
+     * Exports the decrypted in-app vault payload (`geminiApiKey`, `tomTomApiKey`,
+     * `overpassApiKey`, and `customKeys`) as JSON for inclusion in an opt-in master backup archive.
+     */
+    internal fun exportMigrationPayloadJson(): String {
+        ensureInitialized()
+        return synchronized(lock) {
+            val normalized = VaultPayload(
+                geminiApiKey = sanitizeApiKey(currentPayload.geminiApiKey),
+                tomTomApiKey = sanitizeApiKey(currentPayload.tomTomApiKey),
+                overpassApiKey = sanitizeApiKey(currentPayload.overpassApiKey),
+                customKeys = currentPayload.customKeys.take(MAX_CUSTOM_KEYS)
+            )
+            serializePayload(normalized)
+        }
+    }
+
+    /**
+     * Restores a serialized vault migration JSON payload into the current app's Keystore,
+     * publishes updated vault state, resets TomTom unauthorized cooldowns, and bumps the
+     * TomTom key revision. Returns the number of restored non-null API keys.
+     */
+    internal fun restoreMigrationPayloadJson(rawJson: String): Int {
+        ensureInitialized()
+        if (rawJson.isBlank()) return 0
+        val trimmed = rawJson.trim()
+        val parsedRoot = runCatching { JSONObject(trimmed) }.getOrNull() ?: return 0
+        val restored = deserializePayload(parsedRoot.toString())
+        val restoredCount =
+            (if (restored.geminiApiKey != null) 1 else 0) +
+                (if (restored.tomTomApiKey != null) 1 else 0) +
+                (if (restored.overpassApiKey != null) 1 else 0) +
+                restored.customKeys.size
+        synchronized(lock) {
+            currentPayload = restored
+            geminiVerificationStatus = ApiKeyVerificationStatus()
+            tomTomVerificationStatus = ApiKeyVerificationStatus()
+            persistPayloadLocked(currentPayload)
+            publishStateLocked()
+        }
+        MapsConfig.resetUnauthorizedCooldown()
+        RadarAppState.bumpTomTomKeyRevision()
+        return restoredCount
+    }
+
+    /**
      * Scrubs all in-app built-in keys, custom keys, active `BuildConfig` fallback keys,
      * and common URL/header key patterns from [text] for safe logging, Diagnostics, and exports.
      */

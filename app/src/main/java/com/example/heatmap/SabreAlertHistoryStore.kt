@@ -18,7 +18,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-private val Context.sabreHistoryDataStore: DataStore<Preferences> by preferencesDataStore(
+internal val Context.sabreHistoryDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "sabre_alert_history"
 )
 

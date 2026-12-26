@@ -99,6 +99,8 @@ import com.example.state.buildRoadControlSyncStateFromResult
 import com.example.state.sanitizeMapTileCacheMaxMb
 import com.example.service.DiagnosticBundleExporter
 import com.example.service.DiagnosticExportMode
+import com.example.service.MasterBackupManager
+import com.example.service.MasterBackupSummary
 import com.example.voice.VoiceCommandCoordinator
 import com.example.voice.VoiceListeningState
 import java.io.File
@@ -179,6 +181,21 @@ sealed interface CopilotUiState {
 
 data class DiagnosticBundleExportUiState(
     val isExporting: Boolean = false,
+    val statusMessage: String? = null,
+    val isError: Boolean = false
+)
+
+enum class MasterBackupOperation {
+    EXPORT,
+    RESTORE
+}
+
+data class MasterBackupUiState(
+    val isWorking: Boolean = false,
+    val activeOperation: MasterBackupOperation? = null,
+    val includeApiKeys: Boolean = true,
+    val lastOperation: MasterBackupOperation? = null,
+    val lastSummary: MasterBackupSummary? = null,
     val statusMessage: String? = null,
     val isError: Boolean = false
 )
@@ -405,6 +422,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     private val _diagnosticBundleExportState = MutableStateFlow(DiagnosticBundleExportUiState())
     val diagnosticBundleExportState: StateFlow<DiagnosticBundleExportUiState> =
         _diagnosticBundleExportState.asStateFlow()
+
+    private val _masterBackupState = MutableStateFlow(MasterBackupUiState())
+    val masterBackupState: StateFlow<MasterBackupUiState> = _masterBackupState.asStateFlow()
 
     private val _pendingExpandApiKeysSection = MutableStateFlow(false)
     val pendingExpandApiKeysSection: StateFlow<Boolean> = _pendingExpandApiKeysSection.asStateFlow()
@@ -4384,6 +4404,170 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     msg
                 }
             }
+            onResult(result)
+        }
+    }
+
+    fun setMasterBackupIncludeApiKeys(include: Boolean) {
+        _masterBackupState.value = _masterBackupState.value.copy(includeApiKeys = include)
+    }
+
+    fun clearMasterBackupStatus() {
+        _masterBackupState.value = _masterBackupState.value.copy(
+            lastOperation = null,
+            lastSummary = null,
+            statusMessage = null,
+            isError = false
+        )
+    }
+
+    fun defaultMasterBackupFileName(): String = MasterBackupManager.defaultBackupFileName()
+
+    fun exportMasterBackupToUri(
+        uri: Uri,
+        includeApiKeys: Boolean = _masterBackupState.value.includeApiKeys,
+        onResult: (Result<MasterBackupSummary>) -> Unit = {}
+    ) {
+        if (_masterBackupState.value.isWorking) return
+        _masterBackupState.value = _masterBackupState.value.copy(
+            isWorking = true,
+            activeOperation = MasterBackupOperation.EXPORT,
+            includeApiKeys = includeApiKeys,
+            statusMessage = null,
+            isError = false
+        )
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val appCtx = getApplication<Application>()
+                val rawStream = runCatching {
+                    appCtx.contentResolver.openOutputStream(uri, "wt")
+                }.getOrNull() ?: appCtx.contentResolver.openOutputStream(uri)
+                if (rawStream == null) {
+                    Result.failure(IOException("Unable to open selected destination for Master Backup (.zip)."))
+                } else {
+                    rawStream.use { out ->
+                        MasterBackupManager.exportMasterBackup(
+                            context = appCtx,
+                            outputStream = out,
+                            includeApiKeys = includeApiKeys
+                        )
+                    }
+                }
+            }
+            result.fold(
+                onSuccess = { summary ->
+                    val keyNote = if (includeApiKeys) {
+                        " • ${summary.apiKeysTransferredCount} API key(s)"
+                    } else {
+                        " • API keys omitted"
+                    }
+                    val message =
+                        "Master Backup exported (${summary.vehiclesCount} vehicles, ${summary.alertHistoryCount} alerts, " +
+                            "${summary.lockoutZonesCount} lockouts, ${summary.trafficCamerasCount} cameras$keyNote)"
+                    _masterBackupState.value = _masterBackupState.value.copy(
+                        isWorking = false,
+                        activeOperation = null,
+                        lastOperation = MasterBackupOperation.EXPORT,
+                        lastSummary = summary,
+                        statusMessage = message,
+                        isError = false
+                    )
+                    RadarAppState.appendLog("BACKUP", message)
+                },
+                onFailure = { err ->
+                    val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "Master Backup export failed."
+                    _masterBackupState.value = _masterBackupState.value.copy(
+                        isWorking = false,
+                        activeOperation = null,
+                        lastOperation = MasterBackupOperation.EXPORT,
+                        lastSummary = null,
+                        statusMessage = errMsg,
+                        isError = true
+                    )
+                    RadarAppState.appendLog("BACKUP", "Export error: $errMsg")
+                }
+            )
+            onResult(result)
+        }
+    }
+
+    fun restoreMasterBackupFromUri(
+        uri: Uri,
+        restoreApiKeysIfPresent: Boolean = _masterBackupState.value.includeApiKeys,
+        markFirstInstallComplete: Boolean = false,
+        onResult: (Result<MasterBackupSummary>) -> Unit = {}
+    ) {
+        if (_masterBackupState.value.isWorking) return
+        _masterBackupState.value = _masterBackupState.value.copy(
+            isWorking = true,
+            activeOperation = MasterBackupOperation.RESTORE,
+            includeApiKeys = restoreApiKeysIfPresent,
+            statusMessage = null,
+            isError = false
+        )
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val appCtx = getApplication<Application>()
+                val rawStream = appCtx.contentResolver.openInputStream(uri)
+                if (rawStream == null) {
+                    Result.failure(IOException("Unable to open selected Master Backup (.zip) file."))
+                } else {
+                    rawStream.use { input ->
+                        MasterBackupManager.restoreMasterBackup(
+                            context = appCtx,
+                            inputStream = input,
+                            restoreApiKeysIfPresent = restoreApiKeysIfPresent
+                        )
+                    }
+                }
+            }
+            result.fold(
+                onSuccess = { summary ->
+                    if (markFirstInstallComplete && !RadarAppState.hasCompletedFirstInstallSetup.value) {
+                        completeFirstInstallSetup()
+                    }
+                    refreshTelemetryLogStorageStats()
+                    refreshSessionExportStorageStats()
+                    refreshOsmCameraSyncLogStats()
+                    runCatching {
+                        MapTileCacheManager.refreshStatsAsync(getApplication<Application>())
+                    }
+                    val crossPkgNote = if (summary.crossPackageRestore) {
+                        " • Migrated from ${summary.manifest.sourceApplicationId}"
+                    } else {
+                        ""
+                    }
+                    val keyNote = if (summary.apiKeysTransferredCount > 0) {
+                        " • ${summary.apiKeysTransferredCount} API key(s) restored"
+                    } else {
+                        ""
+                    }
+                    val message =
+                        "Master Backup restored (${summary.vehiclesCount} vehicles, ${summary.alertHistoryCount} alerts, " +
+                            "${summary.lockoutZonesCount} lockouts, ${summary.trafficCamerasCount} cameras$keyNote$crossPkgNote)"
+                    _masterBackupState.value = _masterBackupState.value.copy(
+                        isWorking = false,
+                        activeOperation = null,
+                        lastOperation = MasterBackupOperation.RESTORE,
+                        lastSummary = summary,
+                        statusMessage = message,
+                        isError = false
+                    )
+                    RadarAppState.appendLog("RESTORE", message)
+                },
+                onFailure = { err ->
+                    val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "Master Backup restore failed."
+                    _masterBackupState.value = _masterBackupState.value.copy(
+                        isWorking = false,
+                        activeOperation = null,
+                        lastOperation = MasterBackupOperation.RESTORE,
+                        lastSummary = null,
+                        statusMessage = errMsg,
+                        isError = true
+                    )
+                    RadarAppState.appendLog("RESTORE", "Restore error: $errMsg")
+                }
+            )
             onResult(result)
         }
     }

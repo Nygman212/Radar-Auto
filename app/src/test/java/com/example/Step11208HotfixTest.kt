@@ -46,6 +46,9 @@ class Step11208HotfixTest {
     private class FakeRouteBreadcrumbDao : RouteBreadcrumbDao {
         val inserted = mutableListOf<RouteBreadcrumbEntity>()
 
+        override suspend fun getAllSegments(): List<RouteBreadcrumbEntity> =
+            inserted.sortedWith(compareBy<RouteBreadcrumbEntity> { it.recordedAtMs }.thenBy { it.id })
+
         override suspend fun getRecentSince(cutoffMs: Long, limit: Int): List<RouteBreadcrumbEntity> =
             inserted.filter { it.recordedAtMs >= cutoffMs }.takeLast(limit).reversed()
 

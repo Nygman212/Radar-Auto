@@ -666,4 +666,24 @@
     <string name="about_credits_rdforum_url">https://www.rdforum.org/</string>
     <string name="about_credits_rdforum_cd">Open RDForum website in browser</string>
     <string name="about_credits_rdforum_no_browser_toast">No web browser available to open rdforum.org</string>
+    <string name="master_backup_title">Master App Backup &amp; Restore</string>
+    <string name="master_backup_badge">FULL ZIP</string>
+    <string name="master_backup_subtitle">Complete cross-build .zip archive of settings, Garage vehicles, custom themes, alerts, lockouts, cameras, road controls, 0–60 runs, breadcrumbs, saved trips, favorites, and telemetry logs. Map tile cache stays separate.</string>
+    <string name="master_backup_include_api_keys_title">Include &amp; Restore Saved API Keys</string>
+    <string name="master_backup_include_api_keys_subtitle">Transfers encrypted TomTom, Gemini, Overpass &amp; custom keys for one-tap device or build migration</string>
+    <string name="master_backup_export_button">Export Backup (.zip)</string>
+    <string name="master_backup_exporting_button">Exporting…</string>
+    <string name="master_backup_restore_button">Restore Backup (.zip)</string>
+    <string name="master_backup_restoring_button">Restoring…</string>
+    <string name="master_backup_export_cd">Export complete Master Backup zip archive</string>
+    <string name="master_backup_restore_cd">Restore complete Master Backup zip archive</string>
+    <string name="master_backup_confirm_dialog_title">Restore Master Backup?</string>
+    <string name="master_backup_confirm_dialog_body">Select a RadarHUD Master Backup (.zip) archive to replace your current settings, Garage vehicles, custom themes, alert history, lockouts, cameras, road controls, trips, favorites, and performance records. Supports backups created by earlier RadarHUD builds.</string>
+    <string name="master_backup_confirm_dialog_keys_on_note">Saved API keys inside the backup will also be restored.</string>
+    <string name="master_backup_confirm_dialog_keys_off_note">API key restoration is turned off — existing on-device API keys will remain unchanged.</string>
+    <string name="master_backup_confirm_choose_zip">Choose .zip &amp; Restore</string>
+    <string name="master_backup_confirm_cancel">Cancel</string>
+    <string name="master_backup_cross_package_badge">Cross-Build Migrated</string>
+    <string name="master_backup_wizard_restore_prompt">Upgrading builds or switching phones?</string>
+    <string name="master_backup_wizard_restore_button">Restore Master Backup (.zip)</string>
 </resources>

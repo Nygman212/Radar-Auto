@@ -12,7 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-private val Context.favoriteDestinationsDataStore: DataStore<Preferences> by preferencesDataStore(
+internal val Context.favoriteDestinationsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "radar_hud_favorite_destinations"
 )
 

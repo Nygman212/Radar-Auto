@@ -30,7 +30,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-private val Context.radarSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
+internal val Context.radarSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "radar_hud_settings"
 )
 
@@ -1182,6 +1182,50 @@ class SettingsStore(private val context: Context) {
             )
         }
         modeState.unifiedSettings
+    }
+
+    /**
+     * Flushes any pending debounced Android Auto viewport snapshot to DataStore and pushes
+     * restored DataStore state (`settingsFlow`, `driverModeStateFlow`, `vehicleProfilesFlow`,
+     * and auxiliary preferences) directly into [RadarAppState].
+     */
+    suspend fun flushPendingViewportAndRehydrateAfterRestore() {
+        val appCtx = resolveAppContext(context)
+        flushPendingLastSeenAaViewport(appCtx)
+        val restoredSettings = settingsFlow.first()
+        val restoredDriverMode = driverModeStateFlow.first()
+        val restoredVehicles = vehicleProfilesFlow.first()
+        val prefs = context.radarSettingsDataStore.data.first()
+        val forgotten = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+        val garageInit = isGarageAlreadyInitialized(prefs)
+        RadarAppState.updateDriverModeState(restoredDriverMode)
+        RadarAppState.updateSettings(restoredSettings)
+        RadarAppState.updateVehicleProfiles(
+            profiles = restoredVehicles,
+            forgottenPresets = forgotten,
+            isGarageInitialized = garageInit
+        )
+        RadarAppState.updateAiModelOverrides(parseAiModelOverridesFromPreferences(prefs))
+        RadarAppState.updateBanditModePreferences(parseBanditModePreferencesFromPreferences(prefs))
+        RadarAppState.updateCockpitThemeState(parseCockpitThemeStateFromPreferences(prefs))
+        RadarAppState.updatePitWallPreferences(parsePitWallPreferencesFromPreferences(prefs))
+        RadarAppState.updateTopHudFontScale(parseTopHudFontScaleFromPreferences(prefs))
+        RadarAppState.updatePlayCompliantAaLayoutEnabled(
+            parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
+        )
+        RadarAppState.updateDiagnosticExportSanitized(
+            prefs[Keys.DIAGNOSTIC_EXPORT_SANITIZED] ?: true
+        )
+        RadarAppState.hydrateParkedVehiclePins(
+            ParkedVehiclePinJsonCodec.decode(prefs[Keys.PARKED_VEHICLE_PINS_JSON])
+        )
+        RadarAppState.updateTrafficCameraDbStatus(parseTrafficCameraDbStatus(prefs))
+        RadarAppState.updateHasCompletedFirstInstallSetup(resolveFirstInstallSetupCompleted(prefs))
+        val restoredViewport = parseLastSeenAaViewportDiagnosticsFromPreferences(prefs)
+        synchronized(viewportPersistLock) {
+            lastPersistedGeometryKey = restoredViewport?.geometryKey
+        }
+        RadarAppState.hydrateLastSeenAaViewportDiagnosticsIfEmpty(restoredViewport)
     }
 
     private fun writeSettingsToPreferences(

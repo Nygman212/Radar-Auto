@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val Context.recentDestinationsDataStore: DataStore<Preferences> by preferencesDataStore(
+internal val Context.recentDestinationsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "radar_hud_recent_destinations"
 )
 

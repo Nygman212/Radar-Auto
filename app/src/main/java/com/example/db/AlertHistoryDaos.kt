@@ -120,6 +120,9 @@ interface RejectedSuggestionDao {
 
 @Dao
 interface RouteBreadcrumbDao {
+    @Query("SELECT * FROM route_breadcrumbs ORDER BY recordedAtMs ASC, id ASC")
+    suspend fun getAllSegments(): List<RouteBreadcrumbEntity>
+
     @Query("SELECT * FROM route_breadcrumbs WHERE recordedAtMs >= :cutoffMs ORDER BY recordedAtMs DESC, id DESC LIMIT :limit")
     suspend fun getRecentSince(cutoffMs: Long, limit: Int = 12_000): List<RouteBreadcrumbEntity>
 
@@ -229,6 +232,9 @@ interface PerformanceRunDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRun(entity: PerformanceRunEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertRuns(entities: List<PerformanceRunEntity>)
 
     @Query("DELETE FROM performance_runs WHERE metricType IN (:metricNames)")
     suspend fun deleteByMetricTypes(metricNames: List<String>)
