@@ -1,6 +1,6 @@
 # Installing RadarHUD APK for Android Auto
 
-Download the latest signed APK (`RadarAuto-v116.11.21.6.apk`, package ID `com.aistudio.radarhud.v8k2n`) from the [GitHub Releases page](https://github.com/Nygman212/Radar-Auto/releases/latest).
+Download the latest signed APK (`RadarAuto-v116.11.21.6.apk`, package ID `com.aistudio.radarhud.v8k2m`) from the [GitHub Releases page](https://github.com/Nygman212/Radar-Auto/releases/latest).
 
 Because Android Auto checks the installer source before showing third-party apps on a car display, install the APK using one of the options below.
 
@@ -49,6 +49,6 @@ If RadarHUD does not appear on your car display after installing:
 ## Optional API Keys, One-File Backup & Future Updates
 
 - **Core features work out of the box with no API keys.** Optional keys (TomTom, Gemini) can be added later under **Settings → API Keys & Services**.
-- **Active package ID & one-file migration (`com.aistudio.radarhud.v8k2n`):** Starting in `v116.11.21.6`, RadarHUD uses package ID `com.aistudio.radarhud.v8k2n`. When upgrading from an earlier package ID, switching phones, or moving between install tracks, export a single **Master Backup (`.zip`)** under **Settings → Trips & Storage** first, then tap **Restore Master Backup (`.zip`)** on the Welcome screen (or in **Settings → Trips & Storage**) to bring over your settings, optional saved API keys, Garage vehicles and display trims, downloaded cameras, traffic lights & stop signs, heatmap/lockouts, favorites, trips, performance runs, and custom themes in one step.
-- **In-place updates:** Subsequent builds sharing the `com.aistudio.radarhud.v8k2n` package ID and signing key update directly in place without losing settings or data.
+- **Active package ID & one-file migration (`com.aistudio.radarhud.v8k2m`):** Starting in `v116.11.21.6`, RadarHUD uses package ID `com.aistudio.radarhud.v8k2m`. When upgrading from an earlier package ID, switching phones, or moving between install tracks, export a single **Master Backup (`.zip`)** under **Settings → Trips & Storage** first, then tap **Restore Master Backup (`.zip`)** on the Welcome screen (or in **Settings → Trips & Storage**) to bring over your settings, optional saved API keys, Garage vehicles and display trims, downloaded cameras, traffic lights & stop signs, heatmap/lockouts, favorites, trips, performance runs, and custom themes in one step.
+- **In-place updates:** Subsequent builds sharing the `com.aistudio.radarhud.v8k2m` package ID and signing key update directly in place without losing settings or data.
 - **Future Google Play Store release:** A future public Play Store listing will use its own Play-signed package track and can be migrated seamlessly using **Master App Backup & Restore (`.zip`)**.

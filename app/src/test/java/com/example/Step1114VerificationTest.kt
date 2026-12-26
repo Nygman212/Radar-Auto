@@ -673,7 +673,7 @@ class Step1114VerificationTest {
 
     @Test
     fun strictGuardrails_applicationIdKaLaserPopProtectionAndAaClearancesHold() {
-        assertEquals("com.aistudio.radarhud.v8k2n", BuildConfig.APPLICATION_ID)
+        assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
         assertEquals(Build.VERSION_CODES.BAKLAVA, 36)
 
         assertFalse(AutoMuteIntelligenceEngine.isRadarBandEligibleForGeofenceMute(RadarBand.KA))

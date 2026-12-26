@@ -674,7 +674,7 @@ class Step1113VerificationTest {
 
     @Test
     fun `strict guardrails remain intact across app identity, Ka Laser POP protection, and 68dp ActionStrip`() {
-        assertEquals("com.aistudio.radarhud.v8k2n", BuildConfig.APPLICATION_ID)
+        assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
         assertTrue(AutoMuteIntelligenceEngine.isRadarBandProtected(RadarBand.KA))
         assertTrue(AutoMuteIntelligenceEngine.isRadarBandProtected(RadarBand.LASER))
         assertTrue(AutoMuteIntelligenceEngine.isRadarBandProtected(RadarBand.POP))

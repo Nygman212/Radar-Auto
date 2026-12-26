@@ -108,8 +108,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <intent-filter>
-                <action android:name="com.aistudio.radarhud.v8k2n.action.MUTE_BOGEY" />
-                <action android:name="com.aistudio.radarhud.v8k2n.action.LOCKOUT_SIGNAL" />
+                <action android:name="com.aistudio.radarhud.v8k2m.action.MUTE_BOGEY" />
+                <action android:name="com.aistudio.radarhud.v8k2m.action.LOCKOUT_SIGNAL" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
             <meta-data
