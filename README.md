@@ -4,7 +4,7 @@
 
 RadarHUD brings your Bluetooth radar detector, laser jammer status, turn-by-turn navigation, traffic-camera and road-control awareness, and vehicle telemetry into one glanceable screen. It was built to go beyond basic low-speed muting—silencing routine false-alert clutter while fusing live RF hardware, crowd alerts, and intersection intelligence so real threats and driving decisions stand out.
 
-**Current Release:** `v114.11.21.4` (Build 114) • **Platforms:** Android 8.0+ & Android Auto • **License:** [GPL-3.0](LICENSE)
+**Current Release:** `v116.11.21.6` (Build 116) • **Platforms:** Android 8.0+ & Android Auto • **License:** [GPL-3.0](LICENSE)
 
 > **Public Beta Status:** RadarHUD is actively road-tested every day—primarily on **Ford SYNC 4A** (15.5") paired with a **Uniden R8w**, alongside compact **800×480 SYNC 3** head-unit layouts. Head units, vehicles, and detector setups vary widely, so real-world drive feedback, bug reports, and hardware compatibility notes are always welcome!
 
@@ -32,7 +32,7 @@ cp .env.example .env
 
 ---
 
-## What's Live in `v114.11.21.4`
+## What's Live in `v116.11.21.6`
 
 ### Supported Hardware & Companion Feeds
 - **Uniden Bluetooth Detectors (`R4`, `R8`, `R9`, and `R4w` / `R8w` / `R9w`):** Native BLE telemetry with live band, GHz frequency, signal bars, directional arrows (with automatic 360° omnidirectional styling on `R4`/`R4w`), two-way mute synchronization, hardware lockouts, remote User Marks, and **1-tap one-way laser jammer disarm** (displays `JAMMING`, `DISARMED`, or `RECEIVE ONLY` plus LIDAR Gun IDs; re-arming stays strictly on the physical detector).
@@ -58,7 +58,8 @@ cp .env.example .env
 - **EV Arrival & Efficiency Estimates:** Live trip average and recent efficiency (`mi/kWh` or `km/kWh`), per-route arrival battery projections with signed energy deltas, low-range alerts, and **Preheat via Google Maps** charger handoff (triggering vehicle battery preconditioning while RadarHUD keeps running radar and voice alerts in the background).
 - **Calibrated G-Force & Altimeter Gauges:** Full-bleed G-meter and barometer-fused altimeter with `Live (L)`, `Trip 1`, and `Trip 2` peak modes—automatically adapting across wide head units (side-by-side), mid-width displays (tap-to-swap), and compact 800×480 screens (auto-hidden for clarity).
 - **Standard vs. Enthusiast Modes:** **Standard Mode** keeps defaults clean with simple master switches; **Enthusiast Mode** unlocks frequency readouts, granular tuning, Twisty Route, Pit Wall themes, and Performance benchmarks (0–60, 1/4 mile, braking runs). Complex settings lock automatically above 5 mph on Android Auto, with a passenger override when someone else is using the phone.
-- **Multi-Car Garage & Custom `.zip` Themes:** Per-vehicle profiles with Bluetooth auto-switching, 16+ customizable top-down avatars (plus a ready-to-use Vapor Blue Mustang Mach-E starter car you can customize or remove anytime), built-in themes, and shareable custom `.zip` theme packs—see [**`THEME_SPEC.md`**](THEME_SPEC.md).
+- **Multi-Car Garage, Adaptive AA Screen Geometry & Custom `.zip` Themes:** Per-vehicle profiles with Bluetooth auto-switching, 16+ customizable top-down avatars (plus a ready-to-use Vapor Blue Mustang Mach-E starter car you can customize or remove anytime), automatic Android Auto geometry adaptation for rectangular, right-wing/teardrop, slanted/trapezoid, and circular/4-corner car displays with per-car **Advanced AA HUD & Dialog Trims** (edge trims, dialog X/Y offsets, and shareable copy/paste presets), built-in themes, and shareable custom `.zip` theme packs—see [**`THEME_SPEC.md`**](THEME_SPEC.md).
+- **One-File `.zip` Master App Backup & Restore:** Export and restore your complete RadarHUD setup from **Settings → Trips & Storage**—or restore immediately on the **First-Install Welcome** screen when upgrading builds or switching phones—covering all settings, optional saved API keys, Garage vehicles and display trims, downloaded cameras, traffic lights & stop signs, heatmap history & lockouts, favorites, saved trips, performance runs, and custom themes in a single `.zip` archive.
 - **1-Button Diagnostic Export:** Export a single portable **Sanitized Diagnostic `.zip`** (automatically redacting API keys and sensitive tokens, with an optional Full/Raw mode) via Android's standard file picker when sharing logs for troubleshooting.
 
 ### Local-First Privacy, Zero-Key Core & Share Intel
@@ -72,7 +73,7 @@ cp .env.example .env
 
 See [**`ROADMAP.md`**](ROADMAP.md) for the full release plan:
 
-- **Phase 11 Closeout (Build 115 — `v115.11.21.5`):** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands with a 5-minute Alert Recap.
+- **Phase 11 Closeout (Build 117 — `v117.11.21.7`):** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands with a 5-minute Alert Recap.
 - **Phase 12 — OBD-II & Vehicle Telemetry:** Sleep-safe, plug-in-on-demand Bluetooth OBD-II support with VIN auto-ID, 4-corner TPMS, deeper EV battery PIDs, silent threshold watchdogs (no permanent gauge walls), and parked-only DTC scan/clear with archived CSV history.
 - **Phase 13 — Google Play Store Release:** Official Google Play Store launch alongside the open-source GitHub release track.
 
@@ -84,7 +85,7 @@ See [**`ROADMAP.md`**](ROADMAP.md) for the full release plan:
 | :--- | :--- |
 | [**`INSTALL_APK.md`**](INSTALL_APK.md) | Step-by-step Android Auto sideloading guide (KingInstaller, ADB, UnknownAuto) |
 | [**`manual.md`**](manual.md) | Complete owner's manual covering setup, hardware, HUD controls, lockouts, Share Intel, and troubleshooting |
-| [**`ROADMAP.md`**](ROADMAP.md) | Current baseline, Build 115 closeout, Phase 12 OBD-II plans, and Phase 13 Play Store release |
+| [**`ROADMAP.md`**](ROADMAP.md) | Current baseline, Build 117 closeout, Phase 12 OBD-II plans, and Phase 13 Play Store release |
 | [**`THEME_SPEC.md`**](THEME_SPEC.md) | Specification for building and importing custom `.zip` visual & audio theme packs |
 | [**`PRIVACY.md`**](PRIVACY.md) | Local-only storage policy, bounded log retention, and foreground-only location guarantees |
 | [**`CONTRIBUTING.md`**](CONTRIBUTING.md) | How to report bugs, share drive logs, and contribute pull requests |

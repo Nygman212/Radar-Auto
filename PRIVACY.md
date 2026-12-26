@@ -1,7 +1,7 @@
 # RadarHUD Privacy Policy & Data Safety Disclosure
 
 **Last Updated:** December 2026  
-**Package / Application ID:** `com.aistudio.radarhud.v8k2m` (and Google Play Store distribution variant)
+**Package / Application ID:** `com.aistudio.radarhud.v8k2n` (and Google Play Store distribution variant)
 
 RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, telemetry, and radar detector companion application. It is engineered around a strict **local-first, zero-telemetry architecture**: RadarHUD operates no developer backend servers, requires no user accounts, includes no analytics or advertising SDKs, and never sells or shares personal data.
 

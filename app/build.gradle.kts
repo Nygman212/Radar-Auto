@@ -13,7 +13,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.radarhud.v8k2m"
+    applicationId = "com.aistudio.radarhud.v8k2n"
     minSdk = 26
     targetSdk = 36
     versionCode = 116

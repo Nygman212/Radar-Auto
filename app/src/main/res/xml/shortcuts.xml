@@ -7,8 +7,8 @@
         android:shortcutShortLabel="@string/shortcut_mute_bogey_short"
         android:shortcutLongLabel="@string/shortcut_mute_bogey_long">
         <intent
-            android:action="com.aistudio.radarhud.v8k2m.action.MUTE_BOGEY"
-            android:targetPackage="com.aistudio.radarhud.v8k2m"
+            android:action="com.aistudio.radarhud.v8k2n.action.MUTE_BOGEY"
+            android:targetPackage="com.aistudio.radarhud.v8k2n"
             android:targetClass="com.example.MainActivity" />
     </shortcut>
     <shortcut
@@ -18,8 +18,8 @@
         android:shortcutShortLabel="@string/shortcut_lockout_signal_short"
         android:shortcutLongLabel="@string/shortcut_lockout_signal_long">
         <intent
-            android:action="com.aistudio.radarhud.v8k2m.action.LOCKOUT_SIGNAL"
-            android:targetPackage="com.aistudio.radarhud.v8k2m"
+            android:action="com.aistudio.radarhud.v8k2n.action.LOCKOUT_SIGNAL"
+            android:targetPackage="com.aistudio.radarhud.v8k2n"
             android:targetClass="com.example.MainActivity" />
     </shortcut>
 </shortcuts>

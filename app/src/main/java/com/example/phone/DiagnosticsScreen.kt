@@ -642,7 +642,7 @@ fun DiagnosticsContent(
     onLaunchSabrePlugin: () -> Unit = {},
     onWakeSabreAltStartup: () -> Unit = {},
     onClearSabreIpc: () -> Unit = {},
-    onExportSabreIpcText: () -> String = { sabreIpc.formatDiagnosticsReport("com.aistudio.radarhud.v8k2m") },
+    onExportSabreIpcText: () -> String = { sabreIpc.formatDiagnosticsReport(com.example.BuildConfig.APPLICATION_ID) },
     exportStatusMessage: String? = null,
     onExportSessionGpx: () -> Unit = {},
     onExportSessionGeoJson: () -> Unit = {},

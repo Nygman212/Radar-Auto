@@ -73,7 +73,7 @@ object GarageBackupCodec {
 
         val root = JSONObject().apply {
             put("schemaVersion", SCHEMA_VERSION)
-            put("appId", "com.aistudio.radarhud.v8k2m")
+            put("appId", com.example.BuildConfig.APPLICATION_ID)
             put("exportedAtMs", exportedAtMs)
             activeVehicleId?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 put("activeVehicleId", it)

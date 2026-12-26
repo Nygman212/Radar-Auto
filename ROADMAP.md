@@ -2,7 +2,13 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 114 (`114.11.21.4` — Phase 11.21.4 — Tag `v114.11.21.4`)
+## Current Baseline: Build 116 (`116.11.21.6` — Phase 11.21.6 — Tag `v116.11.21.6`)
+* **Build 116 (`116.11.21.6` — Phase 11.21.6 — Tag `v116.11.21.6`):**
+  * **One-File `.zip` Master App Backup & Restore:** Complete single-file `.zip` backup and restore in **Settings → Trips & Storage** and directly on the **First-Install Welcome** screen via Android's standard file picker (zero extra storage permissions, motion-locked above `5 mph` with passenger override). Backs up and restores all settings across Standard and Enthusiast modes, optional saved API keys (via an **Include & Restore Saved API Keys** toggle), Garage & Guest vehicles with per-car Android Auto display trims, custom `.zip` themes, downloaded speed & red-light cameras, traffic lights & stop signs, heatmap encounter history, false-alert lockouts & saved Garage zones (keeping `Ka`, `Laser`, and `POP` permanently protected on restore), Favorites, Recents, saved trips, 7-day map breadcrumbs, performance runs, and telemetry logs.
+  * **Cross-Build Migration & Package Identity (`com.aistudio.radarhud.v8k2n`):** Supports seamless cross-package `.zip` restore when migrating from earlier installs, switching signing tracks, or setting up a new phone, and updates the active package ID to `com.aistudio.radarhud.v8k2n`.
+* **Build 115 (`115.11.21.5` — Phase 11.21.5 — Tag `v115.11.21.5`):**
+  * **Adaptive Android Auto Non-Rectangular & Wing Display Geometry:** Automatically classifies and adapts HUD layout across **Standard Rectangle**, **Right-Wing / Teardrop**, **Slanted / Trapezoid**, and **Circular / 4-Corner** car displays—tucking the **Session** bar cleanly (`Standard Top-Right` vs. `Compact Left-Tuck`), switching the 3-button map controls between `Vertical Right Rail` and `Horizontal Above Pod`, keeping pop-up dialogs anchored inside visible screen bounds, and presenting a 1-tap confirmation banner when a right-wing screen is detected.
+  * **Per-Car Garage HUD & Dialog Trims:** Adds **Advanced AA HUD & Dialog Trims** inside each **Garage** vehicle card with per-car screen-shape, Session-bar, and right-controls overrides, top/left/right/bottom HUD edge trims and dialog X/Y offsets, 1-tap trim reset, and copy/paste shareable JSON trim presets for fellow drivers with the same vehicle display.
 * **Build 114 (`114.11.21.4` — Phase 11.21.4 — Tag `v114.11.21.4`):**
   * **Long-Drive Map Smoothness & Thermal Saver:** Keeps Android Auto map and heatmap rendering smooth over long drives, while automatically pausing the phone map into a thermal-saving state during active Android Auto projection—with a 1-tap **60-second wake** button whenever you want to inspect the phone map.
   * **Two-Pass Behavioral Stop Sign Auto-Hide:** Surfaced stop-sign alerts passed twice without stopping (`> 5.5 mph`) in either Free Drive or Active Navigation automatically hide for that approach direction, resetting if you make a valid stop and keeping manually locked pins protected.
@@ -63,7 +69,7 @@ This document outlines the current baseline, upcoming release phases, future fea
 ---
 
 ## Upcoming Queue
-* **Next (Phase 11.21.5 / Build 115 — `v115.11.21.5`):** Phase 11 Closeout bundle — Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands & 5-minute Alert Recap.
+* **Next (Phase 11.21.7 / Build 117 — `v117.11.21.7`):** Phase 11 Closeout bundle — Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands & 5-minute Alert Recap.
 * **Phase 12:** OBD-II & Vehicle Telemetry (BLE/SPP on-demand adapter, VIN auto-ID, 4-corner TPMS, EV PIDs, 99.9 MPG decimal gas gauges, parked DTC scan/clear).
 * **Phase 13:** Google Play Store Release (`NavigationTemplate` compliance & Closed Testing).
 

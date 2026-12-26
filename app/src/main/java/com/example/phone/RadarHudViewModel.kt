@@ -214,8 +214,8 @@ data class CopilotExchange(
 class RadarHudViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
-        const val ACTION_MUTE_BOGEY = "com.aistudio.radarhud.v8k2m.action.MUTE_BOGEY"
-        const val ACTION_LOCKOUT_SIGNAL = "com.aistudio.radarhud.v8k2m.action.LOCKOUT_SIGNAL"
+        const val ACTION_MUTE_BOGEY = "com.aistudio.radarhud.v8k2n.action.MUTE_BOGEY"
+        const val ACTION_LOCKOUT_SIGNAL = "com.aistudio.radarhud.v8k2n.action.LOCKOUT_SIGNAL"
     }
 
     private val settingsStore = SettingsStore(application)

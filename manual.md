@@ -1,6 +1,6 @@
 # RadarHUD Owner's Manual
 
-**Version:** 114.11.21.4 • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
+**Version:** 116.11.21.6 • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
 
 RadarHUD is an open-source driving cockpit for Android and Android Auto. It brings your radar detector, navigation, road-control alerts, speed and red-light cameras, and vehicle telemetry into one calm, glanceable screen—so real threats and driving decisions stand out while everyday false alarms stay quiet.
 
@@ -36,7 +36,7 @@ You do not need an account, a subscription, or any API keys to start driving. Ev
 | **Weather & Aerial Patrol** | Live weather, sunrise/sunset headlights, precipitation radar, and nearby aircraft orbit alerts | Included out of the box |
 | **AI Co-Pilot** | Off until you add a key | **Google Gemini Key:** Unlocks interactive Q&A, spoken drive briefs, and encounter tagging |
 
-If you ever want to add your own free-tier **TomTom** or **Google Gemini** key, open **Settings → API Keys & Services** while parked. For Gemini, you can choose **`Auto | Paid | Free`** under the API Key Tier selector (with updated **Gemini 4 Helium / Hydrogen** defaults, automatic Free-tier fallback, and queue-safe timeouts). Keys are encrypted on your phone, masked after saving, and never included in backups or shared logs. If a TomTom free-tier key hits its daily limit, RadarHUD automatically falls back to free maps and routing until midnight UTC so your drive is never interrupted.
+If you ever want to add your own free-tier **TomTom** or **Google Gemini** key, open **Settings → API Keys & Services** while parked. For Gemini, you can choose **`Auto | Paid | Free`** under the API Key Tier selector (with updated **Gemini 4 Helium / Hydrogen** defaults, automatic Free-tier fallback, and queue-safe timeouts). Keys are encrypted on your phone, masked after saving, never included in shared logs or standard JSON exports, and only included in a full **Master Backup (`.zip`)** when you keep **Include & Restore Saved API Keys** turned on. If a TomTom free-tier key hits its daily limit, RadarHUD automatically falls back to free maps and routing until midnight UTC so your drive is never interrupted.
 
 ### First-Time Setup on Your Phone
 Before plugging into your car, open RadarHUD on your phone first so you can grant permissions cleanly:
@@ -48,7 +48,7 @@ Before plugging into your car, open RadarHUD on your phone first so you can gran
    - **Notifications** — keeps live radar and navigation alerts running reliably while your phone screen is off.
    - **Microphone (Optional)** — only needed if you use hands-free voice commands.
    - **Unrestricted Battery (Recommended)** — in Android App Info, set battery usage to **Unrestricted** so Android doesn't pause Bluetooth or GPS when your phone is locked.
-3. **Run the Setup Wizard:** On a fresh install, a quick parked-only wizard walks you through choosing your Driver Mode, reviewing map/API options, and picking your radar detector (or Standalone GPS). You can re-run it anytime from **Settings → General & Setup**.
+3. **Run the Setup Wizard (or Restore a Master `.zip` Backup):** On a fresh install, a quick parked-only Welcome screen walks you through choosing your Driver Mode, reviewing map/API options, and picking your radar detector (or Standalone GPS). If you're upgrading builds or switching phones, tap **Restore Master Backup (.zip)** right at the top of the Welcome screen to bring over your entire setup in one step. You can also re-run the wizard anytime from **Settings → General & Setup**.
 
 ### Standard Mode vs. Enthusiast Mode
 You can switch between **Standard** and **Enthusiast** modes at any time at the top of **Settings** while parked. Switching never erases your tuning—RadarHUD keeps your Standard and Enthusiast preferences separate so you can hand the car to a guest or simplify your commute without losing your custom setup.
@@ -97,6 +97,7 @@ When connected to Android Auto, RadarHUD uses your **car's built-in GPS** for sm
 RadarHUD supports two Android Auto layouts:
 - **Custom Edge-to-Edge HUD (Default):** Full-screen map with turn cards on the top-left, a compact **Session** bar on the top-right (showing `Ka`, `K`, `L`, `X`, `M`, `W` encounter counts—empty bands show `-` instead of `0`), radar and road-hazard alert cards, a right-side action rail, and a bottom-right Speed / Speed Limit / Radar pod. On shorter head units, the Session bar automatically tucks away while a live radar alert is active and reappears 6 seconds after the alert clears.
 - **Standard Android Auto Navigation Layout:** Uses Android Auto's native top turn banner and bottom-left ETA card, paired with right-side radar and road-alert cards.
+- **Adaptive Non-Rectangular & Wing Displays:** On cars with **Right-Wing / Teardrop**, **Slanted / Trapezoid**, or **Circular / 4-Corner** screens, RadarHUD automatically adjusts **Session** bar tucking, switches the 3-button map controls between a vertical right rail and a horizontal row above the speed pod, keeps pop-up dialogs inside visible bounds, and offers a 1-tap wing confirmation banner in **Garage** (plus per-car **Advanced AA HUD & Dialog Trims** if your head unit has curved bezels).
 
 #### Quick Touch Guide on Your Car Screen
 | Tap Here | What It Does |
@@ -240,6 +241,7 @@ RadarHUD automatically scrubs personal driving patterns before anything leaves y
 - **Automatic Bluetooth Switching:** Link each vehicle profile to your car's Bluetooth head unit. Whenever your phone connects to that car, RadarHUD automatically loads that vehicle's avatar, EV/ICE settings, and preferences.
 - **16+ Customizable Top-Down Avatars:** Choose from 5 featured models (**Mustang Mach-E**, **Mustang Fastback/Convertible**, **Ford Flex**, **BMW E93**, **Lucid Air**), 10 everyday archetypes (**Sedan**, **Station Wagon**, **Hot Hatch**, **Sports Coupe**, **Muscle Car**, **Convertible**, **Crossover**, **SUV / 4×4**, **Pickup Truck**, **Motorcycle**), plus 5 fun **Mystery (`?`)** vehicles with animated effects (and a **Test Animations** switch while parked).
 - **Paint, Roof & Reactive Effects:** Pick factory paint swatches or any custom hex color, **Gloss / Matte / Metallic** finishes, racing stripes, headlight color temperature, **Weather-Actuated Convertible/Sunroof** (automatically opens when dry and above your chosen temperature, closes if rain starts), and opt-in **Reactive Brake Lights**, **Alert Halo**, and **High-Speed Slipstream**.
+- **Per-Car Android Auto Screen Shape & HUD/Dialog Trims (`Advanced AA HUD & Dialog Trims`):** Auto-detect or override your car's display shape (**Standard Rectangle**, **Right-Wing / Teardrop**, **Slanted / Trapezoid**, or **Circular / 4-Corner**), choose **Session** bar placement (`Auto`, `Standard Top-Right`, `Compact Left-Tuck`) and map action orientation (`Auto`, `Vertical Right Rail`, `Horizontal Above Pod`), dial in top/left/right/bottom HUD edge trims and dialog X/Y offsets for curved bezels, and copy/paste shareable trim presets with drivers of the same car model.
 
 ### Cockpit Themes & Custom `.zip` Theme Packs
 Open **Garage → Cockpit Themes** to customize your look and audio cues:
@@ -271,11 +273,12 @@ All settings live in 10 collapsible sections (stacked on phones, 5+5 columns on 
 7. **Cameras & WzSabre** — Speed & Red-Light Camera alerts, regional camera sync (`25 / 50 / 100 mi`), and the **Waze Filters** sub-menu.
 8. **Road Controls** — Upcoming Traffic Lights & Stop Signs (`10 / 15 / 25 mi` radius), Directional Stop-Sign Auto-Ignore, 7-day Wi-Fi refresh, and **Sync Now**.
 9. **API Keys & Services** — Optional encrypted TomTom, Gemini, and custom API keys plus live service health badges.
-10. **Trips & Storage** — 7-day Breadcrumbs toggle, Offline Map Tile Cache size (**250–750 MB** slider & clear cache), and local storage tools.
+10. **Trips & Storage** — One-file **Master App Backup & Restore (`.zip`)**, 7-day Breadcrumbs toggle, Offline Map Tile Cache size (**250–750 MB** slider & clear cache), and local storage tools.
 
 ### Backups, Local Privacy & Diagnostic `.zip` Export
 RadarHUD has **zero developer servers, zero accounts, and zero ads**. Everything stays on your phone with automatic storage caps (25 MB telemetry log, 20 MB session exports, 5 MB Bluetooth log, 250–750 MB offline map tiles, and 30 saved trips):
-- **Heatmap & Lockouts Backup:** In **Heatmap**, export or import `.json` backups in **Curated** mode (manual lockouts, garage mute zones, and your road-control edits) or **Full** mode (also includes auto-learned lockouts and cached cameras). API keys are never exported.
+- **Master App Backup & Restore (`.zip`):** Under **Settings → Trips & Storage** (and right on the **First-Install Welcome** screen when upgrading builds or switching phones), export or restore your entire RadarHUD setup in a single `.zip` file—including all Standard and Enthusiast settings, optional saved API keys (via the **Include & Restore Saved API Keys** toggle), Garage & Guest vehicles with Android Auto display trims, custom themes, downloaded speed & red-light cameras, traffic lights & stop signs, heatmap history & lockouts (keeping `Ka`, `Laser`, and `POP` permanently protected), favorites, saved trips, 7-day breadcrumbs, and performance runs.
+- **Heatmap & Lockouts Backup:** In **Heatmap**, export or import `.json` backups in **Curated** mode (manual lockouts, garage mute zones, and your road-control edits) or **Full** mode (also includes auto-learned lockouts and cached cameras). API keys are never exported in JSON backups.
 - **Garage Backup:** In **Garage**, export or import all your vehicle profiles as `.json`.
 - **1-Button Diagnostic `.zip` Export:** When sharing logs for troubleshooting or bug reports, use **Export Diagnostics (.zip)** to save a single portable archive using Android's standard file picker (no broad storage permissions required). It defaults to **Sanitized** mode—automatically redacting API keys and sensitive tokens—with an optional **Full / Raw** mode if you need unredacted logs for your own inspection.
 
@@ -300,6 +303,9 @@ RadarHUD has **zero developer servers, zero accounts, and zero ads**. Everything
 
 **Why did Satellite view or live traffic switch back to standard maps?**
 - Satellite maps and live traffic require an optional **TomTom API Key** in **Settings → API Keys & Services**. If you already added one, you may have reached TomTom's daily free-tier limit—RadarHUD automatically falls back to free maps/routing until midnight UTC and switches back on its own.
+
+**My car has a curved, angled, or right-wing Android Auto screen and an edge looks clipped.**
+- Open **More → Garage** while parked, expand your active vehicle's **Advanced AA HUD & Dialog Trims** section, and adjust the screen-shape override, Session bar / action-button placement, or top/left/right/bottom HUD trims and dialog offsets (or paste a shared preset for your vehicle model).
 
 **Does RadarHUD track my location when I'm not driving?**
 - **No.** RadarHUD never asks for background location access. GPS runs only while the app is open on screen or while its visible driving notification is active.
