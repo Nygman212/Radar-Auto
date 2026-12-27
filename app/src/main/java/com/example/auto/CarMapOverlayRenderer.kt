@@ -512,7 +512,8 @@ class CarMapOverlayRenderer {
                 liveAvatarPoint = liveAvatarPoint,
                 segments = segments,
                 activeRoutePoints = activeRoutePoints,
-                sessionAnchorPoint = sessionAnchorPoint
+                sessionAnchorPoint = sessionAnchorPoint,
+                nowMs = nowMs
             )
         } else {
             if (isDeadReckoningActive || !showBreadcrumbs) {
@@ -529,7 +530,6 @@ class CarMapOverlayRenderer {
         val anchorLng = scratchLiveTailAnchorLng
         val avatarLat = liveAvatarPoint.lat
         val avatarLng = liveAvatarPoint.lng
-        val tier = scratchLiveTailTier
 
         if (scratchLiveTailAnchorFromSegment && liveTailHistoryCount > 0) {
             trimConsumedLiveTailHistory(anchorLat, anchorLng, avatarLat, avatarLng)
@@ -544,6 +544,7 @@ class CarMapOverlayRenderer {
         if (pointCount < 2) {
             return removeLiveTailOverlays(map)
         }
+        val tier = scratchLiveTailTier
 
         var nextHash = tier
         nextHash = 31 * nextHash + (density * 100f).roundToInt()
@@ -733,7 +734,60 @@ class CarMapOverlayRenderer {
         // Continuously append the vehicle avatar's live interpolated coordinate as the dynamic
         // leading vertex on every render tick whenever within 150.0 m so there is zero gap;
         // never emit a disconnected chord if the anchor/last vertex exceeds 150.0 m.
-        val finalGap = haversineMeters(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng)
+        var finalGap = haversineMeters(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng)
+        if (scratchLiveTailAnchorFromSegment &&
+            liveTailHistoryCount >= 2 &&
+            rawCount == 1 &&
+            (!finalGap.isFinite() || finalGap > CHAIN_CONNECT_MAX_METERS)
+        ) {
+            // Zero live-history vertices could bridge from the segment anchor while the direct
+            // gap exceeds 40.0 m: fall back cleanly to building the live tail from
+            // liveTailHistory[0..liveTailHistoryCount-1] -> avatar instead of drawing a long
+            // 2-point diagonal chord from the disconnected segment.
+            rawCount = 0
+            var seededFromHistory = false
+            lastEmittedLat = 0.0
+            lastEmittedLng = 0.0
+            prevBearingDeg = Float.NaN
+            for (i in 0 until liveTailHistoryCount) {
+                val vLat = liveTailHistoryLats[i]
+                val vLng = liveTailHistoryLngs[i]
+                if (!vLat.isFinite() || !vLng.isFinite()) continue
+                val distToAvatar = haversineMeters(vLat, vLng, avatarLat, avatarLng)
+                if (!distToAvatar.isFinite() || distToAvatar > LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
+                    continue
+                }
+                if (!seededFromHistory) {
+                    if (distToAvatar < 0.05 && i == liveTailHistoryCount - 1) continue
+                    appendRawVertex(vLat, vLng)
+                    lastEmittedLat = vLat
+                    lastEmittedLng = vLng
+                    seededFromHistory = true
+                    scratchLiveTailAnchorFromSegment = false
+                    scratchLiveTailTier = 1
+                    continue
+                }
+                if (distToAvatar < 1.5) continue
+                val distFromPrev = haversineMeters(lastEmittedLat, lastEmittedLng, vLat, vLng)
+                if (!distFromPrev.isFinite() || distFromPrev < 1.5 || distFromPrev > LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
+                    continue
+                }
+                val legBearing = bearingDegrees(lastEmittedLat, lastEmittedLng, vLat, vLng).toFloat()
+                if (!prevBearingDeg.isNaN() &&
+                    kotlin.math.abs(shortestHeadingDeltaDeg(prevBearingDeg, legBearing)) > LIVE_TAIL_MAX_TURN_DELTA_DEG
+                ) {
+                    continue
+                }
+                appendRawVertex(vLat, vLng)
+                prevBearingDeg = legBearing
+                lastEmittedLat = vLat
+                lastEmittedLng = vLng
+            }
+            if (!seededFromHistory) {
+                return 0
+            }
+            finalGap = haversineMeters(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng)
+        }
         if (!finalGap.isFinite() || finalGap > LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
             return 0
         }
@@ -764,7 +818,8 @@ class CarMapOverlayRenderer {
         liveAvatarPoint: LatLngPoint,
         segments: List<RenderedBreadcrumbSegment>,
         activeRoutePoints: List<LatLngPoint>,
-        sessionAnchorPoint: LatLngPoint?
+        sessionAnchorPoint: LatLngPoint?,
+        nowMs: Long = 0L
     ): Boolean {
         val hasActiveRoute = activeRoutePoints.size >= 2
         val corridorMask = if (hasActiveRoute) {
@@ -782,7 +837,10 @@ class CarMapOverlayRenderer {
 
         val avatarLat = liveAvatarPoint.lat
         val avatarLng = liveAvatarPoint.lng
-        val currentTravelHeadingDeg = if (liveTailHistoryCount > 0) {
+        val hasLiveHistory = liveTailHistoryCount > 0
+        val oldestHistoryLat = if (hasLiveHistory) liveTailHistoryLats[0] else Double.NaN
+        val oldestHistoryLng = if (hasLiveHistory) liveTailHistoryLngs[0] else Double.NaN
+        val currentTravelHeadingDeg = if (hasLiveHistory) {
             liveTailHistoryHeadings[liveTailHistoryCount - 1]
         } else {
             Float.NaN
@@ -825,17 +883,29 @@ class CarMapOverlayRenderer {
             val candLat = if (useEnd) seg.endLat else seg.startLat
             val candLng = if (useEnd) seg.endLng else seg.startLng
             val candDist = if (useEnd) dEnd else dStart
-            if (!isLiveTailAnchorBridgeValid(
+            if (!isLiveTailSegmentAnchorCompatible(
                     anchorLat = candLat,
                     anchorLng = candLng,
+                    segBearingDeg = segBearingDeg,
+                    segLastRecordedAtMs = seg.lastRecordedAtMs,
                     avatarLat = avatarLat,
-                    avatarLng = avatarLng
+                    avatarLng = avatarLng,
+                    currentTravelHeadingDeg = currentTravelHeadingDeg,
+                    oldestHistoryLat = oldestHistoryLat,
+                    oldestHistoryLng = oldestHistoryLng,
+                    hasLiveHistory = hasLiveHistory,
+                    nowMs = nowMs
                 )
             ) continue
 
-            // Guard only against distant opposite-direction parallel road snaps (> 135° at > 20 m
-            // when no live turn history exists), so normal 45°-115° intersection turns always stay connected.
-            if (liveTailHistoryCount == 0 && candDist > 20.0 && !currentTravelHeadingDeg.isNaN() && !segBearingDeg.isNaN()) {
+            // Guard against short-range (20..40 m) opposite-direction parallel road snaps (> 135°
+            // when no close live turn history bridges from this anchor), while preserving normal
+            // 45°-115° intersection turns.
+            val hasCloseHistoryToCandidate = hasLiveHistory &&
+                oldestHistoryLat.isFinite() &&
+                oldestHistoryLng.isFinite() &&
+                haversineMeters(candLat, candLng, oldestHistoryLat, oldestHistoryLng) <= CHAIN_CONNECT_MAX_METERS
+            if (!hasCloseHistoryToCandidate && candDist > 20.0 && !currentTravelHeadingDeg.isNaN() && !segBearingDeg.isNaN()) {
                 val headingDelta = kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, currentTravelHeadingDeg))
                 if (headingDelta > LIVE_TAIL_MAX_TURN_DELTA_DEG) continue
                 val bridgeBearingDeg = bearingDegrees(candLat, candLng, avatarLat, avatarLng).toFloat()
@@ -857,7 +927,7 @@ class CarMapOverlayRenderer {
             }
         }
 
-        if (foundBestAnchor && (bestDistMeters >= 0.05 || liveTailHistoryCount > 0)) {
+        if (foundBestAnchor && (bestDistMeters >= 0.05 || hasLiveHistory)) {
             scratchLiveTailAnchorLat = bestAnchorLat
             scratchLiveTailAnchorLng = bestAnchorLng
             scratchLiveTailTier = bestTier
@@ -872,12 +942,17 @@ class CarMapOverlayRenderer {
                 return false
             }
             val sessionDist = haversineMeters(avatarLat, avatarLng, sessionAnchorPoint.lat, sessionAnchorPoint.lng)
-            if (isLiveTailAnchorBridgeValid(
+            val sessionConnectedToHistory = !hasLiveHistory ||
+                !oldestHistoryLat.isFinite() ||
+                !oldestHistoryLng.isFinite() ||
+                haversineMeters(sessionAnchorPoint.lat, sessionAnchorPoint.lng, oldestHistoryLat, oldestHistoryLng) <= CHAIN_CONNECT_MAX_METERS
+            if (sessionConnectedToHistory &&
+                isLiveTailAnchorBridgeValid(
                     anchorLat = sessionAnchorPoint.lat,
                     anchorLng = sessionAnchorPoint.lng,
                     avatarLat = avatarLat,
                     avatarLng = avatarLng
-                ) && (sessionDist >= 0.05 || liveTailHistoryCount > 0)
+                ) && (sessionDist >= 0.05 || hasLiveHistory)
             ) {
                 scratchLiveTailAnchorLat = sessionAnchorPoint.lat
                 scratchLiveTailAnchorLng = sessionAnchorPoint.lng
@@ -887,22 +962,24 @@ class CarMapOverlayRenderer {
             }
         }
 
-        if (liveTailHistoryCount > 0) {
-            val oldestLat = liveTailHistoryLats[0]
-            val oldestLng = liveTailHistoryLngs[0]
-            val oldestDist = haversineMeters(avatarLat, avatarLng, oldestLat, oldestLng)
-            if (isLiveTailAnchorBridgeValid(
-                    anchorLat = oldestLat,
-                    anchorLng = oldestLng,
-                    avatarLat = avatarLat,
-                    avatarLng = avatarLng
-                ) && oldestDist >= 0.05
-            ) {
-                scratchLiveTailAnchorLat = oldestLat
-                scratchLiveTailAnchorLng = oldestLng
-                scratchLiveTailTier = 1
-                scratchLiveTailAnchorFromSegment = false
-                return true
+        if (hasLiveHistory) {
+            for (i in 0 until liveTailHistoryCount) {
+                val candHistLat = liveTailHistoryLats[i]
+                val candHistLng = liveTailHistoryLngs[i]
+                val histDist = haversineMeters(avatarLat, avatarLng, candHistLat, candHistLng)
+                if (isLiveTailAnchorBridgeValid(
+                        anchorLat = candHistLat,
+                        anchorLng = candHistLng,
+                        avatarLat = avatarLat,
+                        avatarLng = avatarLng
+                    ) && (histDist >= 0.05 || i + 1 < liveTailHistoryCount)
+                ) {
+                    scratchLiveTailAnchorLat = candHistLat
+                    scratchLiveTailAnchorLng = candHistLng
+                    scratchLiveTailTier = 1
+                    scratchLiveTailAnchorFromSegment = false
+                    return true
+                }
             }
         }
 
@@ -2327,6 +2404,73 @@ class CarMapOverlayRenderer {
             }
             val dist = haversineMeters(anchorLat, anchorLng, avatarLat, avatarLng)
             return dist.isFinite() && dist <= maxGapMeters
+        }
+
+        /**
+         * Pure-JVM live-tail segment anchor compatibility predicate (Slice 117.11.21.8f):
+         * Guards against diagonal `#22D3EE` chords across blocks by enforcing wall-clock freshness
+         * against [nowMs], the `150.0 m` avatar distance ceiling, `<= 40.0 m` continuity with the
+         * live history trail when [hasLiveHistory] is active, and `<= 45.0°` direct-chord heading
+         * alignment whenever bridging `> 40.0 m` without a close history bridge.
+         */
+        fun isLiveTailSegmentAnchorCompatible(
+            anchorLat: Double,
+            anchorLng: Double,
+            segBearingDeg: Float,
+            segLastRecordedAtMs: Long,
+            avatarLat: Double,
+            avatarLng: Double,
+            currentTravelHeadingDeg: Float = Float.NaN,
+            oldestHistoryLat: Double = Double.NaN,
+            oldestHistoryLng: Double = Double.NaN,
+            hasLiveHistory: Boolean = false,
+            nowMs: Long = 0L,
+            maxAnchorAgeMs: Long = LIVE_TAIL_MAX_ANCHOR_AGE_MS,
+            maxDirectBridgeMeters: Double = CHAIN_CONNECT_MAX_METERS,
+            maxAvatarGapMeters: Double = LIVE_TAIL_MAX_AVATAR_GAP_METERS,
+            maxHeadingDeltaDeg: Float = CHAIN_MAX_HEADING_DELTA_DEG
+        ): Boolean {
+            if (!anchorLat.isFinite() || !anchorLng.isFinite() || !avatarLat.isFinite() || !avatarLng.isFinite()) {
+                return false
+            }
+            if (nowMs > 0L && segLastRecordedAtMs > 0L &&
+                (nowMs - segLastRecordedAtMs >= maxAnchorAgeMs || segLastRecordedAtMs - nowMs > 30_000L)
+            ) {
+                return false
+            }
+            val distToAvatar = haversineMeters(anchorLat, anchorLng, avatarLat, avatarLng)
+            if (!distToAvatar.isFinite() || distToAvatar > maxAvatarGapMeters) {
+                return false
+            }
+            val hasValidHistoryStart = hasLiveHistory && oldestHistoryLat.isFinite() && oldestHistoryLng.isFinite()
+            val hasCloseHistoryBridge = if (hasValidHistoryStart) {
+                val distToHistoryStart = haversineMeters(anchorLat, anchorLng, oldestHistoryLat, oldestHistoryLng)
+                if ((!distToHistoryStart.isFinite() || distToHistoryStart > maxDirectBridgeMeters) &&
+                    distToAvatar > maxDirectBridgeMeters
+                ) {
+                    return false
+                }
+                distToHistoryStart.isFinite() && distToHistoryStart <= maxDirectBridgeMeters
+            } else {
+                false
+            }
+            if (distToAvatar > maxDirectBridgeMeters && !hasCloseHistoryBridge) {
+                if (segBearingDeg.isNaN() || !segBearingDeg.isFinite()) return false
+                val bridgeBearingDeg = bearingDegrees(anchorLat, anchorLng, avatarLat, avatarLng).toFloat()
+                if (!bridgeBearingDeg.isFinite() ||
+                    kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, bridgeBearingDeg)) > maxHeadingDeltaDeg
+                ) {
+                    return false
+                }
+                if (!currentTravelHeadingDeg.isNaN()) {
+                    if (!currentTravelHeadingDeg.isFinite() ||
+                        kotlin.math.abs(shortestHeadingDeltaDeg(currentTravelHeadingDeg, bridgeBearingDeg)) > maxHeadingDeltaDeg
+                    ) {
+                        return false
+                    }
+                }
+            }
+            return true
         }
 
         /**

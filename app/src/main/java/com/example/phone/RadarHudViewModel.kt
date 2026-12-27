@@ -144,14 +144,42 @@ data class PermissionStatusSnapshot(
     val bluetoothScanGranted: Boolean,
     val bluetoothConnectGranted: Boolean,
     val postNotificationsGranted: Boolean,
-    val recordAudioGranted: Boolean
+    val recordAudioGranted: Boolean,
+    val carFuelGranted: Boolean = true,
+    val carMileageGranted: Boolean = true
 ) {
-    val allCoreGranted: Boolean
+    val allCarDataGranted: Boolean
+        get() = carFuelGranted && carMileageGranted
+
+    val allNonCarCoreGranted: Boolean
         get() = fineLocationGranted && bluetoothScanGranted && bluetoothConnectGranted &&
             postNotificationsGranted && recordAudioGranted
 
+    val allCoreGranted: Boolean
+        get() = allNonCarCoreGranted && carFuelGranted && carMileageGranted
+
     val canStartForegroundService: Boolean
         get() = fineLocationGranted || (bluetoothScanGranted && bluetoothConnectGranted)
+}
+
+/**
+ * Pure-JVM builder returning the exact phone startup and first-run runtime permissions for [sdkInt].
+ * Unconditionally includes [CarHardwareSnoopLogger.PERMISSION_CAR_FUEL] and
+ * [CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE] while strictly excluding
+ * [CarHardwareSnoopLogger.PERMISSION_CAR_SPEED] (Android 15+ Issue 392934344 SecurityException).
+ */
+internal fun buildRequiredPhoneStartupPermissions(sdkInt: Int): List<String> = buildList {
+    add(Manifest.permission.ACCESS_FINE_LOCATION)
+    if (sdkInt >= Build.VERSION_CODES.S) {
+        add(Manifest.permission.BLUETOOTH_SCAN)
+        add(Manifest.permission.BLUETOOTH_CONNECT)
+    }
+    if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+        add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    add(Manifest.permission.RECORD_AUDIO)
+    add(CarHardwareSnoopLogger.PERMISSION_CAR_FUEL)
+    add(CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE)
 }
 
 data class PlacePredictionItem(
@@ -216,6 +244,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     companion object {
         const val ACTION_MUTE_BOGEY = "com.aistudio.radarhud.v8k2n.action.MUTE_BOGEY"
         const val ACTION_LOCKOUT_SIGNAL = "com.aistudio.radarhud.v8k2n.action.LOCKOUT_SIGNAL"
+
+        internal fun buildRequiredPhoneStartupPermissions(sdkInt: Int): List<String> =
+            com.example.phone.buildRequiredPhoneStartupPermissions(sdkInt)
     }
 
     private val settingsStore = SettingsStore(application)
@@ -1756,18 +1787,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun requiredRuntimePermissions(): Array<String> {
-        val list = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-            Manifest.permission.RECORD_AUDIO
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            list.add(Manifest.permission.BLUETOOTH_SCAN)
-            list.add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            list.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        val list = LinkedHashSet<String>()
+        list.addAll(com.example.phone.buildRequiredPhoneStartupPermissions(Build.VERSION.SDK_INT))
+        list.add(Manifest.permission.ACCESS_COARSE_LOCATION)
         return list.toTypedArray()
     }
 
@@ -4501,6 +4523,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     if (markFirstInstallComplete && !RadarAppState.hasCompletedFirstInstallSetup.value) {
                         completeFirstInstallSetup()
                     }
+                    refreshPermissions()
                     refreshTelemetryLogStorageStats()
                     refreshSessionExportStorageStats()
                     refreshOsmCameraSyncLogStats()
@@ -4611,13 +4634,23 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         } else true
         val audio = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+        val carFuel = ContextCompat.checkSelfPermission(
+            ctx,
+            CarHardwareSnoopLogger.PERMISSION_CAR_FUEL
+        ) == PackageManager.PERMISSION_GRANTED
+        val carMileage = ContextCompat.checkSelfPermission(
+            ctx,
+            CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE
+        ) == PackageManager.PERMISSION_GRANTED
 
         return PermissionStatusSnapshot(
             fineLocationGranted = fine,
             bluetoothScanGranted = btScan,
             bluetoothConnectGranted = btConn,
             postNotificationsGranted = notif,
-            recordAudioGranted = audio
+            recordAudioGranted = audio,
+            carFuelGranted = carFuel,
+            carMileageGranted = carMileage
         )
     }
 

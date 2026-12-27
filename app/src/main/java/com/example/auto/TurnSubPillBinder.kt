@@ -216,15 +216,35 @@ internal object TurnSubPillBinder {
     val EV_NORMAL_NIGHT_COLOR_ARGB: Int = 0xFFE2E8F0.toInt()   // #E2E8F0
     val EV_NORMAL_DAY_COLOR_ARGB: Int = 0xFF0F172A.toInt()        // #0F172A
 
+    private fun hasAnyLiveEvEnergySignal(evTelemetry: EvTelemetryState): Boolean =
+        (evTelemetry.batteryPercent?.let { it.isFinite() && it >= 0f } == true) ||
+            (evTelemetry.currentRangeMiles?.let { it.isFinite() && it >= 0.0 } == true) ||
+            (evTelemetry.tripAvgMiPerKwh?.let { it.isFinite() && it > 0.0 } == true) ||
+            (evTelemetry.recentWindowMiPerKwh?.let { it.isFinite() && it > 0.0 } == true)
+
     fun isEvTelemetryFresh(
         evTelemetry: EvTelemetryState?,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         if (evTelemetry == null || !evTelemetry.isElectricSourceActive) return false
         val updatedAt = evTelemetry.updatedAtMs
-        if (updatedAt <= 0L) return true
+        if (updatedAt <= 0L) return hasAnyLiveEvEnergySignal(evTelemetry)
         val ageMs = nowMs - updatedAt
         return ageMs <= EV_TELEMETRY_STALE_WINDOW_MS
+    }
+
+    /**
+     * Returns true only when [evTelemetry] has `isElectricSourceActive == true`, supplies at least
+     * one valid live vehicle energy signal (`batteryPercent`, `currentRangeMiles`,
+     * `tripAvgMiPerKwh`, or `recentWindowMiPerKwh`), and passes [isEvTelemetryFresh].
+     */
+    fun hasLiveEvEnergyFeed(
+        evTelemetry: EvTelemetryState?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (evTelemetry == null || !evTelemetry.isElectricSourceActive) return false
+        if (!hasAnyLiveEvEnergySignal(evTelemetry)) return false
+        return isEvTelemetryFresh(evTelemetry, nowMs)
     }
 
     const val EV_EFFICIENCY_PLACEHOLDER: String = "-.-"
@@ -234,10 +254,10 @@ internal object TurnSubPillBinder {
      * no unit suffix) using the active vehicle's [EvEfficiencyUnit] via
      * [EvRangeEstimator.formatEfficiencyOneDecimal].
      *
-     * Whenever fresh EV telemetry is active, always renders both slots using
-     * [EV_EFFICIENCY_PLACEHOLDER] (`"-.-"`) for any metric that has not yet registered so Line 3
-     * remains mounted from `0.0 mi` with zero mid-drive layout bounce. Returns `""` when not
-     * driving an EV or when telemetry is stale.
+     * Whenever a live EV energy feed is active ([hasLiveEvEnergyFeed]), always renders both slots
+     * using [EV_EFFICIENCY_PLACEHOLDER] (`"-.-"`) for any metric that has not yet registered so
+     * Line 3 remains mounted from `0.0 mi` with zero mid-drive layout bounce. Returns `""` when
+     * not driving an EV, when no live energy signal is present, or when telemetry is stale.
      */
     fun formatEvEfficiencySummary(
         evTelemetry: EvTelemetryState?,
@@ -245,7 +265,7 @@ internal object TurnSubPillBinder {
         nowMs: Long = System.currentTimeMillis(),
         efficiencyUnit: EvEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit(useMetricUnits)
     ): String {
-        if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
+        if (!hasLiveEvEnergyFeed(evTelemetry, nowMs)) return ""
         val state = evTelemetry ?: return ""
         val resolvedUnit = EvEfficiencyUnit.resolve(efficiencyUnit, useMetricUnits)
         val tripAvgValue = state.tripAvgMiPerKwh
@@ -266,14 +286,15 @@ internal object TurnSubPillBinder {
     }
 
     /**
-     * Returns true whenever fresh EV telemetry is active so Line 3 (`Avg: -.- • Ins: -.-`)
-     * stays mounted from `0.0 mi` with zero mid-drive layout bounce on both Free Drive and
-     * Active Nav, while returning `false` on ICE/hybrid vehicles or stale telemetry.
+     * Returns true whenever a live EV energy feed is active ([hasLiveEvEnergyFeed]) so Line 3
+     * (`Avg: -.- • Ins: -.-`) stays mounted from `0.0 mi` with zero mid-drive layout bounce on
+     * both Free Drive and Active Nav, while returning `false` on ICE/hybrid vehicles, unpermitted
+     * or empty energy feeds, or stale telemetry.
      */
     fun hasActiveEvEfficiencyReadout(
         evTelemetry: EvTelemetryState?,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = isEvTelemetryFresh(evTelemetry, nowMs)
+    ): Boolean = hasLiveEvEnergyFeed(evTelemetry, nowMs)
 
     /**
      * Formats the primary Free-Drive EV telemetry row (`⚡ 86% • 208 mi` or `km` in Metric).

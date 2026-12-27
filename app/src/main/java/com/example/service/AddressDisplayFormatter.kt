@@ -1144,6 +1144,79 @@ object AddressDisplayFormatter {
         return "$base $flipped"
     }
 
+    private val FREE_DRIVE_LEADING_PARCEL_NUMBER_REGEX = Regex(
+        """^(\d+[A-Za-z]?(?:-(?:\d+[A-Za-z]?|[A-Za-z]))?(?:\s+\d+/\d+)?)\s+(.+)$"""
+    )
+
+    private val FREE_DRIVE_PRESERVED_NUMBER_REST_REGEX = Regex(
+        """^(?:(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West|Northeast|Northwest|Southeast|Southwest)|(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Ct|Court|Dr|Drive|Ln|Lane|Pl|Place|Way|Ter|Terrace|Cir|Circle|Pkwy|Parkway|Expy|Expressway|Fwy|Freeway|Tpke|Turnpike|Hwy|Highway|Rte|Route|Loop|Spur|Bypass|Express(?:\s+Lanes?)?|Toll(?:\s+Lanes?)?|HOV(?:\s+Lanes?)?)(?:\s+(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West|Northeast|Northwest|Southeast|Southwest))?)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun stripParcelHouseNumberPreservingRoadTokens(segmentRaw: String): String {
+        val cleaned = normalizeWhitespace(segmentRaw)
+        if (cleaned.isEmpty() || isUncommittedPlaceholderStreet(cleaned)) return cleaned
+        val match = FREE_DRIVE_LEADING_PARCEL_NUMBER_REGEX.matchEntire(cleaned) ?: return cleaned
+        val rest = normalizeWhitespace(match.groupValues[2])
+        if (rest.isEmpty() || FREE_DRIVE_PRESERVED_NUMBER_REST_REGEX.matches(rest)) {
+            return cleaned
+        }
+        return rest
+    }
+
+    /**
+     * Pure-JVM Free-Drive speed-gated parcel house-number sanitizer:
+     * - Returns `""` when [rawRoad] is null/blank and preserves `"Unknown"`
+     *   ([isUncommittedPlaceholderStreet]) unchanged.
+     * - Preserves house numbers (after [stripLeadingBareStatePrefix]) during Active Navigation,
+     *   locked Home/Work/Garage favorites, non-finite speeds, and parked/crawl Free Drive
+     *   (`<= [minMovingStripSpeedMph]`).
+     * - Strips leading/parcel house numbers across single and `•`-joined co-signed road strings
+     *   when moving `> [minMovingStripSpeedMph]` in Free Drive while preserving route numbers +
+     *   cardinals (`"95 S"`, `"I-95 S"`, `"US-1 N"`, `"SR-808"`, `"A1A"`) and numbered/ordinal
+     *   street names (`"NW 2nd St"`, `"5th Ave"`, `"NW 31st Ct"`).
+     */
+    fun sanitizeFreeDriveRoadForSpeed(
+        rawRoad: String?,
+        speedMph: Double,
+        isActiveNavigation: Boolean = false,
+        isLockedFavoriteOrGarage: Boolean = false,
+        minMovingStripSpeedMph: Double = CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH
+    ): String {
+        if (rawRoad.isNullOrBlank()) return ""
+        val trimmed = normalizeWhitespace(rawRoad)
+        if (trimmed.isEmpty()) return ""
+        if (isUncommittedPlaceholderStreet(trimmed)) return trimmed
+
+        val stateStripped = stripLeadingBareStatePrefix(trimmed)
+        if (stateStripped.isEmpty() || isUncommittedPlaceholderStreet(stateStripped)) {
+            return stateStripped
+        }
+        if (isActiveNavigation ||
+            isLockedFavoriteOrGarage ||
+            !speedMph.isFinite() ||
+            speedMph <= minMovingStripSpeedMph
+        ) {
+            return stateStripped
+        }
+
+        if (!stateStripped.contains('•')) {
+            return stripParcelHouseNumberPreservingRoadTokens(stateStripped)
+        }
+
+        val segments = stateStripped.split('•')
+        val seenKeys = LinkedHashSet<String>(segments.size)
+        val sanitizedSegments = ArrayList<String>(segments.size)
+        for (seg in segments) {
+            val sanitized = stripParcelHouseNumberPreservingRoadTokens(seg)
+            if (sanitized.isEmpty()) continue
+            if (seenKeys.add(sanitized.lowercase())) {
+                sanitizedSegments.add(sanitized)
+            }
+        }
+        return sanitizedSegments.joinToString(" • ")
+    }
+
     /**
      * Formats [streetRaw] for Free-Drive display with direction-aware `Number + Street Name`
      * preservation, permanent Cuomo/MCB -> Tappan Zee Bridge rewriting, and `BUG-05` Two-Tier

@@ -257,6 +257,9 @@ class RoadControlLearningEngine(
         const val STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG: Double = 35.0
         const val ACTIVE_ROUTE_TRAFFIC_LIGHT_CLUSTER_METERS: Double = 50.0
         const val ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS: Double = 22.0
+        const val FREE_DRIVE_TRAFFIC_LIGHT_CLUSTER_METERS: Double = 55.0
+        const val FREE_DRIVE_STOP_SIGN_CLUSTER_METERS: Double = 32.0
+        const val FREE_DRIVE_SIGNAL_STOP_SUPPRESSION_METERS: Double = 40.0
         const val CRUISE_CONE_HALF_ANGLE_DEG: Double = 40.0
         const val MAX_UPCOMING_CONTROLS: Int = 12
         const val SPHERICAL_METERS_PER_DEGREE_LAT: Double = 111_195.0
@@ -3745,6 +3748,175 @@ class RoadControlLearningEngine(
             return representatives.sortedWith(UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR)
         }
 
+        private val FREE_DRIVE_GRADE_SEPARATED_MOTORWAY_NAME_REGEX = Regex(
+            pattern = """(^|\b)(I-\d+[A-Za-z]?|INTERSTATE|TURNPIKE|TPKE|THRUWAY|THWY|FREEWAY|FWY|TOLLWAY|MOTORWAY)(\b|$)""",
+            option = RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Pure-JVM Free-Drive upcoming road-control clustering and junction-precedence helper:
+         * - Prioritizes candidates via [UPCOMING_CONTROL_CLUSTER_PRIORITY_COMPARATOR]
+         *   ([RoadControlSource.USER_LOCKED] -> [RoadControlSource.LEARNED] -> [RoadControlSource.OSM],
+         *   then ascending distance).
+         * - Collapses same-type [RoadControlType.TRAFFIC_LIGHT] markers within
+         *   [trafficLightClusterMeters] (`55.0 m`, covering divided dual-carriageway boulevards)
+         *   and same-type [RoadControlType.STOP_SIGN] markers within [stopSignClusterMeters]
+         *   (`32.0 m`), while keeping explicit [RoadControlSource.USER_LOCKED] pins intact.
+         * - Enforces traffic-light over stop-sign junction precedence by suppressing any
+         *   non-[RoadControlSource.USER_LOCKED] [RoadControlType.STOP_SIGN] lying within
+         *   [signalStopSuppressionMeters] (`40.0 m`) of a surviving [RoadControlType.TRAFFIC_LIGHT]
+         *   representative.
+         * - Returns surviving representatives sorted by [UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR].
+         */
+        fun clusterFreeDriveUpcomingRoadControls(
+            controls: List<UpcomingRoadControl>,
+            trafficLightClusterMeters: Double = FREE_DRIVE_TRAFFIC_LIGHT_CLUSTER_METERS,
+            stopSignClusterMeters: Double = FREE_DRIVE_STOP_SIGN_CLUSTER_METERS,
+            signalStopSuppressionMeters: Double = FREE_DRIVE_SIGNAL_STOP_SUPPRESSION_METERS
+        ): List<UpcomingRoadControl> {
+            if (controls.isEmpty()) return emptyList()
+            if (controls.size == 1) return controls
+            val safeTrafficLightRadius = if (trafficLightClusterMeters.isFinite()) {
+                trafficLightClusterMeters.coerceAtLeast(0.0)
+            } else {
+                FREE_DRIVE_TRAFFIC_LIGHT_CLUSTER_METERS
+            }
+            val safeStopSignRadius = if (stopSignClusterMeters.isFinite()) {
+                stopSignClusterMeters.coerceAtLeast(0.0)
+            } else {
+                FREE_DRIVE_STOP_SIGN_CLUSTER_METERS
+            }
+            val safeSignalStopSuppressionRadius = if (signalStopSuppressionMeters.isFinite()) {
+                signalStopSuppressionMeters.coerceAtLeast(0.0)
+            } else {
+                FREE_DRIVE_SIGNAL_STOP_SUPPRESSION_METERS
+            }
+
+            val prioritized = controls.sortedWith(UPCOMING_CONTROL_CLUSTER_PRIORITY_COMPARATOR)
+            val sameTypeRepresentatives = ArrayList<UpcomingRoadControl>(prioritized.size)
+            for (i in prioritized.indices) {
+                val candidate = prioritized[i]
+                if (candidate.source == RoadControlSource.USER_LOCKED) {
+                    if (sameTypeRepresentatives.none { it.id == candidate.id }) {
+                        sameTypeRepresentatives.add(candidate)
+                    }
+                    continue
+                }
+                val radiusMeters = when (candidate.controlType) {
+                    RoadControlType.TRAFFIC_LIGHT -> safeTrafficLightRadius
+                    RoadControlType.STOP_SIGN -> safeStopSignRadius
+                }
+                if (radiusMeters <= 0.0 || !candidate.latitude.isFinite() || !candidate.longitude.isFinite()) {
+                    sameTypeRepresentatives.add(candidate)
+                    continue
+                }
+                val maxLatDeltaDeg = (radiusMeters / SPHERICAL_METERS_PER_DEGREE_LAT) + 1e-5
+                val candidatePt = LatLngPoint(candidate.latitude, candidate.longitude)
+                var mergedIntoExisting = false
+                for (j in sameTypeRepresentatives.indices) {
+                    val existing = sameTypeRepresentatives[j]
+                    if (existing.controlType != candidate.controlType) continue
+                    if (!existing.latitude.isFinite() || !existing.longitude.isFinite()) continue
+                    if (abs(candidate.latitude - existing.latitude) > maxLatDeltaDeg) continue
+                    val dist = AheadFilter.haversineMeters(
+                        candidatePt,
+                        LatLngPoint(existing.latitude, existing.longitude)
+                    )
+                    if (dist.isFinite() && dist <= radiusMeters) {
+                        mergedIntoExisting = true
+                        break
+                    }
+                }
+                if (!mergedIntoExisting) {
+                    sameTypeRepresentatives.add(candidate)
+                }
+            }
+
+            val survivingTrafficLights = sameTypeRepresentatives.filter {
+                it.controlType == RoadControlType.TRAFFIC_LIGHT &&
+                    it.latitude.isFinite() &&
+                    it.longitude.isFinite()
+            }
+            val junctionFiltered = if (safeSignalStopSuppressionRadius <= 0.0 || survivingTrafficLights.isEmpty()) {
+                sameTypeRepresentatives
+            } else {
+                val maxStopSuppressLatDeltaDeg =
+                    (safeSignalStopSuppressionRadius / SPHERICAL_METERS_PER_DEGREE_LAT) + 1e-5
+                val survivors = ArrayList<UpcomingRoadControl>(sameTypeRepresentatives.size)
+                for (i in sameTypeRepresentatives.indices) {
+                    val item = sameTypeRepresentatives[i]
+                    if (item.controlType != RoadControlType.STOP_SIGN ||
+                        item.source == RoadControlSource.USER_LOCKED ||
+                        !item.latitude.isFinite() ||
+                        !item.longitude.isFinite()
+                    ) {
+                        survivors.add(item)
+                        continue
+                    }
+                    val stopPt = LatLngPoint(item.latitude, item.longitude)
+                    var suppressedBySignal = false
+                    for (k in survivingTrafficLights.indices) {
+                        val signal = survivingTrafficLights[k]
+                        if (abs(item.latitude - signal.latitude) > maxStopSuppressLatDeltaDeg) continue
+                        val dist = AheadFilter.haversineMeters(
+                            stopPt,
+                            LatLngPoint(signal.latitude, signal.longitude)
+                        )
+                        if (dist.isFinite() && dist <= safeSignalStopSuppressionRadius) {
+                            suppressedBySignal = true
+                            break
+                        }
+                    }
+                    if (!suppressedBySignal) {
+                        survivors.add(item)
+                    }
+                }
+                survivors
+            }
+
+            return junctionFiltered.sortedWith(UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR)
+        }
+
+        /**
+         * Pure-JVM Free-Drive grade-separated motorway overpass gate suppressing surface-arterial
+         * signals and stop signs on overpasses or underpasses while cruising on a confirmed
+         * grade-separated motorway, while keeping signalized parkways (e.g. Bronx River Parkway
+         * at 40-45 mph) and surface arterials active.
+         */
+        fun shouldSuppressFreeDriveControlsOnGradeSeparatedMotorway(
+            isFreeDrive: Boolean,
+            activeRoadName: String?,
+            roadUseTags: List<String> = emptyList(),
+            postedSpeedLimitMph: Int? = null,
+            currentSpeedMph: Double = 0.0
+        ): Boolean {
+            if (!isFreeDrive) return false
+            if (postedSpeedLimitMph != null && postedSpeedLimitMph in 1..49) return false
+
+            val cleanRoad = activeRoadName?.trim().orEmpty()
+            val hasControlledMotorwayDesignation = cleanRoad.isNotEmpty() &&
+                !AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleanRoad) &&
+                FREE_DRIVE_GRADE_SEPARATED_MOTORWAY_NAME_REGEX.containsMatchIn(cleanRoad)
+            if (hasControlledMotorwayDesignation &&
+                (postedSpeedLimitMph == null || postedSpeedLimitMph >= 50)
+            ) {
+                return true
+            }
+
+            val isHighSpeedMotorwayCruise = currentSpeedMph.isFinite() && currentSpeedMph >= 52.0
+            if (!isHighSpeedMotorwayCruise) return false
+
+            if (postedSpeedLimitMph != null && postedSpeedLimitMph >= 55) {
+                return true
+            }
+            return roadUseTags.any { tag ->
+                tag.contains("limitedaccess", ignoreCase = true) ||
+                    tag.contains("limited_access", ignoreCase = true) ||
+                    tag.contains("motorway", ignoreCase = true) ||
+                    tag.contains("freeway", ignoreCase = true)
+            }
+        }
+
         private data class DominantSignalAnchor(
             val point: LatLngPoint,
             val roadName: String,
@@ -4949,7 +5121,10 @@ class RoadControlLearningEngine(
         routePoints: List<LatLngPoint>,
         corridorWidthMeters: Double,
         nowMs: Long = System.currentTimeMillis(),
-        trafficCameras: List<TrafficCamera> = currentMergedTrafficCameras(nowMs)
+        trafficCameras: List<TrafficCamera> = currentMergedTrafficCameras(nowMs),
+        postedSpeedLimitMph: Int? = null,
+        currentSpeedMph: Double? = null,
+        activeRoadUseTags: List<String> = emptyList()
     ): List<UpcomingRoadControl> {
         if (speedMph >= RESUME_SPEED_THRESHOLD_MPH && location.hasBearing()) {
             val bearing = location.bearing.toDouble()
@@ -4974,7 +5149,10 @@ class RoadControlLearningEngine(
             routePoints = routePoints,
             corridorWidthMeters = corridorWidthMeters,
             trafficCameras = trafficCameras,
-            activeRouteRoadName = roadName?.takeIf { it.isNotBlank() }
+            activeRouteRoadName = roadName?.takeIf { it.isNotBlank() },
+            postedSpeedLimitMph = postedSpeedLimitMph ?: speedLimitMph,
+            currentSpeedMph = currentSpeedMph ?: speedMph,
+            activeRoadUseTags = activeRoadUseTags.ifEmpty { roadUseTags }
         )
     }
 
@@ -5129,7 +5307,10 @@ class RoadControlLearningEngine(
         routePoints: List<LatLngPoint>,
         corridorWidthMeters: Double,
         trafficCameras: List<TrafficCamera> = currentMergedTrafficCameras(),
-        activeRouteRoadName: String? = null
+        activeRouteRoadName: String? = null,
+        postedSpeedLimitMph: Int? = null,
+        currentSpeedMph: Double? = null,
+        activeRoadUseTags: List<String> = emptyList()
     ): List<UpcomingRoadControl> {
         if (location == null || !location.latitude.isFinite() || !location.longitude.isFinite()) {
             return emptyList()
@@ -5232,10 +5413,29 @@ class RoadControlLearningEngine(
             activeRouteRoadName = activeRouteRoadName
         )
 
-        val displayControls = if (routePoints.size >= 2) {
-            clusterActiveRouteUpcomingRoadControls(precedenceFiltered)
+        val isFreeDrive = routePoints.size < 2
+        val effectiveCurrentSpeedMph = when {
+            currentSpeedMph != null && currentSpeedMph.isFinite() -> currentSpeedMph
+            location.hasSpeed() && location.speed.isFinite() -> location.speed.toDouble() * 2.23693629
+            else -> 0.0
+        }
+        val motorwayFiltered = if (shouldSuppressFreeDriveControlsOnGradeSeparatedMotorway(
+                isFreeDrive = isFreeDrive,
+                activeRoadName = activeRouteRoadName,
+                roadUseTags = activeRoadUseTags,
+                postedSpeedLimitMph = postedSpeedLimitMph,
+                currentSpeedMph = effectiveCurrentSpeedMph
+            )
+        ) {
+            precedenceFiltered.filter { it.source == RoadControlSource.USER_LOCKED }
         } else {
-            precedenceFiltered.sortedWith(UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR)
+            precedenceFiltered
+        }
+
+        val displayControls = if (!isFreeDrive) {
+            clusterActiveRouteUpcomingRoadControls(motorwayFiltered)
+        } else {
+            clusterFreeDriveUpcomingRoadControls(motorwayFiltered)
         }
 
         val surfaced = displayControls.take(MAX_UPCOMING_CONTROLS)

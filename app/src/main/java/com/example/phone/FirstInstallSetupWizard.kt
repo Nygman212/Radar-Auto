@@ -1,6 +1,10 @@
 package com.example.phone
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -48,22 +52,30 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
+import com.example.auto.CarHardwareSnoopLogger
 import com.example.state.AdapterType
 import com.example.state.DriverMode
 import com.example.ui.theme.RadarTheme
@@ -111,9 +123,22 @@ internal fun FirstInstallSetupWizard(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val activeDriverMode by viewModel.driverMode.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val apiKeyVaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var selectedMode by rememberSaveable { mutableStateOf(activeDriverMode) }
     var selectedRadarChoice by rememberSaveable {
@@ -152,6 +177,19 @@ internal fun FirstInstallSetupWizard(
         viewModel.selectAdapterType(selectedRadarChoice.adapterType)
         viewModel.completeFirstInstallSetup()
         onFinished()
+    }
+    val latestCommitAndFinish by rememberUpdatedState(commitAndFinish)
+
+    var hasWizardPromptedCarDataThisSession by remember { mutableStateOf(false) }
+    var pendingFinishAfterCarDataPrompt by remember { mutableStateOf(false) }
+    val wizardCarDataLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+        if (pendingFinishAfterCarDataPrompt) {
+            pendingFinishAfterCarDataPrompt = false
+            latestCommitAndFinish()
+        }
     }
 
     ModalBottomSheet(
@@ -299,6 +337,101 @@ internal fun FirstInstallSetupWizard(
                     color = colors.dangerAccent,
                     modifier = Modifier.testTag("first_install_wizard_restore_error_text")
                 )
+            }
+
+            // Android Auto Car Data (EV / Fuel & Mileage) Permission Card
+            val isCarDataGranted = permissions.allCarDataGranted
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (isCarDataGranted) {
+                        colors.successAccent.copy(alpha = 0.55f)
+                    } else {
+                        colors.accent.copy(alpha = 0.55f)
+                    }
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wizard_car_data_permission_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isCarDataGranted) {
+                                Icons.Default.CheckCircle
+                            } else {
+                                Icons.Default.DirectionsCar
+                            },
+                            contentDescription = null,
+                            tint = if (isCarDataGranted) colors.successAccent else colors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Android Auto Car Data (EV / Fuel & Mileage)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (isCarDataGranted) {
+                        Text(
+                            text = "Car Data Permission Granted • Live EV battery & efficiency telemetry ready.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.successAccent
+                        )
+                    } else {
+                        Text(
+                            text = "Enables live EV battery state-of-charge, fuel level, and odometer efficiency on Android Auto.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                if (!hasWizardPromptedCarDataThisSession) {
+                                    hasWizardPromptedCarDataThisSession = true
+                                    pendingFinishAfterCarDataPrompt = false
+                                    runCatching {
+                                        wizardCarDataLauncher.launch(
+                                            arrayOf(
+                                                CarHardwareSnoopLogger.PERMISSION_CAR_FUEL,
+                                                CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE
+                                            )
+                                        )
+                                    }.onFailure {
+                                        openWizardAppDetailsSettings(context)
+                                    }
+                                } else {
+                                    openWizardAppDetailsSettings(context)
+                                }
+                            },
+                            border = BorderStroke(1.dp, colors.accent),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("wizard_grant_car_data_button")
+                        ) {
+                            Text(
+                                text = "Grant Car Data Permission",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.accent
+                            )
+                        }
+                    }
+                }
             }
 
             // 1. Driving Mode: Standard vs. Enthusiast
@@ -473,7 +606,25 @@ internal fun FirstInstallSetupWizard(
             Spacer(modifier = Modifier.height(2.dp))
 
             FilledTonalButton(
-                onClick = commitAndFinish,
+                onClick = {
+                    if (!permissions.carFuelGranted && !hasWizardPromptedCarDataThisSession) {
+                        hasWizardPromptedCarDataThisSession = true
+                        pendingFinishAfterCarDataPrompt = true
+                        runCatching {
+                            wizardCarDataLauncher.launch(
+                                arrayOf(
+                                    CarHardwareSnoopLogger.PERMISSION_CAR_FUEL,
+                                    CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE
+                                )
+                            )
+                        }.onFailure {
+                            pendingFinishAfterCarDataPrompt = false
+                            latestCommitAndFinish()
+                        }
+                    } else {
+                        latestCommitAndFinish()
+                    }
+                },
                 colors = settingsThemePrimaryButtonColors(),
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
@@ -557,5 +708,19 @@ private fun WizardOptionRow(
                 )
             }
         }
+    }
+}
+
+private fun openWizardAppDetailsSettings(context: Context) {
+    runCatching {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        context.startActivity(intent)
     }
 }

@@ -99,6 +99,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
 import com.example.auto.AutoViewportMetrics
+import com.example.auto.CarHardwareSnoopLogger
 import com.example.service.ClusterPacketMirrorGateState
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
@@ -231,6 +232,10 @@ data class DiagnosticsSystemSnapshot(
     val bluetoothPermItem: DiagnosticsHealthItem,
     val notificationsPermItem: DiagnosticsHealthItem,
     val microphonePermItem: DiagnosticsHealthItem,
+    val androidAutoCarDataItem: DiagnosticsHealthItem = buildAndroidAutoCarDataHealthItem(
+        carFuelGranted = true,
+        carMileageGranted = true
+    ),
     val radarHudBatteryItem: DiagnosticsHealthItem,
     val wzSabreBatteryItem: DiagnosticsHealthItem,
     // 2. Android Auto & Cluster Snapshot
@@ -269,6 +274,7 @@ data class DiagnosticsSystemSnapshot(
             bluetoothPermItem,
             notificationsPermItem,
             microphonePermItem,
+            androidAutoCarDataItem,
             radarHudBatteryItem,
             wzSabreBatteryItem
         )
@@ -341,6 +347,31 @@ data class DiagnosticsSystemSnapshot(
 }
 
 /**
+ * Pure-JVM helper building the Android Auto CarHardware energy/mileage permission health row
+ * without requiring an Android [Context].
+ */
+internal fun buildAndroidAutoCarDataHealthItem(
+    carFuelGranted: Boolean,
+    carMileageGranted: Boolean
+): DiagnosticsHealthItem = when {
+    carFuelGranted && carMileageGranted -> DiagnosticsHealthItem(
+        label = "Android Auto Car Data",
+        value = "Granted (EV / Fuel & Mileage)",
+        isOk = true
+    )
+    carFuelGranted && !carMileageGranted -> DiagnosticsHealthItem(
+        label = "Android Auto Car Data",
+        value = "CAR_FUEL Granted (Mileage Denied)",
+        isOk = true
+    )
+    else -> DiagnosticsHealthItem(
+        label = "Android Auto Car Data",
+        value = "Denied (Enable Car Info Permission for EV / Fuel)",
+        isOk = false
+    )
+}
+
+/**
  * Builds a deterministic [DiagnosticsSystemSnapshot] without starting any background polling loops.
  */
 fun buildDiagnosticsSystemSnapshot(
@@ -377,7 +408,9 @@ fun buildDiagnosticsSystemSnapshot(
     aiTaggingModelId: String = RadarAppState.aiTaggingModelId.value,
     nowMs: Long = System.currentTimeMillis(),
     linearAccelHealth: LinearAccelHealthSnapshot? = telemetryGaugeState.linearAccelHealth,
-    aaViewportSnapshot: AaViewportDiagnosticsSnapshot? = RadarAppState.aaViewportDiagnostics.value
+    aaViewportSnapshot: AaViewportDiagnosticsSnapshot? = RadarAppState.aaViewportDiagnostics.value,
+    carFuelGrantedOverride: Boolean? = null,
+    carMileageGrantedOverride: Boolean? = null
 ): DiagnosticsSystemSnapshot {
     val timeOnlyFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -441,6 +474,31 @@ fun buildDiagnosticsSystemSnapshot(
         label = "Microphone",
         value = if (micOk) "Granted (Hands-Free Voice)" else "Missing (Voice Commands Disabled)",
         isOk = micOk
+    )
+
+    val carFuelGranted = carFuelGrantedOverride ?: if (context != null) {
+        runCatching {
+            ContextCompat.checkSelfPermission(
+                context,
+                CarHardwareSnoopLogger.PERMISSION_CAR_FUEL
+            ) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    } else {
+        true
+    }
+    val carMileageGranted = carMileageGrantedOverride ?: if (context != null) {
+        runCatching {
+            ContextCompat.checkSelfPermission(
+                context,
+                CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    } else {
+        true
+    }
+    val androidAutoCarDataItem = buildAndroidAutoCarDataHealthItem(
+        carFuelGranted = carFuelGranted,
+        carMileageGranted = carMileageGranted
     )
 
     val powerManager = context?.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -909,6 +967,7 @@ fun buildDiagnosticsSystemSnapshot(
         bluetoothPermItem = bluetoothPermItem,
         notificationsPermItem = notificationsPermItem,
         microphonePermItem = microphonePermItem,
+        androidAutoCarDataItem = androidAutoCarDataItem,
         radarHudBatteryItem = radarHudBatteryItem,
         wzSabreBatteryItem = wzSabreBatteryItem,
         aaSessionItem = aaSessionItem,

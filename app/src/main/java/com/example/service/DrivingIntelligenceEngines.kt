@@ -538,7 +538,7 @@ class LocationDrivingModeClassifier(
                 !hasStrictFreewayName &&
                 NUMBERED_SURFACE_ROUTE_REGEX.containsMatchIn(cleanedName)
             val isConfirmedControlledHighway = hasStrictHighwayTag ||
-                (hasStrictFreewayName && !(hasExplicitCityTag && speedLimitMph != null && speedLimitMph <= 35))
+                (hasStrictFreewayName && !(hasExplicitCityTag && speedLimitMph != null && speedLimitMph <= 45))
 
             val isLowPostedSurfaceZone = speedLimitMph != null && speedLimitMph in 1..40
             val isAtOrBelowCityMax = speedMph.isFinite() && speedMph >= 0.0 && speedMph <= cityMax
@@ -646,7 +646,7 @@ class LocationDrivingModeClassifier(
 
     private var pendingMode: DrivingEnvironmentMode? = null
     private var pendingSinceMs: Long = 0L
-    private var lastConfirmedHighwayCorridor: Boolean = false
+    private var lastConfirmedHighwayCorridor: Boolean = initialMode == DrivingEnvironmentMode.HIGHWAY
 
     fun evaluate(
         roadName: String?,
@@ -657,9 +657,39 @@ class LocationDrivingModeClassifier(
         driverMode: DriverMode = RadarAppState.driverMode.value,
         settings: RadarHudSettings = RadarAppState.settings.value
     ): DrivingEnvironmentProfile {
-        val hasExplicitHighwayMeta = isExplicitHighwayMetadata(roadName, roadUseTags)
-        val hasExplicitCityMeta = isExplicitCityMetadata(roadName, roadUseTags)
-        if (hasExplicitHighwayMeta && (speedLimitMph == null || speedLimitMph >= 40)) {
+        val cityMax = if (driverMode == DriverMode.STANDARD) {
+            DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble()
+        } else {
+            DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
+        }
+        val normalizedTags = roadUseTags.map { it.trim().lowercase() }
+        val hasStrictHighwayTag = normalizedTags.any { tag ->
+            STRICT_HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) }
+        }
+        val hasExplicitCityTag = normalizedTags.any { tag ->
+            CITY_ROAD_USE_TAGS.any { tag.contains(it) }
+        }
+        val isLocalPosted45OrUnderWithoutHighwayTag =
+            hasExplicitCityTag && !hasStrictHighwayTag && speedLimitMph != null && speedLimitMph <= 45
+        val hasExplicitHighwayMeta = isExplicitHighwayMetadata(roadName, roadUseTags) &&
+            !isLocalPosted45OrUnderWithoutHighwayTag
+        val hasExplicitCityMeta = isExplicitCityMetadata(roadName, roadUseTags) ||
+            isLocalPosted45OrUnderWithoutHighwayTag
+
+        val wasConfirmedHighwayCorridor = lastConfirmedHighwayCorridor
+        val blockStaleNameCityToHighwayBounce =
+            currentMode == DrivingEnvironmentMode.CITY &&
+                !wasConfirmedHighwayCorridor &&
+                speedMph.isFinite() &&
+                speedMph <= cityMax &&
+                speedLimitMph != null &&
+                speedLimitMph in 1..45 &&
+                !hasStrictHighwayTag
+
+        if (hasExplicitHighwayMeta &&
+            !blockStaleNameCityToHighwayBounce &&
+            (speedLimitMph == null || speedLimitMph >= 40)
+        ) {
             lastConfirmedHighwayCorridor = true
         } else if (hasExplicitCityMeta || (speedLimitMph != null && speedLimitMph in 1..35 && !hasExplicitHighwayMeta)) {
             lastConfirmedHighwayCorridor = false
@@ -685,6 +715,15 @@ class LocationDrivingModeClassifier(
             return profileFor(currentMode, lastReason, driverMode)
         }
 
+        // Prevent City -> Highway bounce after exiting onto a posted <= 45 mph arterial while
+        // roadName temporarily holds a stale freeway/parkway name without live strict highway tags.
+        if (candidate == DrivingEnvironmentMode.HIGHWAY && blockStaleNameCityToHighwayBounce) {
+            pendingMode = null
+            lastConfirmedHighwayCorridor = false
+            lastReason = "Posted $speedLimitMph mph city road"
+            return profileFor(currentMode, lastReason, driverMode)
+        }
+
         // Hold HIGHWAY mode during slow stop-and-go traffic (~0..15 mph, e.g. ~5 mph crawl on BRP /
         // highway corridors) when we were confirmed on a controlled highway corridor and have no
         // explicit city-road or <= 35 mph surface-street exit evidence.
@@ -699,12 +738,6 @@ class LocationDrivingModeClassifier(
         ) {
             pendingMode = null
             return profileFor(currentMode, "Highway slow-traffic hold (${speedMph.roundToInt()} mph)", driverMode)
-        }
-
-        val cityMax = if (driverMode == DriverMode.STANDARD) {
-            DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble()
-        } else {
-            DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
         }
 
         val requiredDwellMs = when {
@@ -753,6 +786,7 @@ class LocationDrivingModeClassifier(
         lastReason = if (mode == DrivingEnvironmentMode.HIGHWAY) "Highway road" else "City road"
         pendingMode = null
         pendingSinceMs = 0L
+        lastConfirmedHighwayCorridor = mode == DrivingEnvironmentMode.HIGHWAY
     }
 }
 

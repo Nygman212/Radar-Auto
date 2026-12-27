@@ -31,9 +31,11 @@ import com.example.state.RadarAppState
  *
  * Isolation guarantees:
  * - Guards all hardware registrations on `carContext.carAppApiLevel >= 3`.
- * - Checks `CAR_SPEED`, `CAR_FUEL`, `CAR_MILEAGE`, and `ACCESS_FINE_LOCATION` grant states and
- *   safely invokes `carContext.requestPermissions(...)` inside `runCatching` so Android 15 / Pixel
- *   permission restrictions never crash the session.
+ * - Partitions missing CarHardware permissions into a primary safe batch (`CAR_FUEL`,
+ *   `CAR_MILEAGE`, `ACCESS_FINE_LOCATION`) and an isolated `CAR_SPEED` batch, invoking each
+ *   `carContext.requestPermissions(...)` call inside its own `runCatching` block so Android 15+
+ *   `CAR_SPEED` `SecurityException` restrictions (Issue 392934344) never abort `CAR_FUEL` or
+ *   `CAR_MILEAGE` prompting or channel registration.
  * - Registers and unregisters every one of the 10 `CarInfo` / `CarSensors` channels inside its own
  *   independent `runCatching` block so a `SecurityException`, `IllegalStateException`, or
  *   `UnsupportedOperationException` on one channel logs to [CarHardwareSnoopLogger] without
@@ -47,7 +49,8 @@ class CarHardwareTelemetryBridge(
 ) {
     private var isAttached: Boolean = false
     private var sessionStarted: Boolean = false
-    private var permissionsRequested: Boolean = false
+    private var primaryPermissionsRequested: Boolean = false
+    private var speedPermissionRequested: Boolean = false
     private var lowApiLogged: Boolean = false
     private var lastDarkMode: Boolean? = null
 
@@ -339,7 +342,8 @@ class CarHardwareTelemetryBridge(
         accelerometerRegistered = false
         gyroscopeRegistered = false
         compassRegistered = false
-        permissionsRequested = false
+        primaryPermissionsRequested = false
+        speedPermissionRequested = false
         lowApiLogged = false
         carSensorsFallbackLogged = false
         skippedChannels.clear()
@@ -363,43 +367,94 @@ class CarHardwareTelemetryBridge(
 
     private fun checkAndRequestMissingPermissions() {
         val permSnapshot = CarHardwareSnoopLogger.snapshotPermissions(carContext)
-        val missing = REQUESTED_PERMISSIONS.filter { permSnapshot[it] != true }
-        if (missing.isEmpty() || permissionsRequested) return
+        val (primarySafeBatch, isolatedSpeedBatch) =
+            partitionMissingCarHardwarePermissions(permSnapshot)
 
-        permissionsRequested = true
+        if (primarySafeBatch.isNotEmpty()) {
+            if (primaryPermissionsRequested) return
+            primaryPermissionsRequested = true
+            runCatching {
+                carContext.requestPermissions(
+                    primarySafeBatch,
+                    OnRequestPermissionsListener { grantedPermissions, rejectedPermissions ->
+                        if (!isAttached) return@OnRequestPermissionsListener
+                        handlePermissionsCallback(
+                            batchLabel = "primary",
+                            grantedPermissions = grantedPermissions,
+                            rejectedPermissions = rejectedPermissions
+                        )
+                        requestIsolatedSpeedPermission(isolatedSpeedBatch)
+                    }
+                )
+            }.onFailure { err ->
+                logRequestPermissionsFailure(batchLabel = "primary", err = err)
+                requestIsolatedSpeedPermission(isolatedSpeedBatch)
+            }
+            return
+        }
+
+        requestIsolatedSpeedPermission(isolatedSpeedBatch)
+    }
+
+    private fun requestIsolatedSpeedPermission(isolatedSpeedBatch: List<String>) {
+        if (!isAttached || isolatedSpeedBatch.isEmpty() || speedPermissionRequested) return
+        speedPermissionRequested = true
         runCatching {
             carContext.requestPermissions(
-                missing,
+                isolatedSpeedBatch,
                 OnRequestPermissionsListener { grantedPermissions, rejectedPermissions ->
                     if (!isAttached) return@OnRequestPermissionsListener
-                    val grantedSummary = grantedPermissions.joinToString(",") { it.substringAfterLast('.') }
-                        .ifEmpty { "none" }
-                    val rejectedSummary = rejectedPermissions.joinToString(",") { it.substringAfterLast('.') }
-                        .ifEmpty { "none" }
-                    RadarAppState.appendLog(
-                        "AUTO-HW",
-                        "CarHardware permissions callback: granted=[$grantedSummary] rejected=[$rejectedSummary]"
+                    handlePermissionsCallback(
+                        batchLabel = "CAR_SPEED",
+                        grantedPermissions = grantedPermissions,
+                        rejectedPermissions = rejectedPermissions
                     )
-                    logPermissionTransition(grantedPermissions, rejectedPermissions)
-                    if (grantedPermissions.isNotEmpty()) {
-                        // Allow channels previously skipped due to SecurityException to re-register now
-                        skippedChannels.clear()
-                        registerAllPendingChannels()
-                    }
                 }
             )
         }.onFailure { err ->
-            val reason = when (err) {
-                is SecurityException -> "SecurityException/DENIED"
-                is IllegalStateException -> "IllegalStateException/UNAVAILABLE"
-                is UnsupportedOperationException -> "UnsupportedOperationException/UNIMPLEMENTED"
-                else -> err.javaClass.simpleName
+            if (err is SecurityException) {
+                CarHardwareSnoopLogger.logChannelStatus(
+                    channel = CarHardwareChannel.SPEED,
+                    status = CarHardwareChannelStatus.DENIED,
+                    detail = "CAR_SPEED requestPermissions SecurityException: ${err.message ?: "restricted"}"
+                )
             }
-            RadarAppState.appendLog(
-                "AUTO-HW",
-                "carContext.requestPermissions skipped ($reason): ${err.message ?: "no detail"}"
-            )
+            logRequestPermissionsFailure(batchLabel = "CAR_SPEED", err = err)
         }
+    }
+
+    private fun handlePermissionsCallback(
+        batchLabel: String,
+        grantedPermissions: List<String>,
+        rejectedPermissions: List<String>
+    ) {
+        val grantedSummary = grantedPermissions.joinToString(",") { it.substringAfterLast('.') }
+            .ifEmpty { "none" }
+        val rejectedSummary = rejectedPermissions.joinToString(",") { it.substringAfterLast('.') }
+            .ifEmpty { "none" }
+        RadarAppState.appendLog(
+            "AUTO-HW",
+            "CarHardware permissions callback ($batchLabel): granted=[$grantedSummary] rejected=[$rejectedSummary]"
+        )
+        logPermissionTransition(grantedPermissions, rejectedPermissions)
+        if (grantedPermissions.isNotEmpty()) {
+            // Allow channels previously skipped due to SecurityException to re-register now
+            skippedChannels.clear()
+            registerAllPendingChannels()
+        }
+    }
+
+    private fun logRequestPermissionsFailure(batchLabel: String, err: Throwable) {
+        val reason = when (err) {
+            is SecurityException -> "SecurityException/DENIED"
+            is IllegalStateException -> "IllegalStateException/UNAVAILABLE"
+            is UnsupportedOperationException -> "UnsupportedOperationException/UNIMPLEMENTED"
+            else -> err.javaClass.simpleName
+        }
+        RadarAppState.appendLog(
+            "AUTO-HW",
+            "carContext.requestPermissions ($batchLabel) skipped ($reason): ${err.message ?: "no detail"}"
+        )
     }
 
     private fun logPermissionTransition(
@@ -746,11 +801,29 @@ class CarHardwareTelemetryBridge(
             CarHardwareChannel.COMPASS
         )
 
-        private val REQUESTED_PERMISSIONS: List<String> = listOf(
-            CarHardwareSnoopLogger.PERMISSION_CAR_SPEED,
+        private val PRIMARY_SAFE_PERMISSIONS: List<String> = listOf(
             CarHardwareSnoopLogger.PERMISSION_CAR_FUEL,
             CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE,
             Manifest.permission.ACCESS_FINE_LOCATION
         )
+
+        /**
+         * Pure-JVM helper partitioning missing CarHardware permissions into a primary safe batch
+         * (`CAR_FUEL`, `CAR_MILEAGE`, `ACCESS_FINE_LOCATION` — strictly excluding `CAR_SPEED`) and
+         * an isolated `CAR_SPEED` batch so Android 15+ `SecurityException` restrictions on
+         * `CAR_SPEED` (Issue 392934344) never abort `CAR_FUEL` or `CAR_MILEAGE` permission prompts.
+         */
+        internal fun partitionMissingCarHardwarePermissions(
+            permSnapshot: Map<String, Boolean>
+        ): Pair<List<String>, List<String>> {
+            val primarySafeBatch = PRIMARY_SAFE_PERMISSIONS.filter { permSnapshot[it] != true }
+            val isolatedSpeedBatch =
+                if (permSnapshot[CarHardwareSnoopLogger.PERMISSION_CAR_SPEED] != true) {
+                    listOf(CarHardwareSnoopLogger.PERMISSION_CAR_SPEED)
+                } else {
+                    emptyList()
+                }
+            return primarySafeBatch to isolatedSpeedBatch
+        }
     }
 }

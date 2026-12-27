@@ -84,11 +84,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.RouteShieldDrawableFactory
+import com.example.auto.TurnSubPillBinder
 import com.example.service.NavigatorHolder
 import com.example.service.UniversalRoadFormatter
 import com.example.state.EvEfficiencyUnit
 import com.example.state.EvRangeAlertTier
-import com.example.state.EvRangeEstimator
 import com.example.state.EvTelemetryState
 import com.example.state.LaneDirection
 import com.example.state.LaneGuidanceOption
@@ -724,10 +724,10 @@ internal fun isCockpitEvTelemetryFresh(
     evTelemetry: EvTelemetryState?,
     nowMs: Long = System.currentTimeMillis()
 ): Boolean {
-    if (evTelemetry == null || !evTelemetry.isElectricSourceActive) return false
-    val updatedAt = evTelemetry.updatedAtMs
-    if (updatedAt <= 0L) return true
-    return (nowMs - updatedAt) <= COCKPIT_EV_STALE_WINDOW_MS
+    if (!TurnSubPillBinder.isEvTelemetryFresh(evTelemetry, nowMs)) return false
+    val state = evTelemetry ?: return false
+    val updatedAt = state.updatedAtMs
+    return updatedAt <= 0L || (nowMs - updatedAt) <= COCKPIT_EV_STALE_WINDOW_MS
 }
 
 internal fun formatCockpitEvRange(
@@ -780,24 +780,13 @@ internal fun formatCockpitEvEfficiencySummary(
     nowMs: Long = System.currentTimeMillis(),
     efficiencyUnit: EvEfficiencyUnit = RadarAppState.resolveActiveEvEfficiencyUnit(useMetricUnits)
 ): String {
-    if (!isCockpitEvTelemetryFresh(evTelemetry, nowMs)) return ""
-    val state = evTelemetry ?: return ""
-    val resolvedUnit = EvEfficiencyUnit.resolve(efficiencyUnit, useMetricUnits)
-    val tripAvgPart = state.tripAvgMiPerKwh
-        ?.takeIf { it.isFinite() && it > 0.0 }
-        ?.let { raw ->
-            val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
-            if (formatted == "--") null else "Avg: $formatted"
-        }
-    val recentPart = state.recentWindowMiPerKwh
-        ?.takeIf { it.isFinite() && it > 0.0 }
-        ?.let { raw ->
-            val formatted = EvRangeEstimator.formatEfficiencyOneDecimal(raw, resolvedUnit)
-            if (formatted == "--") null else "Ins: $formatted"
-        }
-    val parts = listOfNotNull(tripAvgPart, recentPart)
-    if (parts.isEmpty()) return ""
-    return parts.joinToString(" • ")
+    if (!TurnSubPillBinder.hasLiveEvEnergyFeed(evTelemetry, nowMs)) return ""
+    return TurnSubPillBinder.formatEvEfficiencySummary(
+        evTelemetry = evTelemetry,
+        useMetricUnits = useMetricUnits,
+        nowMs = nowMs,
+        efficiencyUnit = efficiencyUnit
+    )
 }
 
 internal fun resolveCockpitEvRangeTier(
@@ -864,13 +853,28 @@ internal fun CockpitActiveTripInfoBar(
     val useMetricUnits = useMetricUnitsOverride ?: liveSettings.useMetricUnits
     val activeEfficiencyUnit = activeVehicleProfile.resolvedEvEfficiencyUnit(useMetricUnits)
 
-    val currentEvSummary = formatCockpitEvCurrentSummary(evTelemetry, useMetricUnits)
-    val arrivalEvSummary = formatCockpitEvArrivalSummary(evTelemetry, useMetricUnits)
-    val efficiencyEvSummary = formatCockpitEvEfficiencySummary(
-        evTelemetry = evTelemetry,
-        useMetricUnits = useMetricUnits,
-        efficiencyUnit = activeEfficiencyUnit
-    )
+    val nowMs = System.currentTimeMillis()
+    val hasLiveEvFeed = TurnSubPillBinder.hasLiveEvEnergyFeed(evTelemetry, nowMs)
+    val currentEvSummary = if (hasLiveEvFeed) {
+        formatCockpitEvCurrentSummary(evTelemetry, useMetricUnits, nowMs)
+    } else {
+        ""
+    }
+    val arrivalEvSummary = if (hasLiveEvFeed) {
+        formatCockpitEvArrivalSummary(evTelemetry, useMetricUnits, nowMs)
+    } else {
+        ""
+    }
+    val efficiencyEvSummary = if (hasLiveEvFeed) {
+        formatCockpitEvEfficiencySummary(
+            evTelemetry = evTelemetry,
+            useMetricUnits = useMetricUnits,
+            nowMs = nowMs,
+            efficiencyUnit = activeEfficiencyUnit
+        )
+    } else {
+        ""
+    }
     val currentEvTier = resolveCockpitEvRangeTier(
         rangeMiles = evTelemetry.currentRangeMiles,
         upstreamTier = evTelemetry.freeDriveAlertTier,
@@ -1056,15 +1060,18 @@ internal fun CockpitEvTelemetryCard(
     val resolvedMetric = useMetricUnits ?: liveSettings.useMetricUnits
     val activeEfficiencyUnit = activeVehicleProfile.resolvedEvEfficiencyUnit(resolvedMetric)
 
-    val currentSummary = formatCockpitEvCurrentSummary(resolvedEv, resolvedMetric)
+    val nowMs = System.currentTimeMillis()
+    if (!TurnSubPillBinder.hasLiveEvEnergyFeed(resolvedEv, nowMs)) return
+    val currentSummary = formatCockpitEvCurrentSummary(resolvedEv, resolvedMetric, nowMs)
     val efficiencySummary = formatCockpitEvEfficiencySummary(
         evTelemetry = resolvedEv,
         useMetricUnits = resolvedMetric,
+        nowMs = nowMs,
         efficiencyUnit = activeEfficiencyUnit
     )
     if (currentSummary.isEmpty() && efficiencySummary.isEmpty()) return
 
-    val arrivalSummary = formatCockpitEvArrivalSummary(resolvedEv, resolvedMetric)
+    val arrivalSummary = formatCockpitEvArrivalSummary(resolvedEv, resolvedMetric, nowMs)
     val currentTier = resolveCockpitEvRangeTier(
         rangeMiles = resolvedEv.currentRangeMiles,
         upstreamTier = resolvedEv.freeDriveAlertTier,
@@ -1199,6 +1206,7 @@ private fun CockpitEvEfficiencySubRow(
     testTag: String,
     modifier: Modifier = Modifier
 ) {
+    if (summary.isBlank()) return
     val tc = RadarTheme.colors
     Row(
         modifier = modifier

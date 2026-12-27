@@ -1,12 +1,20 @@
 package com.example
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,6 +22,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -36,6 +45,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -56,7 +66,9 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Whatshot
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +86,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -86,7 +99,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.app.ActivityCompat
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -117,6 +136,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.auto.CarHardwareSnoopLogger
 import com.example.phone.AboutScreen
 import com.example.phone.CockpitScreen
 import com.example.phone.CopilotScreen
@@ -129,6 +149,7 @@ import com.example.phone.NavigateScreen
 import com.example.phone.PerformanceScreen
 import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
+import com.example.phone.buildRequiredPhoneStartupPermissions
 import com.example.phone.isCompactSlabCoverWidth
 import com.example.service.NavigatorHolder
 import com.example.state.DriverModeSilo
@@ -205,6 +226,62 @@ const val ROUTE_COPILOT = "copilot"
 const val ROUTE_GARAGE = "garage"
 const val ROUTE_ABOUT = "about"
 
+private val postRestoreCarDataCheckLaunchedInProcess = AtomicBoolean(false)
+private val postRestoreCarDataCheckCompletedInProcess = MutableStateFlow(false)
+
+internal fun resetPostRestoreCarDataPromptStateForTest() {
+    postRestoreCarDataCheckLaunchedInProcess.set(false)
+    postRestoreCarDataCheckCompletedInProcess.value = false
+}
+
+internal fun shouldTriggerPostRestoreCarDataCheck(
+    hasCompletedFirstInstallSetup: Boolean,
+    carSessionActive: Boolean,
+    carFuelGranted: Boolean,
+    alreadyCheckedThisProcess: Boolean,
+    startupRequestInFlight: Boolean = false
+): Boolean =
+    hasCompletedFirstInstallSetup &&
+        !carSessionActive &&
+        !carFuelGranted &&
+        !alreadyCheckedThisProcess &&
+        !startupRequestInFlight
+
+internal fun shouldShowMissingCarDataBanner(
+    hasCompletedFirstInstallSetup: Boolean,
+    carSessionActive: Boolean,
+    carFuelGranted: Boolean,
+    postRestoreCheckCompleted: Boolean,
+    dismissedForSession: Boolean,
+    isParked: Boolean = true
+): Boolean =
+    hasCompletedFirstInstallSetup &&
+        !carSessionActive &&
+        !carFuelGranted &&
+        postRestoreCheckCompleted &&
+        !dismissedForSession &&
+        isParked
+
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+internal fun openCarDataAppDetailsSettings(context: Context) {
+    runCatching {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        context.startActivity(intent)
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
     private var activeViewModel: RadarHudViewModel? = null
@@ -261,7 +338,42 @@ class MainActivity : ComponentActivity() {
                 banditModeEnabled = banditModeEnabled
             ) {
                 val shouldExit by RadarAppState.shouldExitApp.collectAsStateWithLifecycle()
-                val lifecycleOwner = LocalLifecycleOwner.current
+                val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+                val carSessionActive by viewModel.carSessionActive.collectAsStateWithLifecycle()
+
+                var startupPermissionsRequested by rememberSaveable { mutableStateOf(false) }
+                var startupPermissionInFlight by remember { mutableStateOf(false) }
+
+                val startupPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions()
+                ) {
+                    startupPermissionInFlight = false
+                    viewModel.refreshPermissions()
+                    if (viewModel.hasCompletedFirstInstallSetup.value &&
+                        !viewModel.permissions.value.carFuelGranted
+                    ) {
+                        postRestoreCarDataCheckLaunchedInProcess.set(true)
+                        postRestoreCarDataCheckCompletedInProcess.value = true
+                    }
+                }
+
+                LaunchedEffect(startupPermissionsRequested, carSessionActive, permissions.allNonCarCoreGranted) {
+                    if (!startupPermissionsRequested &&
+                        !carSessionActive &&
+                        !permissions.allNonCarCoreGranted
+                    ) {
+                        startupPermissionsRequested = true
+                        startupPermissionInFlight = true
+                        val requiredStartupPerms =
+                            buildRequiredPhoneStartupPermissions(Build.VERSION.SDK_INT).toTypedArray()
+                        runCatching {
+                            startupPermissionLauncher.launch(requiredStartupPerms)
+                        }.onFailure {
+                            startupPermissionInFlight = false
+                            viewModel.refreshPermissions()
+                        }
+                    }
+                }
 
                 LaunchedEffect(shouldExit) {
                     if (shouldExit) {
@@ -270,16 +382,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                DisposableEffect(lifecycleOwner) {
-                    val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            viewModel.refreshPermissions()
-                        }
-                    }
-                    lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-                }
-                RadarHudCompanionShell(viewModel = viewModel)
+                RadarHudCompanionShell(
+                    viewModel = viewModel,
+                    startupPermissionInFlight = startupPermissionInFlight
+                )
             }
         }
     }
@@ -312,11 +418,26 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
+internal fun RadarHudCompanionShell(
+    viewModel: RadarHudViewModel,
+    startupPermissionInFlight: Boolean = false
+) {
     val colors = RadarTheme.colors
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: HudTab.COCKPIT.route
+
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
@@ -328,6 +449,47 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
     val commandFeedback by viewModel.lastR8CommandFeedback.collectAsStateWithLifecycle()
     val hasCompletedFirstInstallSetup by viewModel.hasCompletedFirstInstallSetup.collectAsStateWithLifecycle()
+    val carSessionActive by viewModel.carSessionActive.collectAsStateWithLifecycle()
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+    val postRestoreCarDataCheckCompleted by postRestoreCarDataCheckCompletedInProcess.collectAsStateWithLifecycle()
+    var carDataBannerDismissedForSession by rememberSaveable { mutableStateOf(false) }
+
+    val carDataPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+        postRestoreCarDataCheckCompletedInProcess.value = true
+    }
+
+    LaunchedEffect(
+        hasCompletedFirstInstallSetup,
+        carSessionActive,
+        permissions.carFuelGranted,
+        startupPermissionInFlight
+    ) {
+        if (shouldTriggerPostRestoreCarDataCheck(
+                hasCompletedFirstInstallSetup = hasCompletedFirstInstallSetup,
+                carSessionActive = carSessionActive,
+                carFuelGranted = permissions.carFuelGranted,
+                alreadyCheckedThisProcess = postRestoreCarDataCheckLaunchedInProcess.get(),
+                startupRequestInFlight = startupPermissionInFlight
+            )
+        ) {
+            if (postRestoreCarDataCheckLaunchedInProcess.compareAndSet(false, true)) {
+                runCatching {
+                    carDataPermissionLauncher.launch(
+                        arrayOf(
+                            CarHardwareSnoopLogger.PERMISSION_CAR_FUEL,
+                            CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE
+                        )
+                    )
+                }.onFailure {
+                    viewModel.refreshPermissions()
+                    postRestoreCarDataCheckCompletedInProcess.value = true
+                }
+            }
+        }
+    }
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
     var countdownSnackbarJob by remember { mutableStateOf<Job?>(null) }
@@ -715,13 +877,63 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     )
                 }
 
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .clipToBounds()
                         .testTag("main_content_pane")
                 ) {
+                    if (shouldShowMissingCarDataBanner(
+                            hasCompletedFirstInstallSetup = hasCompletedFirstInstallSetup,
+                            carSessionActive = carSessionActive,
+                            carFuelGranted = permissions.carFuelGranted,
+                            postRestoreCheckCompleted = postRestoreCarDataCheckCompleted,
+                            dismissedForSession = carDataBannerDismissedForSession
+                        )
+                    ) {
+                        MissingCarDataPermissionBannerSlot(
+                            viewModel = viewModel,
+                            onGrantClick = {
+                                val activity = context.findActivity()
+                                val rationaleApplies = activity != null && (
+                                    ActivityCompat.shouldShowRequestPermissionRationale(
+                                        activity,
+                                        CarHardwareSnoopLogger.PERMISSION_CAR_FUEL
+                                    ) || (
+                                        !permissions.carMileageGranted &&
+                                            ActivityCompat.shouldShowRequestPermissionRationale(
+                                                activity,
+                                                CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE
+                                            )
+                                    )
+                                )
+                                if (rationaleApplies) {
+                                    runCatching {
+                                        carDataPermissionLauncher.launch(
+                                            arrayOf(
+                                                CarHardwareSnoopLogger.PERMISSION_CAR_FUEL,
+                                                CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE
+                                            )
+                                        )
+                                    }.onFailure {
+                                        openCarDataAppDetailsSettings(context)
+                                    }
+                                } else {
+                                    openCarDataAppDetailsSettings(context)
+                                }
+                            },
+                            onDismissClick = {
+                                carDataBannerDismissedForSession = true
+                            }
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
                     NavHost(
                         navController = navController,
                         startDestination = HudTab.COCKPIT.route,
@@ -852,6 +1064,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                 .zIndex(2f)
                         )
                     }
+                    }
                 }
             }
         }
@@ -899,6 +1112,101 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     navigateToTab(navController, HudTab.SETTINGS.route)
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun MissingCarDataPermissionBannerSlot(
+    viewModel: RadarHudViewModel,
+    onGrantClick: () -> Unit,
+    onDismissClick: () -> Unit
+) {
+    val isParkedFlow = remember(viewModel) {
+        viewModel.currentSpeedMph
+            .map { speedMph -> speedMph <= RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH }
+            .distinctUntilChanged()
+    }
+    val isParked by isParkedFlow.collectAsStateWithLifecycle(initialValue = true)
+    val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
+    if (!isParked && !passengerOverrideConfirmed) return
+
+    val colors = RadarTheme.colors
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colors.cardElevated,
+        border = BorderStroke(1.dp, colors.warningAccent.copy(alpha = 0.75f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("missing_car_data_permission_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.DirectionsCar,
+                contentDescription = null,
+                tint = colors.warningAccent,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Android Auto Car Data Off",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = "Grant Car Data permission for live EV battery & efficiency telemetry.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onGrantClick,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = colors.accentContainer,
+                        contentColor = colors.onAccentContainer
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("missing_car_data_grant_button")
+                ) {
+                    Text(
+                        text = "Grant Car Data",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                TextButton(
+                    onClick = onDismissClick,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("missing_car_data_dismiss_button")
+                ) {
+                    Text(
+                        text = "Dismiss",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
         }
     }
 }

@@ -500,6 +500,17 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             isBandit: Boolean = false
         ): Int = TurnSubPillBinder.resolveEvTintColorArgb(tier, isNight, isBandit)
 
+        /**
+         * Returns true when the Free-Drive Status Card should preserve leading street house
+         * numbers (`<= 5.0 mph` stationary/crawl or non-finite speed), and false when cruising
+         * above [minMovingStripSpeedMph] so moving Free-Drive road titles strip leading parcel
+         * building numbers while preserving route numbers and shields.
+         */
+        fun shouldPreserveFreeDriveHouseNumber(
+            speedMph: Double,
+            minMovingStripSpeedMph: Double = AddressDisplayFormatter.CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH
+        ): Boolean = !speedMph.isFinite() || speedMph <= minMovingStripSpeedMph
+
         internal fun normalizeRoadKey(raw: String?): String =
             TurnManeuverArrowRenderer.normalizeRoadKey(raw)
 
@@ -1368,7 +1379,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             val (formatted, key) = bindShieldedRoadTextView(
                 textView = freeDriveStreetView,
                 rawRoadText = lastFreeDriveRawForShieldRebind,
-                preserveHouseNumber = true,
+                preserveHouseNumber = shouldPreserveFreeDriveHouseNumber(RadarAppState.currentSpeedMph.value),
                 lastKey = lastFreeDriveStreetShieldRenderKey
             )
             lastFreeDriveStreetPlainText = formatted.plainText
@@ -1749,7 +1760,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         val (freeDriveDisplay, freeDriveKey) = bindShieldedRoadTextView(
             textView = freeDriveStreetView,
             rawRoadText = formattedFreeDriveRaw,
-            preserveHouseNumber = true,
+            preserveHouseNumber = shouldPreserveFreeDriveHouseNumber(RadarAppState.currentSpeedMph.value),
             lastKey = lastFreeDriveStreetShieldRenderKey
         )
         lastFreeDriveStreetShieldRenderKey = freeDriveKey

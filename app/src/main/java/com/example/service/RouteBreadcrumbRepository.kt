@@ -67,6 +67,26 @@ class RouteBreadcrumbRepository(
         private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
 
         /**
+         * Post-Stop Free-Drive Auto-Resume Predicate (Slice 117.11.21.8f):
+         * Returns `true` once a latched post-trip / post-arrival stationary cutoff should clear
+         * because the vehicle has resumed driving within the same service process at or above
+         * [resumeMinSpeedMph] (`5.0 mph` = [STRAIGHT_SPEED_THRESHOLD_MPH]).
+         */
+        internal fun shouldAutoResumeBreadcrumbsAfterCutoff(
+            isCutoffOrEndedLatched: Boolean,
+            speedMph: Double,
+            resumeMinSpeedMph: Double = STRAIGHT_SPEED_THRESHOLD_MPH
+        ): Boolean {
+            if (!isCutoffOrEndedLatched) return false
+            val threshold = if (resumeMinSpeedMph.isFinite() && resumeMinSpeedMph >= 0.0) {
+                resumeMinSpeedMph
+            } else {
+                STRAIGHT_SPEED_THRESHOLD_MPH
+            }
+            return speedMph.isFinite() && speedMph >= threshold
+        }
+
+        /**
          * Stationary Red-Light Drift Gate:
          * When arbitrated vehicle speed is `< 1.5 mph` (stopped at a red light or parked),
          * blocks GNSS wander from flushing/committing snapped drift jumps unless verified
@@ -742,6 +762,8 @@ class RouteBreadcrumbRepository(
     private val arrivalStateLock = Any()
     @Volatile private var arrivalApproachActive: Boolean = false
     @Volatile private var arrivalStationarySinceMs: Long? = null
+    @Volatile private var arrivalCutoffLatched: Boolean = false
+    @Volatile private var tripExplicitlyEnded: Boolean = false
 
     /**
      * Marks that the vehicle has approached a destination so breadcrumb recording stays open
@@ -752,33 +774,59 @@ class RouteBreadcrumbRepository(
         synchronized(arrivalStateLock) {
             arrivalApproachActive = true
             arrivalStationarySinceMs = null
+            arrivalCutoffLatched = false
+            tripExplicitlyEnded = false
         }
     }
 
     fun isAwaitingArrivalCutoff(): Boolean = arrivalApproachActive
 
+    internal fun isCutoffOrEndedLatched(): Boolean = arrivalCutoffLatched || tripExplicitlyEnded
+
     /**
-     * Immediately ends post-arrival continuation and resets the polyline anchor for an explicit
-     * trip stop, new navigation session, or service teardown.
+     * Immediately ends post-arrival continuation, latches the post-trip cutoff until driving
+     * resumes (`>= 5.0 mph`), and resets the polyline anchor for an explicit trip stop, new
+     * navigation session, or service teardown.
      */
     fun markTripExplicitlyEnded() {
         synchronized(arrivalStateLock) {
             arrivalApproachActive = false
             arrivalStationarySinceMs = null
+            arrivalCutoffLatched = false
+            tripExplicitlyEnded = true
         }
         resetAnchor()
     }
 
     /**
-     * Evaluates whether post-arrival recording should finalize. Returns `true` only once the
+     * Evaluates whether post-arrival / post-trip recording should stay cut off. Latches once the
      * vehicle has remained continuously below [ARRIVAL_STATIONARY_SPEED_MPH] (`2.0 mph`) for at
-     * least [ARRIVAL_STATIONARY_DURATION_MS] (`15 s`) after approaching a destination.
+     * least [ARRIVAL_STATIONARY_DURATION_MS] (`15 s`) after approaching a destination, and
+     * automatically clears the cutoff/ended latch (resetting the previous anchor/stub) once
+     * Free-Drive travel resumes at `>= 5.0 mph` ([STRAIGHT_SPEED_THRESHOLD_MPH]).
      */
     fun evaluateArrivalCutoff(
         speedMph: Double,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
-        val shouldFinalize = synchronized(arrivalStateLock) {
+        var shouldResetAnchor = false
+        val isCutOff = synchronized(arrivalStateLock) {
+            val latched = arrivalCutoffLatched || tripExplicitlyEnded
+            if (latched) {
+                if (shouldAutoResumeBreadcrumbsAfterCutoff(
+                        isCutoffOrEndedLatched = true,
+                        speedMph = speedMph
+                    )
+                ) {
+                    arrivalCutoffLatched = false
+                    tripExplicitlyEnded = false
+                    arrivalApproachActive = false
+                    arrivalStationarySinceMs = null
+                    shouldResetAnchor = true
+                    return@synchronized false
+                }
+                return@synchronized true
+            }
             if (!arrivalApproachActive) return@synchronized false
             if (speedMph.isFinite() && speedMph >= ARRIVAL_STATIONARY_SPEED_MPH) {
                 arrivalStationarySinceMs = null
@@ -792,15 +840,17 @@ class RouteBreadcrumbRepository(
             if ((nowMs - stationarySince) >= ARRIVAL_STATIONARY_DURATION_MS) {
                 arrivalApproachActive = false
                 arrivalStationarySinceMs = null
+                arrivalCutoffLatched = true
+                shouldResetAnchor = true
                 true
             } else {
                 false
             }
         }
-        if (shouldFinalize) {
+        if (shouldResetAnchor) {
             resetAnchor()
         }
-        return shouldFinalize
+        return isCutOff
     }
 
     fun resetAnchor() {
