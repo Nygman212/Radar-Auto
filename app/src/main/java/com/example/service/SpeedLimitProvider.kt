@@ -68,11 +68,11 @@ class SpeedLimitProvider(
         }
 
         /**
-         * Pure-JVM regime-change unstick predicate for Free Drive transitions (shared with
-         * `RadarForegroundService`): returns `true` on `>= [minLimitJumpMph]` (`15 mph`) posted
-         * speed-limit jumps, `>= [minTurnDeltaDeg]` (`45.0°`) vehicle heading turns, or
-         * highway-to-surface exits at `<= [HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH]` (`45.0 mph`)
-         * onto a `<= 45 mph` non-highway surface road.
+         * Pure-JVM regime-change unstick predicate shared across Free Drive and Active Navigation
+         * transitions: returns `true` on `>= [minLimitJumpMph]` (`15 mph`) posted speed-limit
+         * jumps, `>= [minTurnDeltaDeg]` (`45.0°`) vehicle heading turns, or highway-to-surface
+         * exits at `<= [HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH]` (`45.0 mph`) onto a `<= 45 mph`
+         * non-highway surface road.
          */
         fun isFreeDriveRegimeUnstickTriggered(
             previousLimitMph: Int?,
@@ -113,6 +113,39 @@ class SpeedLimitProvider(
                 return true
             }
             return false
+        }
+
+        /**
+         * Pure-JVM regime-unstick gate shared across Free Drive and Active Navigation (without an
+         * `!isActiveNavigation` gate): triggers immediate stale-street and straight-through
+         * debounce hold clearing whenever no favorite/garage street lock is active and
+         * [isFreeDriveRegimeUnstickTriggered] evaluates to `true`.
+         */
+        fun shouldClearStaleStreetHoldOnRegimeUnstick(
+            isActiveNavigation: Boolean,
+            hasLockedStreet: Boolean = false,
+            previousLimitMph: Int?,
+            candidateLimitMph: Int?,
+            vehicleHeadingDeg: Double? = null,
+            committedRoadHeadingDeg: Double? = null,
+            previousRoadName: String? = null,
+            candidateRoadName: String? = null,
+            currentSpeedMph: Double = 0.0,
+            minLimitJumpMph: Int = 15,
+            minTurnDeltaDeg: Double = PARALLEL_STREET_SHARP_TURN_MIN_DEG
+        ): Boolean {
+            if (hasLockedStreet) return false
+            return isFreeDriveRegimeUnstickTriggered(
+                previousLimitMph = previousLimitMph,
+                candidateLimitMph = candidateLimitMph,
+                vehicleHeadingDeg = vehicleHeadingDeg,
+                committedRoadHeadingDeg = committedRoadHeadingDeg,
+                previousRoadName = previousRoadName,
+                candidateRoadName = candidateRoadName,
+                currentSpeedMph = currentSpeedMph,
+                minLimitJumpMph = minLimitJumpMph,
+                minTurnDeltaDeg = minTurnDeltaDeg
+            )
         }
 
         /**
@@ -171,7 +204,7 @@ class SpeedLimitProvider(
             val sharpTurn = !committedIsPlaceholder &&
                 validVehicleHeading != null &&
                 validCommittedHeading != null &&
-                angularHeadingDeltaDeg(validVehicleHeading, validCommittedHeading) > sharpTurnMinDeg
+                angularHeadingDeltaDeg(validVehicleHeading, validCommittedHeading) >= sharpTurnMinDeg
 
             if (sharpTurn) {
                 return candidateAlignedWithVehicle != false
@@ -222,6 +255,7 @@ class SpeedLimitProvider(
     }
     private var lastValidLimitEntry: CachedSpeedLimitEntry? = null
     private val jumpDebouncer = SpeedLimitJumpDebouncer()
+    private val freeDriveGeocodeAnchorTracker = AddressDisplayFormatter.FreeDriveReverseGeocodeAnchorTracker()
 
     private var lastQueryLocation: Location? = null
     private var lastQueryTimeMs: Long = 0L
@@ -397,18 +431,60 @@ class SpeedLimitProvider(
         lastConfirmedHighwayLimitMph = null
         lastConfirmedHighwayRoadName = null
         lastConfirmedHighwayRoadUseTags = emptyList()
+        freeDriveGeocodeAnchorTracker.reset()
+    }
+
+    private fun evaluateAndInvalidateFreeDriveGeocodeOriginIfNeeded(
+        location: Location,
+        effectiveSpeedMph: Double,
+        isActiveNavigation: Boolean
+    ): AddressDisplayFormatter.FreeDriveGeocodeEvaluation {
+        val evaluation = freeDriveGeocodeAnchorTracker.evaluate(
+            currentLat = location.latitude,
+            currentLon = location.longitude,
+            speedMph = effectiveSpeedMph,
+            isActiveNavigation = isActiveNavigation
+        )
+        if (!isActiveNavigation && evaluation.isInvalidated) {
+            lastResolvedStreetNumber = null
+            lastResolvedRoadName = lastResolvedRoadName?.let { prev ->
+                AddressDisplayFormatter.sanitizeFreeDriveRoadForSpeed(
+                    rawRoad = prev,
+                    speedMph = AddressDisplayFormatter.CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH + 1.0,
+                    isActiveNavigation = false
+                ).ifBlank { prev }
+            }
+            lastResolvedFormattedAddress = evaluation.fallbackStreetWithoutHouseNumber
+                ?: lastResolvedRoadName
+        }
+        return evaluation
     }
 
     fun shouldQuery(
         location: Location,
         nowMs: Long = System.currentTimeMillis(),
-        minRefreshIntervalMs: Long = MIN_REFRESH_INTERVAL_MS
+        minRefreshIntervalMs: Long = MIN_REFRESH_INTERVAL_MS,
+        currentSpeedMphOverride: Double? = null
     ): Boolean {
         if (minRefreshIntervalMs <= 0L) return false
         if (lastFailureTimeMs > 0L && (nowMs - lastFailureTimeMs) < FAILURE_COOLDOWN_MS) {
             return false
         }
         val prevLoc = lastQueryLocation ?: return true
+        val navActive = RadarAppState.activeNavigationState.value.isActive
+        val locSpeedMph = currentSpeedMphOverride ?: if (location.hasSpeed() && location.speed.isFinite()) {
+            maxOf(location.speed.toDouble() * 2.23693629, RadarAppState.currentSpeedMph.value)
+        } else {
+            RadarAppState.currentSpeedMph.value
+        }
+        val anchorEval = evaluateAndInvalidateFreeDriveGeocodeOriginIfNeeded(
+            location = location,
+            effectiveSpeedMph = locSpeedMph,
+            isActiveNavigation = navActive
+        )
+        if (!navActive && anchorEval.shouldForceFreshLookupOnStop) {
+            return true
+        }
         val elapsed = nowMs - lastQueryTimeMs
         val movedMeters = prevLoc.distanceTo(location)
         if (movedMeters >= MIN_DISTANCE_METERS) return true
@@ -433,7 +509,7 @@ class SpeedLimitProvider(
         activeStepIndexAdvanced: Boolean = false,
         expectedRouteRoadName: String? = null
     ): Result<ResolvedRoadLimit> = withContext(Dispatchers.IO) {
-        if (!shouldQuery(location, nowMs, minRefreshIntervalMs)) {
+        if (!shouldQuery(location, nowMs, minRefreshIntervalMs, currentSpeedMphOverride)) {
             val cachedLimit = lastResolvedLimitMph
                 ?: lookupRetainedLimitForRoad(location, lastResolvedRoadName, nowMs)?.first
             return@withContext Result.success(
@@ -525,6 +601,9 @@ class SpeedLimitProvider(
                     ?.takeIf { it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it) }
                     ?: lastResolvedRoadName
                     ?: RadarAppState.currentRoadName.value?.takeIf { it.isNotBlank() }
+                val priorCommittedHeading = committedRoadHeadingDeg ?: lastCommittedRoadHeadingDeg
+                val priorLimitMph = lastResolvedLimitMph ?: RadarAppState.speedLimitMph.value
+                freeDriveGeocodeAnchorTracker.consumePendingStopLookup()
                 val rawResolved = parseTomTomReverseGeocodeJsonInternal(
                     rawJson = body,
                     currentSpeedMph = effectiveSpeedMph,
@@ -532,10 +611,33 @@ class SpeedLimitProvider(
                     currentCommittedRoadName = resolvedCommittedRoad,
                     expectedRouteRoadName = resolvedExpectedRouteRoad,
                     vehicleHeadingDeg = headingDeg,
-                    committedRoadHeadingDeg = committedRoadHeadingDeg ?: lastCommittedRoadHeadingDeg,
-                    previousLimitMph = lastResolvedLimitMph,
+                    committedRoadHeadingDeg = priorCommittedHeading,
+                    previousLimitMph = priorLimitMph,
                     isActiveNavigation = navState.isActive
                 )
+                val unstickFromHighwayHold = shouldClearStaleStreetHoldOnRegimeUnstick(
+                    isActiveNavigation = navState.isActive,
+                    hasLockedStreet = false,
+                    previousLimitMph = priorLimitMph ?: lastConfirmedHighwayLimitMph,
+                    candidateLimitMph = rawResolved.limitMph,
+                    vehicleHeadingDeg = headingDeg,
+                    committedRoadHeadingDeg = priorCommittedHeading,
+                    previousRoadName = resolvedCommittedRoad ?: resolvedExpectedRouteRoad ?: lastConfirmedHighwayRoadName,
+                    candidateRoadName = rawResolved.roadName,
+                    currentSpeedMph = effectiveSpeedMph
+                )
+                if (unstickFromHighwayHold &&
+                    effectiveSpeedMph.isFinite() &&
+                    effectiveSpeedMph <= HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH &&
+                    !LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                        rawResolved.roadName,
+                        rawResolved.roadUseTags
+                    )
+                ) {
+                    lastConfirmedHighwayLimitMph = null
+                    lastConfirmedHighwayRoadName = null
+                    lastConfirmedHighwayRoadUseTags = emptyList()
+                }
                 val resolved = applyHighwayParallelRoadGuard(
                     candidate = rawResolved,
                     currentSpeedMph = effectiveSpeedMph
@@ -557,6 +659,19 @@ class SpeedLimitProvider(
                     lastResolvedFormattedAddress = resolved.formattedAddress
                 } else if (resolved.roadName != null) {
                     lastResolvedFormattedAddress = resolved.roadName
+                }
+                if (!navState.isActive) {
+                    val anchorAddress = resolved.formattedAddress ?: resolved.roadName
+                    if (!anchorAddress.isNullOrBlank()) {
+                        freeDriveGeocodeAnchorTracker.recordAnchor(
+                            address = anchorAddress,
+                            originLat = location.latitude,
+                            originLon = location.longitude,
+                            nowMs = nowMs
+                        )
+                    } else {
+                        freeDriveGeocodeAnchorTracker.reset()
+                    }
                 }
                 if (resolved.city != null) {
                     lastResolvedCity = resolved.city
@@ -628,6 +743,13 @@ class SpeedLimitProvider(
         if (lastFailureTimeMs > 0L && (nowMs - lastFailureTimeMs) < FAILURE_COOLDOWN_MS) {
             return@withContext null
         }
+        val navActiveAtStart = RadarAppState.activeNavigationState.value.isActive
+        val anchorEvalForFallback = evaluateAndInvalidateFreeDriveGeocodeOriginIfNeeded(
+            location = location,
+            effectiveSpeedMph = currentSpeedMph,
+            isActiveNavigation = navActiveAtStart
+        )
+        val forceFreshStopLookup = !navActiveAtStart && anchorEvalForFallback.shouldForceFreshLookupOnStop
         val prevLoc = lastResidentialFallbackLocation
         val elapsedMs = if (lastResidentialFallbackTimeMs > 0L) {
             (nowMs - lastResidentialFallbackTimeMs).coerceAtLeast(0L)
@@ -635,15 +757,17 @@ class SpeedLimitProvider(
             Long.MAX_VALUE
         }
         val movedMeters = prevLoc?.distanceTo(location) ?: Float.MAX_VALUE
-        if (forceOnStreetChange) {
-            if (elapsedMs < RESIDENTIAL_FALLBACK_STREET_CHANGE_FLOOR_MS) {
+        if (!forceFreshStopLookup) {
+            if (forceOnStreetChange) {
+                if (elapsedMs < RESIDENTIAL_FALLBACK_STREET_CHANGE_FLOOR_MS) {
+                    return@withContext null
+                }
+            } else if (prevLoc != null &&
+                elapsedMs < RESIDENTIAL_FALLBACK_MIN_INTERVAL_MS &&
+                movedMeters < RESIDENTIAL_FALLBACK_MIN_DISPLACEMENT_METERS
+            ) {
                 return@withContext null
             }
-        } else if (prevLoc != null &&
-            elapsedMs < RESIDENTIAL_FALLBACK_MIN_INTERVAL_MS &&
-            movedMeters < RESIDENTIAL_FALLBACK_MIN_DISPLACEMENT_METERS
-        ) {
-            return@withContext null
         }
 
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey())
@@ -699,6 +823,7 @@ class SpeedLimitProvider(
                         ?: lastResolvedRoadName
                         ?: RadarAppState.currentRoadName.value?.takeIf { it.isNotBlank() }
                 }
+                freeDriveGeocodeAnchorTracker.consumePendingStopLookup()
                 val parsed = parseTomTomReverseGeocodeJsonInternal(
                     rawJson = body,
                     currentSpeedMph = currentSpeedMph,
@@ -707,11 +832,24 @@ class SpeedLimitProvider(
                     expectedRouteRoadName = resolvedExpectedRouteRoad,
                     vehicleHeadingDeg = headingDeg,
                     committedRoadHeadingDeg = committedRoadHeadingDeg ?: lastCommittedRoadHeadingDeg,
-                    previousLimitMph = lastResolvedLimitMph,
+                    previousLimitMph = lastResolvedLimitMph ?: RadarAppState.speedLimitMph.value,
                     isActiveNavigation = navState.isActive
                 )
                 lastResidentialFallbackLocation = Location(location)
                 lastResidentialFallbackTimeMs = nowMs
+                if (!navState.isActive) {
+                    val anchorAddress = parsed.formattedAddress ?: parsed.roadName
+                    if (!anchorAddress.isNullOrBlank()) {
+                        freeDriveGeocodeAnchorTracker.recordAnchor(
+                            address = anchorAddress,
+                            originLat = location.latitude,
+                            originLon = location.longitude,
+                            nowMs = nowMs
+                        )
+                    } else {
+                        freeDriveGeocodeAnchorTracker.reset()
+                    }
+                }
                 if (parsed.limitMph != null) {
                     recordCachedLimit(
                         limitMph = parsed.limitMph,
@@ -882,7 +1020,8 @@ class SpeedLimitProvider(
         expectedRouteRoadName: String? = null,
         vehicleHeadingDeg: Double? = null,
         committedRoadHeadingDeg: Double? = null,
-        previousLimitMph: Int? = null
+        previousLimitMph: Int? = null,
+        isActiveNavigation: Boolean = !expectedRouteRoadName.isNullOrBlank()
     ): ResolvedRoadLimit = parseTomTomReverseGeocodeJsonInternal(
         rawJson = rawJson,
         currentSpeedMph = currentSpeedMph,
@@ -892,7 +1031,7 @@ class SpeedLimitProvider(
         vehicleHeadingDeg = vehicleHeadingDeg,
         committedRoadHeadingDeg = committedRoadHeadingDeg,
         previousLimitMph = previousLimitMph,
-        isActiveNavigation = !expectedRouteRoadName.isNullOrBlank()
+        isActiveNavigation = isActiveNavigation
     )
 
     private fun parseTomTomReverseGeocodeJsonInternal(
@@ -927,14 +1066,20 @@ class SpeedLimitProvider(
 
         val topCandidate = candidates.first()
         if (candidates.size > 1) {
+            val priorRoadForHighwayUnstick = currentCommittedRoadName
+                ?.takeIf { it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it) }
+                ?: expectedRouteRoadName
+                    ?.takeIf { it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it) }
             val unstickHighwayContextAtSurfaceSpeed = currentSpeedMph.isFinite() &&
                 currentSpeedMph <= HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH &&
-                isFreeDriveRegimeUnstickTriggered(
+                shouldClearStaleStreetHoldOnRegimeUnstick(
+                    isActiveNavigation = isActiveNavigation,
+                    hasLockedStreet = false,
                     previousLimitMph = previousLimitMph,
                     candidateLimitMph = topCandidate.limitMph,
                     vehicleHeadingDeg = vehicleHeadingDeg,
                     committedRoadHeadingDeg = committedRoadHeadingDeg,
-                    previousRoadName = currentCommittedRoadName,
+                    previousRoadName = priorRoadForHighwayUnstick,
                     candidateRoadName = topCandidate.roadName,
                     currentSpeedMph = currentSpeedMph
                 )
@@ -957,7 +1102,32 @@ class SpeedLimitProvider(
                         AddressDisplayFormatter.doStreetNamesMatch(cand.formattedAddress, expectedRouteRoadName)
                 }
                 if (expectedCandidate != null) {
-                    return expectedCandidate
+                    val unstickExpected = expectedCandidate !== topCandidate &&
+                        shouldClearStaleStreetHoldOnRegimeUnstick(
+                            isActiveNavigation = isActiveNavigation,
+                            hasLockedStreet = false,
+                            previousLimitMph = previousLimitMph ?: expectedCandidate.limitMph,
+                            candidateLimitMph = topCandidate.limitMph,
+                            vehicleHeadingDeg = vehicleHeadingDeg,
+                            committedRoadHeadingDeg = committedRoadHeadingDeg,
+                            previousRoadName = expectedRouteRoadName,
+                            candidateRoadName = topCandidate.roadName,
+                            currentSpeedMph = currentSpeedMph
+                        )
+                    val highwayTakeoverOverNonHighwayExpected = expectedCandidate !== topCandidate &&
+                        currentSpeedMph.isFinite() &&
+                        currentSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH &&
+                        LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                            topCandidate.roadName,
+                            topCandidate.roadUseTags
+                        ) &&
+                        !LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+                            expectedRouteRoadName,
+                            emptyList()
+                        )
+                    if (!unstickExpected && !highwayTakeoverOverNonHighwayExpected) {
+                        return expectedCandidate
+                    }
                 }
             }
             if (!currentCommittedRoadName.isNullOrBlank() &&
@@ -968,7 +1138,9 @@ class SpeedLimitProvider(
                         AddressDisplayFormatter.doStreetNamesMatch(cand.formattedAddress, currentCommittedRoadName)
                 }
                 if (committedCandidate != null) {
-                    val unstickCommitted = isFreeDriveRegimeUnstickTriggered(
+                    val unstickCommitted = shouldClearStaleStreetHoldOnRegimeUnstick(
+                        isActiveNavigation = isActiveNavigation,
+                        hasLockedStreet = false,
                         previousLimitMph = previousLimitMph ?: committedCandidate.limitMph,
                         candidateLimitMph = topCandidate.limitMph,
                         vehicleHeadingDeg = vehicleHeadingDeg,

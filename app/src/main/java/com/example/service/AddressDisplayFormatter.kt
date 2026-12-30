@@ -61,6 +61,9 @@ object AddressDisplayFormatter {
     /** Expiry duration (ms) for an armed Active Nav step-advance bypass latch before it auto-clears. */
     const val STEP_ADVANCE_BYPASS_EXPIRY_MS: Long = 15_000L
 
+    /** Maximum Haversine displacement (meters) from origin before a Free-Drive reverse geocode is invalidated. */
+    const val FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS: Double = 75.0
+
     /** Uncommitted placeholder road label displayed inside no-GPS garages/driveways prior to first real road commit. */
     const val UNKNOWN_ROAD_PLACEHOLDER: String = "Unknown"
 
@@ -1164,46 +1167,13 @@ object AddressDisplayFormatter {
         return rest
     }
 
-    /**
-     * Pure-JVM Free-Drive speed-gated parcel house-number sanitizer:
-     * - Returns `""` when [rawRoad] is null/blank and preserves `"Unknown"`
-     *   ([isUncommittedPlaceholderStreet]) unchanged.
-     * - Preserves house numbers (after [stripLeadingBareStatePrefix]) during Active Navigation,
-     *   locked Home/Work/Garage favorites, non-finite speeds, and parked/crawl Free Drive
-     *   (`<= [minMovingStripSpeedMph]`).
-     * - Strips leading/parcel house numbers across single and `•`-joined co-signed road strings
-     *   when moving `> [minMovingStripSpeedMph]` in Free Drive while preserving route numbers +
-     *   cardinals (`"95 S"`, `"I-95 S"`, `"US-1 N"`, `"SR-808"`, `"A1A"`) and numbered/ordinal
-     *   street names (`"NW 2nd St"`, `"5th Ave"`, `"NW 31st Ct"`).
-     */
-    fun sanitizeFreeDriveRoadForSpeed(
-        rawRoad: String?,
-        speedMph: Double,
-        isActiveNavigation: Boolean = false,
-        isLockedFavoriteOrGarage: Boolean = false,
-        minMovingStripSpeedMph: Double = CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH
-    ): String {
-        if (rawRoad.isNullOrBlank()) return ""
-        val trimmed = normalizeWhitespace(rawRoad)
-        if (trimmed.isEmpty()) return ""
-        if (isUncommittedPlaceholderStreet(trimmed)) return trimmed
-
-        val stateStripped = stripLeadingBareStatePrefix(trimmed)
+    private fun stripFreeDriveParcelHouseNumbers(stateStripped: String): String {
         if (stateStripped.isEmpty() || isUncommittedPlaceholderStreet(stateStripped)) {
             return stateStripped
         }
-        if (isActiveNavigation ||
-            isLockedFavoriteOrGarage ||
-            !speedMph.isFinite() ||
-            speedMph <= minMovingStripSpeedMph
-        ) {
-            return stateStripped
-        }
-
         if (!stateStripped.contains('•')) {
             return stripParcelHouseNumberPreservingRoadTokens(stateStripped)
         }
-
         val segments = stateStripped.split('•')
         val seenKeys = LinkedHashSet<String>(segments.size)
         val sanitizedSegments = ArrayList<String>(segments.size)
@@ -1215,6 +1185,307 @@ object AddressDisplayFormatter {
             }
         }
         return sanitizedSegments.joinToString(" • ")
+    }
+
+    /**
+     * Returns `true` when the vehicle has moved strictly `> [maxOriginDistanceMeters]` (`75.0 m`)
+     * by Haversine distance from the Free-Drive reverse-geocode `([originLat], [originLon])`
+     * anchor, invalidating the anchored address/house-number so a fresh lookup is forced upon
+     * stopping.
+     */
+    fun isFreeDriveReverseGeocodeInvalidated(
+        originLat: Double?,
+        originLon: Double?,
+        currentLat: Double?,
+        currentLon: Double?,
+        maxOriginDistanceMeters: Double = FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS
+    ): Boolean {
+        if (originLat == null || originLon == null || currentLat == null || currentLon == null) {
+            return false
+        }
+        if (!originLat.isFinite() || !originLon.isFinite() ||
+            !currentLat.isFinite() || !currentLon.isFinite()
+        ) {
+            return false
+        }
+        val threshold = if (maxOriginDistanceMeters.isFinite()) {
+            maxOriginDistanceMeters.coerceAtLeast(0.0)
+        } else {
+            FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS
+        }
+        return haversineMeters(originLat, originLon, currentLat, currentLon) > threshold
+    }
+
+    /**
+     * Evaluates a Free-Drive reverse-geocoded [rawAddress] anchored to `([originLat], [originLon])`
+     * against live `([currentLat], [currentLon])`:
+     * - Within `<= [maxOriginDistanceMeters]` (`75.0 m`) (or when coordinates are absent), preserves
+     *   the state-prefix-stripped address.
+     * - Beyond `> [maxOriginDistanceMeters]` (`75.0 m`), invalidates the anchored address /
+     *   house-number: returns `null` when [returnNullOnInvalidation] is `true` (forcing a fresh
+     *   lookup upon stopping), or returns only the parcel-number-stripped street token when
+     *   [returnNullOnInvalidation] is `false`.
+     */
+    fun resolveOriginAnchoredFreeDriveAddress(
+        rawAddress: String?,
+        originLat: Double?,
+        originLon: Double?,
+        currentLat: Double?,
+        currentLon: Double?,
+        maxOriginDistanceMeters: Double = FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS,
+        returnNullOnInvalidation: Boolean = true
+    ): String? {
+        if (rawAddress.isNullOrBlank()) return null
+        val trimmed = normalizeWhitespace(rawAddress)
+        if (trimmed.isEmpty()) return null
+        if (isUncommittedPlaceholderStreet(trimmed)) return trimmed
+        val stateStripped = stripLeadingBareStatePrefix(trimmed)
+        if (stateStripped.isEmpty()) return null
+        if (isUncommittedPlaceholderStreet(stateStripped)) return stateStripped
+
+        val invalidated = isFreeDriveReverseGeocodeInvalidated(
+            originLat = originLat,
+            originLon = originLon,
+            currentLat = currentLat,
+            currentLon = currentLon,
+            maxOriginDistanceMeters = maxOriginDistanceMeters
+        )
+        if (!invalidated) {
+            return stateStripped
+        }
+        if (returnNullOnInvalidation) {
+            return null
+        }
+        return stripFreeDriveParcelHouseNumbers(stateStripped).takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Immutable Free-Drive reverse-geocode snapshot anchored to its `([originLat], [originLon])`
+     * lookup origin.
+     */
+    data class AnchoredFreeDriveReverseGeocode(
+        val address: String,
+        val originLat: Double,
+        val originLon: Double,
+        val recordedAtMs: Long = 0L
+    ) {
+        val streetWithoutHouseNumber: String
+            get() = stripFreeDriveParcelHouseNumbers(address)
+
+        val hasHouseNumber: Boolean
+            get() = hasLeadingHouseNumber(address)
+
+        fun distanceFromOriginMeters(currentLat: Double, currentLon: Double): Double {
+            if (!originLat.isFinite() || !originLon.isFinite() ||
+                !currentLat.isFinite() || !currentLon.isFinite()
+            ) {
+                return Double.NaN
+            }
+            return haversineMeters(originLat, originLon, currentLat, currentLon)
+        }
+
+        fun isInvalidatedAt(
+            currentLat: Double,
+            currentLon: Double,
+            maxOriginDistanceMeters: Double = FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS
+        ): Boolean = isFreeDriveReverseGeocodeInvalidated(
+            originLat = originLat,
+            originLon = originLon,
+            currentLat = currentLat,
+            currentLon = currentLon,
+            maxOriginDistanceMeters = maxOriginDistanceMeters
+        )
+    }
+
+    /**
+     * Pure-JVM evaluation snapshot for [FreeDriveReverseGeocodeAnchorTracker].
+     */
+    data class FreeDriveGeocodeEvaluation(
+        val validAnchoredAddress: String?,
+        val fallbackStreetWithoutHouseNumber: String?,
+        val distanceFromOriginMeters: Double?,
+        val isInvalidated: Boolean,
+        val shouldForceFreshLookupOnStop: Boolean
+    )
+
+    /**
+     * Thread-safe pure-JVM origin-anchor tracker for Free-Drive reverse geocodes:
+     * - Anchors each resolved Free-Drive address/house-number to its `([originLat], [originLon])`
+     *   coordinate.
+     * - Computes Haversine displacement on live movement and invalidates the anchored
+     *   address/house-number once displacement exceeds `> [maxOriginDistanceMeters]` (`75.0 m`),
+     *   arming [FreeDriveGeocodeEvaluation.shouldForceFreshLookupOnStop] so stopping (`<= [stopSpeedMaxMph]`)
+     *   forces an immediate fresh lookup at the new stopped coordinate.
+     */
+    class FreeDriveReverseGeocodeAnchorTracker(
+        private val maxOriginDistanceMeters: Double = FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS,
+        private val stopSpeedMaxMph: Double = CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH
+    ) {
+        private var currentAnchor: AnchoredFreeDriveReverseGeocode? = null
+        private var invalidatedStreetWithoutHouseNumber: String? = null
+        private var invalidatedPendingStopLookup: Boolean = false
+
+        @Synchronized
+        fun reset() {
+            currentAnchor = null
+            invalidatedStreetWithoutHouseNumber = null
+            invalidatedPendingStopLookup = false
+        }
+
+        @Synchronized
+        fun currentAnchor(): AnchoredFreeDriveReverseGeocode? = currentAnchor
+
+        @Synchronized
+        fun isPendingFreshLookupOnStop(): Boolean = invalidatedPendingStopLookup
+
+        @Synchronized
+        fun consumePendingStopLookup(): Boolean {
+            val wasPending = invalidatedPendingStopLookup
+            invalidatedPendingStopLookup = false
+            return wasPending
+        }
+
+        @Synchronized
+        fun recordAnchor(
+            address: String?,
+            originLat: Double,
+            originLon: Double,
+            nowMs: Long = 0L
+        ): AnchoredFreeDriveReverseGeocode? {
+            if (!originLat.isFinite() || !originLon.isFinite()) {
+                return currentAnchor
+            }
+            val cleaned = stripLeadingBareStatePrefix(address)
+            if (cleaned.isEmpty() || isUncommittedPlaceholderStreet(cleaned)) {
+                reset()
+                return null
+            }
+            val anchored = AnchoredFreeDriveReverseGeocode(
+                address = cleaned,
+                originLat = originLat,
+                originLon = originLon,
+                recordedAtMs = nowMs
+            )
+            currentAnchor = anchored
+            invalidatedStreetWithoutHouseNumber = null
+            invalidatedPendingStopLookup = false
+            return anchored
+        }
+
+        @Synchronized
+        fun evaluate(
+            currentLat: Double?,
+            currentLon: Double?,
+            speedMph: Double = 0.0,
+            isActiveNavigation: Boolean = false,
+            isLockedFavoriteOrGarage: Boolean = false
+        ): FreeDriveGeocodeEvaluation {
+            val anchor = currentAnchor
+            if (isActiveNavigation || isLockedFavoriteOrGarage) {
+                return FreeDriveGeocodeEvaluation(
+                    validAnchoredAddress = anchor?.address,
+                    fallbackStreetWithoutHouseNumber = anchor?.streetWithoutHouseNumber
+                        ?.takeIf { it.isNotEmpty() },
+                    distanceFromOriginMeters = null,
+                    isInvalidated = false,
+                    shouldForceFreshLookupOnStop = false
+                )
+            }
+            val isStoppedOrStopping = !speedMph.isFinite() || speedMph <= stopSpeedMaxMph
+            if (anchor != null) {
+                val hasValidCurrent = currentLat != null && currentLon != null &&
+                    currentLat.isFinite() && currentLon.isFinite()
+                val distMeters = if (hasValidCurrent) {
+                    haversineMeters(anchor.originLat, anchor.originLon, currentLat!!, currentLon!!)
+                } else {
+                    null
+                }
+                val threshold = if (maxOriginDistanceMeters.isFinite()) {
+                    maxOriginDistanceMeters.coerceAtLeast(0.0)
+                } else {
+                    FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS
+                }
+                if (distMeters != null && distMeters > threshold) {
+                    val strippedFallback = anchor.streetWithoutHouseNumber.takeIf { it.isNotEmpty() }
+                    currentAnchor = null
+                    invalidatedStreetWithoutHouseNumber = strippedFallback
+                    invalidatedPendingStopLookup = true
+                    return FreeDriveGeocodeEvaluation(
+                        validAnchoredAddress = null,
+                        fallbackStreetWithoutHouseNumber = strippedFallback,
+                        distanceFromOriginMeters = distMeters,
+                        isInvalidated = true,
+                        shouldForceFreshLookupOnStop = isStoppedOrStopping
+                    )
+                }
+                return FreeDriveGeocodeEvaluation(
+                    validAnchoredAddress = anchor.address,
+                    fallbackStreetWithoutHouseNumber = anchor.streetWithoutHouseNumber
+                        .takeIf { it.isNotEmpty() },
+                    distanceFromOriginMeters = distMeters,
+                    isInvalidated = false,
+                    shouldForceFreshLookupOnStop = false
+                )
+            }
+            return FreeDriveGeocodeEvaluation(
+                validAnchoredAddress = null,
+                fallbackStreetWithoutHouseNumber = invalidatedStreetWithoutHouseNumber,
+                distanceFromOriginMeters = null,
+                isInvalidated = invalidatedPendingStopLookup,
+                shouldForceFreshLookupOnStop = invalidatedPendingStopLookup && isStoppedOrStopping
+            )
+        }
+    }
+
+    /**
+     * Pure-JVM Free-Drive speed- and origin-distance-gated parcel house-number sanitizer:
+     * - Returns `""` when [rawRoad] is null/blank and preserves `"Unknown"`
+     *   ([isUncommittedPlaceholderStreet]) unchanged.
+     * - Preserves house numbers (after [stripLeadingBareStatePrefix]) during Active Navigation,
+     *   locked Home/Work/Garage favorites, and parked/crawl Free Drive (`<= [minMovingStripSpeedMph]`)
+     *   when still within `<= [maxOriginDistanceMeters]` (`75.0 m`) of `([originLat], [originLon])`.
+     * - Strips leading/parcel house numbers across single and `•`-joined co-signed road strings
+     *   when moving `> [minMovingStripSpeedMph]` in Free Drive OR when Haversine displacement from
+     *   `([originLat], [originLon])` exceeds `> [maxOriginDistanceMeters]` (`75.0 m`), while
+     *   preserving route numbers + cardinals (`"95 S"`, `"I-95 S"`, `"US-1 N"`, `"SR-808"`, `"A1A"`)
+     *   and numbered/ordinal street names (`"NW 2nd St"`, `"5th Ave"`, `"NW 31st Ct"`).
+     */
+    fun sanitizeFreeDriveRoadForSpeed(
+        rawRoad: String?,
+        speedMph: Double,
+        isActiveNavigation: Boolean = false,
+        isLockedFavoriteOrGarage: Boolean = false,
+        minMovingStripSpeedMph: Double = CROSS_STREET_FREE_DRIVE_MIN_SPEED_MPH,
+        originLat: Double? = null,
+        originLon: Double? = null,
+        currentLat: Double? = null,
+        currentLon: Double? = null,
+        maxOriginDistanceMeters: Double = FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS
+    ): String {
+        if (rawRoad.isNullOrBlank()) return ""
+        val trimmed = normalizeWhitespace(rawRoad)
+        if (trimmed.isEmpty()) return ""
+        if (isUncommittedPlaceholderStreet(trimmed)) return trimmed
+
+        val stateStripped = stripLeadingBareStatePrefix(trimmed)
+        if (stateStripped.isEmpty() || isUncommittedPlaceholderStreet(stateStripped)) {
+            return stateStripped
+        }
+        if (isActiveNavigation || isLockedFavoriteOrGarage) {
+            return stateStripped
+        }
+        val originInvalidated = isFreeDriveReverseGeocodeInvalidated(
+            originLat = originLat,
+            originLon = originLon,
+            currentLat = currentLat,
+            currentLon = currentLon,
+            maxOriginDistanceMeters = maxOriginDistanceMeters
+        )
+        if ((!speedMph.isFinite() || speedMph <= minMovingStripSpeedMph) && !originInvalidated) {
+            return stateStripped
+        }
+
+        return stripFreeDriveParcelHouseNumbers(stateStripped)
     }
 
     /**
@@ -1483,7 +1754,10 @@ object AddressDisplayFormatter {
             activeStepIndexAdvanced: Boolean = false,
             remainingManeuverDistanceMeters: Int? = null,
             isNonStraightTurnManeuver: Boolean = false,
-            nextStepRoadName: String? = null
+            nextStepRoadName: String? = null,
+            previousLimitMph: Int? = null,
+            candidateLimitMph: Int? = null,
+            forceRegimeUnstick: Boolean = false
         ): String {
             val cleanedCurrent = normalizeWhitespace(currentStreet)
             val cleanedCandidate = normalizeWhitespace(candidateStreet)
@@ -1562,9 +1836,30 @@ object AddressDisplayFormatter {
             } else {
                 null
             }
+            val committedHeadingDeltaDeg = if (validBearing != null && cleanCommittedBearing != null) {
+                angularDeltaDegrees(validBearing, cleanCommittedBearing)
+            } else {
+                null
+            }
 
-            // Bypass (a): intentional turn (> 45.0 deg heading delta from prior/leg bearing)
-            val turnHeadingBypass = headingDeltaDeg != null && headingDeltaDeg > turnBypassMinDeg
+            // Bypass (a): intentional turn (>= 45.0 deg heading delta from prior committed or leg bearing)
+            // or regime unstick (>= 15 mph limit jump, >= 45 deg turn, or <= 45 mph highway-to-surface exit)
+            // active across BOTH Free Drive and Active Navigation.
+            val turnHeadingBypass = (headingDeltaDeg != null && headingDeltaDeg >= turnBypassMinDeg) ||
+                (committedHeadingDeltaDeg != null && committedHeadingDeltaDeg >= turnBypassMinDeg)
+            val regimeUnstickBypass = forceRegimeUnstick ||
+                SpeedLimitProvider.shouldClearStaleStreetHoldOnRegimeUnstick(
+                    isActiveNavigation = isActiveNav,
+                    hasLockedStreet = false,
+                    previousLimitMph = previousLimitMph,
+                    candidateLimitMph = candidateLimitMph,
+                    vehicleHeadingDeg = validBearing,
+                    committedRoadHeadingDeg = cleanCommittedBearing ?: referenceBearingDeg,
+                    previousRoadName = cleanedCurrent,
+                    candidateRoadName = cleanedCandidate,
+                    currentSpeedMph = speedMph,
+                    minTurnDeltaDeg = turnBypassMinDeg
+                )
 
             // Bypass (b): Active Nav step advance (live or latched) OR <= 35 m to a non-straight turn maneuver onto matching nextStep.roadName
             val stepAdvanceBypass = isActiveNav && pendingStepAdvanceBypass
@@ -1585,7 +1880,7 @@ object AddressDisplayFormatter {
                 return cleanedCurrent
             }
 
-            if (turnHeadingBypass || stepAdvanceBypass || turnManeuverBypass) {
+            if (turnHeadingBypass || regimeUnstickBypass || stepAdvanceBypass || turnManeuverBypass) {
                 clearLowSpeedPending()
                 clearCrossStreetPending()
                 if (candidateKey != currentKey) {
@@ -1737,9 +2032,9 @@ object AddressDisplayFormatter {
         return raw.coerceIn(0.0, 180.0)
     }
 
-    private fun haversineMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+    fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
         val dLat = Math.toRadians(lat2 - lat1)
-        val dLng = Math.toRadians(lng2 - lng1)
+        val dLng = Math.toRadians(lon2 - lon1)
         val rLat1 = Math.toRadians(lat1)
         val rLat2 = Math.toRadians(lat2)
         val sinLat = sin(dLat / 2.0)

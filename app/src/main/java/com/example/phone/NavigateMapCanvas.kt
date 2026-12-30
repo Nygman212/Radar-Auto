@@ -11,6 +11,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.location.Location
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.animation.AnimatedVisibility
@@ -70,6 +71,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auto.AutoViewportMetrics
 import com.example.auto.CarMapOverlayRenderer
 import com.example.auto.HeadingSmoother
 import com.example.auto.MapThemeResolver
@@ -89,6 +91,7 @@ import com.example.service.TrafficCameraRepository
 import com.example.service.VoiceAlertPolicy
 import com.example.service.WzSabreBannerManager
 import java.util.WeakHashMap
+import com.example.state.AaVehicleDisplayConfig
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DeadReckoningState
 import com.example.state.DetectorGpsPoi
@@ -140,6 +143,8 @@ import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
@@ -1183,6 +1188,61 @@ internal const val PHONE_FIT_ROUTE_LEFT_FRACTION: Double = 0.16
 internal const val PHONE_FIT_ROUTE_RIGHT_FRACTION: Double = 0.26
 internal const val PHONE_FIT_ROUTE_PADDING_DP: Float = 36f
 internal const val PHONE_TELEMETRY_G_QUANTIZATION_STEP: Float = 0.05f
+internal const val PHONE_SAFE_CORRIDOR_TOP_WITH_SELECTOR_DP: Float = 112f
+internal const val PHONE_SAFE_CORRIDOR_TOP_NO_SELECTOR_DP: Float = 72f
+internal const val PHONE_SAFE_CORRIDOR_BOTTOM_CONTROLS_DP: Float = 56f
+
+/**
+ * Pure-JVM safe vertical corridor calculator for `NavigateMapCanvas`, bounding top search/theme-pill
+ * and bottom control clearances within [AutoViewportMetrics.MAX_SAFE_CORRIDOR_INSET_FRACTION] (`42%`)
+ * of [canvasHeightPx] so compact/split-screen viewports always preserve an unobstructed corridor.
+ */
+internal fun computePhoneSafeVerticalCorridorInsetsPx(
+    canvasHeightPx: Int,
+    density: Float,
+    hasThemeSelector: Boolean,
+    recenterBottomPaddingDp: Float
+): Pair<Int, Int> {
+    if (canvasHeightPx <= 0) return 0 to 0
+    val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+    val maxInsetPx = (canvasHeightPx * AutoViewportMetrics.MAX_SAFE_CORRIDOR_INSET_FRACTION).roundToInt()
+    val topDp = if (hasThemeSelector) {
+        PHONE_SAFE_CORRIDOR_TOP_WITH_SELECTOR_DP
+    } else {
+        PHONE_SAFE_CORRIDOR_TOP_NO_SELECTOR_DP
+    }
+    val bottomDp = recenterBottomPaddingDp.coerceAtLeast(0f) + PHONE_SAFE_CORRIDOR_BOTTOM_CONTROLS_DP
+    val topPx = (topDp * safeDensity).roundToInt().coerceIn(0, maxInsetPx)
+    val bottomPx = (bottomDp * safeDensity).roundToInt().coerceIn(0, maxInsetPx)
+    return topPx to bottomPx
+}
+
+/**
+ * Pure-JVM vertical map-center offset resolver for `NavigateMapCanvas` (`mapView.setMapCenterOffset(0, offsetYPx)`).
+ *
+ * Interpolates [aaCarVerticalAnchorPct] (`50..80`) inside the phone map's safe vertical corridor
+ * ONLY when `mapHeadingUp == true` AND `isFollowLocked == true` (and `!isOverviewMode`);
+ * immediately returns `0` whenever panned, in North-Up mode, or in route overview mode.
+ */
+internal fun resolvePhoneMapVerticalOffsetYPx(
+    mapHeadingUp: Boolean,
+    isFollowLocked: Boolean,
+    isOverviewMode: Boolean = false,
+    canvasHeightPx: Int,
+    aaCarVerticalAnchorPct: Int = AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT,
+    safeTopInsetPx: Int = 0,
+    safeBottomInsetPx: Int = 0
+): Int {
+    if (!mapHeadingUp || !isFollowLocked || isOverviewMode || canvasHeightPx <= 0) {
+        return 0
+    }
+    return AutoViewportMetrics.computeCarVerticalAnchorOffsetYPx(
+        canvasHeightPx = canvasHeightPx,
+        aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+        safeTopInsetPx = safeTopInsetPx,
+        safeBottomInsetPx = safeBottomInsetPx
+    )
+}
 
 /**
  * Pure-JVM helper scaling the phone car avatar down (`0.75x`) at overview zoom levels
@@ -2003,9 +2063,11 @@ internal fun RouteOverviewMapCanvas(
     val promotedRlcCameras by RadarAppState.promotedRlcCameras.collectAsStateWithLifecycle()
     val detectorGpsPois by RadarAppState.detectorGpsPois.collectAsStateWithLifecycle()
     val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
+    val routeOverviewPendingDestination by RadarAppState.routeOverviewPendingDestination.collectAsStateWithLifecycle()
     val activeHazardIconScale = remember(activeVehicleProfile) {
         activeVehicleProfile.effectiveHazardIconScale()
     }
+    val aaCarVerticalAnchorPct = activeVehicleProfile.aaCarVerticalAnchorPct
     val latestOnSelectAlternative by rememberUpdatedState(onSelectAlternativeRoute)
 
     val appCarSessionActive by RadarAppState.carSessionActive.collectAsStateWithLifecycle()
@@ -2106,13 +2168,44 @@ internal fun RouteOverviewMapCanvas(
     var initialIdleCentered by remember { mutableStateOf(false) }
     var isUserPanned by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
+    var mapCanvasHeightPx by remember { mutableIntStateOf(0) }
     var phoneCarOverviewScale by remember {
         mutableStateOf(resolvePhoneCarOverviewScale(mapView.zoomLevelDouble))
     }
     val latestOnUserPannedChanged by rememberUpdatedState(onUserPannedChanged)
-    val isProgrammaticCameraMove = remember { AtomicBoolean(false) }
+    val programmaticMoveDepth = remember { AtomicInteger(0) }
+    val programmaticAnimUntilUptimeMs = remember { AtomicLong(0L) }
+    val isTouchGestureActive = remember { AtomicBoolean(false) }
+    val lastAppliedPhoneOffsetYHolder = remember { intArrayOf(Int.MIN_VALUE) }
+    val lastAppliedPhoneMapOrientHolder = remember { floatArrayOf(0f) }
     var lastAppliedTileTheme by remember { mutableStateOf<Pair<Boolean, MapViewTheme>?>(null) }
     var lastAppliedKeyRevision by remember { mutableStateOf(tomTomKeyRevision) }
+
+    fun isProgrammaticCameraMoveActive(): Boolean =
+        programmaticMoveDepth.get() > 0 ||
+            SystemClock.uptimeMillis() < programmaticAnimUntilUptimeMs.get()
+
+    fun beginProgrammaticCameraStep(animWindowMs: Long = 0L) {
+        programmaticMoveDepth.incrementAndGet()
+        if (animWindowMs > 0L) {
+            val deadline = SystemClock.uptimeMillis() + animWindowMs
+            while (true) {
+                val cur = programmaticAnimUntilUptimeMs.get()
+                if (deadline <= cur || programmaticAnimUntilUptimeMs.compareAndSet(cur, deadline)) {
+                    break
+                }
+            }
+        }
+    }
+
+    fun endProgrammaticCameraStepOnNextPost() {
+        val posted = mapView.post {
+            programmaticMoveDepth.updateAndGet { d -> (d - 1).coerceAtLeast(0) }
+        }
+        if (!posted) {
+            programmaticMoveDepth.updateAndGet { d -> (d - 1).coerceAtLeast(0) }
+        }
+    }
 
     LaunchedEffect(isUserPanned) {
         latestOnUserPannedChanged?.invoke(isUserPanned)
@@ -2126,6 +2219,67 @@ internal fun RouteOverviewMapCanvas(
 
     val hasActiveRoute = routeAlternatives.isNotEmpty() || routePoints.size >= 2 || activeDestination != null
     val isRouteInProgress = hasActiveRoute && !tripCompleted
+    val isOverviewMode = hasActiveRoute || routeOverviewPendingDestination != null || tripCompleted
+    val isFollowLocked = !isUserPanned && !isOverviewMode
+    val latestIsOverviewMode by rememberUpdatedState(isOverviewMode)
+    val latestIsFollowLocked by rememberUpdatedState(isFollowLocked)
+    val latestMapHeadingUp by rememberUpdatedState(settings.mapHeadingUp)
+    val latestAaCarVerticalAnchorPct by rememberUpdatedState(aaCarVerticalAnchorPct)
+    val latestRecenterBottomPaddingDp by rememberUpdatedState(recenterBottomPadding.value)
+    val latestHasThemeSelector by rememberUpdatedState(onMapViewThemeChange != null)
+
+    fun resetPhoneMapCenterOffsetImmediate(): Boolean {
+        if (lastAppliedPhoneOffsetYHolder[0] == 0) return false
+        lastAppliedPhoneOffsetYHolder[0] = 0
+        mapView.setMapCenterOffset(0, 0)
+        return true
+    }
+
+    fun applyPhoneMapRotationAndVerticalOffset(
+        headingDeg: Float,
+        mapHeadingUpNow: Boolean,
+        followLockedNow: Boolean,
+        overviewModeNow: Boolean,
+        anchorPctNow: Int
+    ): Boolean {
+        val desiredOrientationDeg = when {
+            overviewModeNow || !mapHeadingUpNow -> 0f
+            followLockedNow -> -HeadingSmoother.normalizeDegrees(headingDeg)
+            else -> lastAppliedPhoneMapOrientHolder[0]
+        }
+        var mutated = false
+        if (abs(lastAppliedPhoneMapOrientHolder[0] - desiredOrientationDeg) > 0.05f ||
+            abs(mapView.mapOrientation - desiredOrientationDeg) > 0.05f
+        ) {
+            lastAppliedPhoneMapOrientHolder[0] = desiredOrientationDeg
+            mapView.setMapOrientation(desiredOrientationDeg)
+            mutated = true
+        }
+        // Strictly AFTER map rotation is applied:
+        val canvasH = mapView.height.takeIf { it > 0 } ?: mapCanvasHeightPx
+        val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val (safeTopPx, safeBottomPx) = computePhoneSafeVerticalCorridorInsetsPx(
+            canvasHeightPx = canvasH,
+            density = phoneDensity,
+            hasThemeSelector = latestHasThemeSelector,
+            recenterBottomPaddingDp = latestRecenterBottomPaddingDp
+        )
+        val offsetYPx = resolvePhoneMapVerticalOffsetYPx(
+            mapHeadingUp = mapHeadingUpNow,
+            isFollowLocked = followLockedNow,
+            isOverviewMode = overviewModeNow,
+            canvasHeightPx = canvasH,
+            aaCarVerticalAnchorPct = anchorPctNow,
+            safeTopInsetPx = safeTopPx,
+            safeBottomInsetPx = safeBottomPx
+        )
+        if (lastAppliedPhoneOffsetYHolder[0] != offsetYPx) {
+            lastAppliedPhoneOffsetYHolder[0] = offsetYPx
+            mapView.setMapCenterOffset(0, offsetYPx)
+            mutated = true
+        }
+        return mutated
+    }
 
     val routeSetSignature = remember(activeDestination?.placeId, routeAlternatives, routePoints) {
         buildString {
@@ -2182,10 +2336,25 @@ internal fun RouteOverviewMapCanvas(
                 }
             }
         }
+        mapView.setOnTouchListener { _, motionEvent ->
+            when (motionEvent?.actionMasked) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_POINTER_DOWN,
+                MotionEvent.ACTION_MOVE -> isTouchGestureActive.set(true)
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL -> isTouchGestureActive.set(false)
+            }
+            false
+        }
         val listener = object : MapListener {
             override fun onScroll(event: ScrollEvent?): Boolean {
-                if (!isProgrammaticCameraMove.get()) {
+                if (isTouchGestureActive.get() || !isProgrammaticCameraMoveActive()) {
+                    if (isTouchGestureActive.get()) {
+                        programmaticAnimUntilUptimeMs.set(0L)
+                        runCatching { mapView.controller.stopAnimation(false) }
+                    }
                     isUserPanned = true
+                    resetPhoneMapCenterOffsetImmediate()
                     refreshAwakeInteractionWindow()
                 }
                 return false
@@ -2197,8 +2366,13 @@ internal fun RouteOverviewMapCanvas(
                 if (phoneCarOverviewScale != nextScale) {
                     phoneCarOverviewScale = nextScale
                 }
-                if (!isProgrammaticCameraMove.get()) {
+                if (isTouchGestureActive.get() || !isProgrammaticCameraMoveActive()) {
+                    if (isTouchGestureActive.get()) {
+                        programmaticAnimUntilUptimeMs.set(0L)
+                        runCatching { mapView.controller.stopAnimation(false) }
+                    }
                     isUserPanned = true
+                    resetPhoneMapCenterOffsetImmediate()
                     refreshAwakeInteractionWindow()
                 }
                 return false
@@ -2206,8 +2380,60 @@ internal fun RouteOverviewMapCanvas(
         }
         mapView.addMapListener(listener)
         onDispose {
+            isTouchGestureActive.set(false)
+            programmaticMoveDepth.set(0)
+            programmaticAnimUntilUptimeMs.set(0L)
+            mapView.setOnTouchListener(null)
             mapView.removeMapListener(listener)
         }
+    }
+
+    // Sync map rotation first, then vertical map-center offset strictly after rotation across
+    // Heading-Up / Follow-Lock / Pan / Overview / Car-Anchor / viewport-height transitions.
+    LaunchedEffect(
+        mapView,
+        shouldKeepMapActive,
+        settings.mapHeadingUp,
+        aaCarVerticalAnchorPct,
+        isFollowLocked,
+        isOverviewMode,
+        mapCanvasHeightPx,
+        recenterBottomPadding
+    ) {
+        if (!shouldKeepMapActive) {
+            if (!isFollowLocked || isOverviewMode || !settings.mapHeadingUp) {
+                if (isOverviewMode || !settings.mapHeadingUp) {
+                    lastAppliedPhoneMapOrientHolder[0] = 0f
+                    mapView.setMapOrientation(0f)
+                }
+                // Strictly AFTER map rotation is applied:
+                resetPhoneMapCenterOffsetImmediate()
+            }
+            return@LaunchedEffect
+        }
+        val currentHeading = headingSession.currentHeadingDeg
+            ?: latestCurrentLocation?.takeIf { it.hasBearing() }?.bearing
+            ?: 0f
+        beginProgrammaticCameraStep()
+        val changed = applyPhoneMapRotationAndVerticalOffset(
+            headingDeg = currentHeading,
+            mapHeadingUpNow = settings.mapHeadingUp,
+            followLockedNow = isFollowLocked,
+            overviewModeNow = isOverviewMode,
+            anchorPctNow = aaCarVerticalAnchorPct
+        )
+        if (changed) {
+            if (isFollowLocked &&
+                !isTouchGestureActive.get() &&
+                SystemClock.uptimeMillis() >= programmaticAnimUntilUptimeMs.get()
+            ) {
+                latestCurrentLocation?.let { loc ->
+                    mapView.controller.setCenter(GeoPoint(loc.latitude, loc.longitude))
+                }
+            }
+            mapView.invalidate()
+        }
+        endProgrammaticCameraStepOnNextPost()
     }
 
     // Lifecycle binding for osmdroid MapView with unified active gating
@@ -2286,16 +2512,28 @@ internal fun RouteOverviewMapCanvas(
             val snapLoc = latestCurrentLocation
             if (snapLoc != null) {
                 val snapGeo = GeoPoint(snapLoc.latitude, snapLoc.longitude)
+                val snapHeading = if (snapLoc.hasBearing()) {
+                    HeadingSmoother.normalizeDegrees(snapLoc.bearing)
+                } else {
+                    headingSession.currentHeadingDeg ?: 0f
+                }
                 carMarker?.let { marker ->
                     marker.position = snapGeo
                     if (snapLoc.hasBearing()) {
-                        marker.rotation = -HeadingSmoother.normalizeDegrees(snapLoc.bearing)
+                        marker.rotation = -snapHeading
                     }
                 }
-                if (!hasActiveRoute && !isUserPanned && initialIdleCentered) {
-                    isProgrammaticCameraMove.set(true)
+                if (latestIsFollowLocked && initialIdleCentered) {
+                    beginProgrammaticCameraStep()
+                    applyPhoneMapRotationAndVerticalOffset(
+                        headingDeg = snapHeading,
+                        mapHeadingUpNow = latestMapHeadingUp,
+                        followLockedNow = true,
+                        overviewModeNow = false,
+                        anchorPctNow = latestAaCarVerticalAnchorPct
+                    )
                     mapView.controller.setCenter(snapGeo)
-                    mapView.post { isProgrammaticCameraMove.set(false) }
+                    endProgrammaticCameraStepOnNextPost()
                 }
             }
             phoneCarOverviewScale = resolvePhoneCarOverviewScale(mapView.zoomLevelDouble)
@@ -2984,17 +3222,32 @@ internal fun RouteOverviewMapCanvas(
             }
         }
 
-        var didInitialCenter = false
-        if (!hasActiveRoute && !initialIdleCentered) {
-            initialIdleCentered = true
-            didInitialCenter = true
-            isProgrammaticCameraMove.set(true)
-            mapView.controller.setZoom(14.2)
-            mapView.controller.setCenter(GeoPoint(targetLat, targetLng))
-            phoneCarOverviewScale = resolvePhoneCarOverviewScale(14.2)
-            mapView.post { isProgrammaticCameraMove.set(false) }
+        var cameraFollowMutated = false
+        if (latestIsFollowLocked &&
+            !isTouchGestureActive.get() &&
+            SystemClock.uptimeMillis() >= programmaticAnimUntilUptimeMs.get()
+        ) {
+            beginProgrammaticCameraStep()
+            if (!initialIdleCentered) {
+                initialIdleCentered = true
+                mapView.controller.setZoom(14.2)
+                phoneCarOverviewScale = resolvePhoneCarOverviewScale(14.2)
+                cameraFollowMutated = true
+            }
+            val orientOrOffsetChanged = applyPhoneMapRotationAndVerticalOffset(
+                headingDeg = smoothedHeading,
+                mapHeadingUpNow = latestMapHeadingUp,
+                followLockedNow = true,
+                overviewModeNow = false,
+                anchorPctNow = latestAaCarVerticalAnchorPct
+            )
+            if (cameraFollowMutated || poseChanged || orientOrOffsetChanged) {
+                mapView.controller.setCenter(GeoPoint(targetLat, targetLng))
+                cameraFollowMutated = true
+            }
+            endProgrammaticCameraStepOnNextPost()
         }
-        if (isNewCarMarker || poseChanged || zOrderChanged || iconChanged || didInitialCenter) {
+        if (isNewCarMarker || poseChanged || zOrderChanged || iconChanged || cameraFollowMutated) {
             mapView.invalidate()
         }
     }
@@ -3237,7 +3490,8 @@ internal fun RouteOverviewMapCanvas(
         }
         lastHandledParkedFocusTrigger = focusParkedPinTrigger
         isUserPanned = true
-        isProgrammaticCameraMove.set(true)
+        beginProgrammaticCameraStep(animWindowMs = 520L)
+        resetPhoneMapCenterOffsetImmediate()
         val targetZoom = maxOf(mapView.zoomLevelDouble, PARKED_PIN_FOCUS_MIN_ZOOM)
         mapView.controller.animateTo(
             GeoPoint(pin.lat, pin.lon),
@@ -3245,7 +3499,7 @@ internal fun RouteOverviewMapCanvas(
             420L
         )
         phoneCarOverviewScale = resolvePhoneCarOverviewScale(targetZoom)
-        mapView.postDelayed({ isProgrammaticCameraMove.set(false) }, 500L)
+        endProgrammaticCameraStepOnNextPost()
     }
 
     // Render opt-in 0.5-mile upcoming traffic light & stop sign pins ONLY while a route is actively in progress
@@ -4206,7 +4460,14 @@ internal fun RouteOverviewMapCanvas(
             val padPx = (PHONE_FIT_ROUTE_PADDING_DP * context.resources.displayMetrics.density).roundToInt()
 
             fun performZoom() {
-                isProgrammaticCameraMove.set(true)
+                beginProgrammaticCameraStep(animWindowMs = 500L)
+                applyPhoneMapRotationAndVerticalOffset(
+                    headingDeg = 0f,
+                    mapHeadingUpNow = latestMapHeadingUp,
+                    followLockedNow = false,
+                    overviewModeNow = true,
+                    anchorPctNow = latestAaCarVerticalAnchorPct
+                )
                 runCatching {
                     mapView.zoomToBoundingBox(bbox, true, padPx)
                 }
@@ -4214,9 +4475,9 @@ internal fun RouteOverviewMapCanvas(
                     phoneCarOverviewScale = resolvePhoneCarOverviewScale(mapView.zoomLevelDouble)
                 }
                 mapView.postDelayed({
-                    isProgrammaticCameraMove.set(false)
                     phoneCarOverviewScale = resolvePhoneCarOverviewScale(mapView.zoomLevelDouble)
                 }, 450L)
+                endProgrammaticCameraStepOnNextPost()
             }
 
             if (mapView.width > 0 && mapView.height > 0) {
@@ -4258,14 +4519,25 @@ internal fun RouteOverviewMapCanvas(
             }
         } else if (recenterTrigger > 0 && currentLocation != null) {
             isUserPanned = false
-            isProgrammaticCameraMove.set(true)
+            val overviewNow = latestIsOverviewMode
+            val resumeFollowLocked = !overviewNow
+            val recenterHeading = headingSession.currentHeadingDeg
+                ?: if (currentLocation.hasBearing()) HeadingSmoother.normalizeDegrees(currentLocation.bearing) else 0f
+            beginProgrammaticCameraStep(animWindowMs = 460L)
+            applyPhoneMapRotationAndVerticalOffset(
+                headingDeg = recenterHeading,
+                mapHeadingUpNow = latestMapHeadingUp,
+                followLockedNow = resumeFollowLocked,
+                overviewModeNow = overviewNow,
+                anchorPctNow = latestAaCarVerticalAnchorPct
+            )
             mapView.controller.animateTo(
                 GeoPoint(currentLocation.latitude, currentLocation.longitude),
                 14.5,
                 380L
             )
             phoneCarOverviewScale = resolvePhoneCarOverviewScale(14.5)
-            mapView.postDelayed({ isProgrammaticCameraMove.set(false) }, 450L)
+            endProgrammaticCameraStepOnNextPost()
         }
     }
 
@@ -4287,6 +4559,9 @@ internal fun RouteOverviewMapCanvas(
                 .fillMaxSize()
                 .clipToBounds()
                 .onSizeChanged { size ->
+                    if (size.height > 0 && mapCanvasHeightPx != size.height) {
+                        mapCanvasHeightPx = size.height
+                    }
                     if (size.width > 0 && size.height > 0 && latestShouldKeepMapActive) {
                         mapView.post {
                             if (latestShouldKeepMapActive) {

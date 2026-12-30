@@ -19,6 +19,7 @@ import com.example.state.TelemetryTripEndReason
 import com.example.state.TelemetryTripMode
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -258,6 +259,21 @@ class TelemetryGaugeTracker(
     private var gravY: Double = 0.0
     private var gravZ: Double = 0.0
     private var hasGravityFix: Boolean = false
+    private var mountGravX: Double = 0.0
+    private var mountGravY: Double = 0.0
+    private var mountGravZ: Double = 0.0
+    private var lastRawGravX: Double = 0.0
+    private var lastRawGravY: Double = 0.0
+    private var lastRawGravZ: Double = 0.0
+    private var hasMountGravityBaseline: Boolean = false
+    private var latestGravityTiltDeltaDeg: Double = 0.0
+    private var lastLargeTiltSwingAtMs: Long = 0L
+
+    // Live vehicle driving context for parked/unprojected & tilt-swing peak G-force gating
+    private var hasVehicleDrivingContext: Boolean = false
+    private var contextSpeedMph: Double = 0.0
+    private var contextIsAaProjected: Boolean = false
+    private var contextHasActiveVehicleBtLink: Boolean = false
 
     // Smoothed linear G state (pre-calibration leveled estimate + calibrated output)
     private var filteredUncalLatG: Double = 0.0
@@ -453,6 +469,15 @@ class TelemetryGaugeTracker(
         gravX = 0.0
         gravY = 0.0
         gravZ = 0.0
+        hasMountGravityBaseline = false
+        mountGravX = 0.0
+        mountGravY = 0.0
+        mountGravZ = 0.0
+        lastRawGravX = 0.0
+        lastRawGravY = 0.0
+        lastRawGravZ = 0.0
+        latestGravityTiltDeltaDeg = 0.0
+        lastLargeTiltSwingAtMs = 0L
         filteredLatG = 0.0
         filteredLongG = 0.0
         filteredUncalLatG = 0.0
@@ -750,10 +775,53 @@ class TelemetryGaugeTracker(
     }
 
     /**
-     * Updates the gravity reference vector `(gx, gy, gz)` in m/s² for phone mount & orientation leveling.
+     * Updates the live vehicle driving context (`speedMph`, active Android Auto projection state,
+     * and active trusted-vehicle Bluetooth link state) used by [shouldGatePeakGForceUpdate] to
+     * block parked/unprojected indoor phone-handling G-force peaks while preserving real `0 mph`
+     * launch and hard-stop braking peaks whenever Android Auto or vehicle Bluetooth is linked.
      */
     @Synchronized
-    fun onGravityVectorSample(gxMps2: Double, gyMps2: Double, gzMps2: Double) {
+    fun updateVehicleDrivingContext(
+        speedMph: Double,
+        isAaProjected: Boolean,
+        hasActiveVehicleBtLink: Boolean
+    ) {
+        hasVehicleDrivingContext = true
+        contextSpeedMph = speedMph
+        contextIsAaProjected = isAaProjected
+        contextHasActiveVehicleBtLink = hasActiveVehicleBtLink
+    }
+
+    /**
+     * Returns the effective live gravity-vector tilt swing angle (degrees), holding at least
+     * [PEAK_G_GATE_MAX_TILT_SWING_DEG] across [PEAK_G_GATE_TILT_SETTLE_WINDOW_MS] after a major
+     * device orientation swing so filter decay after handling cannot leak a fake G-force peak.
+     */
+    @Synchronized
+    fun currentGravityTiltDeltaDeg(nowMs: Long = System.currentTimeMillis()): Double {
+        val recentSwingHoldActive = lastLargeTiltSwingAtMs > 0L &&
+            nowMs >= lastLargeTiltSwingAtMs &&
+            (nowMs - lastLargeTiltSwingAtMs) <= PEAK_G_GATE_TILT_SETTLE_WINDOW_MS
+        return if (recentSwingHoldActive) {
+            max(latestGravityTiltDeltaDeg, PEAK_G_GATE_MAX_TILT_SWING_DEG)
+        } else {
+            latestGravityTiltDeltaDeg
+        }
+    }
+
+    /**
+     * Updates the gravity reference vector `(gx, gy, gz)` in m/s² for phone mount & orientation
+     * leveling and tracks large device-tilt / orientation swings for [shouldGatePeakGForceUpdate].
+     */
+    @Synchronized
+    @JvmOverloads
+    fun onGravityVectorSample(
+        gxMps2: Double,
+        gyMps2: Double,
+        gzMps2: Double,
+        nowMs: Long = System.currentTimeMillis(),
+        isRawAccelerometerFallback: Boolean = false
+    ) {
         if (!gxMps2.isFinite() || !gyMps2.isFinite() || !gzMps2.isFinite()) return
         val mag = sqrt(gxMps2 * gxMps2 + gyMps2 * gyMps2 + gzMps2 * gzMps2)
         if (mag < 2.0 || mag > 20.0) return
@@ -762,7 +830,82 @@ class TelemetryGaugeTracker(
             gravY = gyMps2
             gravZ = gzMps2
             hasGravityFix = true
+            mountGravX = gxMps2
+            mountGravY = gyMps2
+            mountGravZ = gzMps2
+            lastRawGravX = gxMps2
+            lastRawGravY = gyMps2
+            lastRawGravZ = gzMps2
+            hasMountGravityBaseline = true
+            latestGravityTiltDeltaDeg = 0.0
         } else {
+            val canEvaluateTilt = !isRawAccelerometerFallback ||
+                mag in RAW_ACCEL_TILT_EVAL_MIN_MPS2..RAW_ACCEL_TILT_EVAL_MAX_MPS2
+            if (canEvaluateTilt) {
+                val rawStepTiltDeg = computeGravityTiltDeltaDeg(
+                    prevGxMps2 = lastRawGravX,
+                    prevGyMps2 = lastRawGravY,
+                    prevGzMps2 = lastRawGravZ,
+                    nextGxMps2 = gxMps2,
+                    nextGyMps2 = gyMps2,
+                    nextGzMps2 = gzMps2
+                )
+                lastRawGravX = gxMps2
+                lastRawGravY = gyMps2
+                lastRawGravZ = gzMps2
+
+                val settledInNewMountAfterSwing = rawStepTiltDeg <= MOUNT_GRAVITY_SETTLED_STEP_MAX_DEG &&
+                    lastLargeTiltSwingAtMs > 0L &&
+                    nowMs > lastLargeTiltSwingAtMs &&
+                    (nowMs - lastLargeTiltSwingAtMs) > PEAK_G_GATE_TILT_SETTLE_WINDOW_MS
+                if (settledInNewMountAfterSwing) {
+                    gravX = gxMps2
+                    gravY = gyMps2
+                    gravZ = gzMps2
+                    mountGravX = gxMps2
+                    mountGravY = gyMps2
+                    mountGravZ = gzMps2
+                    hasMountGravityBaseline = true
+                    latestGravityTiltDeltaDeg = rawStepTiltDeg
+                    return
+                }
+
+                val deltaFromFiltered = computeGravityTiltDeltaDeg(
+                    prevGxMps2 = gravX,
+                    prevGyMps2 = gravY,
+                    prevGzMps2 = gravZ,
+                    nextGxMps2 = gxMps2,
+                    nextGyMps2 = gyMps2,
+                    nextGzMps2 = gzMps2
+                )
+                val deltaFromMount = if (hasMountGravityBaseline) {
+                    computeGravityTiltDeltaDeg(
+                        prevGxMps2 = mountGravX,
+                        prevGyMps2 = mountGravY,
+                        prevGzMps2 = mountGravZ,
+                        nextGxMps2 = gxMps2,
+                        nextGyMps2 = gyMps2,
+                        nextGzMps2 = gzMps2
+                    )
+                } else {
+                    deltaFromFiltered
+                }
+                val effectiveTiltDeg = max(deltaFromFiltered, deltaFromMount)
+                latestGravityTiltDeltaDeg = effectiveTiltDeg
+                if (effectiveTiltDeg >= PEAK_G_GATE_MAX_TILT_SWING_DEG) {
+                    lastLargeTiltSwingAtMs = nowMs
+                }
+                if (!hasMountGravityBaseline) {
+                    mountGravX = gxMps2
+                    mountGravY = gyMps2
+                    mountGravZ = gzMps2
+                    hasMountGravityBaseline = true
+                } else {
+                    mountGravX += (gxMps2 - mountGravX) * MOUNT_GRAVITY_BASELINE_ALPHA
+                    mountGravY += (gyMps2 - mountGravY) * MOUNT_GRAVITY_BASELINE_ALPHA
+                    mountGravZ += (gzMps2 - mountGravZ) * MOUNT_GRAVITY_BASELINE_ALPHA
+                }
+            }
             gravX += (gxMps2 - gravX) * GRAVITY_LOW_PASS_ALPHA
             gravY += (gyMps2 - gravY) * GRAVITY_LOW_PASS_ALPHA
             gravZ += (gzMps2 - gravZ) * GRAVITY_LOW_PASS_ALPHA
@@ -880,7 +1023,8 @@ class TelemetryGaugeTracker(
      * Ingests a linear acceleration sample (m/s², gravity removed) and updates:
      * - Gravity-leveled, low-pass filtered, calibration-adjusted live `(latG, longG)`
      * - High-frequency zero-alloc [TelemetryRenderDataHub] comet trail
-     * - All three trip buckets (`L`, `1`, `2`) including 4-way peak-hold markers
+     * - All three trip buckets (`L`, `1`, `2`) including 4-way peak-hold markers when not gated
+     *   by [shouldGatePeakGForceUpdate] (parked & unprojected or undergoing a large tilt swing)
      */
     @Synchronized
     fun onLinearAccelerationSample(
@@ -888,7 +1032,11 @@ class TelemetryGaugeTracker(
         ayMps2: Double,
         azMps2: Double,
         nowMs: Long = System.currentTimeMillis(),
-        displayRotation: Int = resolveDisplayRotation()
+        displayRotation: Int = resolveDisplayRotation(),
+        speedMph: Double? = null,
+        isAaProjected: Boolean? = null,
+        hasActiveVehicleBtLink: Boolean? = null,
+        gravityTiltDeltaDeg: Double? = null
     ): TelemetryGaugeState {
         if (!state.slotMode.isEnabled) return state
         if (!axMps2.isFinite() || !ayMps2.isFinite() || !azMps2.isFinite()) return state
@@ -924,9 +1072,29 @@ class TelemetryGaugeTracker(
 
         val isEphemeralSim = com.example.state.RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        val effectiveTiltDeltaDeg = gravityTiltDeltaDeg ?: currentGravityTiltDeltaDeg(nowMs)
+        val hasDrivingContext = hasVehicleDrivingContext ||
+            speedMph != null ||
+            isAaProjected != null ||
+            hasActiveVehicleBtLink != null
+        val peakUpdateGated = if (hasDrivingContext) {
+            shouldGatePeakGForceUpdate(
+                speedMph = speedMph ?: contextSpeedMph,
+                isAaProjected = isAaProjected ?: contextIsAaProjected,
+                hasActiveVehicleBtLink = hasActiveVehicleBtLink ?: contextHasActiveVehicleBtLink,
+                gravityTiltDeltaDeg = effectiveTiltDeltaDeg
+            )
+        } else {
+            shouldGatePeakGForceUpdate(
+                speedMph = PEAK_G_GATE_MIN_MOVING_SPEED_MPH,
+                isAaProjected = false,
+                hasActiveVehicleBtLink = false,
+                gravityTiltDeltaDeg = effectiveTiltDeltaDeg
+            )
+        }
 
-        // Fold into ~2-second downsampled persistence window only for real non-simulated driving
-        if (!isEphemeralSim) {
+        // Fold into ~2-second downsampled persistence window only for real non-gated driving
+        if (!isEphemeralSim && !peakUpdateGated) {
             maybeRolloverBeforeActiveDriveSampleLocked(nowMs)
             accumulateDownsampleGForceLocked(
                 latG = effLatG,
@@ -935,10 +1103,22 @@ class TelemetryGaugeTracker(
             )
         }
 
-        val nextLive = updateBucketWithGForce(state.liveBucket, effLatG, effLongG, combinedG, nowMs)
+        val nextLive = if (peakUpdateGated) {
+            state.liveBucket
+        } else {
+            updateBucketWithGForce(state.liveBucket, effLatG, effLongG, combinedG, nowMs)
+        }
         // Accumulate continuously into Live, Trip 1, and Trip 2 regardless of active display tab (L / 1 / 2)
-        val nextTrip1 = if (isEphemeralSim) state.trip1Bucket else updateBucketWithGForce(state.trip1Bucket, effLatG, effLongG, combinedG, nowMs)
-        val nextTrip2 = if (isEphemeralSim) state.trip2Bucket else updateBucketWithGForce(state.trip2Bucket, effLatG, effLongG, combinedG, nowMs)
+        val nextTrip1 = if (isEphemeralSim || peakUpdateGated) {
+            state.trip1Bucket
+        } else {
+            updateBucketWithGForce(state.trip1Bucket, effLatG, effLongG, combinedG, nowMs)
+        }
+        val nextTrip2 = if (isEphemeralSim || peakUpdateGated) {
+            state.trip2Bucket
+        } else {
+            updateBucketWithGForce(state.trip2Bucket, effLatG, effLongG, combinedG, nowMs)
+        }
 
         if (!isEphemeralSim && (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket)) {
             bucketsDirty = true
@@ -1647,7 +1827,9 @@ class TelemetryGaugeTracker(
                     onGravityVectorSample(
                         gxMps2 = event.values[0].toDouble(),
                         gyMps2 = event.values[1].toDouble(),
-                        gzMps2 = event.values[2].toDouble()
+                        gzMps2 = event.values[2].toDouble(),
+                        nowMs = nowMs,
+                        isRawAccelerometerFallback = false
                     )
                 }
             }
@@ -1659,7 +1841,7 @@ class TelemetryGaugeTracker(
                     val az = event.values[2].toDouble()
                     val mag = sqrt(ax * ax + ay * ay + az * az)
                     if (!hasGravityFix && mag in 8.8..10.8) {
-                        onGravityVectorSample(ax, ay, az)
+                        onGravityVectorSample(ax, ay, az, nowMs = nowMs)
                     }
                     onLinearAccelerationSample(
                         axMps2 = if (hasGravityFix && mag in 8.8..10.8) ax - gravX else ax,
@@ -1674,7 +1856,13 @@ class TelemetryGaugeTracker(
                     val ax = event.values[0].toDouble()
                     val ay = event.values[1].toDouble()
                     val az = event.values[2].toDouble()
-                    onGravityVectorSample(ax, ay, az)
+                    onGravityVectorSample(
+                        gxMps2 = ax,
+                        gyMps2 = ay,
+                        gzMps2 = az,
+                        nowMs = nowMs,
+                        isRawAccelerometerFallback = true
+                    )
                     if (linearAccelSensor == null) {
                         recordHardwareAccelSampleTimestamp(isLinear = false, nowMs = nowMs)
                         onLinearAccelerationSample(
@@ -1876,9 +2064,86 @@ class TelemetryGaugeTracker(
         const val STANDARD_GRAVITY_MPS2_F: Float = 9.80665f
         const val STANDARD_GRAVITY_MPS2: Double = 9.80665
         const val GRAVITY_LOW_PASS_ALPHA: Double = 0.08
+        const val MOUNT_GRAVITY_BASELINE_ALPHA: Double = 0.02
         const val G_LOW_PASS_ALPHA: Double = 0.22
         const val G_NOISE_DEADBAND: Double = 0.03
         const val MAX_VALID_G: Double = 2.5
+        const val PEAK_G_GATE_MIN_MOVING_SPEED_MPH: Double = 2.5
+        const val PEAK_G_GATE_MAX_TILT_SWING_DEG: Double = 18.0
+        const val PEAK_G_GATE_TILT_SETTLE_WINDOW_MS: Long = 600L
+        private const val RAW_ACCEL_TILT_EVAL_MIN_MPS2: Double = 8.0
+        private const val RAW_ACCEL_TILT_EVAL_MAX_MPS2: Double = 11.5
+        private const val MOUNT_GRAVITY_SETTLED_STEP_MAX_DEG: Double = 3.0
+
+        /**
+         * Pure-JVM 3D angular delta (in degrees `0..180`) between two gravity vectors.
+         */
+        fun computeGravityTiltDeltaDeg(
+            prevGxMps2: Double,
+            prevGyMps2: Double,
+            prevGzMps2: Double,
+            nextGxMps2: Double,
+            nextGyMps2: Double,
+            nextGzMps2: Double
+        ): Double {
+            if (!prevGxMps2.isFinite() || !prevGyMps2.isFinite() || !prevGzMps2.isFinite() ||
+                !nextGxMps2.isFinite() || !nextGyMps2.isFinite() || !nextGzMps2.isFinite()
+            ) {
+                return 0.0
+            }
+            val prevMag = sqrt(prevGxMps2 * prevGxMps2 + prevGyMps2 * prevGyMps2 + prevGzMps2 * prevGzMps2)
+            val nextMag = sqrt(nextGxMps2 * nextGxMps2 + nextGyMps2 * nextGyMps2 + nextGzMps2 * nextGzMps2)
+            if (prevMag < 2.0 || nextMag < 2.0) return 0.0
+            val cosTheta = ((prevGxMps2 * nextGxMps2 + prevGyMps2 * nextGyMps2 + prevGzMps2 * nextGzMps2) /
+                (prevMag * nextMag)).coerceIn(-1.0, 1.0)
+            return Math.toDegrees(acos(cosTheta))
+        }
+
+        /**
+         * Pure-JVM peak G-force gate blocking `TRIP_1` / `TRIP_2` (and `LIVE` peak-hold) peak
+         * G-force updates whenever:
+         * (a) the vehicle is stationary and unprojected (`!speedMph.isFinite() || speedMph < minMovingSpeedMph`
+         *     AND `!isAaProjected` AND `!hasActiveVehicleBtLink`), OR
+         * (b) the phone is undergoing a large device-tilt / gravity-vector orientation swing
+         *     (`abs(gravityTiltDeltaDeg) >= maxTiltSwingDeg`) from picking up or rotating the phone.
+         *
+         * Preserves real `0 mph` launch and hard-stop braking peaks whenever Android Auto or
+         * trusted-vehicle Bluetooth is actively linked and the device remains steadily mounted.
+         */
+        fun shouldGatePeakGForceUpdate(
+            speedMph: Double,
+            isAaProjected: Boolean,
+            hasActiveVehicleBtLink: Boolean,
+            gravityTiltDeltaDeg: Double = 0.0,
+            minMovingSpeedMph: Double = PEAK_G_GATE_MIN_MOVING_SPEED_MPH,
+            maxTiltSwingDeg: Double = PEAK_G_GATE_MAX_TILT_SWING_DEG
+        ): Boolean {
+            val safeMinSpeedMph = if (minMovingSpeedMph.isFinite()) {
+                minMovingSpeedMph.coerceAtLeast(0.0)
+            } else {
+                PEAK_G_GATE_MIN_MOVING_SPEED_MPH
+            }
+            val safeMaxTiltDeg = if (maxTiltSwingDeg.isFinite()) {
+                maxTiltSwingDeg.coerceAtLeast(0.0)
+            } else {
+                PEAK_G_GATE_MAX_TILT_SWING_DEG
+            }
+            val isStationaryAndUnprojected = (!speedMph.isFinite() || speedMph < safeMinSpeedMph) &&
+                !isAaProjected &&
+                !hasActiveVehicleBtLink
+            if (isStationaryAndUnprojected) {
+                return true
+            }
+            if (!gravityTiltDeltaDeg.isFinite()) {
+                return true
+            }
+            val absTiltDeg = abs(gravityTiltDeltaDeg)
+            return if (safeMaxTiltDeg > 0.0) {
+                absTiltDeg >= safeMaxTiltDeg
+            } else {
+                absTiltDeg > 0.0
+            }
+        }
 
         // Altimeter fusion & spike gate constants
         const val PARKED_PIN_ALTITUDE_MIN_METERS: Double = -500.0

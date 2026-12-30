@@ -5,6 +5,7 @@ import com.example.BuildConfig
 import com.example.auto.CarHardwareSnoopLogger
 import com.example.state.AaVehicleDisplayConfig
 import com.example.state.AaViewportDiagnosticsSnapshot
+import com.example.state.ActivityLogEntry
 import com.example.state.DriverMode
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
@@ -19,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FilterOutputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -96,6 +98,9 @@ object DiagnosticBundleExporter {
 
     const val CAR_HARDWARE_NO_DATA_PLACEHOLDER =
         "# No CarHardware telemetry records persisted on disk.\n"
+
+    private const val ACTIVITY_LOG_HEADER_PREFIX = "=== RadarHUD App Activity Log ("
+    private const val ACTIVITY_LOG_EMPTY_PLACEHOLDER = "No app activity log entries recorded."
 
     private const val MAX_STREAM_LINE_BYTES = 64 * 1024
 
@@ -537,6 +542,193 @@ object DiagnosticBundleExporter {
     }
 
     /**
+     * Pure-JVM chronological merger combining persisted dual-segment [AppActivityLogger] lines
+     * (`.1` older + active newer) with live [inMemoryLines] from the current process session.
+     *
+     * Preserves prior pre-restart `[NAV]`, `[LIMIT]`, `[BLE]`, `[R8 ALERT]`, `[R8 GPS]`, and
+     * `[GARAGE MUTE]` events while deduplicating overlapping current-session tail lines,
+     * applying [ApiKeyVault.redactSecrets], and stripping any Bandit CH 19 quip lines.
+     */
+    fun mergeActivityLogLines(
+        persistedLines: List<String>,
+        inMemoryLines: List<String>
+    ): List<String> {
+        val cleanPersisted = ArrayList<String>(persistedLines.size)
+        for (raw in persistedLines) {
+            val normalized = normalizeMergeableActivityLine(raw)
+            if (normalized != null) cleanPersisted.add(normalized)
+        }
+        val cleanInMemory = ArrayList<String>(inMemoryLines.size)
+        for (raw in inMemoryLines) {
+            val normalized = normalizeMergeableActivityLine(raw)
+            if (normalized != null) cleanInMemory.add(normalized)
+        }
+
+        if (cleanPersisted.isEmpty()) return cleanInMemory
+        if (cleanInMemory.isEmpty()) return cleanPersisted
+        if (containsContiguousSublist(haystack = cleanPersisted, needle = cleanInMemory)) {
+            return cleanPersisted
+        }
+        if (containsContiguousSublist(haystack = cleanInMemory, needle = cleanPersisted)) {
+            return cleanInMemory
+        }
+
+        val maxOverlap = minOf(cleanPersisted.size, cleanInMemory.size)
+        var overlap = 0
+        for (k in maxOverlap downTo 1) {
+            if (matchesSuffixToPrefix(cleanPersisted, cleanInMemory, k)) {
+                overlap = k
+                break
+            }
+        }
+
+        val merged = ArrayList<String>(cleanPersisted.size + (cleanInMemory.size - overlap))
+        merged.addAll(cleanPersisted)
+        for (i in overlap until cleanInMemory.size) {
+            merged.add(cleanInMemory[i])
+        }
+        return merged
+    }
+
+    /**
+     * Pure-JVM builder for `app_activity_log.txt` that merges [persistedLines] and [inMemoryLines]
+     * chronologically, strips Bandit CH 19 quips, and scrubs every exported line through
+     * [ApiKeyVault.redactSecrets] and [DiagnosticExportMode] (`SANITIZED` vs `FULL_RAW`) scrubbers.
+     */
+    @JvmOverloads
+    fun buildAppActivityLogText(
+        persistedLines: List<String>,
+        inMemoryLines: List<String>,
+        mode: DiagnosticExportMode = DiagnosticExportMode.FULL_RAW,
+        extraSensitiveLiterals: Collection<String> = emptyList()
+    ): String {
+        val merged = mergeActivityLogLines(
+            persistedLines = persistedLines,
+            inMemoryLines = inMemoryLines
+        )
+        val preparedLiterals = if (mode == DiagnosticExportMode.SANITIZED) {
+            prepareSensitiveLiterals(extraSensitiveLiterals)
+        } else {
+            emptyList()
+        }
+        val scrubbedLines = ArrayList<String>(merged.size)
+        for (line in merged) {
+            if (AppActivityLogger.isBanditCh19QuipLine(line)) continue
+            val scrubbed = scrubWithPreparedLiterals(line, mode, preparedLiterals).trim()
+            if (scrubbed.isNotEmpty() && !AppActivityLogger.isBanditCh19QuipLine(scrubbed)) {
+                scrubbedLines.add(scrubbed)
+            }
+        }
+        if (scrubbedLines.isEmpty()) {
+            return "=== RadarHUD App Activity Log (0/${RadarAppState.DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES}) ===\n$ACTIVITY_LOG_EMPTY_PLACEHOLDER"
+        }
+        return buildString(scrubbedLines.size * 96 + 80) {
+            appendLine("=== RadarHUD App Activity Log (${scrubbedLines.size}/${RadarAppState.DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES}) ===")
+            for (line in scrubbedLines) {
+                appendLine(line)
+            }
+        }.trimEnd()
+    }
+
+    /**
+     * Pure-JVM `File`-backed assembler for `app_activity_log.txt` that flushes pending off-Main
+     * [AppActivityLogger] writes, reads persisted `.1` + active segments from [logDir], merges
+     * live [inMemoryEntries] without duplicating current-session tail lines, and scrubs every line
+     * for [mode] (`SANITIZED` vs `FULL_RAW`) with zero Bandit CH 19 leakage.
+     */
+    @JvmOverloads
+    fun assembleAppActivityLogFromDiskAndMemory(
+        logDir: File?,
+        inMemoryEntries: List<ActivityLogEntry> = RadarAppState.snapshotDiagnosticActivityLog(),
+        mode: DiagnosticExportMode = DiagnosticExportMode.FULL_RAW,
+        extraSensitiveLiterals: Collection<String> = emptyList(),
+        flushTimeoutMs: Long = AppActivityLogger.DEFAULT_FLUSH_TIMEOUT_MS
+    ): String {
+        safeBestEffort { AppActivityLogger.flushPending(flushTimeoutMs) }
+        val persistedLines = if (logDir != null) {
+            safeReadOrDefault(emptyList()) { AppActivityLogger.readPersistedLines(logDir) }
+        } else {
+            emptyList()
+        }
+        val inMemoryLines = ArrayList<String>(inMemoryEntries.size)
+        for (entry in inMemoryEntries) {
+            if (!AppActivityLogger.isBanditCh19LogEntry(entry.tag, entry.message)) {
+                inMemoryLines.add(RadarAppState.formatDiagnosticActivityLogLine(entry))
+            }
+        }
+        return buildAppActivityLogText(
+            persistedLines = persistedLines,
+            inMemoryLines = inMemoryLines,
+            mode = mode,
+            extraSensitiveLiterals = extraSensitiveLiterals
+        )
+    }
+
+    private fun normalizeMergeableActivityLine(raw: String): String? {
+        if (raw.isBlank()) return null
+        val singleLine = raw
+            .replace("\r\n", " ")
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .trim()
+        if (singleLine.isEmpty()) return null
+        if (singleLine.startsWith(ACTIVITY_LOG_HEADER_PREFIX) && singleLine.endsWith("===")) {
+            return null
+        }
+        if (singleLine == ACTIVITY_LOG_EMPTY_PLACEHOLDER) return null
+        return AppActivityLogger.sanitizeLineForPersistence(singleLine)
+    }
+
+    private fun containsContiguousSublist(haystack: List<String>, needle: List<String>): Boolean {
+        if (needle.isEmpty()) return true
+        if (needle.size > haystack.size) return false
+        val lastStart = haystack.size - needle.size
+        val firstElem = needle[0]
+        outer@ for (start in 0..lastStart) {
+            if (haystack[start] != firstElem) continue
+            for (j in 1 until needle.size) {
+                if (haystack[start + j] != needle[j]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun matchesSuffixToPrefix(
+        older: List<String>,
+        newer: List<String>,
+        overlapLen: Int
+    ): Boolean {
+        val olderOffset = older.size - overlapLen
+        for (i in 0 until overlapLen) {
+            if (older[olderOffset + i] != newer[i]) return false
+        }
+        return true
+    }
+
+    private fun scrubActivityLogReportForZip(
+        rawContent: String,
+        mode: DiagnosticExportMode,
+        preparedLiterals: List<String>
+    ): String {
+        if (rawContent.isEmpty()) return ""
+        val lines = rawContent.split('\n')
+        val outLines = ArrayList<String>(lines.size)
+        for (rawLine in lines) {
+            val trimmedCr = rawLine.trimEnd('\r')
+            if (trimmedCr.isNotBlank() && AppActivityLogger.isBanditCh19QuipLine(trimmedCr)) {
+                continue
+            }
+            val scrubbed = scrubWithPreparedLiterals(trimmedCr, mode, preparedLiterals)
+            if (scrubbed.isNotBlank() && AppActivityLogger.isBanditCh19QuipLine(scrubbed)) {
+                continue
+            }
+            outLines.add(scrubbed)
+        }
+        return outLines.joinToString("\n")
+    }
+
+    /**
      * Pure-JVM deterministic `.zip` archive writer.
      *
      * Streams [carHardwareStreamWriter] line-by-line through a non-closing [FilterOutputStream]
@@ -576,7 +768,11 @@ object DiagnosticBundleExporter {
 
         ZipOutputStream(NonClosingOutputStream(output)).use { zos ->
             fun writeTextEntry(entryName: String, rawContent: String) {
-                val scrubbed = scrubWithPreparedLiterals(rawContent, mode, preparedLiterals)
+                val scrubbed = if (entryName == ENTRY_APP_ACTIVITY_LOG) {
+                    scrubActivityLogReportForZip(rawContent, mode, preparedLiterals)
+                } else {
+                    scrubWithPreparedLiterals(rawContent, mode, preparedLiterals)
+                }
                 val bytes = scrubbed.toByteArray(Charsets.UTF_8)
                 zos.putNextEntry(ZipEntry(entryName).apply { time = nowMs })
                 zos.write(bytes)
@@ -661,9 +857,16 @@ object DiagnosticBundleExporter {
         nowMs: Long = System.currentTimeMillis()
     ): DiagnosticExportSummary = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext ?: context
+        val contextFilesDir = safeReadOrDefault<File?>(null) { appContext.filesDir }
+        if (contextFilesDir != null) {
+            safeBestEffort { AppActivityLogger.bindFilesDir(contextFilesDir) }
+        }
+        val activityLogDir = contextFilesDir?.let(AppActivityLogger::resolveLogDir)
+            ?: AppActivityLogger.currentLogDir()
 
         safeBestEffort { BlePacketLogger.flushToDiskNow() }
         safeBestEffort { CarHardwareSnoopLogger.flushToDiskNow() }
+        safeBestEffort { AppActivityLogger.flushPending() }
 
         val combinedLiterals = if (mode == DiagnosticExportMode.SANITIZED) {
             LinkedHashSet<String>().apply {
@@ -689,8 +892,11 @@ object DiagnosticBundleExporter {
             mode = mode,
             aaViewportSnapshot = aaViewportSnapshot
         )
-        val appActivityLogText = RadarAppState.formatDiagnosticActivityLogText(
-            RadarAppState.snapshotDiagnosticActivityLog()
+        val appActivityLogText = assembleAppActivityLogFromDiskAndMemory(
+            logDir = activityLogDir,
+            inMemoryEntries = RadarAppState.snapshotDiagnosticActivityLog(),
+            mode = mode,
+            extraSensitiveLiterals = combinedLiterals
         )
         val bleLogText = safeReadOrDefault("No BLE packets captured.") {
             BlePacketLogger.exportTextReport(appContext)

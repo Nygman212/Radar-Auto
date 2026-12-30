@@ -425,6 +425,193 @@ internal object TurnSubPillBinder {
             EV_NORMAL_DAY_COLOR_ARGB
         }
     }
+
+    const val FINAL_ARRIVAL_THEN_ECHO_MAX_FEET: Int = 500
+    const val DEFAULT_FINAL_ARRIVAL_DESTINATION_LABEL: String = "Destination"
+
+    private val ARRIVAL_LEAD_IN_PREFIX_REGEX = Regex(
+        """^(?:you\s+have\s+arrived(?:\s+at|\s+on)?|arriving\s+(?:at|on)|arrive\s+(?:at|on)|destination\s+(?:is\s+)?(?:at|on)|destination:|arrive:)\s*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GENERIC_ARRIVAL_ONLY_REGEX = Regex(
+        """^(?:you\s+have\s+arrived|(?:your\s+)?destination(?:\s+(?:is\s+)?on\s+the\s+(?:left|right))?|arrived|arrival)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val INTERSECTION_CROSS_SPLIT_REGEX = Regex(
+        """\s*(?:&|@|\band\b)\s*""",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal fun cleanArrivalCandidateText(raw: String?): String {
+        val withoutDestClause = AddressDisplayFormatter.stripTrailingDestinationClause(raw?.trim().orEmpty())
+        val strippedPrefix = ARRIVAL_LEAD_IN_PREFIX_REGEX.replace(withoutDestClause, "").trim()
+        val withoutDangling = AddressDisplayFormatter.stripDanglingManeuverPreposition(strippedPrefix)
+            .trim()
+            .trimEnd('.', ',', ';', ':')
+        if (withoutDangling.isEmpty() || GENERIC_ARRIVAL_ONLY_REGEX.matches(withoutDangling)) {
+            return ""
+        }
+        return withoutDangling
+    }
+
+    /**
+     * Pure-JVM helper returning `true` when an `ARRIVE` sub-pill carries an explicit leading
+     * house-number target (e.g., `"18 Vermont Ave"`) that should be preserved when rendering
+     * non-echo arrival targets.
+     */
+    fun shouldPreserveSubPillArrivalHouseNumber(
+        maneuverDirection: ManeuverDirection,
+        rawTargetText: String?
+    ): Boolean {
+        if (maneuverDirection != ManeuverDirection.ARRIVE) return false
+        val cleaned = cleanArrivalCandidateText(rawTargetText)
+        if (cleaned.isEmpty()) return false
+        return AddressDisplayFormatter.hasLeadingHouseNumber(cleaned)
+    }
+
+    /**
+     * Extracts canonical house-number-stripped, shield-normalized street keys (splitting
+     * co-signed `•` segments and `&` intersections) for back-to-back arrival street-echo checks.
+     * Prefers named common-street keys when present so co-signed labels like
+     * `"Tarrytown Rd • NY-119"` and `"Tarrytown Rd"` resolve to the same normalized street key
+     * (`"tarrytown rd"`), while distinct cross-streets (`"W 84th St & Madison Ave"`) retain both keys.
+     */
+    fun extractNormalizedStreetKeysForDedupe(raw: String?): Set<String> {
+        val cleaned = cleanArrivalCandidateText(raw)
+        if (cleaned.isEmpty() || AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleaned)) {
+            return emptySet()
+        }
+        val formattedPlain = UniversalRoadFormatter.formatRoad(
+            raw = cleaned,
+            supportsRouteShields = false,
+            preserveHouseNumber = false
+        ).plainText.ifBlank { cleaned }
+
+        val namedStreetKeys = LinkedHashSet<String>()
+        val fallbackRouteKeys = LinkedHashSet<String>()
+
+        for (bulletPart in formattedPlain.split('•', '|')) {
+            val partTrimmed = bulletPart.trim()
+            if (partTrimmed.isEmpty()) continue
+            for (crossPart in INTERSECTION_CROSS_SPLIT_REGEX.split(partTrimmed)) {
+                val seg = crossPart.substringBefore(',').trim()
+                if (seg.isEmpty() || GENERIC_ARRIVAL_ONLY_REGEX.matches(seg)) continue
+                val strippedHouse = AddressDisplayFormatter.stripHouseNumber(seg).ifBlank { seg }
+                val key = ActiveNavigationState.roadNameComparisonKey(strippedHouse)
+                if (key.isEmpty() || key == "destination") continue
+                if (UniversalRoadFormatter.hasNamedStreetSegment(strippedHouse, preserveHouseNumber = false)) {
+                    namedStreetKeys.add(key)
+                } else {
+                    fallbackRouteKeys.add(key)
+                }
+            }
+        }
+        return if (namedStreetKeys.isNotEmpty()) namedStreetKeys else fallbackRouteKeys
+    }
+
+    /**
+     * Pure-JVM comparator returning `true` when [candidate] lies on the exact same normalized
+     * street (with zero distinct cross-street) already shown in [precedingStreetLabel], even across
+     * house-numbered arrival holds (`"18 Vermont Ave"` vs `"Vermont Ave"`), street-suffix
+     * variants (`"Vermont Avenue"` vs `"Vermont Ave"`), or co-signed state routes
+     * (`"(885) Tarrytown Rd"` / `"Tarrytown Rd"` vs `"Tarrytown Rd • NY-119"`).
+     */
+    fun isSameNormalizedStreetForArrival(
+        precedingStreetLabel: String?,
+        candidate: String?
+    ): Boolean {
+        val precedingKeys = extractNormalizedStreetKeysForDedupe(precedingStreetLabel)
+        if (precedingKeys.isEmpty()) return false
+        val candidateKeys = extractNormalizedStreetKeysForDedupe(candidate)
+        if (candidateKeys.isEmpty()) return false
+        return candidateKeys.all { it in precedingKeys }
+    }
+
+    /**
+     * Pure-JVM predicate returning `true` when `THEN` is the final arrival step (`<= 500 ft`) on
+     * the exact same normalized street already shown in `NEXT`.
+     */
+    fun isFinalArrivalThenSameStreetEcho(
+        nextRoadOrExitText: String?,
+        thenRoadName: String?,
+        thenInstruction: String? = null,
+        thenManeuverDirection: ManeuverDirection,
+        thenDistanceMeters: Int,
+        isFinalStep: Boolean = true,
+        maxArrivalFeet: Int = FINAL_ARRIVAL_THEN_ECHO_MAX_FEET
+    ): Boolean {
+        if (!isFinalStep || thenManeuverDirection != ManeuverDirection.ARRIVE) return false
+        val distanceFeet = (thenDistanceMeters.coerceAtLeast(0) * FEET_PER_METER).roundToInt()
+        if (distanceFeet > maxArrivalFeet) return false
+        if (isSameNormalizedStreetForArrival(nextRoadOrExitText, thenRoadName)) return true
+        val extractedFromInstr = UniversalRoadFormatter.extractForkOrManeuverTargetRoad(thenInstruction)
+            .ifBlank { cleanArrivalCandidateText(thenInstruction) }
+        if (extractedFromInstr.isNotEmpty() &&
+            isSameNormalizedStreetForArrival(nextRoadOrExitText, extractedFromInstr)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Pure-JVM formatter producing a clean destination arrival label for `THEN` when a `<= 500 ft`
+     * final arrival step lands on the exact same normalized street already displayed in `NEXT`:
+     * - Surfaces a distinct named POI / Favorite label (e.g., `"Home"`, `"Work"`, `"Whole Foods"`)
+     *   when [destinationName] is a non-street title distinct from `NEXT` and `Primary`.
+     * - Surfaces a distinct cross-street if an intersection target contains one.
+     * - Otherwise returns `"Destination"`, eliminating redundant street-name echoes (`"Vermont Ave"`
+     *   under `"Vermont Ave"`, or `"Tarrytown Rd"` under `"Tarrytown Rd • NY-119"`).
+     */
+    fun resolveFinalArrivalThenLabel(
+        nextRoadOrExitText: String?,
+        thenRoadName: String?,
+        thenInstruction: String? = null,
+        destinationName: String? = null,
+        primaryRoadOrExitText: String? = null
+    ): String {
+        val nextKeys = extractNormalizedStreetKeysForDedupe(nextRoadOrExitText)
+        val primaryKeys = extractNormalizedStreetKeysForDedupe(primaryRoadOrExitText)
+        val forbiddenKeys = nextKeys + primaryKeys
+
+        fun extractDistinctCrossStreet(source: String?): String? {
+            val cleaned = cleanArrivalCandidateText(source)
+            if (cleaned.isEmpty()) return null
+            val parts = INTERSECTION_CROSS_SPLIT_REGEX.split(cleaned)
+                .map { it.substringBefore(',').trim() }
+                .filter { it.isNotEmpty() }
+            if (parts.size < 2) return null
+            val distinctPart = parts.firstOrNull { part ->
+                val partKeys = extractNormalizedStreetKeysForDedupe(part)
+                partKeys.isNotEmpty() && partKeys.none { it in forbiddenKeys }
+            } ?: return null
+            return UniversalRoadFormatter.formatRoad(
+                raw = distinctPart,
+                supportsRouteShields = false,
+                preserveHouseNumber = false
+            ).plainText.ifBlank { distinctPart }
+        }
+
+        extractDistinctCrossStreet(thenInstruction)?.let { return it }
+        extractDistinctCrossStreet(thenRoadName)?.let { return it }
+
+        val cleanDest = cleanArrivalCandidateText(destinationName)
+            .substringBefore(',')
+            .trim()
+        if (cleanDest.isNotEmpty() &&
+            !AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleanDest) &&
+            !isSameNormalizedStreetForArrival(nextRoadOrExitText, cleanDest) &&
+            !isSameNormalizedStreetForArrival(primaryRoadOrExitText, cleanDest)
+        ) {
+            val destKeys = extractNormalizedStreetKeysForDedupe(cleanDest)
+            if (destKeys.none { it in forbiddenKeys }) {
+                return UniversalRoadFormatter.rewriteTappanZeeAliases(cleanDest).trim()
+                    .ifBlank { DEFAULT_FINAL_ARRIVAL_DESTINATION_LABEL }
+            }
+        }
+
+        return DEFAULT_FINAL_ARRIVAL_DESTINATION_LABEL
+    }
 }
 
 /**
@@ -643,34 +830,41 @@ object CascadingTurnPreviewEvaluator {
         }
     }
 
-    private val INSTRUCTION_TARGET_PREPOSITION_REGEX = Regex(
-        """^(?:at\s+the\s+roundabout[,\s]+take\s+the\s+\d+[A-Za-z]{0,2}\s+exit\s+(?:onto|toward|towards|to)|take\s+exit\s+\S+\s+(?:onto|toward|towards|to)|(?:turn|bear|keep|merge|continue|proceed|head|stay|go|drive|follow|enter|make|take)\b.*?\b(?:onto|on|toward|towards|via|into)|(?:slight|sharp)\s+(?:left|right)\s+(?:onto|on|toward|towards|via|into))\s+(.+)$""",
+    private val ARRIVE_TARGET_EXTRACT_REGEX = Regex(
+        """^(?:you\s+have\s+arrived\s+(?:at|on)|arriving\s+(?:at|on)|arrive\s+(?:at|on))\s+(.+)$""",
         RegexOption.IGNORE_CASE
     )
 
     private val GENERIC_NON_ROAD_INSTRUCTION_TARGET_REGEX = Regex(
-        """^(?:the\s+)?(?:ramp|slip\s+road|roundabout|traffic\s+circle|highway|freeway|motorway|route|exit|ferry|(?:your\s+)?destination)\b.*$""",
+        """^(?:the\s+)?(?:ramp|slip\s+road|fork|roundabout|traffic\s+circle|highway|freeway|motorway|route|exit|ferry|(?:left|right|middle|center)(?:\s+(?:lane|lanes|fork|ramp|side))?|(?:your\s+)?destination)\b.*$""",
         RegexOption.IGNORE_CASE
     )
 
     /**
      * Pure-JVM helper extracting the target street/route phrase from a full maneuver instruction
      * (e.g., `"Turn right onto Westchester Ave"` -> `"Westchester Ave"`,
-     * `"Keep left onto NY-119 / Westchester Ave"` -> `"NY-119 / Westchester Ave"`), returning `""`
-     * when the instruction has no specific target road (e.g., `"Turn right"`).
+     * `"Keep left onto NY-119 / Westchester Ave"` -> `"NY-119 / Westchester Ave"`,
+     * `"Keep the right onto (885) Tarrytown Rd"` -> `"Tarrytown Rd • NY-119"`), returning `""`
+     * when the instruction has no specific target road (e.g., `"Turn right"`, `"Keep on the right"`).
      */
     fun extractTargetRoadFromInstruction(instruction: String?): String {
+        val forkExtracted = UniversalRoadFormatter.extractForkOrManeuverTargetRoad(instruction)
+        if (forkExtracted.isNotEmpty()) {
+            return forkExtracted
+        }
         val withoutDest = AddressDisplayFormatter.stripTrailingDestinationClause(instruction?.trim().orEmpty())
         val cleaned = AddressDisplayFormatter.stripDanglingManeuverPreposition(withoutDest)
         if (cleaned.isEmpty()) return ""
-        val match = INSTRUCTION_TARGET_PREPOSITION_REGEX.matchEntire(cleaned) ?: return ""
+        val arriveMatch = ARRIVE_TARGET_EXTRACT_REGEX.matchEntire(cleaned) ?: return ""
         val extracted = AddressDisplayFormatter.stripDanglingManeuverPreposition(
-            match.groupValues[1].trim().trimEnd('.', ',', ';', ':')
+            arriveMatch.groupValues[1].trim().trimEnd('.', ',', ';', ':')
         )
         if (extracted.isEmpty() || GENERIC_NON_ROAD_INSTRUCTION_TARGET_REGEX.matches(extracted)) {
             return ""
         }
-        return extracted
+        return UniversalRoadFormatter.cleanLeakedParenthesizedSignageAndCoSignedRoutes(
+            UniversalRoadFormatter.rewriteTappanZeeAliases(extracted)
+        ).ifBlank { extracted }
     }
 
     /**
@@ -683,15 +877,27 @@ object CascadingTurnPreviewEvaluator {
         roadName: String?,
         instruction: String?
     ): String {
-        val cleanRoadCandidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+        val rawRoadTrimmed = AddressDisplayFormatter.stripDanglingManeuverPreposition(
             AddressDisplayFormatter.stripTrailingDestinationClause(roadName?.trim().orEmpty())
         )
-        val cleanInstructionCandidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+        val cleanRoadCandidate = if (rawRoadTrimmed.isNotEmpty()) {
+            UniversalRoadFormatter.sanitizeForkAndManeuverPhrase(rawRoadTrimmed)
+                .ifBlank { rawRoadTrimmed }
+        } else {
+            ""
+        }
+        val rawInstructionTrimmed = AddressDisplayFormatter.stripDanglingManeuverPreposition(
             AddressDisplayFormatter.stripTrailingDestinationClause(instruction?.trim().orEmpty())
         )
         val extractedInstructionRoad = extractTargetRoadFromInstruction(instruction)
         if (cleanRoadCandidate.isBlank()) {
-            return extractedInstructionRoad.ifBlank { cleanInstructionCandidate }
+            if (extractedInstructionRoad.isNotBlank()) return extractedInstructionRoad
+            val cleanedArrival = TurnSubPillBinder.cleanArrivalCandidateText(rawInstructionTrimmed)
+            if (rawInstructionTrimmed.isNotBlank() && cleanedArrival.isEmpty()) {
+                return TurnSubPillBinder.DEFAULT_FINAL_ARRIVAL_DESTINATION_LABEL
+            }
+            return UniversalRoadFormatter.sanitizeForkAndManeuverPhrase(rawInstructionTrimmed)
+                .ifBlank { rawInstructionTrimmed }
         }
         if (!UniversalRoadFormatter.hasNamedStreetSegment(cleanRoadCandidate) &&
             extractedInstructionRoad.isNotBlank() &&
@@ -714,6 +920,10 @@ object CascadingTurnPreviewEvaluator {
             roadName = roadName,
             instruction = instruction
         )
+        val preserveHouse = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+            maneuverDirection = maneuverDirection,
+            rawTargetText = rawRoad
+        )
         val normalizedRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
             AddressDisplayFormatter.normalizeTriStateRoadName(rawRoad)
         )
@@ -721,12 +931,16 @@ object CascadingTurnPreviewEvaluator {
             .ifBlank { normalizedRoad.trim() }
             .ifBlank { rawRoad.trim() }
         val fallbackLabel = cleanExit?.let { "Exit ${it.uppercase(Locale.US)}" }
-            ?: TurnManeuverHudView.conciseActionBadgeLabel(maneuverDirection)
+            ?: if (maneuverDirection == ManeuverDirection.ARRIVE) {
+                TurnSubPillBinder.DEFAULT_FINAL_ARRIVAL_DESTINATION_LABEL
+            } else {
+                TurnManeuverHudView.conciseActionBadgeLabel(maneuverDirection)
+            }
         val targetText = cleanRoad.ifBlank { fallbackLabel }
         val formatted = UniversalRoadFormatter.formatRoad(
             raw = targetText,
             supportsRouteShields = supportsRouteShields,
-            preserveHouseNumber = false
+            preserveHouseNumber = preserveHouse
         )
         if (formatted.plainText.isNotBlank()) {
             return formatted
@@ -1019,22 +1233,37 @@ object CascadingTurnPreviewEvaluator {
                     exitNumber = cleanNextExit,
                     maneuverDirection = nextStep.maneuverDirection
                 )
-                val resolvedThenTargetText = if (
-                    ActiveNavigationState.isSameRoadName(rawThenTargetText, primaryTargetText)
-                ) {
-                    if (nextStep.maneuverDirection == ManeuverDirection.ARRIVE) {
-                        val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryTargetText)
-                        ActiveNavigationState.disambiguateArrivalRoadName(
-                            roadName = nextStep.roadName,
-                            instruction = nextStep.instruction,
-                            destinationName = activeRoutePlan?.destination?.name,
-                            precedingRoadKeys = setOfNotNull(primaryKey.ifEmpty { null })
-                        )
-                    } else {
-                        null
+                val isFinalArriveEcho = TurnSubPillBinder.isFinalArrivalThenSameStreetEcho(
+                    nextRoadOrExitText = primaryTargetText,
+                    thenRoadName = nextStep.roadName,
+                    thenInstruction = nextStep.instruction,
+                    thenManeuverDirection = nextStep.maneuverDirection,
+                    thenDistanceMeters = stepGapMeters,
+                    isFinalStep = activeRoutePlan?.steps?.let { planSteps ->
+                        planSteps.isEmpty() || planSteps.last().maneuverDirection == ManeuverDirection.ARRIVE
+                    } ?: true
+                )
+                val resolvedThenTargetText = when {
+                    isFinalArriveEcho -> TurnSubPillBinder.resolveFinalArrivalThenLabel(
+                        nextRoadOrExitText = primaryTargetText,
+                        thenRoadName = nextStep.roadName,
+                        thenInstruction = nextStep.instruction,
+                        destinationName = activeRoutePlan?.destination?.name
+                    )
+                    ActiveNavigationState.isSameRoadName(rawThenTargetText, primaryTargetText) -> {
+                        if (nextStep.maneuverDirection == ManeuverDirection.ARRIVE) {
+                            val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryTargetText)
+                            ActiveNavigationState.disambiguateArrivalRoadName(
+                                roadName = nextStep.roadName,
+                                instruction = nextStep.instruction,
+                                destinationName = activeRoutePlan?.destination?.name,
+                                precedingRoadKeys = setOfNotNull(primaryKey.ifEmpty { null })
+                            )
+                        } else {
+                            null
+                        }
                     }
-                } else {
-                    rawThenTargetText
+                    else -> rawThenTargetText
                 }
                 if (resolvedThenTargetText != null) {
                     val thenPill = SecondaryTurnPillState(
@@ -1440,10 +1669,14 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
 
     private fun renderRoadWithShields(normalizedRoadOrExit: String) {
         lastRoadRawText = normalizedRoadOrExit
+        val preserveHouse = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+            maneuverDirection = currentDirection,
+            rawTargetText = normalizedRoadOrExit
+        )
         val rawFormatted = UniversalRoadFormatter.formatRoad(
             raw = normalizedRoadOrExit,
             supportsRouteShields = true,
-            preserveHouseNumber = false
+            preserveHouseNumber = preserveHouse
         )
         val formatted = if (rawFormatted.plainText.isBlank() && normalizedRoadOrExit.isNotBlank()) {
             val fallback = normalizedRoadOrExit.trim()
@@ -1457,7 +1690,7 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         }
         lastRenderedRoadPlainText = formatted.plainText
         val textSizePx = roadView.textSize.coerceAtLeast(12f)
-        val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${textSizePx.roundToInt()}"
+        val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${preserveHouse}|${textSizePx.roundToInt()}"
         if (renderKey != lastRoadShieldRenderKey || (roadView.text.isEmpty() && formatted.plainText.isNotEmpty())) {
             val rendered: CharSequence = if (formatted.badges.isNotEmpty()) {
                 RouteShieldDrawableFactory.buildAaSpannable(
@@ -1987,19 +2220,44 @@ class TopLeftCascadingTurnStackView(
                 UniversalRoadFormatter.formatRoad(
                     raw = it.roadOrExitText,
                     supportsRouteShields = true,
-                    preserveHouseNumber = false
+                    preserveHouseNumber = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+                        maneuverDirection = it.maneuverDirection,
+                        rawTargetText = it.roadOrExitText
+                    )
                 ).plainText
             }.orEmpty()
+            val isNextFinalArriveStep = resolvedNextStep != null &&
+                resolvedNextStep.maneuverDirection == ManeuverDirection.ARRIVE &&
+                (resolvedNextIndex < 0 || resolvedNextIndex >= navState.steps.lastIndex ||
+                    navState.steps.drop(resolvedNextIndex + 1).all { it.maneuverDirection == ManeuverDirection.ARRIVE })
+            val isNextFinalArriveEcho = nextState != null && resolvedNextStep != null &&
+                TurnSubPillBinder.isFinalArrivalThenSameStreetEcho(
+                    nextRoadOrExitText = primaryTargetText,
+                    thenRoadName = resolvedNextStep.roadName,
+                    thenInstruction = resolvedNextStep.instruction,
+                    thenManeuverDirection = resolvedNextStep.maneuverDirection,
+                    thenDistanceMeters = nextState.distanceMeters,
+                    isFinalStep = isNextFinalArriveStep
+                )
             if (nextState != null && resolvedNextStep != null &&
-                ActiveNavigationState.isSameRoadName(initialNextPlainText, primaryTargetText)
+                (isNextFinalArriveEcho || ActiveNavigationState.isSameRoadName(initialNextPlainText, primaryTargetText))
             ) {
                 if (resolvedNextStep.maneuverDirection == ManeuverDirection.ARRIVE) {
-                    val disambiguated = ActiveNavigationState.disambiguateArrivalRoadName(
-                        roadName = resolvedNextStep.roadName,
-                        instruction = resolvedNextStep.instruction,
-                        destinationName = destinationName,
-                        precedingRoadKeys = setOfNotNull(primaryRoadKey.ifEmpty { null })
-                    )
+                    val disambiguated = if (isNextFinalArriveEcho) {
+                        TurnSubPillBinder.resolveFinalArrivalThenLabel(
+                            nextRoadOrExitText = primaryTargetText,
+                            thenRoadName = resolvedNextStep.roadName,
+                            thenInstruction = resolvedNextStep.instruction,
+                            destinationName = destinationName
+                        )
+                    } else {
+                        ActiveNavigationState.disambiguateArrivalRoadName(
+                            roadName = resolvedNextStep.roadName,
+                            instruction = resolvedNextStep.instruction,
+                            destinationName = destinationName,
+                            precedingRoadKeys = setOfNotNull(primaryRoadKey.ifEmpty { null })
+                        )
+                    }
                     nextState = nextState.copy(roadOrExitText = disambiguated)
                 } else {
                     val advanced = ActiveNavigationState.resolveDistinctLookaheadStep(
@@ -2072,7 +2330,10 @@ class TopLeftCascadingTurnStackView(
                 UniversalRoadFormatter.formatRoad(
                     raw = it.roadOrExitText,
                     supportsRouteShields = true,
-                    preserveHouseNumber = false
+                    preserveHouseNumber = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+                        maneuverDirection = it.maneuverDirection,
+                        rawTargetText = it.roadOrExitText
+                    )
                 ).plainText
             }.orEmpty()
             val nextRoadKey = ActiveNavigationState.roadNameComparisonKey(nextTargetText)
@@ -2131,22 +2392,56 @@ class TopLeftCascadingTurnStackView(
                 UniversalRoadFormatter.formatRoad(
                     raw = it.roadOrExitText,
                     supportsRouteShields = true,
-                    preserveHouseNumber = false
+                    preserveHouseNumber = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+                        maneuverDirection = it.maneuverDirection,
+                        rawTargetText = it.roadOrExitText
+                    )
                 ).plainText
             }.orEmpty()
+            val isThenFinalArrivalStep = rawThenStep != null &&
+                rawThenStep.maneuverDirection == ManeuverDirection.ARRIVE &&
+                run {
+                    val thenIdx = navState.steps.indexOfLast {
+                        ActiveNavigationState.isDuplicateManeuverSlot(it, rawThenStep) ||
+                            (it.maneuverDirection == ManeuverDirection.ARRIVE &&
+                                it.routeOffsetMeters == rawThenStep.routeOffsetMeters)
+                    }
+                    thenIdx < 0 ||
+                        thenIdx >= navState.steps.lastIndex ||
+                        navState.steps.drop(thenIdx + 1).all { it.maneuverDirection == ManeuverDirection.ARRIVE }
+                }
+            val isThenFinalArriveEcho = thenState != null && rawThenStep != null &&
+                TurnSubPillBinder.isFinalArrivalThenSameStreetEcho(
+                    nextRoadOrExitText = nextTargetText,
+                    thenRoadName = rawThenStep.roadName,
+                    thenInstruction = rawThenStep.instruction,
+                    thenManeuverDirection = rawThenStep.maneuverDirection,
+                    thenDistanceMeters = thenState.distanceMeters,
+                    isFinalStep = isThenFinalArrivalStep
+                )
             if (thenState != null && rawThenStep != null &&
-                ActiveNavigationState.isSameRoadName(initialThenPlainText, nextTargetText)
+                (isThenFinalArriveEcho || ActiveNavigationState.isSameRoadName(initialThenPlainText, nextTargetText))
             ) {
                 if (rawThenStep.maneuverDirection == ManeuverDirection.ARRIVE) {
-                    val disambiguated = ActiveNavigationState.disambiguateArrivalRoadName(
-                        roadName = rawThenStep.roadName,
-                        instruction = rawThenStep.instruction,
-                        destinationName = destinationName,
-                        precedingRoadKeys = setOfNotNull(
-                            nextRoadKey.ifEmpty { null },
-                            primaryRoadKey.ifEmpty { null }
+                    val disambiguated = if (isThenFinalArriveEcho) {
+                        TurnSubPillBinder.resolveFinalArrivalThenLabel(
+                            nextRoadOrExitText = nextTargetText,
+                            thenRoadName = rawThenStep.roadName,
+                            thenInstruction = rawThenStep.instruction,
+                            destinationName = destinationName,
+                            primaryRoadOrExitText = primaryTargetText
                         )
-                    )
+                    } else {
+                        ActiveNavigationState.disambiguateArrivalRoadName(
+                            roadName = rawThenStep.roadName,
+                            instruction = rawThenStep.instruction,
+                            destinationName = destinationName,
+                            precedingRoadKeys = setOfNotNull(
+                                nextRoadKey.ifEmpty { null },
+                                primaryRoadKey.ifEmpty { null }
+                            )
+                        )
+                    }
                     thenState = thenState.copy(roadOrExitText = disambiguated)
                 } else {
                     val advancedThen = if (resolvedNextIndex >= 0) {
@@ -2282,24 +2577,43 @@ class TopLeftCascadingTurnStackView(
             UniversalRoadFormatter.formatRoad(
                 raw = it.roadOrExitText,
                 supportsRouteShields = true,
-                preserveHouseNumber = false
+                preserveHouseNumber = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+                    maneuverDirection = it.maneuverDirection,
+                    rawTargetText = it.roadOrExitText
+                )
             ).plainText
         }.orEmpty()
+        val isFirstPillArriveEcho = rawFirstPill != null &&
+            primaryRoadText.isNotBlank() &&
+            TurnSubPillBinder.isFinalArrivalThenSameStreetEcho(
+                nextRoadOrExitText = primaryRoadText,
+                thenRoadName = rawFirstPill.roadOrExitText,
+                thenInstruction = null,
+                thenManeuverDirection = rawFirstPill.maneuverDirection,
+                thenDistanceMeters = rawFirstPill.distanceMeters,
+                isFinalStep = true
+            )
         val firstPillState = if (
             rawFirstPill != null &&
             primaryRoadText.isNotBlank() &&
-            ActiveNavigationState.isSameRoadName(rawFirstPillPlain, primaryRoadText)
+            (isFirstPillArriveEcho || ActiveNavigationState.isSameRoadName(rawFirstPillPlain, primaryRoadText))
         ) {
             if (rawFirstPill.maneuverDirection == ManeuverDirection.ARRIVE) {
-                val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
-                rawFirstPill.copy(
-                    roadOrExitText = ActiveNavigationState.disambiguateArrivalRoadName(
+                val resolvedLabel = if (isFirstPillArriveEcho) {
+                    TurnSubPillBinder.resolveFinalArrivalThenLabel(
+                        nextRoadOrExitText = primaryRoadText,
+                        thenRoadName = rawFirstPill.roadOrExitText
+                    )
+                } else {
+                    val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
+                    ActiveNavigationState.disambiguateArrivalRoadName(
                         roadName = rawFirstPill.roadOrExitText,
                         instruction = null,
                         destinationName = null,
                         precedingRoadKeys = setOfNotNull(primaryKey.ifEmpty { null })
                     )
-                )
+                }
+                rawFirstPill.copy(roadOrExitText = resolvedLabel)
             } else {
                 null
             }
@@ -2332,26 +2646,48 @@ class TopLeftCascadingTurnStackView(
             UniversalRoadFormatter.formatRoad(
                 raw = it.roadOrExitText,
                 supportsRouteShields = true,
-                preserveHouseNumber = false
+                preserveHouseNumber = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+                    maneuverDirection = it.maneuverDirection,
+                    rawTargetText = it.roadOrExitText
+                )
             ).plainText
         }.orEmpty()
         val rawSecondPillPlain = rawSecondPill?.let {
             UniversalRoadFormatter.formatRoad(
                 raw = it.roadOrExitText,
                 supportsRouteShields = true,
-                preserveHouseNumber = false
+                preserveHouseNumber = TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+                    maneuverDirection = it.maneuverDirection,
+                    rawTargetText = it.roadOrExitText
+                )
             ).plainText
         }.orEmpty()
+        val isSecondPillArriveEcho = rawSecondPill != null &&
+            firstPillState != null &&
+            TurnSubPillBinder.isFinalArrivalThenSameStreetEcho(
+                nextRoadOrExitText = firstPillPlain,
+                thenRoadName = rawSecondPill.roadOrExitText,
+                thenInstruction = null,
+                thenManeuverDirection = rawSecondPill.maneuverDirection,
+                thenDistanceMeters = rawSecondPill.distanceMeters,
+                isFinalStep = true
+            )
         val secondPillState = if (
             rawSecondPill != null &&
             firstPillState != null &&
-            ActiveNavigationState.isSameRoadName(rawSecondPillPlain, firstPillPlain)
+            (isSecondPillArriveEcho || ActiveNavigationState.isSameRoadName(rawSecondPillPlain, firstPillPlain))
         ) {
             if (rawSecondPill.maneuverDirection == ManeuverDirection.ARRIVE) {
-                val firstKey = ActiveNavigationState.roadNameComparisonKey(firstPillPlain)
-                val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
-                rawSecondPill.copy(
-                    roadOrExitText = ActiveNavigationState.disambiguateArrivalRoadName(
+                val resolvedLabel = if (isSecondPillArriveEcho) {
+                    TurnSubPillBinder.resolveFinalArrivalThenLabel(
+                        nextRoadOrExitText = firstPillPlain,
+                        thenRoadName = rawSecondPill.roadOrExitText,
+                        primaryRoadOrExitText = primaryRoadText
+                    )
+                } else {
+                    val firstKey = ActiveNavigationState.roadNameComparisonKey(firstPillPlain)
+                    val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
+                    ActiveNavigationState.disambiguateArrivalRoadName(
                         roadName = rawSecondPill.roadOrExitText,
                         instruction = null,
                         destinationName = null,
@@ -2360,7 +2696,8 @@ class TopLeftCascadingTurnStackView(
                             primaryKey.ifEmpty { null }
                         )
                     )
-                )
+                }
+                rawSecondPill.copy(roadOrExitText = resolvedLabel)
             } else {
                 null
             }

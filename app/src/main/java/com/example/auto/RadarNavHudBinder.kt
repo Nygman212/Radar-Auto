@@ -110,8 +110,39 @@ internal class RadarNavHudBinder(
         internal const val POST_SURFACE_REANCHOR_DELAY_MS = 400L
         const val SESSION_ALERT_HIDE_CUSHION_MS: Long = 6_000L
         const val SECONDARY_ALERT_CLEAR_BUFFER_MS: Long = 2_500L
+        internal const val VOICE_STATUS_AUTO_DISMISS_DELAY_MS: Long = 4000L
         private const val MAX_CUSTOM_FULLSCREEN_TOP_SYSTEM_BAR_DP = 32f
         internal const val DIALOG_MIN_EDGE_PAD_DP: Float = 4f
+
+        /**
+         * Pure-JVM sanitizer stripping `**` Markdown bold tokens from HUD voice status text
+         * and normalizing whitespace for single-line head-unit presentation.
+         */
+        internal fun sanitizeVoiceStatusText(raw: String): String =
+            raw.replace("**", "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+        /**
+         * Pure-JVM formatter mapping [voiceState] to its sanitized Android Auto HUD display string,
+         * or `null` when the voice status row should be hidden (`View.GONE`).
+         */
+        internal fun formatVoiceStatusDisplayText(voiceState: VoiceListeningState): String? =
+            when (voiceState) {
+                is VoiceListeningState.Listening -> {
+                    val cleanedPartial = sanitizeVoiceStatusText(voiceState.partialTranscript)
+                    if (cleanedPartial.isBlank()) {
+                        "MIC LISTENING..."
+                    } else {
+                        "\"$cleanedPartial\""
+                    }
+                }
+                is VoiceListeningState.Executed -> {
+                    val cleanedFeedback = sanitizeVoiceStatusText(voiceState.feedback)
+                    if (cleanedFeedback.isBlank()) null else "VOICE: $cleanedFeedback"
+                }
+                else -> null
+            }
 
         /**
          * Pure-JVM AA arrival clock formatter routed through [TimeDisplayFormatter] using
@@ -1357,7 +1388,95 @@ internal class RadarNavHudBinder(
         SettingsStore(screen.carContext.applicationContext)
     }
     private val telemetryGaugePersistMutex = Mutex()
+    /**
+     * Pure-JVM state controller for Android Auto HUD voice status text presentation and
+     * single-timer 4000ms auto-dismissal (`removeCallbacks(Runnable)` before `postDelayed(Runnable, 4000)`).
+     */
+    internal class VoiceStatusHudController(
+        private val removeCallbacks: (Runnable) -> Unit,
+        private val postDelayed: (Runnable, Long) -> Unit,
+        private val onApplyPresentation: (text: String?, visible: Boolean) -> Unit
+    ) {
+        private var lastPresentedState: VoiceListeningState? = null
+        private var isVisible: Boolean = false
+
+        internal val autoDismissRunnable: Runnable = Runnable {
+            if (isVisible) {
+                isVisible = false
+                onApplyPresentation(null, false)
+            }
+        }
+
+        fun onVoiceStateObserved(voiceState: VoiceListeningState) {
+            when (voiceState) {
+                is VoiceListeningState.Listening -> {
+                    removeCallbacks(autoDismissRunnable)
+                    lastPresentedState = voiceState
+                    val text = formatVoiceStatusDisplayText(voiceState)
+                    isVisible = text != null
+                    onApplyPresentation(text, isVisible)
+                }
+                is VoiceListeningState.Executed -> {
+                    if (voiceState == lastPresentedState) {
+                        return
+                    }
+                    lastPresentedState = voiceState
+                    removeCallbacks(autoDismissRunnable)
+                    val text = formatVoiceStatusDisplayText(voiceState)
+                    if (text != null) {
+                        isVisible = true
+                        onApplyPresentation(text, true)
+                        postDelayed(autoDismissRunnable, VOICE_STATUS_AUTO_DISMISS_DELAY_MS)
+                    } else {
+                        isVisible = false
+                        onApplyPresentation(null, false)
+                    }
+                }
+                else -> {
+                    removeCallbacks(autoDismissRunnable)
+                    lastPresentedState = voiceState
+                    isVisible = false
+                    onApplyPresentation(null, false)
+                }
+            }
+        }
+
+        fun onViewReleased() {
+            val wasVisible = isVisible
+            removeCallbacks(autoDismissRunnable)
+            isVisible = false
+            if (wasVisible) {
+                lastPresentedState = null
+            }
+        }
+
+        fun reset() {
+            removeCallbacks(autoDismissRunnable)
+            lastPresentedState = null
+            isVisible = false
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val voiceStatusHudController = VoiceStatusHudController(
+        removeCallbacks = { runnable ->
+            screen.hudVoiceText?.removeCallbacks(runnable)
+            mainHandler.removeCallbacks(runnable)
+        },
+        postDelayed = { runnable, delayMs ->
+            mainHandler.postDelayed(runnable, delayMs)
+        },
+        onApplyPresentation = { text, visible ->
+            screen.hudVoiceText?.let { voiceView ->
+                if (visible && text != null) {
+                    voiceView.text = text
+                    voiceView.visibility = View.VISIBLE
+                } else {
+                    voiceView.visibility = View.GONE
+                }
+            }
+        }
+    )
     private var isSyncingHudSafeZones: Boolean = false
     private var isSyncingBottomHudLayout: Boolean = false
     private var isHudSafeZoneSyncPending: Boolean = false
@@ -6419,24 +6538,13 @@ internal class RadarNavHudBinder(
         }
 
         screen.hudVoiceText?.let { voiceView ->
-            when (val vs = screen.voiceState) {
-                is VoiceListeningState.Listening -> {
-                    voiceView.visibility = View.VISIBLE
-                    voiceView.setTextColor(Color.rgb(0, 230, 118))
-                    voiceView.text = if (vs.partialTranscript.isBlank()) {
-                        "MIC LISTENING..."
-                    } else {
-                        "\"${vs.partialTranscript}\""
-                    }
+            voiceStatusHudController.onVoiceStateObserved(screen.voiceState)
+            if (voiceView.visibility == View.VISIBLE) {
+                val targetColor = when (screen.voiceState) {
+                    is VoiceListeningState.Listening -> Color.rgb(0, 230, 118)
+                    else -> if (isNight) Color.rgb(0, 229, 255) else Color.rgb(2, 132, 199)
                 }
-                is VoiceListeningState.Executed -> {
-                    voiceView.visibility = View.VISIBLE
-                    voiceView.setTextColor(if (isNight) Color.rgb(0, 229, 255) else Color.rgb(2, 132, 199))
-                    voiceView.text = "VOICE: ${vs.feedback}"
-                }
-                else -> {
-                    voiceView.visibility = View.GONE
-                }
+                voiceView.setTextColor(targetColor)
             }
         }
     }
@@ -6445,6 +6553,7 @@ internal class RadarNavHudBinder(
         mainHandler.removeCallbacks(postSurfaceReanchorRunnable)
         mainHandler.removeCallbacks(deferredHudSafeZoneSyncRunnable)
         mainHandler.removeCallbacks(deferredBottomHudLayoutSyncRunnable)
+        voiceStatusHudController.onViewReleased()
         isPostSurfaceReanchorPending = false
         hasExecutedPostSurfaceReanchor = false
         isHudSafeZoneSyncPending = false

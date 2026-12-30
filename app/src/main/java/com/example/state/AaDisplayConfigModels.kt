@@ -185,7 +185,8 @@ data class AaVehicleDisplayConfig(
     val bottomTrimDp: Int = 0,
     val dialogOffsetXDp: Int = 0,
     val dialogOffsetYDp: Int = 0,
-    val autoWingConfirmed: Boolean = false
+    val autoWingConfirmed: Boolean = false,
+    val carVerticalAnchorPct: Int = 68
 ) {
     val isDefault: Boolean
         get() = shapeOverride == AaDisplayShapeOverride.AUTO &&
@@ -197,7 +198,8 @@ data class AaVehicleDisplayConfig(
             bottomTrimDp == 0 &&
             dialogOffsetXDp == 0 &&
             dialogOffsetYDp == 0 &&
-            !autoWingConfirmed
+            !autoWingConfirmed &&
+            carVerticalAnchorPct == DEFAULT_CAR_VERTICAL_ANCHOR_PCT
 
     val hasNonZeroTrimsOrOffsets: Boolean
         get() = topTrimDp != 0 ||
@@ -213,7 +215,11 @@ data class AaVehicleDisplayConfig(
         rightTrimDp = rightTrimDp.coerceIn(MIN_RIGHT_TRIM_DP, MAX_RIGHT_TRIM_DP),
         bottomTrimDp = bottomTrimDp.coerceIn(MIN_BOTTOM_TRIM_DP, MAX_BOTTOM_TRIM_DP),
         dialogOffsetXDp = dialogOffsetXDp.coerceIn(MIN_DIALOG_OFFSET_X_DP, MAX_DIALOG_OFFSET_X_DP),
-        dialogOffsetYDp = dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP)
+        dialogOffsetYDp = dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP),
+        carVerticalAnchorPct = carVerticalAnchorPct.coerceIn(
+            MIN_CAR_VERTICAL_ANCHOR_PCT,
+            MAX_CAR_VERTICAL_ANCHOR_PCT
+        )
     )
 
     internal fun equalsNormalized(other: AaVehicleDisplayConfig): Boolean {
@@ -233,7 +239,9 @@ data class AaVehicleDisplayConfig(
             dialogOffsetXDp.coerceIn(MIN_DIALOG_OFFSET_X_DP, MAX_DIALOG_OFFSET_X_DP) ==
                 other.dialogOffsetXDp.coerceIn(MIN_DIALOG_OFFSET_X_DP, MAX_DIALOG_OFFSET_X_DP) &&
             dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP) ==
-                other.dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP)
+                other.dialogOffsetYDp.coerceIn(MIN_DIALOG_OFFSET_Y_DP, MAX_DIALOG_OFFSET_Y_DP) &&
+            carVerticalAnchorPct.coerceIn(MIN_CAR_VERTICAL_ANCHOR_PCT, MAX_CAR_VERTICAL_ANCHOR_PCT) ==
+                other.carVerticalAnchorPct.coerceIn(MIN_CAR_VERTICAL_ANCHOR_PCT, MAX_CAR_VERTICAL_ANCHOR_PCT)
     }
 
     fun resetTrimsAndOffsetsToZero(keepModeOverrides: Boolean = true): AaVehicleDisplayConfig =
@@ -273,6 +281,8 @@ data class AaVehicleDisplayConfig(
             append(norm.dialogOffsetYDp)
             append("] | wingConfirmed=")
             append(norm.autoWingConfirmed)
+            append(" | carAnchorPct=")
+            append(norm.carVerticalAnchorPct)
         }
     }
 
@@ -316,7 +326,8 @@ data class AaVehicleDisplayConfig(
                 append("  \"bottomTrimDp\": ").append(norm.bottomTrimDp).append(",\n")
                 append("  \"dialogOffsetXDp\": ").append(norm.dialogOffsetXDp).append(",\n")
                 append("  \"dialogOffsetYDp\": ").append(norm.dialogOffsetYDp).append(",\n")
-                append("  \"autoWingConfirmed\": ").append(norm.autoWingConfirmed).append('\n')
+                append("  \"autoWingConfirmed\": ").append(norm.autoWingConfirmed).append(",\n")
+                append("  \"carVerticalAnchorPct\": ").append(norm.carVerticalAnchorPct).append('\n')
                 append('}')
             }
         }
@@ -364,8 +375,9 @@ data class AaVehicleDisplayConfig(
                     }
                 }
 
-                fun readOptionalStrictInt(key: String): Result<Int> {
-                    val v = root.fields[key] ?: return Result.success(0)
+                fun readOptionalStrictInt(key: String, default: Int = 0): Result<Int> {
+                    val v = root.fields[key] ?: return Result.success(default)
+                    if (v === PureAaJson.Val.Null) return Result.success(default)
                     val parsed = (v as? PureAaJson.Val.Num)?.toStrictIntOrNull()
                         ?: return Result.failure(IllegalArgumentException("Field '$key' must be an integer."))
                     return Result.success(parsed)
@@ -390,6 +402,10 @@ data class AaVehicleDisplayConfig(
                     .getOrElse { return DecodeResult.Error(it.message ?: "Invalid dialogOffsetXDp.") }
                 val dialogY = readOptionalStrictInt("dialogOffsetYDp")
                     .getOrElse { return DecodeResult.Error(it.message ?: "Invalid dialogOffsetYDp.") }
+                val carVerticalAnchorPct = readOptionalStrictInt(
+                    key = "carVerticalAnchorPct",
+                    default = DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+                ).getOrElse { return DecodeResult.Error(it.message ?: "Invalid carVerticalAnchorPct.") }
 
                 val autoWingConfirmed: Boolean = when (val wingVal = root.fields["autoWingConfirmed"]) {
                     null, PureAaJson.Val.Null -> false
@@ -407,7 +423,8 @@ data class AaVehicleDisplayConfig(
                     bottomTrimDp = bottomTrim,
                     dialogOffsetXDp = dialogX,
                     dialogOffsetYDp = dialogY,
-                    autoWingConfirmed = autoWingConfirmed
+                    autoWingConfirmed = autoWingConfirmed,
+                    carVerticalAnchorPct = carVerticalAnchorPct
                 ).normalized()
 
                 DecodeResult.Success(
@@ -446,6 +463,13 @@ data class AaVehicleDisplayConfig(
         const val MIN_DIALOG_OFFSET_Y_DP: Int = -160
         const val MAX_DIALOG_OFFSET_Y_DP: Int = 160
         val DIALOG_OFFSET_Y_DP_RANGE: IntRange = MIN_DIALOG_OFFSET_Y_DP..MAX_DIALOG_OFFSET_Y_DP
+
+        /** Default vertical car-avatar anchor percentage (`68` = lower-third cruise horizon; `50` = midpoint). */
+        const val DEFAULT_CAR_VERTICAL_ANCHOR_PCT: Int = 68
+        const val MIN_CAR_VERTICAL_ANCHOR_PCT: Int = 50
+        const val MAX_CAR_VERTICAL_ANCHOR_PCT: Int = 80
+        val CAR_VERTICAL_ANCHOR_PCT_RANGE: IntRange =
+            MIN_CAR_VERTICAL_ANCHOR_PCT..MAX_CAR_VERTICAL_ANCHOR_PCT
     }
 }
 
@@ -546,7 +570,8 @@ data class AaViewportDiagnosticsSnapshot(
                 .append(cfg.bottomTrimDp).append('/')
                 .append(cfg.dialogOffsetXDp).append('/')
                 .append(cfg.dialogOffsetYDp).append('/')
-                .append(cfg.autoWingConfirmed)
+                .append(cfg.autoWingConfirmed).append('/')
+                .append(cfg.carVerticalAnchorPct)
         }
     }
 
@@ -685,7 +710,8 @@ data class AaViewportDiagnosticsSnapshot(
                 append("    \"bottomTrimDp\": ").append(cfg.bottomTrimDp).append(",\n")
                 append("    \"dialogOffsetXDp\": ").append(cfg.dialogOffsetXDp).append(",\n")
                 append("    \"dialogOffsetYDp\": ").append(cfg.dialogOffsetYDp).append(",\n")
-                append("    \"autoWingConfirmed\": ").append(cfg.autoWingConfirmed).append('\n')
+                append("    \"autoWingConfirmed\": ").append(cfg.autoWingConfirmed).append(",\n")
+                append("    \"carVerticalAnchorPct\": ").append(cfg.carVerticalAnchorPct).append('\n')
                 append("  }\n")
                 append('}')
             }
@@ -834,6 +860,10 @@ data class AaViewportDiagnosticsSnapshot(
                     val dx = value.optInt("dialogOffsetXDp", 0) ?: return null
                     val dy = value.optInt("dialogOffsetYDp", 0) ?: return null
                     val wing = value.optBoolean("autoWingConfirmed", false) ?: return null
+                    val anchorPct = value.optInt(
+                        "carVerticalAnchorPct",
+                        AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+                    ) ?: return null
                     AaVehicleDisplayConfig(
                         shapeOverride = AaDisplayShapeOverride.fromStorageName(value.optString("shapeOverride")),
                         sessionBarMode = AaSessionBarMode.fromStorageName(value.optString("sessionBarMode")),
@@ -844,7 +874,8 @@ data class AaViewportDiagnosticsSnapshot(
                         bottomTrimDp = bottom,
                         dialogOffsetXDp = dx,
                         dialogOffsetYDp = dy,
-                        autoWingConfirmed = wing
+                        autoWingConfirmed = wing,
+                        carVerticalAnchorPct = anchorPct
                     ).normalized()
                 }
                 else -> null
@@ -861,11 +892,18 @@ data class AaViewportDiagnosticsSnapshot(
  * Self-contained pure-Kotlin RFC-8259 JSON parser & emitter with bounded nesting depth,
  * zero regexes, zero `org.json.*`, and zero `android.*` imports.
  */
-private object PureAaJson {
+internal object PureAaJson {
     private const val MAX_NESTING_DEPTH: Int = 16
 
     sealed interface Val {
         data class Obj(val fields: Map<String, Val>) : Val {
+            fun hasKey(key: String): Boolean = fields.containsKey(key)
+
+            fun hasNonNull(key: String): Boolean {
+                val v = fields[key]
+                return v != null && v !== Null
+            }
+
             fun optString(key: String): String? = when (val v = fields[key]) {
                 null, Null -> null
                 is Str -> v.value
@@ -894,6 +932,56 @@ private object PureAaJson {
                 null, Null -> default
                 is Bool -> v.value
                 else -> null
+            }
+
+            fun lenientString(key: String, default: String = ""): String = when (val v = fields[key]) {
+                null, Null -> default
+                is Str -> v.value
+                is Num -> v.raw
+                is Bool -> v.value.toString()
+                else -> default
+            }
+
+            fun lenientInt(key: String, default: Int): Int = when (val v = fields[key]) {
+                null, Null -> default
+                is Num -> v.toStrictIntOrNull()
+                    ?: v.raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
+                    ?: default
+                is Str -> v.value.trim().let { token ->
+                    token.toIntOrNull()
+                        ?: token.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
+                } ?: default
+                else -> default
+            }
+
+            fun lenientLong(key: String, default: Long): Long = when (val v = fields[key]) {
+                null, Null -> default
+                is Num -> v.toStrictLongOrNull()
+                    ?: v.raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
+                    ?: default
+                is Str -> v.value.trim().let { token ->
+                    token.toLongOrNull()
+                        ?: token.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
+                } ?: default
+                else -> default
+            }
+
+            fun lenientDouble(key: String, default: Double): Double = when (val v = fields[key]) {
+                null, Null -> default
+                is Num -> v.raw.toDoubleOrNull() ?: default
+                is Str -> v.value.trim().toDoubleOrNull() ?: default
+                else -> default
+            }
+
+            fun lenientBoolean(key: String, default: Boolean): Boolean = when (val v = fields[key]) {
+                null, Null -> default
+                is Bool -> v.value
+                is Str -> when {
+                    v.value.equals("true", ignoreCase = true) -> true
+                    v.value.equals("false", ignoreCase = true) -> false
+                    else -> default
+                }
+                else -> default
             }
         }
 
@@ -934,7 +1022,131 @@ private object PureAaJson {
         return clean.toString()
     }
 
+    class ObjBuilder {
+        private val map = LinkedHashMap<String, Val>()
+
+        fun put(key: String, value: String) {
+            map[key] = Val.Str(value)
+        }
+
+        fun put(key: String, value: Int) {
+            map[key] = Val.Num(value.toString(), isIntegerToken = true)
+        }
+
+        fun put(key: String, value: Long) {
+            map[key] = Val.Num(value.toString(), isIntegerToken = true)
+        }
+
+        fun put(key: String, value: Double) {
+            if (!value.isFinite()) return
+            val clean = if (value == -0.0) 0.0 else value
+            val raw = clean.toString()
+            val isInt = !raw.contains('.') && !raw.contains('e') && !raw.contains('E')
+            map[key] = Val.Num(raw, isIntegerToken = isInt)
+        }
+
+        fun put(key: String, value: Boolean) {
+            map[key] = Val.Bool(value)
+        }
+
+        fun put(key: String, value: Val) {
+            map[key] = value
+        }
+
+        fun build(): Val.Obj = Val.Obj(map)
+    }
+
+    inline fun buildObj(block: ObjBuilder.() -> Unit): Val.Obj =
+        ObjBuilder().apply(block).build()
+
+    fun stringifyCompact(value: Val): String = buildString(256) {
+        appendCompact(this, value)
+    }
+
+    fun stringifyPretty(value: Val, indentSpaces: Int = 2): String = buildString(512) {
+        appendPretty(this, value, indentSpaces.coerceAtLeast(0), currentIndent = 0)
+    }
+
+    private fun appendCompact(sb: StringBuilder, value: Val) {
+        when (value) {
+            is Val.Null -> sb.append("null")
+            is Val.Bool -> sb.append(value.value)
+            is Val.Num -> sb.append(value.raw)
+            is Val.Str -> sb.append(quote(value.value))
+            is Val.Arr -> {
+                sb.append('[')
+                value.items.forEachIndexed { idx, item ->
+                    if (idx > 0) sb.append(',')
+                    appendCompact(sb, item)
+                }
+                sb.append(']')
+            }
+            is Val.Obj -> {
+                sb.append('{')
+                var first = true
+                for ((k, v) in value.fields) {
+                    if (!first) sb.append(',')
+                    first = false
+                    sb.append(quote(k)).append(':')
+                    appendCompact(sb, v)
+                }
+                sb.append('}')
+            }
+        }
+    }
+
+    private fun appendPretty(
+        sb: StringBuilder,
+        value: Val,
+        indentStep: Int,
+        currentIndent: Int
+    ) {
+        when (value) {
+            is Val.Null -> sb.append("null")
+            is Val.Bool -> sb.append(value.value)
+            is Val.Num -> sb.append(value.raw)
+            is Val.Str -> sb.append(quote(value.value))
+            is Val.Arr -> {
+                if (value.items.isEmpty()) {
+                    sb.append("[]")
+                } else {
+                    sb.append("[\n")
+                    val childIndent = currentIndent + indentStep
+                    value.items.forEachIndexed { idx, item ->
+                        if (idx > 0) sb.append(",\n")
+                        repeat(childIndent) { sb.append(' ') }
+                        appendPretty(sb, item, indentStep, childIndent)
+                    }
+                    sb.append('\n')
+                    repeat(currentIndent) { sb.append(' ') }
+                    sb.append(']')
+                }
+            }
+            is Val.Obj -> {
+                if (value.fields.isEmpty()) {
+                    sb.append("{}")
+                } else {
+                    sb.append("{\n")
+                    val childIndent = currentIndent + indentStep
+                    var first = true
+                    for ((k, v) in value.fields) {
+                        if (!first) sb.append(",\n")
+                        first = false
+                        repeat(childIndent) { sb.append(' ') }
+                        sb.append(quote(k)).append(": ")
+                        appendPretty(sb, v, indentStep, childIndent)
+                    }
+                    sb.append('\n')
+                    repeat(currentIndent) { sb.append(' ') }
+                    sb.append('}')
+                }
+            }
+        }
+    }
+
     fun parseObject(src: String): Val.Obj? = Parser(src).parseRootObject()
+
+    fun parseArray(src: String): Val.Arr? = Parser(src).parseRootArray()
 
     private class Parser(private val src: String) {
         private var pos: Int = 0
@@ -946,6 +1158,14 @@ private object PureAaJson {
             val obj = parseObj() ?: return null
             skipWhitespace()
             return if (pos == src.length) obj else null
+        }
+
+        fun parseRootArray(): Val.Arr? {
+            skipWhitespace()
+            if (pos >= src.length || src[pos] != '[') return null
+            val arr = parseArr() ?: return null
+            skipWhitespace()
+            return if (pos == src.length) arr else null
         }
 
         private fun parseValue(): Val? {

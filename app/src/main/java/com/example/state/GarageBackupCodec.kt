@@ -1,8 +1,5 @@
 package com.example.state
 
-import org.json.JSONArray
-import org.json.JSONObject
-
 /**
  * Versioned JSON backup & restore codec (`"schemaVersion": 1`) for Garage & Guest vehicle profiles.
  *
@@ -25,7 +22,8 @@ import org.json.JSONObject
  *   `evUsableBatteryKwh`, `evBaselineMiPerKwh` — backward-compatible defaults when absent)
  * - Per-Vehicle AA Display Config (`aaDisplayShapeOverride`, `aaSessionBarMode`,
  *   `aaRightControlsLayout`, `aaTopTrimDp`, `aaLeftTrimDp`, `aaRightTrimDp`, `aaBottomTrimDp`,
- *   `aaDialogOffsetXDp`, `aaDialogOffsetYDp`, `aaAutoWingConfirmed` — backward-compatible defaults when absent)
+ *   `aaDialogOffsetXDp`, `aaDialogOffsetYDp`, `aaAutoWingConfirmed`, `aaCarVerticalAnchorPct` —
+ *   backward-compatible defaults when absent, with `aaCarVerticalAnchorPct` defaulting to `68`)
  *
  * Never mutates active trip/performance records or ephemeral Bandit/theme state.
  */
@@ -62,26 +60,28 @@ object GarageBackupCodec {
         )
         val ordered = LinkedHashMap<String, VehicleProfile>(garageList.size + guestList.size)
         garageList.forEachIndexed { idx, profile ->
-            ordered[profile.id] = profile.copy(sortOrder = idx)
+            ordered[profile.id] = profile
+                .withAaDisplayConfig(profile.toAaDisplayConfig())
+                .copy(sortOrder = idx)
         }
         guestList.forEachIndexed { idx, profile ->
-            ordered[profile.id] = profile.copy(sortOrder = idx)
+            ordered[profile.id] = profile
+                .withAaDisplayConfig(profile.toAaDisplayConfig())
+                .copy(sortOrder = idx)
         }
 
-        val encodedArrayString = VehicleProfileJsonCodec.encode(ordered)
-        val vehiclesArray = runCatching { JSONArray(encodedArrayString) }.getOrElse { JSONArray() }
-
-        val root = JSONObject().apply {
+        val vehiclesArray = VehicleProfileJsonCodec.encodeToValArray(ordered)
+        val root = PureAaJson.buildObj {
             put("schemaVersion", SCHEMA_VERSION)
             put("appId", com.example.BuildConfig.APPLICATION_ID)
             put("exportedAtMs", exportedAtMs)
             activeVehicleId?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 put("activeVehicleId", it)
             }
-            put("vehicleCount", vehiclesArray.length())
+            put("vehicleCount", vehiclesArray.items.size)
             put("vehicles", vehiclesArray)
         }
-        return root.toString(2) to vehiclesArray.length()
+        return PureAaJson.stringifyPretty(root, indentSpaces = 2) to vehiclesArray.items.size
     }
 
     /**
@@ -92,36 +92,42 @@ object GarageBackupCodec {
         rawJson: String?,
         existingProfiles: Map<String, VehicleProfile>
     ): ImportResult {
-        val trimmed = rawJson?.trim().orEmpty()
+        val trimmed = rawJson?.trimStart('\uFEFF')?.trim().orEmpty()
         if (trimmed.isEmpty()) {
             return ImportResult.Error("Selected file is empty.")
         }
 
         return runCatching {
-            val vehiclesArray: JSONArray
+            val vehiclesArray: PureAaJson.Val.Arr
             var activeIdHint: String? = null
 
             if (trimmed.startsWith("{")) {
-                val root = JSONObject(trimmed)
-                if (!root.has("schemaVersion")) {
+                val root = PureAaJson.parseObject(trimmed)
+                    ?: return ImportResult.Error("Invalid Garage JSON backup file.")
+                if (!root.hasKey("schemaVersion")) {
                     return ImportResult.Error("Invalid backup file: missing schemaVersion.")
                 }
-                val version = root.optInt("schemaVersion", -1)
+                val version = if (root.hasNonNull("schemaVersion")) {
+                    root.lenientInt("schemaVersion", -1)
+                } else {
+                    -1
+                }
                 if (version != SCHEMA_VERSION) {
                     return ImportResult.Error("Unsupported backup schemaVersion ($version).")
                 }
-                val arr = root.optJSONArray("vehicles")
+                val arr = root.fields["vehicles"] as? PureAaJson.Val.Arr
                     ?: return ImportResult.Error("Invalid backup file: missing vehicles array.")
                 vehiclesArray = arr
-                activeIdHint = root.optString("activeVehicleId").trim().ifEmpty { null }
+                activeIdHint = root.lenientString("activeVehicleId").trim().ifEmpty { null }
             } else if (trimmed.startsWith("[")) {
                 // Backward-compatible support for raw VehicleProfileJsonCodec arrays
-                vehiclesArray = JSONArray(trimmed)
+                vehiclesArray = PureAaJson.parseArray(trimmed)
+                    ?: return ImportResult.Error("Invalid Garage JSON backup file.")
             } else {
                 return ImportResult.Error("Invalid JSON format.")
             }
 
-            val parsedProfiles = VehicleProfileJsonCodec.decode(vehiclesArray.toString())
+            val parsedProfiles = VehicleProfileJsonCodec.decodeArray(vehiclesArray)
             if (parsedProfiles.isEmpty()) {
                 return ImportResult.Error("No valid vehicle profiles found in backup.")
             }

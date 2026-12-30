@@ -41,6 +41,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -254,6 +255,7 @@ class RoadControlLearningEngine(
         const val EXTERNAL_OSM_STOP_SIGN_MAX_LATERAL_METERS: Double = 7.5
         const val TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS: Double = 18.0
         const val USER_LOCKED_ROUTE_CORRIDOR_MAX_LATERAL_METERS: Double = TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
+        const val ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS: Double = 30.0
         const val STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG: Double = 35.0
         const val ACTIVE_ROUTE_TRAFFIC_LIGHT_CLUSTER_METERS: Double = 50.0
         const val ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS: Double = 22.0
@@ -2257,7 +2259,11 @@ class RoadControlLearningEngine(
             }
             val safeMinStrikes = minStrikesToHide.coerceAtLeast(1)
             val safeMinPassIntervalMs = minPassIntervalMs.coerceAtLeast(0L)
-            val validCarHeading = carHeadingDeg?.takeIf { it.isFinite() }?.let { normalizeHeadingDeg(it) }
+            val validCarHeading = resolveActiveNavRouteCorridorBearingFallbackDeg(
+                point = carPt,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints
+            )
             val safeSpeedMph = if (speedMph.isFinite()) speedMph.coerceAtLeast(0.0) else Double.NaN
 
             val protectedOverrides = partitionManualRoadControlOverrides(localOverrides).activeOverrides
@@ -3426,6 +3432,27 @@ class RoadControlLearningEngine(
             "ter", "terrace", "and"
         )
 
+        private val UNNAMED_OR_RAMP_CORE_TOKENS: Set<String> = setOf(
+            "unknown", "unnamed", "unlabelled", "unlabeled",
+            "ramp", "ramps", "onramp", "offramp",
+            "exit", "exits", "entrance",
+            "connector", "link", "slip", "jughandle"
+        )
+
+        private val UNNAMED_OR_RAMP_MODIFIER_TOKENS: Set<String> = setOf(
+            "on", "off", "to", "toward", "towards", "via",
+            "motorway", "trunk", "primary", "secondary", "tertiary",
+            "freeway", "expressway", "expy", "fwy",
+            "spur", "loop", "merge", "crossover", "turnaround", "service"
+        )
+
+        private val EXIT_NUMBER_TOKEN_REGEX = Regex("""^\d{1,4}[a-z]?$""")
+
+        private val ACTIVE_ROUTE_HIGHWAY_TO_RAMP_NAME_REGEX = Regex(
+            pattern = """(^|\b)(I-\d+[A-Za-z]?|INTERSTATE|TURNPIKE|TPKE|THRUWAY|THWY|FREEWAY|FWY|EXPRESSWAY|EXPY|PARKWAY|PKWY|TOLLWAY|MOTORWAY)(\b|$)""",
+            option = RegexOption.IGNORE_CASE
+        )
+
         private fun normalizeRoadNameTokens(raw: String?): Set<String> {
             if (raw.isNullOrBlank()) return emptySet()
             val tokens = LinkedHashSet<String>()
@@ -3453,20 +3480,84 @@ class RoadControlLearningEngine(
         }
 
         /**
+         * Pure-JVM detector returning `true` when [raw] is blank, `"Unknown"`, or represents an
+         * unnamed OSM road / highway connector / on-ramp / off-ramp / exit link (e.g. `"Ramp"`,
+         * `"Off-Ramp"`, `"Exit 26A"`, `"Motorway Link"`, `"Unnamed Road"`) rather than a concrete
+         * named surface street. Whole-token matching prevents false hits on street names like
+         * `"Rampart Blvd"` or `"102 St"`.
+         */
+        fun isUnnamedOrRampRoadLabel(raw: String?): Boolean {
+            if (raw.isNullOrBlank()) return true
+            if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(raw)) return true
+            val tokens = normalizeRoadNameTokens(raw)
+            if (tokens.isEmpty()) return true
+            var hasCoreRampOrUnnamedToken = false
+            for (token in tokens) {
+                when {
+                    token in UNNAMED_OR_RAMP_CORE_TOKENS -> hasCoreRampOrUnnamedToken = true
+                    token in UNNAMED_OR_RAMP_MODIFIER_TOKENS -> Unit
+                    EXIT_NUMBER_TOKEN_REGEX.matches(token) -> Unit
+                    else -> return false
+                }
+            }
+            return hasCoreRampOrUnnamedToken
+        }
+
+        /**
          * Pure-JVM street-name mismatch guard for external OSM [RoadControlType.STOP_SIGN] nodes
-         * (Phase 11.20.4f-2): returns `true` ONLY when both [controlRoadName] and
-         * [activeRouteRoadName] normalize to non-empty meaningful street tokens with zero overlap,
-         * rejecting perpendicular side-street OSM stop signs while keeping untagged nodes and
-         * intersection names containing the active street.
+         * (Phase 11.20.4f-2 + Slice 118.11.21.9e): returns `true` ONLY when both [controlRoadName]
+         * and [activeRouteRoadName] normalize to concrete, non-ramp, non-unnamed street tokens with
+         * zero overlap—rejecting perpendicular side-street OSM stop signs while never suppressing
+         * untagged/unnamed OSM ramps or ramp transitions.
          */
         fun isRoadNameMismatchForExternalStopSign(
             controlRoadName: String?,
             activeRouteRoadName: String?
         ): Boolean {
+            if (isUnnamedOrRampRoadLabel(controlRoadName) ||
+                isUnnamedOrRampRoadLabel(activeRouteRoadName)
+            ) {
+                return false
+            }
             val controlTokens = normalizeRoadNameTokens(controlRoadName)
             val activeTokens = normalizeRoadNameTokens(activeRouteRoadName)
             if (controlTokens.isEmpty() || activeTokens.isEmpty()) return false
             return controlTokens.none { it in activeTokens }
+        }
+
+        /**
+         * Pure-JVM Active-Nav route-corridor bearing fallback (`30.0 m` tolerance):
+         * Returns [carHeadingDeg] normalized to `0..360°` when finite; otherwise, when an active
+         * route polyline (`routePoints.size >= 2`) is present and [point] lies within
+         * [toleranceMeters] (`30.0 m`) of [routePoints], resolves the forward tangent bearing
+         * (`0..360°`) of the nearest active route polyline segment. Returns `null` when off-corridor
+         * (`> 30.0 m`) or when no active route polyline is present.
+         */
+        fun resolveActiveNavRouteCorridorBearingFallbackDeg(
+            point: LatLngPoint,
+            carHeadingDeg: Double?,
+            routePoints: List<LatLngPoint>,
+            toleranceMeters: Double = ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS
+        ): Double? {
+            val validHeading = carHeadingDeg?.takeIf { it.isFinite() }
+            if (validHeading != null) {
+                return normalizeHeadingDeg(validHeading)
+            }
+            if (routePoints.size < 2 || !point.lat.isFinite() || !point.lng.isFinite()) {
+                return null
+            }
+            val safeTolerance = if (toleranceMeters.isFinite()) {
+                toleranceMeters.coerceAtLeast(0.0)
+            } else {
+                ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS
+            }
+            val crossTrackMeters = distanceToRoutePolylineMeters(point, routePoints)
+            if (!crossTrackMeters.isFinite() || crossTrackMeters > safeTolerance) {
+                return null
+            }
+            return resolveNearestRouteTangentBearingDeg(point, routePoints)
+                ?.takeIf { it.isFinite() }
+                ?.let { normalizeHeadingDeg(it) }
         }
 
         /**
@@ -3553,11 +3644,14 @@ class RoadControlLearningEngine(
          * Pure-JVM active-route road-control matcher enforcing:
          * - Manual `USER_LOCKED` pins: omnidirectional (never dropped for placement [controlHeadingDeg]
          *   mismatch) with generous `>= 18.0 m` intersection-corner lateral tolerance.
-         * - External OSM [RoadControlType.STOP_SIGN]: tightened `<= 7.5 m` lateral corridor and
-         *   street-name mismatch rejection when both control and active route street names are known.
-         * - Non-locked learned [RoadControlType.STOP_SIGN]: `<= 10.0 m` lateral cap and `<= 35.0°`
-         *   directional bearing alignment against the nearest route leg tangent when heading metadata
-         *   is present.
+         * - External OSM [RoadControlType.STOP_SIGN]: tightened `<= 7.5 m` primary lateral corridor,
+         *   plus a `<= 30.0 m` ([ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS]) Active-Nav
+         *   route-corridor bearing fallback when directional heading or vehicle forward-ray alignment
+         *   corroborates the ramp/approach lane, without suppressing on-corridor stop signs solely
+         *   because [activeRouteRoadName] differs from an unnamed OSM ramp.
+         * - Non-locked learned [RoadControlType.STOP_SIGN]: `<= 10.0 m` primary lateral cap (`<= 30.0 m`
+         *   bearing-aligned fallback) and `<= 35.0°` directional bearing alignment against the nearest
+         *   route leg tangent when heading metadata is present.
          * - [RoadControlType.TRAFFIC_LIGHT]: `<= 18.0 m` lateral cap.
          */
         fun isRoadControlAlignedWithRoute(
@@ -3572,7 +3666,9 @@ class RoadControlLearningEngine(
             userLocked: Boolean = false,
             isExternalOsm: Boolean = false,
             controlRoadName: String? = null,
-            activeRouteRoadName: String? = null
+            activeRouteRoadName: String? = null,
+            carHeadingDeg: Double? = null,
+            bearingFallbackCorridorMeters: Double = ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS
         ): Boolean {
             if (routePoints.size < 2) return false
             if (!carPt.lat.isFinite() || !carPt.lng.isFinite() ||
@@ -3594,47 +3690,157 @@ class RoadControlLearningEngine(
             }
             if (aheadMeters !in minAheadMeters..safeLookahead) return false
 
+            val safeHeadingTolerance = if (maxStopSignHeadingDeltaDeg.isFinite()) {
+                maxStopSignHeadingDeltaDeg.coerceIn(5.0, 90.0)
+            } else {
+                STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG
+            }
             val maxLateralMeters = resolveRouteCorridorMaxLateralMeters(
                 controlType = controlType,
                 requestedCorridorMeters = requestedCorridorMeters,
                 userLocked = userLocked,
                 isExternalOsm = isExternalOsm
             )
-            if (crossTrackMeters > maxLateralMeters) return false
+            val safeBearingFallbackMeters = if (bearingFallbackCorridorMeters.isFinite()) {
+                bearingFallbackCorridorMeters.coerceAtLeast(maxLateralMeters)
+            } else {
+                maxOf(ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS, maxLateralMeters)
+            }
+            val isDirectlyOnRouteCorridor = crossTrackMeters <= maxLateralMeters
+            val routeTangentDeg = resolveNearestRouteTangentBearingDeg(targetPt, routePoints)
+                ?.takeIf { it.isFinite() }
+
+            if (!isDirectlyOnRouteCorridor) {
+                if (crossTrackMeters > safeBearingFallbackMeters || routeTangentDeg == null) {
+                    return false
+                }
+                val alignedByExplicitControlBearing = controlHeadingDeg != null &&
+                    controlHeadingDeg.isFinite() &&
+                    angularDifferenceDeg(controlHeadingDeg, routeTangentDeg) <= safeHeadingTolerance
+                val alignedByActiveNavVehicleRay = controlHeadingDeg == null &&
+                    carHeadingDeg != null &&
+                    carHeadingDeg.isFinite() &&
+                    distanceToRoutePolylineMeters(carPt, routePoints) <= safeBearingFallbackMeters &&
+                    angularDifferenceDeg(carHeadingDeg, routeTangentDeg) <= safeHeadingTolerance &&
+                    isTargetWithinVehicleForwardLane(
+                        carPt = carPt,
+                        carHeadingDeg = carHeadingDeg,
+                        targetPt = targetPt,
+                        minForwardMeters = minAheadMeters,
+                        maxRayLateralMeters = maxLateralMeters
+                    )
+                if (!alignedByExplicitControlBearing && !alignedByActiveNavVehicleRay) {
+                    return false
+                }
+            }
 
             if (!userLocked &&
                 controlType == RoadControlType.STOP_SIGN &&
                 isExternalOsm &&
                 isRoadNameMismatchForExternalStopSign(controlRoadName, activeRouteRoadName)
             ) {
-                return false
+                val isRampOrTurnApproachOnCorridor = isDirectlyOnRouteCorridor && (
+                    (!activeRouteRoadName.isNullOrBlank() &&
+                        ACTIVE_ROUTE_HIGHWAY_TO_RAMP_NAME_REGEX.containsMatchIn(activeRouteRoadName)) ||
+                        isAtUpcomingRouteTurnApproach(targetPt, routePoints)
+                    )
+                if (!isRampOrTurnApproachOnCorridor) {
+                    return false
+                }
             }
 
             if (!userLocked &&
                 controlType == RoadControlType.STOP_SIGN &&
                 controlHeadingDeg != null &&
-                controlHeadingDeg.isFinite()
+                controlHeadingDeg.isFinite() &&
+                routeTangentDeg != null
             ) {
-                val routeTangentDeg = resolveNearestRouteTangentBearingDeg(targetPt, routePoints)
-                if (routeTangentDeg != null && routeTangentDeg.isFinite()) {
-                    val safeTolerance = if (maxStopSignHeadingDeltaDeg.isFinite()) {
-                        maxStopSignHeadingDeltaDeg.coerceIn(5.0, 90.0)
-                    } else {
-                        STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG
-                    }
-                    if (angularDifferenceDeg(controlHeadingDeg, routeTangentDeg) > safeTolerance) {
-                        return false
-                    }
+                if (angularDifferenceDeg(controlHeadingDeg, routeTangentDeg) > safeHeadingTolerance) {
+                    return false
                 }
             }
             return true
         }
 
+        private fun isAtUpcomingRouteTurnApproach(
+            targetPt: LatLngPoint,
+            routePoints: List<LatLngPoint>,
+            maxUpstreamOfVertexMeters: Double = 35.0,
+            minTurnAngleDeg: Double = 30.0
+        ): Boolean {
+            if (routePoints.size < 3) return false
+            val pts = ArrayList<LatLngPoint>(routePoints.size)
+            for (i in routePoints.indices) {
+                val p = routePoints[i]
+                if (!p.lat.isFinite() || !p.lng.isFinite()) continue
+                if (pts.isEmpty() || AheadFilter.haversineMeters(pts.last(), p) >= 0.5) {
+                    pts.add(p)
+                }
+            }
+            if (pts.size < 3) return false
+            val segCount = pts.size - 1
+            val cumDist = DoubleArray(pts.size)
+            val segBearings = DoubleArray(segCount)
+            for (i in 0 until segCount) {
+                cumDist[i + 1] = cumDist[i] + AheadFilter.haversineMeters(pts[i], pts[i + 1])
+                segBearings[i] = AheadFilter.bearingDegrees(pts[i], pts[i + 1])
+            }
+            var bestLateral = Double.MAX_VALUE
+            var targetProgress = 0.0
+            var targetSegIdx = 0
+            for (i in 0 until segCount) {
+                val (perp, t) = AheadFilter.pointToSegmentMeters(targetPt, pts[i], pts[i + 1])
+                if (perp < bestLateral) {
+                    bestLateral = perp
+                    targetSegIdx = i
+                    targetProgress = cumDist[i] + t * (cumDist[i + 1] - cumDist[i])
+                }
+            }
+            for (v in (targetSegIdx + 1) until pts.size - 1) {
+                val vertexProgress = cumDist[v]
+                val distToVertex = vertexProgress - targetProgress
+                if (distToVertex > maxUpstreamOfVertexMeters) break
+                if (distToVertex < -3.0) continue
+                val inBearing = segBearings[v - 1]
+                var turnDeg = angularDifferenceDeg(inBearing, segBearings[v])
+                if (turnDeg < minTurnAngleDeg && v + 1 < segCount &&
+                    (cumDist[v + 1] - vertexProgress) <= BEVELED_CORNER_MAX_CHORD_METERS
+                ) {
+                    turnDeg = maxOf(turnDeg, angularDifferenceDeg(inBearing, segBearings[v + 1]))
+                }
+                if (turnDeg >= minTurnAngleDeg) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun isTargetWithinVehicleForwardLane(
+            carPt: LatLngPoint,
+            carHeadingDeg: Double,
+            targetPt: LatLngPoint,
+            minForwardMeters: Double,
+            maxRayLateralMeters: Double
+        ): Boolean {
+            val forwardMeters = AheadFilter.forwardDotProductMeters(carPt, carHeadingDeg, targetPt)
+            if (!forwardMeters.isFinite() || forwardMeters < minForwardMeters) return false
+            val distMeters = AheadFilter.haversineMeters(carPt, targetPt)
+            if (!distMeters.isFinite()) return false
+            if (distMeters < 0.05) return true
+            val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
+            val angleDeltaDeg = angularDifferenceDeg(carHeadingDeg, bearingToTarget)
+            if (angleDeltaDeg >= 90.0) return false
+            val rayLateralMeters = distMeters * sin(Math.toRadians(angleDeltaDeg))
+            return rayLateralMeters.isFinite() && rayLateralMeters <= maxRayLateralMeters
+        }
+
         /**
          * Pure-JVM active-route display predicate for a [ResolvedRoadControl] (Phase 11.20.4f-2):
          * - Rejects external OSM side-street `STOP_SIGN` nodes outside `<= 7.5 m` lateral offset
-         *   (or on a clearly different street name when known).
-         * - Keeps on-route external OSM `STOP_SIGN` nodes within `<= 7.5 m`.
+         *   (unless corroborated by the `<= 30.0 m` Active-Nav route-corridor bearing fallback)
+         *   or on a clearly different named surface street.
+         * - Keeps on-route external OSM `STOP_SIGN` nodes within `<= 7.5 m` (including unnamed OSM
+         *   ramps where [activeRouteRoadName] differs).
          * - Always displays manual `USER_LOCKED` pins omnidirectionally (ignoring placement heading
          *   deltas of 90°–180°) with generous `18.0 m` corner lateral tolerance.
          */
@@ -3644,7 +3850,8 @@ class RoadControlLearningEngine(
             routePoints: List<LatLngPoint>,
             requestedCorridorMeters: Double = 25.0,
             activeRouteRoadName: String? = null,
-            maxLookaheadMeters: Double = LOOKAHEAD_METERS
+            maxLookaheadMeters: Double = LOOKAHEAD_METERS,
+            carHeadingDeg: Double? = null
         ): Boolean {
             val isUserLocked = control.userLocked || control.source == RoadControlSource.USER_LOCKED
             val isExternalOsm = control.source == RoadControlSource.OSM && !isUserLocked
@@ -3659,7 +3866,8 @@ class RoadControlLearningEngine(
                 userLocked = isUserLocked,
                 isExternalOsm = isExternalOsm,
                 controlRoadName = control.roadName,
-                activeRouteRoadName = activeRouteRoadName
+                activeRouteRoadName = activeRouteRoadName,
+                carHeadingDeg = carHeadingDeg
             )
         }
 
@@ -3937,6 +4145,11 @@ class RoadControlLearningEngine(
             activeRouteRoadName: String? = null
         ): Boolean {
             if (routePoints.size >= 2) {
+                val effectiveRouteCarHeading = resolveActiveNavRouteCorridorBearingFallbackDeg(
+                    point = carPt,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = routePoints
+                )
                 return isRoadControlAlignedWithRoute(
                     controlType = controlType,
                     controlHeadingDeg = controlHeadingDeg,
@@ -3947,7 +4160,8 @@ class RoadControlLearningEngine(
                     userLocked = userLocked,
                     isExternalOsm = isExternalOsm,
                     controlRoadName = controlRoadName,
-                    activeRouteRoadName = activeRouteRoadName
+                    activeRouteRoadName = activeRouteRoadName,
+                    carHeadingDeg = effectiveRouteCarHeading
                 )
             }
             if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return true
@@ -4021,6 +4235,15 @@ class RoadControlLearningEngine(
             }
 
             val hasActiveRoute = routePoints.size >= 2
+            val effectiveCarHeadingDeg = if (hasActiveRoute) {
+                resolveActiveNavRouteCorridorBearingFallbackDeg(
+                    point = carPt,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = routePoints
+                )
+            } else {
+                carHeadingDeg?.takeIf { it.isFinite() }
+            }
             val maxAnchorDistanceMeters = LOOKAHEAD_METERS + safeSuppressionRadius
             val dominantAnchors = ArrayList<DominantSignalAnchor>()
 
@@ -4036,7 +4259,7 @@ class RoadControlLearningEngine(
                 val rcOsm = rc.source == RoadControlSource.OSM && !rcLocked
                 if (!isAheadInCorridorOrConeStatic(
                         carPt = carPt,
-                        carHeadingDeg = carHeadingDeg,
+                        carHeadingDeg = effectiveCarHeadingDeg,
                         targetPt = rcPt,
                         controlType = RoadControlType.TRAFFIC_LIGHT,
                         controlHeadingDeg = rc.headingDeg,
@@ -4088,7 +4311,7 @@ class RoadControlLearningEngine(
                     if (crossTrackMeters > RLC_DOMINANT_ANCHOR_MAX_ROUTE_LATERAL_METERS) continue
                     if (camDir != null) {
                         val refTangent = resolveNearestRouteTangentBearingDeg(camPt, routePoints)
-                            ?: carHeadingDeg?.takeIf { it.isFinite() }
+                            ?: effectiveCarHeadingDeg
                         if (refTangent != null &&
                             angularDifferenceDeg(refTangent, camDir) > TrafficCameraAlertEngine.CAMERA_HEADING_TOLERANCE_DEG
                         ) {
@@ -4155,9 +4378,9 @@ class RoadControlLearningEngine(
                 }
                 val refHeading = if (hasActiveRoute) {
                     resolveNearestRouteTangentBearingDeg(stopPt, routePoints)
-                        ?: carHeadingDeg?.takeIf { it.isFinite() }
+                        ?: effectiveCarHeadingDeg
                 } else {
-                    carHeadingDeg?.takeIf { it.isFinite() }
+                    effectiveCarHeadingDeg
                 }
                 val stopHeading = candidate.headingDeg?.takeIf { it.isFinite() }
 
@@ -4175,16 +4398,24 @@ class RoadControlLearningEngine(
                     val hasPositiveRouteTokenOverlap = stopTokens.isNotEmpty() &&
                         activeRouteTokens.isNotEmpty() &&
                         stopTokens.any { it in activeRouteTokens }
+                    val isUnnamedRampOnActivePolyline = isUnnamedOrRampRoadLabel(candidate.roadName) ||
+                        isUnnamedOrRampRoadLabel(activeRouteRoadName) ||
+                        (!activeRouteRoadName.isNullOrBlank() &&
+                            ACTIVE_ROUTE_HIGHWAY_TO_RAMP_NAME_REGEX.containsMatchIn(activeRouteRoadName))
                     val isSeparateParallelRoad = hasActiveRoute &&
                         anchorCrossTrack > PARALLEL_ROAD_ANCHOR_MIN_CROSS_TRACK_METERS &&
                         stopCrossTrack <= PARALLEL_ROAD_STOP_MAX_CROSS_TRACK_METERS &&
-                        hasPositiveRouteTokenOverlap
+                        (hasPositiveRouteTokenOverlap || isUnnamedRampOnActivePolyline)
 
                     // (a) Street-name mismatch against active route road name or dominant anchor road name
-                    val mismatchActiveRoute = isRoadNameMismatchForExternalStopSign(
-                        candidate.roadName,
-                        activeRouteRoadName
-                    )
+                    val mismatchActiveRoute = !isSeparateParallelRoad &&
+                        isRoadNameMismatchForExternalStopSign(
+                            candidate.roadName,
+                            activeRouteRoadName
+                        ) &&
+                        !(stopCrossTrack <= EXTERNAL_OSM_STOP_SIGN_MAX_LATERAL_METERS &&
+                            !activeRouteRoadName.isNullOrBlank() &&
+                            ACTIVE_ROUTE_HIGHWAY_TO_RAMP_NAME_REGEX.containsMatchIn(activeRouteRoadName))
                     val mismatchAnchorRoad = !isSeparateParallelRoad &&
                         isRoadNameMismatchForExternalStopSign(candidate.roadName, anchor.roadName)
                     if (mismatchActiveRoute || mismatchAnchorRoad) {
@@ -4201,11 +4432,10 @@ class RoadControlLearningEngine(
                         break
                     }
 
-                    // (c) External OSM stop sign at a signalized intersection
-                    if (candidate.source == RoadControlSource.OSM) {
+                    // (c) External OSM stop sign at a signalized intersection (28.0 m 🚦 > 🛑 junction subordination)
+                    if (candidate.source == RoadControlSource.OSM && !isSeparateParallelRoad) {
                         val sameCorridorSignal = hasActiveRoute &&
-                            anchorCrossTrack <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS &&
-                            !isSeparateParallelRoad
+                            anchorCrossTrack <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
                         if (stopTokens.isEmpty() || !hasActiveRoute || sameCorridorSignal) {
                             suppressed = true
                             break
@@ -4935,7 +5165,12 @@ class RoadControlLearningEngine(
         if (!carPt.lat.isFinite() || !carPt.lng.isFinite()) {
             return StopSignPassEvaluationResult(ignoredStopSigns, changed = false)
         }
-        val effectiveHeadingDeg = carHeadingDeg?.takeIf { it.isFinite() } ?: lastCruiseHeadingDeg
+        val rawHeadingDeg = carHeadingDeg?.takeIf { it.isFinite() } ?: lastCruiseHeadingDeg
+        val effectiveHeadingDeg = resolveActiveNavRouteCorridorBearingFallbackDeg(
+            point = carPt,
+            carHeadingDeg = rawHeadingDeg,
+            routePoints = routePoints
+        )
         val result = synchronized(externalCacheLock) {
             val (evalResult, nextObs) = evaluateTwoStopSignRuleTick(
                 existingEntries = ignoredStopSigns,
@@ -5317,7 +5552,12 @@ class RoadControlLearningEngine(
         }
         val carPt = LatLngPoint(location.latitude, location.longitude)
         val hasHeading = location.hasBearing() && (!location.hasSpeed() || location.speed >= 1.5f)
-        val carHeading = if (hasHeading) location.bearing.toDouble() else lastCruiseHeadingDeg
+        val rawCarHeading = if (hasHeading) location.bearing.toDouble() else lastCruiseHeadingDeg
+        val carHeading = resolveActiveNavRouteCorridorBearingFallbackDeg(
+            point = carPt,
+            carHeadingDeg = rawCarHeading,
+            routePoints = routePoints
+        )
 
         val nearbyExternalNodes = filterExternalNodesWithinBoundingWindow(
             externalNodes = cachedExternalNodes,

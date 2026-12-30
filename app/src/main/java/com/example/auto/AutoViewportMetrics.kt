@@ -293,27 +293,50 @@ data class AutoViewportMetrics(
             .coerceIn(-maxShiftX, maxShiftX)
 
         val effTop = maxOf(visibleTopInsetPx, topOccupiedPx.coerceAtLeast(0))
-            .coerceAtMost((surfaceHeightPx * 0.42f).roundToInt())
+            .coerceAtMost((surfaceHeightPx * MAX_SAFE_CORRIDOR_INSET_FRACTION).roundToInt())
         val effBottom = maxOf(visibleBottomInsetPx, bottomOccupiedPx.coerceAtLeast(0))
-            .coerceAtMost((surfaceHeightPx * 0.42f).roundToInt())
-        val openBandTop = effTop.toFloat()
-        val openBandBottom = (surfaceHeightPx - effBottom).toFloat().coerceAtLeast(openBandTop)
-        val openBandHeight = (openBandBottom - openBandTop).coerceAtLeast(0f)
-
-        // Forward-biased focal ratio inside the unobstructed vertical band:
-        // Portrait gets more road preview ahead (57%); standard & ultrawide keep balanced sightline.
-        val focalFraction = when (viewportClass) {
-            AutoViewportClass.PORTRAIT -> 0.57f
-            AutoViewportClass.STANDARD_LANDSCAPE -> 0.54f
-            AutoViewportClass.ULTRAWIDE -> 0.52f
-        }
-        val focalY = openBandTop + (openBandHeight * focalFraction)
-        val maxShiftY = (surfaceHeightPx / 4).coerceAtLeast(0)
-        val offsetY = (focalY - surfaceHeightPx / 2f)
-            .roundToInt()
-            .coerceIn(-maxShiftY, maxShiftY)
+            .coerceAtMost((surfaceHeightPx * MAX_SAFE_CORRIDOR_INSET_FRACTION).roundToInt())
+        val offsetY = Companion.computeCarVerticalAnchorOffsetYPx(
+            canvasHeightPx = surfaceHeightPx,
+            aaCarVerticalAnchorPct = appliedDisplayConfig.carVerticalAnchorPct,
+            safeTopInsetPx = effTop,
+            safeBottomInsetPx = effBottom
+        )
 
         return CameraFocalOffsetPx(offsetX = offsetX, offsetY = offsetY)
+    }
+
+    /**
+     * Resolves the vertical `offsetYPx` pixel distance from the true center of the map canvas
+     * (`[canvasHeightPx] / 2f`) for [aaCarVerticalAnchorPct] (`50..80`), interpolated strictly
+     * inside this viewport's unobstructed safe vertical corridor.
+     */
+    fun computeCarVerticalAnchorOffsetYPx(
+        aaCarVerticalAnchorPct: Int = appliedDisplayConfig.carVerticalAnchorPct,
+        topOccupiedPx: Int = topContainerTopMarginPx,
+        bottomOccupiedPx: Int = bottomSafeMarginPx,
+        canvasHeightPx: Int = surfaceHeightPx
+    ): Int {
+        val effHeight = if (canvasHeightPx > 0) canvasHeightPx else surfaceHeightPx
+        if (effHeight <= 0) return 0
+        val maxInsetPx = (effHeight * MAX_SAFE_CORRIDOR_INSET_FRACTION).roundToInt()
+        val effTop = maxOf(
+            visibleTopInsetPx,
+            topContainerTopMarginPx,
+            topOccupiedPx.coerceAtLeast(0)
+        ).coerceIn(0, maxInsetPx)
+        val effBottom = maxOf(
+            visibleBottomInsetPx,
+            safeBottomInsetPx,
+            bottomSafeMarginPx,
+            bottomOccupiedPx.coerceAtLeast(0)
+        ).coerceIn(0, maxInsetPx)
+        return Companion.computeCarVerticalAnchorOffsetYPx(
+            canvasHeightPx = effHeight,
+            aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+            safeTopInsetPx = effTop,
+            safeBottomInsetPx = effBottom
+        )
     }
 
     /**
@@ -385,6 +408,52 @@ data class AutoViewportMetrics(
         private const val STANDARD_BOTTOM_FLOAT_DP = 18f
         private const val COMPACT_VERTICAL_BOTTOM_FLOAT_DP = 16f
         private const val PORTRAIT_CORNER_SAFE_INSET_DP = 18f
+        const val MAX_SAFE_CORRIDOR_INSET_FRACTION: Float = 0.42f
+
+        /**
+         * Pure-JVM vertical map-center offset helper mapping [aaCarVerticalAnchorPct] (`50..80`,
+         * default `68`) to an exact `offsetYPx` pixel distance from the true vertical center of
+         * the canvas (`[canvasHeightPx] / 2f`), interpolated strictly inside the unobstructed
+         * safe vertical corridor `[safeTopInsetPx, canvasHeightPx - safeBottomInsetPx]`.
+         *
+         * - When `safeTopInsetPx == 0` and `safeBottomInsetPx == 0`:
+         *   `50` -> `0 px` (true center), `68` -> `+0.18 * canvasHeightPx`, `80` -> `+0.30 * canvasHeightPx`.
+         * - Returns `0` when [canvasHeightPx] `<= 0`.
+         */
+        fun computeCarVerticalAnchorOffsetYPx(
+            canvasHeightPx: Int,
+            aaCarVerticalAnchorPct: Int = AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT,
+            safeTopInsetPx: Int = 0,
+            safeBottomInsetPx: Int = 0
+        ): Int {
+            if (canvasHeightPx <= 0) return 0
+            val clampedPct = aaCarVerticalAnchorPct.coerceIn(
+                AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+                AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+            )
+            val cleanTop = safeTopInsetPx.coerceIn(0, canvasHeightPx)
+            val cleanBottom = safeBottomInsetPx.coerceIn(0, canvasHeightPx)
+            val rawCorridorTop = cleanTop.toFloat()
+            val rawCorridorBottom = (canvasHeightPx - cleanBottom).toFloat()
+            val corridorTop: Float
+            val corridorBottom: Float
+            if (rawCorridorTop <= rawCorridorBottom) {
+                corridorTop = rawCorridorTop
+                corridorBottom = rawCorridorBottom
+            } else {
+                val midpoint = ((rawCorridorTop + rawCorridorBottom) * 0.5f)
+                    .coerceIn(0f, canvasHeightPx.toFloat())
+                corridorTop = midpoint
+                corridorBottom = midpoint
+            }
+            val anchorFraction = clampedPct / 100f
+            val targetAnchorYPx = corridorTop + (corridorBottom - corridorTop) * anchorFraction
+            val trueCanvasCenterYPx = canvasHeightPx * 0.5f
+            val maxHalfCanvasPx = canvasHeightPx / 2
+            return (targetAnchorYPx - trueCanvasCenterYPx)
+                .roundToInt()
+                .coerceIn(-maxHalfCanvasPx, maxHalfCanvasPx)
+        }
 
         /**
          * Enforces the hard minimum bottom clearance floor for the bottom-left `REPORT` / `RISK` /

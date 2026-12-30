@@ -52,6 +52,10 @@ object UniversalRoadFormatter {
         Regex("""\s*[•|;]\s*|/\s*(?!\d)|(?<!\d)\s*/|\s+/\s+|\s+[–—-]\s+""")
     private val PARENTHETICAL_SEGMENT_REGEX =
         Regex("""^(.+?)\s*\(([^()]+)\)\s*$""")
+    private val INLINE_PARENTHETICAL_REGEX =
+        Regex("""\(([^()]+)\)""")
+    private val LEADING_THE_ARTICLE_REGEX =
+        Regex("""^the\s+""", RegexOption.IGNORE_CASE)
     private val CARDINAL_ONLY_REST_REGEX = Regex(
         """^(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West|Northeast|Northwest|Southeast|Southwest)$""",
         RegexOption.IGNORE_CASE
@@ -63,10 +67,80 @@ object UniversalRoadFormatter {
 
     // Permanent Cuomo / MCB -> Tappan Zee Bridge rewrite patterns
     private val CUOMO_BRIDGE_REGEX = Regex(
-        """\b(?:(?:Gov\.?|Governor)\s+)?(?:Mario\s+(?:M\.?\s+)?)?Cuomo\s+(?:Bridge|Br\.?)\b""",
+        """\b(?:(?:Gov\.?|Governor)\s+)?(?:Mario\s+(?:M\.?\s+)?)?Cuomo\s+(?:Bridge\b|Brg\.(?!\w)|Brg\b|Br\.(?!\w)|Br\b|Crossing\b|Xing\.(?!\w)|Xing\b|Span\b)""",
         RegexOption.IGNORE_CASE
     )
     private val STANDALONE_MCB_REGEX = Regex("""\bMCB\b""", RegexOption.IGNORE_CASE)
+
+    // Leaked parenthesized signage & Tri-State co-signed arterial rules (e.g., "(885) Tarrytown Rd" -> NY-119)
+    private val TARRYTOWN_RD_REGEX = Regex(
+        """\bTarrytown\s+(?:Road|Rd\.?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PARENTHESIZED_885_REGEX = Regex("""\(\s*885\s*\)""")
+    private val BARE_885_SEGMENT_REGEX = Regex("""^885$""")
+    private val EXPLICIT_119_ROUTE_REGEX = Regex(
+        """\b(?:NY[\s-]+119|New\s+York\s+(?:State\s+)?(?:Route\s+|Rte\.?\s+|Highway\s+|Hwy\.?\s+)?119|(?:State\s+)?(?:Route|Rte\.?|SR)[\s-]+119)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val LEAKED_PARENTHETICAL_NOISE_REGEX = Regex(
+        """^(?:\#?(?:SH[\s-]+|REF[\s-]+)?\d{1,4}[A-Za-z]?|Exit\s+\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?|Ramp|Local(?:\s+Lanes?)?|Express(?:\s+Lanes?)?|Collector(?:\s+Lanes?)?|Distributor(?:\s+Lanes?)?|HOV(?:\s+Lanes?)?|Toll(?:\s+(?:Road|Rd\.?|Bridge|Br\.?|Lanes?))?|E-?ZPass|Cash|(?:North|South|East|West)(?:bound)?|NB|SB|EB|WB|N|S|E|W|(?:To|Toward|Towards)\s+.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val NAMED_CORRIDOR_WORD_REGEX = Regex(
+        """\b(?:Thruway|Thwy|Expressway|Expy|Parkway|Pkwy|Turnpike|Tpke|Freeway|Fwy|Highway|Hwy|Tollway|Bridge|Brg|Tunnel|Tnl|Bypass|Byp|Boulevard|Blvd|Avenue|Ave|Street|St|Road|Rd|Drive|Dr)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val LEADING_THE_CORRIDOR_SUFFIX_REGEX = Regex(
+        """\b(?:Bridge|Brg\.?|Br\.?|Tunnel|Tnl\.?|Crossing|Xing\.?|Parkway|Pkwy\.?|Expressway|Expy\.?|Thruway|Thwy\.?|Turnpike|Tpke\.?|Freeway|Fwy\.?|Highway|Hwy\.?|Tollway)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Fork / maneuver verb & clipped "the right onto..." phrase sanitizers
+    private val ROUNDABOUT_OR_EXIT_TARGET_REGEX = Regex(
+        """^(?:at\s+the\s+roundabout[,\s]+take\s+the\s+\d+[A-Za-z]{0,2}\s+exit|(?:take\s+)?exit\s+\S+)\s+(?:onto|into|toward|towards|to|on|via)\s+(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val FORK_OR_MANEUVER_ONTO_TARGET_REGEX = Regex(
+        """^(?:(?:keep|bear|stay|turn|merge|continue|proceed|head|go|drive|follow|enter|make|take)\b[^•|;]*?|(?:(?:on|to|in)\s+)?the\s+(?:slight\s+|sharp\s+)?(?:left|right|middle|center)\b[^•|;]*?|(?:slight|sharp)\s+(?:left|right)\b[^•|;]*?|(?:left|right)(?:\s+(?:lane|lanes|fork|ramp|side)|\s+at\s+the\s+fork)?)\s+\b(?:onto|into|via)\s+(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BARE_LEADING_ONTO_TARGET_REGEX = Regex(
+        """^(?:onto|into|via)\s+(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val FORK_OR_MANEUVER_TOWARD_TARGET_REGEX = Regex(
+        """^(?:(?:keep|bear|stay|turn|merge|continue|proceed|head|go|drive|follow|enter|make|take)\b[^•|;]*?|(?:(?:on|to|in)\s+)?the\s+(?:slight\s+|sharp\s+)?(?:left|right|middle|center)\b[^•|;]*?|(?:slight|sharp)\s+(?:left|right)\b[^•|;]*?|(?:left|right)(?:\s+(?:lane|lanes|fork|ramp|side)|\s+at\s+the\s+fork)?)\s+\b(?:toward|towards)\s+(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BARE_LEADING_TOWARD_TARGET_REGEX = Regex(
+        """^(?:toward|towards)\s+(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val FORK_OR_MANEUVER_ON_TARGET_REGEX = Regex(
+        """^(?:(?:keep|bear|stay|turn|merge|continue|proceed|head|go|drive|follow|enter|make|take)(?:\s+(?:(?:on|to|in)\s+)?(?:the\s+)?(?:slight\s+|sharp\s+)?(?:left|right|middle|center|straight|north|south|east|west|northeast|northwest|southeast|southwest))?(?:\s+(?:lane|lanes|fork|side))?(?:\s+at\s+the\s+fork)?|(?:(?:on|to|in)\s+)?the\s+(?:slight\s+|sharp\s+)?(?:left|right|middle|center)(?:\s+(?:lane|lanes|fork|side))?(?:\s+at\s+the\s+fork)?|(?:slight|sharp)\s+(?:left|right))\s+on\s+(?!(?:the\s+)?(?:left|right|middle|center|fork)\b)(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TRAILING_TOWARD_CLAUSE_REGEX = Regex(
+        """^(.+?)\s+\b(?:toward|towards)\b\s+.+$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GENERIC_NON_ROAD_TARGET_REGEX = Regex(
+        """^(?:the\s+)?(?:ramp|slip\s+road|fork|roundabout|traffic\s+circle|highway|freeway|motorway|route|exit|ferry|(?:left|right|middle|center)(?:\s+(?:lane|lanes|fork|ramp|side))?|(?:your\s+)?destination)\b.*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CLIPPED_FORK_NO_VERB_PHRASE_REGEX = Regex(
+        """^(?:(?:on|to|in)\s+)?the\s+(?:(slight|sharp)\s+)?(left|right|middle|center)(?:\s+(?:lane|lanes|fork|ramp|side))?(?:\s+at\s+the\s+fork)?(?:\s+(?:onto|into|on|toward|towards|to|via)(?:\s+(?:the\s+)?(?:ramp|slip\s+road|fork|highway|freeway|motorway|route|exit))?)?[.,:;]*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val VERB_FORK_WITHOUT_ROAD_PHRASE_REGEX = Regex(
+        """^(keep|bear|stay|turn|take|merge)\s+(?:(?:on|to|in)\s+)?(?:the\s+)?(?:(slight|sharp)\s+)?(left|right|middle|center|straight)(?:\s+(?:lane|lanes|fork|ramp|side))?(?:\s+at\s+the\s+fork)?(?:\s+(?:onto|into|on|toward|towards|to|via)(?:\s+(?:the\s+)?(?:ramp|slip\s+road|fork|highway|freeway|motorway|route|exit))?)?[.,:;]*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val STANDALONE_MANEUVER_ACTION_PHRASE_REGEX = Regex(
+        """^(?:(?:Keep|Bear|Stay|Turn|Merge)\s+(?:(?:Slight|Sharp)\s+)?(?:Left|Right|Straight)|(?:Slight|Sharp)\s+(?:Left|Right)|Continue|Merge)$""",
+        RegexOption.IGNORE_CASE
+    )
 
     // Leading / trailing house-number helpers
     private val LEADING_HOUSE_NUMBER_REGEX =
@@ -712,12 +786,12 @@ object UniversalRoadFormatter {
     }
 
     private val EMBEDDED_LEADING_ROUTE_TOKEN_REGEX = Regex(
-        """^((?:(?:I|US|C[RH]|CC|SR|FM|RM|(?:$US_STATE_CODES_GROUP)|(?:$CANADA_PROVINCE_CODES_GROUP))-\d{1,4}[A-Za-z]?|(?:C[RH]|CC|SR)\s+\d{1,4}[A-Za-z]?|(?:County|State)\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+\d{1,4}[A-Za-z]?)(?:\s+(?:North|South|East|West|NE|NW|SE|SW|N|S|E|W))?)\s+([A-Za-z].+)$""",
+        """^((?:(?:I|US|C[RH]|CC|SR|FM|RM|(?:$US_STATE_CODES_GROUP)|(?:$CANADA_PROVINCE_CODES_GROUP))-\d{1,4}[A-Za-z]?|(?:C[RH]|CC|SR|Route|Rte\.?)\s+\d{1,4}[A-Za-z]?|(?:County|State)\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+\d{1,4}[A-Za-z]?)(?:\s+(?:North|South|East|West|NE|NW|SE|SW|N|S|E|W))?)\s+([A-Za-z].+)$""",
         RegexOption.IGNORE_CASE
     )
 
     private val EMBEDDED_TRAILING_ROUTE_TOKEN_REGEX = Regex(
-        """^([A-Za-z].+?)\s+((?:(?:I|US|C[RH]|CC|SR|FM|RM|(?:$US_STATE_CODES_GROUP)|(?:$CANADA_PROVINCE_CODES_GROUP))-\d{1,4}[A-Za-z]?|(?:C[RH]|CC|SR)\s+\d{1,4}[A-Za-z]?|(?:County|State)\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+\d{1,4}[A-Za-z]?)(?:\s+(?:North|South|East|West|NE|NW|SE|SW|N|S|E|W))?)$""",
+        """^([A-Za-z].+?)\s+((?:(?:I|US|C[RH]|CC|SR|FM|RM|(?:$US_STATE_CODES_GROUP)|(?:$CANADA_PROVINCE_CODES_GROUP))-\d{1,4}[A-Za-z]?|(?:C[RH]|CC|SR|Route|Rte\.?)\s+\d{1,4}[A-Za-z]?|(?:County|State)\s+(?:Highway|Hwy\.?|Route|Rte\.?|Road|Rd\.?)\s+\d{1,4}[A-Za-z]?)(?:\s+(?:North|South|East|West|NE|NW|SE|SW|N|S|E|W))?)$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -746,6 +820,239 @@ object UniversalRoadFormatter {
     }
 
     /**
+     * Pure-JVM helper extracting the specific target road or route token from a fork or turn
+     * instruction (including malformed/clipped phrases like `"Keep the right onto I-287 E"`,
+     * `"Keep on the right onto (885) Tarrytown Rd"`, or `"the right onto NY-119"`), returning
+     * `""` when no specific target road follows (e.g., `"Keep the right"`, `"the right onto"`,
+     * `"Keep right at the fork"`, `"Keep right onto the ramp"`).
+     */
+    fun extractForkOrManeuverTargetRoad(raw: String?): String {
+        val withoutDest = AddressDisplayFormatter.stripTrailingDestinationClause(raw?.trim().orEmpty())
+        val cleaned = normalizeWhitespace(withoutDest).trimEnd('.', ',', ';', ':')
+        if (cleaned.isEmpty() || AddressDisplayFormatter.isUncommittedPlaceholderStreet(cleaned)) {
+            return ""
+        }
+
+        var usedOntoPreposition = false
+        val rawCandidate = ROUNDABOUT_OR_EXIT_TARGET_REGEX.matchEntire(cleaned)?.groupValues?.getOrNull(1)
+            ?: FORK_OR_MANEUVER_ONTO_TARGET_REGEX.matchEntire(cleaned)?.groupValues?.getOrNull(1)?.also {
+                usedOntoPreposition = true
+            }
+            ?: BARE_LEADING_ONTO_TARGET_REGEX.matchEntire(cleaned)?.groupValues?.getOrNull(1)?.also {
+                usedOntoPreposition = true
+            }
+            ?: FORK_OR_MANEUVER_TOWARD_TARGET_REGEX.matchEntire(cleaned)?.groupValues?.getOrNull(1)
+            ?: BARE_LEADING_TOWARD_TARGET_REGEX.matchEntire(cleaned)?.groupValues?.getOrNull(1)
+            ?: FORK_OR_MANEUVER_ON_TARGET_REGEX.matchEntire(cleaned)?.groupValues?.getOrNull(1)
+            ?: return ""
+
+        var candidate = normalizeWhitespace(rawCandidate).trimEnd('.', ',', ';', ':')
+        if (usedOntoPreposition) {
+            TRAILING_TOWARD_CLAUSE_REGEX.matchEntire(candidate)?.let { m ->
+                val beforeToward = normalizeWhitespace(m.groupValues[1]).trimEnd('.', ',', ';', ':')
+                if (beforeToward.isNotEmpty() && !GENERIC_NON_ROAD_TARGET_REGEX.matches(beforeToward)) {
+                    candidate = beforeToward
+                }
+            }
+        }
+        candidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(candidate)
+        if (candidate.isEmpty() || GENERIC_NON_ROAD_TARGET_REGEX.matches(candidate)) {
+            return ""
+        }
+        val tzbRewritten = normalizeWhitespace(rewriteTappanZeeAliases(candidate))
+        val articleCleaned = stripLeadingTheBeforeCorridor(tzbRewritten)
+        return cleanLeakedParenthesizedSignageAndCoSignedRoutes(articleCleaned)
+            .ifBlank { articleCleaned }
+    }
+
+    /**
+     * Pure-JVM fork/maneuver phrase sanitizer ensuring phrases such as
+     * `"Keep the right onto I-287 E"`, `"Keep on the right onto (885) Tarrytown Rd"`, or
+     * pre-clipped `"the right onto..."` either strip cleanly to their target road/route token
+     * or render a properly capitalized maneuver phrase (`"Keep Right"`, `"Keep Left"`, etc.)
+     * instead of leaking lowercase `"the right onto"`.
+     */
+    fun sanitizeForkAndManeuverPhrase(raw: String?): String {
+        val trimmed = normalizeWhitespace(raw)
+        if (trimmed.isEmpty()) return ""
+        if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(trimmed)) return trimmed
+
+        val extractedTarget = extractForkOrManeuverTargetRoad(trimmed)
+        if (extractedTarget.isNotEmpty()) {
+            return extractedTarget
+        }
+
+        val withoutDest = normalizeWhitespace(
+            AddressDisplayFormatter.stripTrailingDestinationClause(trimmed)
+        ).trimEnd('.', ',', ';', ':')
+
+        CLIPPED_FORK_NO_VERB_PHRASE_REGEX.matchEntire(withoutDest)?.let { m ->
+            val modifier = m.groupValues[1].trim()
+            val side = formatCapitalizedForkSide(m.groupValues[2])
+            return if (modifier.isNotEmpty()) {
+                "${capitalizeWordAscii(modifier)} $side"
+            } else {
+                "Keep $side"
+            }
+        }
+
+        VERB_FORK_WITHOUT_ROAD_PHRASE_REGEX.matchEntire(withoutDest)?.let { m ->
+            val rawVerb = m.groupValues[1].lowercase(Locale.US)
+            val modifier = m.groupValues[2].trim()
+            val side = formatCapitalizedForkSide(m.groupValues[3])
+            val canonicalVerb = when (rawVerb) {
+                "take", "stay", "keep" -> "Keep"
+                "bear" -> "Bear"
+                "turn" -> "Turn"
+                "merge" -> "Merge"
+                else -> capitalizeWordAscii(rawVerb)
+            }
+            return if (modifier.isNotEmpty() && canonicalVerb == "Turn") {
+                "${capitalizeWordAscii(modifier)} $side"
+            } else {
+                "$canonicalVerb $side"
+            }
+        }
+
+        return stripLeadingTheBeforeCorridor(rewriteTappanZeeAliases(trimmed))
+    }
+
+    /**
+     * Pure-JVM cleaner for leaked parenthesized GIS/signage codes and Tri-State co-signed state
+     * routes (e.g., `"(885) Tarrytown Rd"` -> `"Tarrytown Rd • NY-119"`, unwrapping parenthesized
+     * shields like `"(NY-119) Tarrytown Rd"`, dropping leaked codes like `"(987D)"`, and
+     * permanently rewriting Mario Cuomo Bridge / `MCB` variants to `"Tappan Zee Bridge"`).
+     */
+    fun cleanLeakedParenthesizedSignageAndCoSignedRoutes(raw: String?): String {
+        val trimmed = normalizeWhitespace(raw)
+        if (trimmed.isEmpty()) return ""
+        if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(trimmed)) return trimmed
+
+        var working = normalizeWhitespace(rewriteTappanZeeAliases(trimmed))
+        val hasTarrytownRd = TARRYTOWN_RD_REGEX.containsMatchIn(working)
+        val hadParen885 = PARENTHESIZED_885_REGEX.containsMatchIn(working)
+        val initialPartsFor885Check = working.split(SEGMENT_SPLIT_REGEX).map { normalizeWhitespace(it) }
+        val hadBare885Segment = hasTarrytownRd && initialPartsFor885Check.any { BARE_885_SEGMENT_REGEX.matches(it) }
+
+        if (hasTarrytownRd && (hadParen885 || hadBare885Segment)) {
+            working = normalizeWhitespace(PARENTHESIZED_885_REGEX.replace(working, " "))
+            val cleanedParts = working.split(SEGMENT_SPLIT_REGEX)
+                .map { normalizeWhitespace(it) }
+                .filter { it.isNotEmpty() && !BARE_885_SEGMENT_REGEX.matches(it) }
+                .toMutableList()
+            val joinedCheck = cleanedParts.joinToString(" • ")
+            if (!EXPLICIT_119_ROUTE_REGEX.containsMatchIn(joinedCheck)) {
+                cleanedParts.add("NY-119")
+            }
+            working = cleanedParts.joinToString(" • ")
+        }
+
+        if (!working.contains('(')) {
+            return normalizeWhitespace(working)
+        }
+
+        val topSegments = working.split(SEGMENT_SPLIT_REGEX)
+            .map { normalizeWhitespace(it) }
+            .filter { it.isNotEmpty() }
+        if (topSegments.isEmpty()) return ""
+
+        val cleanedSegments = ArrayList<String>(topSegments.size * 2)
+        for (seg in topSegments) {
+            if (!seg.contains('(') || !seg.contains(')')) {
+                cleanedSegments.add(seg)
+                continue
+            }
+            val inners = INLINE_PARENTHETICAL_REGEX.findAll(seg)
+                .map { normalizeWhitespace(rewriteTappanZeeAliases(it.groupValues[1])) }
+                .filter { it.isNotEmpty() }
+                .toList()
+            val outer = normalizeWhitespace(INLINE_PARENTHETICAL_REGEX.replace(seg, " "))
+                .trim(' ', ',', ';', ':', '-', '–', '—', '•', '/')
+                .let { normalizeWhitespace(it) }
+            if (outer.isNotEmpty()) {
+                cleanedSegments.add(outer)
+            }
+            for (inner in inners) {
+                val innerSubs = splitCommaAwareRouteCandidates(inner)
+                for (sub in innerSubs) {
+                    val cleanSub = stripLeadingTheBeforeCorridor(normalizeWhitespace(sub))
+                    if (cleanSub.isEmpty()) continue
+                    when {
+                        parseNonStreetRouteOrAliasSegment(cleanSub) != null ->
+                            cleanedSegments.add(cleanSub)
+                        !LEAKED_PARENTHETICAL_NOISE_REGEX.matches(cleanSub) &&
+                            NAMED_CORRIDOR_WORD_REGEX.containsMatchIn(cleanSub) ->
+                            cleanedSegments.add(cleanSub)
+                    }
+                }
+            }
+        }
+        return cleanedSegments.joinToString(" • ").let { normalizeWhitespace(it) }
+    }
+
+    private fun stripLeadingTheBeforeCorridor(text: String): String {
+        val cleaned = normalizeWhitespace(text)
+        if (!LEADING_THE_ARTICLE_REGEX.containsMatchIn(cleaned)) return cleaned
+        val withoutThe = normalizeWhitespace(LEADING_THE_ARTICLE_REGEX.replace(cleaned, ""))
+        if (withoutThe.isEmpty()) return cleaned
+        return if (
+            parseNonStreetRouteOrAliasSegment(withoutThe) != null ||
+            LEADING_THE_CORRIDOR_SUFFIX_REGEX.containsMatchIn(withoutThe)
+        ) {
+            withoutThe
+        } else {
+            cleaned
+        }
+    }
+
+    private fun formatCapitalizedForkSide(rawSide: String): String =
+        when (rawSide.trim().lowercase(Locale.US)) {
+            "left" -> "Left"
+            "right" -> "Right"
+            "middle", "center", "straight" -> "Straight"
+            else -> capitalizeWordAscii(rawSide.trim())
+        }
+
+    private fun capitalizeWordAscii(word: String): String {
+        if (word.isEmpty()) return ""
+        val lower = word.lowercase(Locale.US)
+        return lower.replaceFirstChar { ch ->
+            if (ch.isLowerCase()) ch.titlecase(Locale.US) else ch.toString()
+        }
+    }
+
+    private fun isStandaloneManeuverActionPhrase(segment: String): Boolean =
+        STANDALONE_MANEUVER_ACTION_PHRASE_REGEX.matches(normalizeWhitespace(segment))
+
+    private fun splitCommaAwareRouteCandidates(segment: String): List<String> {
+        val parts = segment.split(SEGMENT_SPLIT_REGEX)
+            .map { normalizeWhitespace(it) }
+            .filter { it.isNotEmpty() }
+        val out = ArrayList<String>(parts.size * 2)
+        for (part in parts) {
+            if (!part.contains(',')) {
+                out.add(part)
+                continue
+            }
+            val commaTokens = part.split(',')
+                .map { normalizeWhitespace(it) }
+                .filter { it.isNotEmpty() }
+            if (commaTokens.size >= 2 && parseNonStreetRouteOrAliasSegment(commaTokens.first()) != null) {
+                out.addAll(commaTokens)
+            } else if (
+                commaTokens.size == 2 &&
+                parseNonStreetRouteOrAliasSegment(commaTokens[1]) != null &&
+                !CARDINAL_ONLY_REST_REGEX.matches(commaTokens[1])
+            ) {
+                out.addAll(commaTokens)
+            } else {
+                out.add(part)
+            }
+        }
+        return out
+    }
+
+    /**
      * Pure-JVM helper returning `true` when [raw] contains at least one named common-street or
      * named-expressway segment (as opposed to being blank or purely route-shield/route-number tokens
      * such as `"NY-119"`, `"119"`, or `"CH-153"`).
@@ -759,10 +1066,14 @@ object UniversalRoadFormatter {
         if (stateStripped.isEmpty() || AddressDisplayFormatter.isUncommittedPlaceholderStreet(stateStripped)) {
             return false
         }
-        val tzbRewritten = normalizeWhitespace(rewriteTappanZeeAliases(stateStripped))
-        val segments = expandCompoundSegments(tzbRewritten)
+        val forkCleaned = sanitizeForkAndManeuverPhrase(stateStripped)
+        if (forkCleaned.isEmpty() || isStandaloneManeuverActionPhrase(forkCleaned)) {
+            return false
+        }
+        val signageCleaned = cleanLeakedParenthesizedSignageAndCoSignedRoutes(forkCleaned)
+        val segments = expandCompoundSegments(signageCleaned)
         return segments.any { seg ->
-            if (BARE_ROUTE_NUMBER_SEGMENT_REGEX.matches(seg)) {
+            if (BARE_ROUTE_NUMBER_SEGMENT_REGEX.matches(seg) || isStandaloneManeuverActionPhrase(seg)) {
                 false
             } else {
                 parseSegment(seg, preserveHouseNumber)?.tier == SegmentTier.COMMON_STREET
@@ -854,8 +1165,16 @@ object UniversalRoadFormatter {
             )
         }
 
-        val tzbRewritten = normalizeWhitespace(rewriteTappanZeeAliases(stateStripped))
-        val rawSegments = expandCompoundSegments(tzbRewritten)
+        val forkCleaned = sanitizeForkAndManeuverPhrase(stateStripped)
+        val signageCleaned = cleanLeakedParenthesizedSignageAndCoSignedRoutes(
+            forkCleaned.ifBlank { stateStripped }
+        )
+        val rawExpanded = expandCompoundSegments(signageCleaned)
+        val rawSegments = if (rawExpanded.size > 1 && rawExpanded.any { !isStandaloneManeuverActionPhrase(it) }) {
+            rawExpanded.filterNot { isStandaloneManeuverActionPhrase(it) }
+        } else {
+            rawExpanded
+        }
 
         if (rawSegments.isEmpty()) {
             val fallbackText = stateStripped.ifBlank { trimmed }
@@ -1003,61 +1322,43 @@ object UniversalRoadFormatter {
     }
 
     private fun expandCompoundSegments(text: String): List<String> {
-        val initial = text.split(SEGMENT_SPLIT_REGEX)
-            .map { normalizeWhitespace(it) }
-            .filter { it.isNotEmpty() }
+        val cleanedText = cleanLeakedParenthesizedSignageAndCoSignedRoutes(text)
+        if (cleanedText.isEmpty()) return emptyList()
+        val initial = splitCommaAwareRouteCandidates(cleanedText)
         if (initial.isEmpty()) return emptyList()
 
-        val parentheticalExpanded = ArrayList<String>(initial.size * 2)
+        val result = ArrayList<String>(initial.size * 2)
         for (seg in initial) {
-            val parenMatch = PARENTHETICAL_SEGMENT_REGEX.matchEntire(seg)
-            if (parenMatch != null) {
-                val outer = normalizeWhitespace(parenMatch.groupValues[1])
-                val inner = normalizeWhitespace(parenMatch.groupValues[2])
-                if (outer.isNotEmpty()) {
-                    parentheticalExpanded.addAll(
-                        outer.split(SEGMENT_SPLIT_REGEX).map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
-                    )
-                }
-                if (inner.isNotEmpty()) {
-                    parentheticalExpanded.addAll(
-                        inner.split(SEGMENT_SPLIT_REGEX).map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
-                    )
-                }
-            } else {
-                parentheticalExpanded.add(seg)
-            }
-        }
-
-        val result = ArrayList<String>(parentheticalExpanded.size * 2)
-        for (seg in parentheticalExpanded) {
-            result.addAll(splitEmbeddedRouteAndStreetSegment(seg))
+            val sanitizedSeg = sanitizeForkAndManeuverPhrase(seg).ifBlank { seg }
+            result.addAll(splitEmbeddedRouteAndStreetSegment(sanitizedSeg))
         }
         return result
     }
 
-    private fun splitEmbeddedRouteAndStreetSegment(seg: String): List<String> {
-        val cleaned = normalizeWhitespace(seg)
+    private fun splitEmbeddedRouteAndStreetSegment(seg: String, depth: Int = 0): List<String> {
+        val cleaned = stripLeadingTheBeforeCorridor(normalizeWhitespace(seg))
         if (cleaned.isEmpty()) return emptyList()
-        if (parseNonStreetRouteOrAliasSegment(cleaned) != null) {
+        if (parseNonStreetRouteOrAliasSegment(cleaned) != null || depth >= 3) {
             return listOf(cleaned)
         }
         EMBEDDED_LEADING_ROUTE_TOKEN_REGEX.matchEntire(cleaned)?.let { m ->
             val routePart = normalizeWhitespace(m.groupValues[1])
             val streetPart = normalizeWhitespace(m.groupValues[2])
             if (isPlausibleSplitStreetRemainder(streetPart) &&
+                !isStandaloneManeuverActionPhrase(streetPart) &&
                 parseNonStreetRouteOrAliasSegment(routePart) != null
             ) {
-                return listOf(routePart, streetPart)
+                return listOf(routePart) + splitEmbeddedRouteAndStreetSegment(streetPart, depth + 1)
             }
         }
         EMBEDDED_TRAILING_ROUTE_TOKEN_REGEX.matchEntire(cleaned)?.let { m ->
             val streetPart = normalizeWhitespace(m.groupValues[1])
             val routePart = normalizeWhitespace(m.groupValues[2])
             if (isPlausibleSplitStreetRemainder(streetPart) &&
+                !isStandaloneManeuverActionPhrase(streetPart) &&
                 parseNonStreetRouteOrAliasSegment(routePart) != null
             ) {
-                return listOf(streetPart, routePart)
+                return splitEmbeddedRouteAndStreetSegment(streetPart, depth + 1) + listOf(routePart)
             }
         }
         return listOf(cleaned)
@@ -1253,8 +1554,15 @@ object UniversalRoadFormatter {
         specs: List<NamedAliasSpec>,
         tier: SegmentTier
     ): ParsedSegment? {
+        val candidateWithoutArticle = normalizeWhitespace(LEADING_THE_ARTICLE_REGEX.replace(cleaned, ""))
         for (spec in specs) {
-            val match = spec.pattern.matchEntire(cleaned) ?: continue
+            val match = spec.pattern.matchEntire(cleaned)
+                ?: (if (candidateWithoutArticle.isNotEmpty() && candidateWithoutArticle != cleaned) {
+                    spec.pattern.matchEntire(candidateWithoutArticle)
+                } else {
+                    null
+                })
+                ?: continue
             val dir = abbreviateDirection(match.groupValues.getOrNull(1))
             val dirSuffix = if (dir != null) " $dir" else ""
             val badge = RouteBadgeToken(

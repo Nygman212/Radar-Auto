@@ -435,7 +435,8 @@ data class VehicleProfile(
     val aaBottomTrimDp: Int = 0,
     val aaDialogOffsetXDp: Int = 0,
     val aaDialogOffsetYDp: Int = 0,
-    val aaAutoWingConfirmed: Boolean = false
+    val aaAutoWingConfirmed: Boolean = false,
+    val aaCarVerticalAnchorPct: Int = 68
 ) {
     fun resolvedEvEfficiencyUnit(useMetricUnits: Boolean): EvEfficiencyUnit =
         EvEfficiencyUnit.resolve(evEfficiencyUnit, useMetricUnits)
@@ -469,7 +470,8 @@ data class VehicleProfile(
         bottomTrimDp = aaBottomTrimDp,
         dialogOffsetXDp = aaDialogOffsetXDp,
         dialogOffsetYDp = aaDialogOffsetYDp,
-        autoWingConfirmed = aaAutoWingConfirmed
+        autoWingConfirmed = aaAutoWingConfirmed,
+        carVerticalAnchorPct = aaCarVerticalAnchorPct
     ).normalized()
 
     fun withAaDisplayConfig(config: AaVehicleDisplayConfig): VehicleProfile {
@@ -484,7 +486,8 @@ data class VehicleProfile(
             aaBottomTrimDp = norm.bottomTrimDp,
             aaDialogOffsetXDp = norm.dialogOffsetXDp,
             aaDialogOffsetYDp = norm.dialogOffsetYDp,
-            aaAutoWingConfirmed = norm.autoWingConfirmed
+            aaAutoWingConfirmed = norm.autoWingConfirmed,
+            aaCarVerticalAnchorPct = norm.carVerticalAnchorPct
         )
     }
 
@@ -1658,129 +1661,144 @@ object VehicleProfileClassifier {
  */
 object VehicleProfileJsonCodec {
 
-    fun encode(profiles: Map<String, VehicleProfile>): String {
-        val arr = JSONArray()
+    internal fun encodeToValArray(profiles: Map<String, VehicleProfile>): PureAaJson.Val.Arr {
+        val items = ArrayList<PureAaJson.Val>(profiles.size)
         profiles.values.forEach { p ->
-            val obj = JSONObject()
-            obj.put("id", p.id)
-            obj.put("displayName", p.displayName)
-            obj.put("avatarModel", p.avatarModel.name)
-            obj.put("paintColor", p.effectivePaintColor.name)
-            obj.put("stripeStyle", p.effectiveStripeStyle.name)
-            obj.put("stripeColor", p.effectiveStripeStyle.name)
-            obj.put("clusterTelemetryMode", p.clusterTelemetryMode.name)
-            p.bluetoothAddress?.let { obj.put("bluetoothAddress", it) }
-            p.bluetoothName?.let { obj.put("bluetoothName", it) }
-            p.carMake?.let { obj.put("carMake", it) }
-            p.carModel?.let { obj.put("carModel", it) }
-            p.carYear?.let { obj.put("carYear", it) }
-            obj.put("isBuiltInPreset", p.isBuiltInPreset)
-            obj.put("mustangBodyStyle", p.mustangBodyStyle.name)
-            obj.put("convertibleSoftTopColor", p.convertibleSoftTopColor.name)
-            obj.put("softTopColor", p.convertibleSoftTopColor.name)
-            obj.put("convertibleInteriorColor", p.convertibleInteriorColor.name)
-            obj.put("interiorColor", p.convertibleInteriorColor.name)
-            obj.put("convertibleRoofMode", p.convertibleRoofMode.name)
-            obj.put("roofMode", p.convertibleRoofMode.name)
-            val clampedTemp = p.convertibleMinTempF.coerceIn(
-                VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
-                VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
-            )
-            obj.put("convertibleMinTempF", clampedTemp)
-            obj.put("openRoofMinTempF", clampedTemp)
-            obj.put("flexRoofFinish", p.flexRoofFinish.name)
-            obj.put("flexRoofRails", p.flexRoofRails.name)
-            obj.put("roofRails", p.flexRoofRails.name)
-            obj.put("lucidRoofStyle", p.lucidRoofStyle.name)
-            obj.put("lucidRoofArchTrim", p.lucidRoofArchTrim.name)
-            obj.put("mysteryVehicleVariant", p.mysteryVehicleVariant.name)
-            obj.put("mysteryTestAnimationsEnabled", p.mysteryTestAnimationsEnabled)
-            obj.put("genericRoofStyle", p.genericRoofStyle.name)
-            obj.put("sunroofPanelType", p.sunroofPanelType.name)
-            obj.put("roofCargoBoxStyle", p.roofCargoBoxStyle.name)
-            obj.put("headlightTemp", p.headlightTemp.name)
-            obj.put("pickupCabStyle", p.pickupCabStyle.name)
-            obj.put("pickupBedLength", p.pickupBedLength.name)
-            obj.put("specialModEnabled", p.specialModEnabled)
-            obj.put("riderHelmetColor", p.riderHelmetColor.name)
-            p.normalizedCustomBodyColorHex?.let {
-                obj.put("customBodyColorHex", it)
-                obj.put("customPaintHex", it)
+            val obj = PureAaJson.buildObj {
+                put("id", p.id)
+                put("displayName", p.displayName)
+                put("avatarModel", p.avatarModel.name)
+                put("paintColor", p.effectivePaintColor.name)
+                put("stripeStyle", p.effectiveStripeStyle.name)
+                put("stripeColor", p.effectiveStripeStyle.name)
+                put("clusterTelemetryMode", p.clusterTelemetryMode.name)
+                p.bluetoothAddress?.let { put("bluetoothAddress", it) }
+                p.bluetoothName?.let { put("bluetoothName", it) }
+                p.carMake?.let { put("carMake", it) }
+                p.carModel?.let { put("carModel", it) }
+                p.carYear?.let { put("carYear", it) }
+                put("isBuiltInPreset", p.isBuiltInPreset)
+                put("mustangBodyStyle", p.mustangBodyStyle.name)
+                put("convertibleSoftTopColor", p.convertibleSoftTopColor.name)
+                put("softTopColor", p.convertibleSoftTopColor.name)
+                put("convertibleInteriorColor", p.convertibleInteriorColor.name)
+                put("interiorColor", p.convertibleInteriorColor.name)
+                put("convertibleRoofMode", p.convertibleRoofMode.name)
+                put("roofMode", p.convertibleRoofMode.name)
+                val clampedTemp = p.convertibleMinTempF.coerceIn(
+                    VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
+                    VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
+                )
+                put("convertibleMinTempF", clampedTemp)
+                put("openRoofMinTempF", clampedTemp)
+                put("flexRoofFinish", p.flexRoofFinish.name)
+                put("flexRoofRails", p.flexRoofRails.name)
+                put("roofRails", p.flexRoofRails.name)
+                put("lucidRoofStyle", p.lucidRoofStyle.name)
+                put("lucidRoofArchTrim", p.lucidRoofArchTrim.name)
+                put("mysteryVehicleVariant", p.mysteryVehicleVariant.name)
+                put("mysteryTestAnimationsEnabled", p.mysteryTestAnimationsEnabled)
+                put("genericRoofStyle", p.genericRoofStyle.name)
+                put("sunroofPanelType", p.sunroofPanelType.name)
+                put("roofCargoBoxStyle", p.roofCargoBoxStyle.name)
+                put("headlightTemp", p.headlightTemp.name)
+                put("pickupCabStyle", p.pickupCabStyle.name)
+                put("pickupBedLength", p.pickupBedLength.name)
+                put("specialModEnabled", p.specialModEnabled)
+                put("riderHelmetColor", p.riderHelmetColor.name)
+                p.normalizedCustomBodyColorHex?.let {
+                    put("customBodyColorHex", it)
+                    put("customPaintHex", it)
+                }
+                p.normalizedCustomStripeColorHex?.let {
+                    put("customStripeColorHex", it)
+                    put("customStripeHex", it)
+                }
+                put("paintFinish", p.paintFinish.name)
+                put("reactiveBrakeLightsEnabled", p.reactiveBrakeLightsEnabled)
+                put("reactiveAlertHaloMode", p.reactiveAlertHaloMode.name)
+                put("reactiveSlipstreamEnabled", p.reactiveSlipstreamEnabled)
+                put(
+                    "reactiveSlipstreamMinMph",
+                    VehicleAvatarAppearance.normalizeSlipstreamMinMph(p.reactiveSlipstreamMinMph)
+                )
+                put("hasCustomName", p.hasCustomName)
+                put("isRentalGuest", p.isRentalGuest)
+                put("mapIconScale", p.effectiveMapIconScale().toDouble())
+                put("hazardIconScale", p.effectiveHazardIconScale().toDouble())
+                put("sortOrder", p.sortOrder)
+                if (p.lastConnectedAtMs > 0L) {
+                    put("lastConnectedAtMs", p.lastConnectedAtMs)
+                }
+                p.lastDetectorUsed?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    put("lastDetectorUsed", it)
+                }
+                p.associatedDetectorAddress?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    put("associatedDetectorAddress", it)
+                }
+                val evConfig = p.toEvConfig()
+                evConfig.isElectricVehicle?.let { put("isElectricVehicle", it) }
+                put("evAmberRangeMiles", evConfig.evAmberRangeMiles)
+                put("evRedRangeMiles", evConfig.evRedRangeMiles)
+                evConfig.evUsableBatteryKwh?.let { put("evUsableBatteryKwh", it) }
+                put("evBaselineMiPerKwh", evConfig.evBaselineMiPerKwh)
+                p.evRollingMilesPerPercent?.takeIf {
+                    it.isFinite() &&
+                        it in EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
+                }?.let { put("evRollingMilesPerPercent", it) }
+                p.lastKnownEvBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }?.let {
+                    put("lastKnownEvBatteryPercent", it.toDouble())
+                }
+                if (p.lastKnownEvBatteryUpdatedAtMs > 0L) {
+                    put("lastKnownEvBatteryUpdatedAtMs", p.lastKnownEvBatteryUpdatedAtMs)
+                }
+                p.evEfficiencyUnit?.let { put("evEfficiencyUnit", it.name) }
+                put("homeGarageParkingOrientation", p.homeGarageParkingOrientation.name)
+                put("homeGarageOrientationPrompted", p.homeGarageOrientationPrompted)
+                val aaDisplayConfig = p.toAaDisplayConfig()
+                put("aaDisplayShapeOverride", aaDisplayConfig.shapeOverride.name)
+                put("aaSessionBarMode", aaDisplayConfig.sessionBarMode.name)
+                put("aaRightControlsLayout", aaDisplayConfig.rightControlsLayout.name)
+                put("aaTopTrimDp", aaDisplayConfig.topTrimDp)
+                put("aaLeftTrimDp", aaDisplayConfig.leftTrimDp)
+                put("aaRightTrimDp", aaDisplayConfig.rightTrimDp)
+                put("aaBottomTrimDp", aaDisplayConfig.bottomTrimDp)
+                put("aaDialogOffsetXDp", aaDisplayConfig.dialogOffsetXDp)
+                put("aaDialogOffsetYDp", aaDisplayConfig.dialogOffsetYDp)
+                put("aaAutoWingConfirmed", aaDisplayConfig.autoWingConfirmed)
+                put("aaCarVerticalAnchorPct", aaDisplayConfig.carVerticalAnchorPct)
             }
-            p.normalizedCustomStripeColorHex?.let {
-                obj.put("customStripeColorHex", it)
-                obj.put("customStripeHex", it)
-            }
-            obj.put("paintFinish", p.paintFinish.name)
-            obj.put("reactiveBrakeLightsEnabled", p.reactiveBrakeLightsEnabled)
-            obj.put("reactiveAlertHaloMode", p.reactiveAlertHaloMode.name)
-            obj.put("reactiveSlipstreamEnabled", p.reactiveSlipstreamEnabled)
-            obj.put("reactiveSlipstreamMinMph", VehicleAvatarAppearance.normalizeSlipstreamMinMph(p.reactiveSlipstreamMinMph))
-            obj.put("hasCustomName", p.hasCustomName)
-            obj.put("isRentalGuest", p.isRentalGuest)
-            obj.put("mapIconScale", p.effectiveMapIconScale().toDouble())
-            obj.put("hazardIconScale", p.effectiveHazardIconScale().toDouble())
-            obj.put("sortOrder", p.sortOrder)
-            if (p.lastConnectedAtMs > 0L) {
-                obj.put("lastConnectedAtMs", p.lastConnectedAtMs)
-            }
-            p.lastDetectorUsed?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                obj.put("lastDetectorUsed", it)
-            }
-            p.associatedDetectorAddress?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                obj.put("associatedDetectorAddress", it)
-            }
-            val evConfig = p.toEvConfig()
-            evConfig.isElectricVehicle?.let { obj.put("isElectricVehicle", it) }
-            obj.put("evAmberRangeMiles", evConfig.evAmberRangeMiles)
-            obj.put("evRedRangeMiles", evConfig.evRedRangeMiles)
-            evConfig.evUsableBatteryKwh?.let { obj.put("evUsableBatteryKwh", it) }
-            obj.put("evBaselineMiPerKwh", evConfig.evBaselineMiPerKwh)
-            p.evRollingMilesPerPercent?.takeIf {
-                it.isFinite() &&
-                    it in EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
-            }?.let { obj.put("evRollingMilesPerPercent", it) }
-            p.lastKnownEvBatteryPercent?.takeIf { it.isFinite() && it in 0f..100f }?.let {
-                obj.put("lastKnownEvBatteryPercent", it.toDouble())
-            }
-            if (p.lastKnownEvBatteryUpdatedAtMs > 0L) {
-                obj.put("lastKnownEvBatteryUpdatedAtMs", p.lastKnownEvBatteryUpdatedAtMs)
-            }
-            p.evEfficiencyUnit?.let { obj.put("evEfficiencyUnit", it.name) }
-            obj.put("homeGarageParkingOrientation", p.homeGarageParkingOrientation.name)
-            obj.put("homeGarageOrientationPrompted", p.homeGarageOrientationPrompted)
-            val aaDisplayConfig = p.toAaDisplayConfig()
-            obj.put("aaDisplayShapeOverride", aaDisplayConfig.shapeOverride.name)
-            obj.put("aaSessionBarMode", aaDisplayConfig.sessionBarMode.name)
-            obj.put("aaRightControlsLayout", aaDisplayConfig.rightControlsLayout.name)
-            obj.put("aaTopTrimDp", aaDisplayConfig.topTrimDp)
-            obj.put("aaLeftTrimDp", aaDisplayConfig.leftTrimDp)
-            obj.put("aaRightTrimDp", aaDisplayConfig.rightTrimDp)
-            obj.put("aaBottomTrimDp", aaDisplayConfig.bottomTrimDp)
-            obj.put("aaDialogOffsetXDp", aaDisplayConfig.dialogOffsetXDp)
-            obj.put("aaDialogOffsetYDp", aaDisplayConfig.dialogOffsetYDp)
-            obj.put("aaAutoWingConfirmed", aaDisplayConfig.autoWingConfirmed)
-            arr.put(obj)
+            items.add(obj)
         }
-        return arr.toString()
+        return PureAaJson.Val.Arr(items)
     }
 
+    fun encode(profiles: Map<String, VehicleProfile>): String =
+        PureAaJson.stringifyCompact(encodeToValArray(profiles))
+
     fun decode(rawJson: String?): Map<String, VehicleProfile> {
-        if (rawJson.isNullOrBlank()) return emptyMap()
+        val trimmed = rawJson?.trimStart('\uFEFF')?.trim().orEmpty()
+        if (trimmed.isEmpty()) return emptyMap()
         return runCatching {
-            val arr = JSONArray(rawJson)
+            val arr = PureAaJson.parseArray(trimmed) ?: return emptyMap()
+            decodeArray(arr)
+        }.getOrElse { emptyMap() }
+    }
+
+    internal fun decodeArray(arr: PureAaJson.Val.Arr): Map<String, VehicleProfile> {
+        return runCatching {
             val result = LinkedHashMap<String, VehicleProfile>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id").trim()
+            for ((i, elem) in arr.items.withIndex()) {
+                val obj = elem as? PureAaJson.Val.Obj ?: continue
+                val id = obj.lenientString("id").trim()
                 if (id.isEmpty()) continue
-                val rawModelToken = obj.optString("avatarModel")
+                val rawModelToken = obj.lenientString("avatarModel")
                 val model = VehicleAvatarModel.fromStorageName(rawModelToken)
-                val rawCustomBodyHex = obj.optString("customBodyColorHex").ifBlank {
-                    obj.optString("customPaintHex")
+                val rawCustomBodyHex = obj.lenientString("customBodyColorHex").ifBlank {
+                    obj.lenientString("customPaintHex")
                 }
                 val normalizedBodyHex = CustomColorHexUtils.normalizeHex(rawCustomBodyHex)
-                val parsedPaintColor = VehiclePaintColor.fromStorageName(obj.optString("paintColor"))
+                val parsedPaintColor = VehiclePaintColor.fromStorageName(obj.lenientString("paintColor"))
                 val color = if (parsedPaintColor == VehiclePaintColor.CUSTOM || normalizedBodyHex != null) {
                     VehiclePaintColor.CUSTOM
                 } else {
@@ -1789,16 +1807,16 @@ object VehicleProfileJsonCodec {
                         paintColor = parsedPaintColor
                     )
                 }
-                val rawCustomStripeHex = obj.optString("customStripeColorHex").ifBlank {
-                    obj.optString("customStripeHex")
+                val rawCustomStripeHex = obj.lenientString("customStripeColorHex").ifBlank {
+                    obj.lenientString("customStripeHex")
                 }
                 val normalizedStripeHex = if (model.supportsStripes) {
                     CustomColorHexUtils.normalizeHex(rawCustomStripeHex)
                 } else {
                     null
                 }
-                val rawStripeToken = obj.optString("stripeStyle").ifBlank {
-                    obj.optString("stripeColor")
+                val rawStripeToken = obj.lenientString("stripeStyle").ifBlank {
+                    obj.lenientString("stripeColor")
                 }
                 val parsedStripe = VehicleStripeStyle.fromStorageName(rawStripeToken)
                 val stripe = if (!model.supportsStripes) {
@@ -1811,11 +1829,11 @@ object VehicleProfileJsonCodec {
                         stripe = parsedStripe
                     )
                 }
-                val paintFinish = PaintFinish.fromStorageName(obj.optString("paintFinish"))
-                val clusterMode = ClusterTelemetryMode.fromStorageName(obj.optString("clusterTelemetryMode"))
-                val mysteryVariant = MysteryVehicleVariant.fromStorageName(obj.optString("mysteryVehicleVariant"))
-                val bluetoothName = obj.optString("bluetoothName").trim().ifEmpty { null }
-                val rawDisplayName = obj.optString("displayName").trim()
+                val paintFinish = PaintFinish.fromStorageName(obj.lenientString("paintFinish"))
+                val clusterMode = ClusterTelemetryMode.fromStorageName(obj.lenientString("clusterTelemetryMode"))
+                val mysteryVariant = MysteryVehicleVariant.fromStorageName(obj.lenientString("mysteryVehicleVariant"))
+                val bluetoothName = obj.lenientString("bluetoothName").trim().ifEmpty { null }
+                val rawDisplayName = obj.lenientString("displayName").trim()
                 val migratedDisplayName = when (rawDisplayName) {
                     "Generic Sedan" -> VehicleAvatarModel.SEDAN.displayName
                     "Generic SUV" -> VehicleAvatarModel.SUV_4X4.displayName
@@ -1827,80 +1845,80 @@ object VehicleProfileJsonCodec {
                     }
                     else -> rawDisplayName
                 }
-                val hasCustomName = if (obj.has("hasCustomName") && !obj.isNull("hasCustomName")) {
-                    obj.optBoolean("hasCustomName", false) &&
+                val hasCustomName = if (obj.hasNonNull("hasCustomName")) {
+                    obj.lenientBoolean("hasCustomName", false) &&
                         !VehicleProfile.isAutoGeneratedOrArchetypeName(migratedDisplayName, bluetoothName)
                 } else {
                     !VehicleProfile.isAutoGeneratedOrArchetypeName(migratedDisplayName, bluetoothName)
                 }
-                val year = if (obj.has("carYear") && !obj.isNull("carYear")) {
-                    obj.optInt("carYear", 0).takeIf { it > 1990 }
+                val year = if (obj.hasNonNull("carYear")) {
+                    obj.lenientInt("carYear", 0).takeIf { it > 1990 }
                 } else {
                     null
                 }
-                val rawInteriorToken = obj.optString("convertibleInteriorColor").ifBlank {
-                    obj.optString("interiorColor")
+                val rawInteriorToken = obj.lenientString("convertibleInteriorColor").ifBlank {
+                    obj.lenientString("interiorColor")
                 }
                 val interiorColor = ConvertibleInteriorColor.fromStorageName(
                     rawInteriorToken.takeIf { it.isNotBlank() }
                 ) ?: ConvertibleInteriorColor.defaultForModel(model)
-                val rawSoftTopToken = obj.optString("convertibleSoftTopColor").ifBlank {
-                    obj.optString("softTopColor")
+                val rawSoftTopToken = obj.lenientString("convertibleSoftTopColor").ifBlank {
+                    obj.lenientString("softTopColor")
                 }
-                val rawRoofModeToken = obj.optString("convertibleRoofMode").ifBlank {
-                    obj.optString("roofMode")
+                val rawRoofModeToken = obj.lenientString("convertibleRoofMode").ifBlank {
+                    obj.lenientString("roofMode")
                 }
-                val minTemp = (if (obj.has("convertibleMinTempF")) {
-                    obj.optInt("convertibleMinTempF", VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F)
+                val minTemp = (if (obj.hasKey("convertibleMinTempF")) {
+                    obj.lenientInt("convertibleMinTempF", VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F)
                 } else {
-                    obj.optInt("openRoofMinTempF", VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F)
+                    obj.lenientInt("openRoofMinTempF", VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F)
                 }).coerceIn(
                     VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
                     VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
                 )
-                val rawRailsToken = obj.optString("flexRoofRails").ifBlank {
-                    obj.optString("roofRails")
+                val rawRailsToken = obj.lenientString("flexRoofRails").ifBlank {
+                    obj.lenientString("roofRails")
                 }
-                val rawScale = if (obj.has("mapIconScale") && !obj.isNull("mapIconScale")) {
-                    obj.optDouble("mapIconScale", VehicleProfile.defaultMapIconScaleForModel(model).toDouble()).toFloat()
+                val rawScale = if (obj.hasNonNull("mapIconScale")) {
+                    obj.lenientDouble("mapIconScale", VehicleProfile.defaultMapIconScaleForModel(model).toDouble()).toFloat()
                 } else {
                     VehicleProfile.defaultMapIconScaleForModel(model)
                 }
-                val rawHazardScale = if (obj.has("hazardIconScale") && !obj.isNull("hazardIconScale")) {
-                    obj.optDouble("hazardIconScale", VehicleProfile.DEFAULT_HAZARD_ICON_SCALE.toDouble()).toFloat()
+                val rawHazardScale = if (obj.hasNonNull("hazardIconScale")) {
+                    obj.lenientDouble("hazardIconScale", VehicleProfile.DEFAULT_HAZARD_ICON_SCALE.toDouble()).toFloat()
                 } else {
                     VehicleProfile.DEFAULT_HAZARD_ICON_SCALE
                 }
-                val sortOrder = if (obj.has("sortOrder") && !obj.isNull("sortOrder")) {
-                    obj.optInt("sortOrder", i)
+                val sortOrder = if (obj.hasNonNull("sortOrder")) {
+                    obj.lenientInt("sortOrder", i)
                 } else {
                     i
                 }
-                val lastConnectedAtMs = obj.optLong("lastConnectedAtMs", 0L).coerceAtLeast(0L)
-                val lastDetectorUsed = obj.optString("lastDetectorUsed").trim().ifEmpty { null }
-                val associatedDetectorAddress = obj.optString("associatedDetectorAddress").trim().ifEmpty { null }
-                val parsedIsElectric: Boolean? = if (obj.has("isElectricVehicle") && !obj.isNull("isElectricVehicle")) {
-                    obj.optBoolean("isElectricVehicle")
+                val lastConnectedAtMs = obj.lenientLong("lastConnectedAtMs", 0L).coerceAtLeast(0L)
+                val lastDetectorUsed = obj.lenientString("lastDetectorUsed").trim().ifEmpty { null }
+                val associatedDetectorAddress = obj.lenientString("associatedDetectorAddress").trim().ifEmpty { null }
+                val parsedIsElectric: Boolean? = if (obj.hasNonNull("isElectricVehicle")) {
+                    obj.lenientBoolean("isElectricVehicle", false)
                 } else {
                     null
                 }
-                val parsedEvAmber = if (obj.has("evAmberRangeMiles") && !obj.isNull("evAmberRangeMiles")) {
-                    obj.optInt("evAmberRangeMiles", EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES)
+                val parsedEvAmber = if (obj.hasNonNull("evAmberRangeMiles")) {
+                    obj.lenientInt("evAmberRangeMiles", EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES)
                 } else {
                     EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES
                 }
-                val parsedEvRed = if (obj.has("evRedRangeMiles") && !obj.isNull("evRedRangeMiles")) {
-                    obj.optInt("evRedRangeMiles", EvVehicleConfig.DEFAULT_RED_RANGE_MILES)
+                val parsedEvRed = if (obj.hasNonNull("evRedRangeMiles")) {
+                    obj.lenientInt("evRedRangeMiles", EvVehicleConfig.DEFAULT_RED_RANGE_MILES)
                 } else {
                     EvVehicleConfig.DEFAULT_RED_RANGE_MILES
                 }
-                val parsedEvUsableKwh: Double? = if (obj.has("evUsableBatteryKwh") && !obj.isNull("evUsableBatteryKwh")) {
-                    obj.optDouble("evUsableBatteryKwh", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+                val parsedEvUsableKwh: Double? = if (obj.hasNonNull("evUsableBatteryKwh")) {
+                    obj.lenientDouble("evUsableBatteryKwh", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
                 } else {
                     null
                 }
-                val parsedEvBaseline = if (obj.has("evBaselineMiPerKwh") && !obj.isNull("evBaselineMiPerKwh")) {
-                    obj.optDouble("evBaselineMiPerKwh", EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH)
+                val parsedEvBaseline = if (obj.hasNonNull("evBaselineMiPerKwh")) {
+                    obj.lenientDouble("evBaselineMiPerKwh", EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH)
                 } else {
                     EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH
                 }
@@ -1911,42 +1929,62 @@ object VehicleProfileJsonCodec {
                     evUsableBatteryKwh = parsedEvUsableKwh,
                     evBaselineMiPerKwh = parsedEvBaseline
                 ).normalized()
-                val parsedEvRollingMiPerPct: Double? = if (obj.has("evRollingMilesPerPercent") && !obj.isNull("evRollingMilesPerPercent")) {
-                    obj.optDouble("evRollingMilesPerPercent", Double.NaN).takeIf {
+                val parsedEvRollingMiPerPct: Double? = if (obj.hasNonNull("evRollingMilesPerPercent")) {
+                    obj.lenientDouble("evRollingMilesPerPercent", Double.NaN).takeIf {
                         it.isFinite() &&
                             it in EvRangeEstimator.MIN_PLAUSIBLE_MILES_PER_PERCENT..EvRangeEstimator.MAX_PLAUSIBLE_MILES_PER_PERCENT
                     }
                 } else {
                     null
                 }
-                val parsedLastKnownEvBattPct: Float? = if (obj.has("lastKnownEvBatteryPercent") && !obj.isNull("lastKnownEvBatteryPercent")) {
-                    obj.optDouble("lastKnownEvBatteryPercent", Double.NaN).takeIf {
+                val parsedLastKnownEvBattPct: Float? = if (obj.hasNonNull("lastKnownEvBatteryPercent")) {
+                    obj.lenientDouble("lastKnownEvBatteryPercent", Double.NaN).takeIf {
                         it.isFinite() && it in 0.0..100.0
                     }?.toFloat()
                 } else {
                     null
                 }
-                val parsedLastKnownEvBattAtMs: Long = obj.optLong("lastKnownEvBatteryUpdatedAtMs", 0L).coerceAtLeast(0L)
-                val parsedEvEfficiencyUnit: EvEfficiencyUnit? = if (obj.has("evEfficiencyUnit") && !obj.isNull("evEfficiencyUnit")) {
-                    EvEfficiencyUnit.fromStorageName(obj.optString("evEfficiencyUnit"))
+                val parsedLastKnownEvBattAtMs: Long = obj.lenientLong("lastKnownEvBatteryUpdatedAtMs", 0L).coerceAtLeast(0L)
+                val parsedEvEfficiencyUnit: EvEfficiencyUnit? = if (obj.hasNonNull("evEfficiencyUnit")) {
+                    EvEfficiencyUnit.fromStorageName(obj.lenientString("evEfficiencyUnit"))
                 } else {
                     null
                 }
                 val parsedHomeGarageOrientation: HomeGarageParkingOrientation =
-                    HomeGarageParkingOrientation.fromStorageName(obj.optString("homeGarageParkingOrientation"))
+                    HomeGarageParkingOrientation.fromStorageName(obj.lenientString("homeGarageParkingOrientation"))
                 val parsedHomeGarageOrientationPrompted: Boolean =
-                    obj.optBoolean("homeGarageOrientationPrompted", false)
+                    obj.lenientBoolean("homeGarageOrientationPrompted", false)
+                val nestedAaObj = obj.fields["aaDisplayConfig"] as? PureAaJson.Val.Obj
+                val parsedAaCarVerticalAnchorPct = when {
+                    obj.hasNonNull("aaCarVerticalAnchorPct") ->
+                        obj.lenientInt(
+                            "aaCarVerticalAnchorPct",
+                            AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+                        )
+                    obj.hasNonNull("carVerticalAnchorPct") ->
+                        obj.lenientInt(
+                            "carVerticalAnchorPct",
+                            AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+                        )
+                    nestedAaObj != null && nestedAaObj.hasNonNull("carVerticalAnchorPct") ->
+                        nestedAaObj.lenientInt(
+                            "carVerticalAnchorPct",
+                            AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+                        )
+                    else -> AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+                }
                 val parsedAaDisplayConfig = AaVehicleDisplayConfig(
-                    shapeOverride = AaDisplayShapeOverride.fromStorageName(obj.optString("aaDisplayShapeOverride")),
-                    sessionBarMode = AaSessionBarMode.fromStorageName(obj.optString("aaSessionBarMode")),
-                    rightControlsLayout = AaRightControlsLayout.fromStorageName(obj.optString("aaRightControlsLayout")),
-                    topTrimDp = obj.optInt("aaTopTrimDp", 0),
-                    leftTrimDp = obj.optInt("aaLeftTrimDp", 0),
-                    rightTrimDp = obj.optInt("aaRightTrimDp", 0),
-                    bottomTrimDp = obj.optInt("aaBottomTrimDp", 0),
-                    dialogOffsetXDp = obj.optInt("aaDialogOffsetXDp", 0),
-                    dialogOffsetYDp = obj.optInt("aaDialogOffsetYDp", 0),
-                    autoWingConfirmed = obj.optBoolean("aaAutoWingConfirmed", false)
+                    shapeOverride = AaDisplayShapeOverride.fromStorageName(obj.lenientString("aaDisplayShapeOverride")),
+                    sessionBarMode = AaSessionBarMode.fromStorageName(obj.lenientString("aaSessionBarMode")),
+                    rightControlsLayout = AaRightControlsLayout.fromStorageName(obj.lenientString("aaRightControlsLayout")),
+                    topTrimDp = obj.lenientInt("aaTopTrimDp", 0),
+                    leftTrimDp = obj.lenientInt("aaLeftTrimDp", 0),
+                    rightTrimDp = obj.lenientInt("aaRightTrimDp", 0),
+                    bottomTrimDp = obj.lenientInt("aaBottomTrimDp", 0),
+                    dialogOffsetXDp = obj.lenientInt("aaDialogOffsetXDp", 0),
+                    dialogOffsetYDp = obj.lenientInt("aaDialogOffsetYDp", 0),
+                    autoWingConfirmed = obj.lenientBoolean("aaAutoWingConfirmed", false),
+                    carVerticalAnchorPct = parsedAaCarVerticalAnchorPct
                 ).normalized()
                 result[id] = VehicleProfile(
                     id = id,
@@ -1955,31 +1993,31 @@ object VehicleProfileJsonCodec {
                     paintColor = color,
                     stripeStyle = stripe,
                     clusterTelemetryMode = clusterMode,
-                    bluetoothAddress = obj.optString("bluetoothAddress").trim().ifEmpty { null },
+                    bluetoothAddress = obj.lenientString("bluetoothAddress").trim().ifEmpty { null },
                     bluetoothName = bluetoothName,
-                    carMake = obj.optString("carMake").trim().ifEmpty { null },
-                    carModel = obj.optString("carModel").trim().ifEmpty { null },
+                    carMake = obj.lenientString("carMake").trim().ifEmpty { null },
+                    carModel = obj.lenientString("carModel").trim().ifEmpty { null },
                     carYear = year,
-                    isBuiltInPreset = obj.optBoolean("isBuiltInPreset", false),
-                    mustangBodyStyle = MustangBodyStyle.fromStorageName(obj.optString("mustangBodyStyle")),
+                    isBuiltInPreset = obj.lenientBoolean("isBuiltInPreset", false),
+                    mustangBodyStyle = MustangBodyStyle.fromStorageName(obj.lenientString("mustangBodyStyle")),
                     convertibleSoftTopColor = ConvertibleSoftTopColor.fromStorageName(rawSoftTopToken),
                     convertibleInteriorColor = interiorColor,
                     convertibleRoofMode = ConvertibleRoofMode.fromStorageName(rawRoofModeToken),
                     convertibleMinTempF = minTemp,
-                    flexRoofFinish = FlexRoofFinish.fromStorageName(obj.optString("flexRoofFinish")),
+                    flexRoofFinish = FlexRoofFinish.fromStorageName(obj.lenientString("flexRoofFinish")),
                     flexRoofRails = FlexRoofRails.fromStorageName(rawRailsToken),
-                    lucidRoofStyle = LucidRoofStyle.fromStorageName(obj.optString("lucidRoofStyle")),
-                    lucidRoofArchTrim = LucidRoofArchTrim.fromStorageName(obj.optString("lucidRoofArchTrim")),
+                    lucidRoofStyle = LucidRoofStyle.fromStorageName(obj.lenientString("lucidRoofStyle")),
+                    lucidRoofArchTrim = LucidRoofArchTrim.fromStorageName(obj.lenientString("lucidRoofArchTrim")),
                     mysteryVehicleVariant = mysteryVariant,
-                    mysteryTestAnimationsEnabled = obj.optBoolean("mysteryTestAnimationsEnabled", false),
-                    genericRoofStyle = GenericRoofStyle.fromStorageName(obj.optString("genericRoofStyle")),
-                    sunroofPanelType = SunroofPanelType.fromStorageName(obj.optString("sunroofPanelType")),
-                    roofCargoBoxStyle = RoofCargoBoxStyle.fromStorageName(obj.optString("roofCargoBoxStyle")),
-                    headlightTemp = HeadlightTemp.fromStorageName(obj.optString("headlightTemp")),
-                    pickupCabStyle = PickupCabStyle.fromStorageName(obj.optString("pickupCabStyle")),
-                    pickupBedLength = PickupBedLength.fromStorageName(obj.optString("pickupBedLength")),
-                    specialModEnabled = obj.optBoolean("specialModEnabled", false),
-                    riderHelmetColor = RiderHelmetColor.fromStorageName(obj.optString("riderHelmetColor")),
+                    mysteryTestAnimationsEnabled = obj.lenientBoolean("mysteryTestAnimationsEnabled", false),
+                    genericRoofStyle = GenericRoofStyle.fromStorageName(obj.lenientString("genericRoofStyle")),
+                    sunroofPanelType = SunroofPanelType.fromStorageName(obj.lenientString("sunroofPanelType")),
+                    roofCargoBoxStyle = RoofCargoBoxStyle.fromStorageName(obj.lenientString("roofCargoBoxStyle")),
+                    headlightTemp = HeadlightTemp.fromStorageName(obj.lenientString("headlightTemp")),
+                    pickupCabStyle = PickupCabStyle.fromStorageName(obj.lenientString("pickupCabStyle")),
+                    pickupBedLength = PickupBedLength.fromStorageName(obj.lenientString("pickupBedLength")),
+                    specialModEnabled = obj.lenientBoolean("specialModEnabled", false),
+                    riderHelmetColor = RiderHelmetColor.fromStorageName(obj.lenientString("riderHelmetColor")),
                     customBodyColorHex = if (color == VehiclePaintColor.CUSTOM) {
                         normalizedBodyHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_BODY_HEX
                     } else {
@@ -1991,25 +2029,25 @@ object VehicleProfileJsonCodec {
                         null
                     },
                     paintFinish = paintFinish,
-                    reactiveBrakeLightsEnabled = obj.optBoolean(
+                    reactiveBrakeLightsEnabled = obj.lenientBoolean(
                         "reactiveBrakeLightsEnabled",
                         VehicleAvatarAppearance.DEFAULT_REACTIVE_BRAKE_LIGHTS_ENABLED
                     ),
                     reactiveAlertHaloMode = ReactiveAlertHaloMode.fromStorageName(
-                        obj.optString("reactiveAlertHaloMode")
+                        obj.lenientString("reactiveAlertHaloMode")
                     ),
-                    reactiveSlipstreamEnabled = obj.optBoolean(
+                    reactiveSlipstreamEnabled = obj.lenientBoolean(
                         "reactiveSlipstreamEnabled",
                         VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_ENABLED
                     ),
                     reactiveSlipstreamMinMph = VehicleAvatarAppearance.normalizeSlipstreamMinMph(
-                        obj.optInt(
+                        obj.lenientInt(
                             "reactiveSlipstreamMinMph",
                             VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_MIN_MPH
                         )
                     ),
                     hasCustomName = hasCustomName,
-                    isRentalGuest = obj.optBoolean("isRentalGuest", false),
+                    isRentalGuest = obj.lenientBoolean("isRentalGuest", false),
                     mapIconScale = VehicleProfile.normalizeMapIconScale(rawScale, model),
                     hazardIconScale = VehicleProfile.normalizeHazardIconScale(rawHazardScale),
                     sortOrder = sortOrder,
@@ -2036,7 +2074,8 @@ object VehicleProfileJsonCodec {
                     aaBottomTrimDp = parsedAaDisplayConfig.bottomTrimDp,
                     aaDialogOffsetXDp = parsedAaDisplayConfig.dialogOffsetXDp,
                     aaDialogOffsetYDp = parsedAaDisplayConfig.dialogOffsetYDp,
-                    aaAutoWingConfirmed = parsedAaDisplayConfig.autoWingConfirmed
+                    aaAutoWingConfirmed = parsedAaDisplayConfig.autoWingConfirmed,
+                    aaCarVerticalAnchorPct = parsedAaDisplayConfig.carVerticalAnchorPct
                 )
             }
             result

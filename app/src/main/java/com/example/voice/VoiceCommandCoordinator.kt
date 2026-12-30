@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.ai.RadarAiRepository
 import com.example.audio.AlertAudioManager
+import com.example.service.DestinationSuggestion
 import com.example.service.PlacesAutocompleteRepository
 import com.example.service.UnidenThreatSummaryService
 import com.example.state.RadarAppState
@@ -34,6 +35,33 @@ class VoiceCommandCoordinator(
 
         @Volatile
         var onCopilotUiRequested: ((String) -> Unit)? = null
+
+        /**
+         * Pure-JVM guard verifying that [intent] bypasses the AI Co-Pilot trivia fallback.
+         */
+        internal fun shouldBypassCopilotFallback(intent: VoiceIntent): Boolean =
+            intent !is VoiceIntent.AskCopilot
+
+        /**
+         * Pure-JVM selector choosing the top relevance match for explicit
+         * [VoiceIntent.NavigateToDestination] queries.
+         */
+        internal fun selectPrimaryDestinationSuggestion(
+            suggestions: List<DestinationSuggestion>
+        ): DestinationSuggestion? = suggestions.firstOrNull()
+
+        /**
+         * Pure-JVM native Android Auto / RadarHUD routing handoff dispatching [destination]
+         * directly to [onStartNavigation] ([RadarAppState.startNavigation] ->
+         * `RadarCommand.NavigateToDestination`) without falling back to AI trivia.
+         */
+        internal fun handOffToNativeAutoNavigation(
+            destination: RouteDestination,
+            onStartNavigation: (RouteDestination) -> Unit = RadarAppState::startNavigation
+        ): String {
+            onStartNavigation(destination)
+            return "Routing to ${destination.name}"
+        }
     }
 
     private val voiceManager = VoiceCommandManager(appContext) { transcript ->
@@ -189,6 +217,10 @@ class VoiceCommandCoordinator(
                 voiceManager.reportFeedback(cleaned, "Summarizing radar telemetry")
             }
 
+            is VoiceIntent.NavigateToDestination -> {
+                navigateToDestination(cleaned, intent.destination)
+            }
+
             is VoiceIntent.FindNearest -> {
                 findAndNavigateNearest(cleaned, intent.query)
             }
@@ -201,6 +233,46 @@ class VoiceCommandCoordinator(
                 } else {
                     askCopilotStandalone(cleaned, intent.question)
                 }
+            }
+        }
+    }
+
+    private fun navigateToDestination(transcript: String, destinationQuery: String) {
+        val targetQuery = destinationQuery.trim()
+        if (targetQuery.isBlank()) {
+            voiceManager.reportError("No destination specified")
+            audioManager.speak("No destination specified", queueFlush = true)
+            return
+        }
+        scope.launch {
+            placesRepo.findAutocompleteSuggestions(
+                query = targetQuery,
+                originLocation = RadarAppState.currentLocation.value
+            ).onSuccess { suggestions ->
+                val primary = selectPrimaryDestinationSuggestion(suggestions)
+                if (primary == null) {
+                    voiceManager.reportError("No matches found for \"$targetQuery\"")
+                    audioManager.speak("Destination $targetQuery not found", queueFlush = true)
+                    return@onSuccess
+                }
+                placesRepo.resolvePlaceDestination(
+                    placeId = primary.placeId,
+                    fallbackName = primary.primaryText,
+                    fallbackAddress = primary.secondaryText,
+                    lat = primary.lat,
+                    lng = primary.lng
+                ).onSuccess { dest ->
+                    val feedback = handOffToNativeAutoNavigation(dest)
+                    voiceManager.reportFeedback(transcript, feedback)
+                    audioManager.speak(feedback, queueFlush = true)
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Could not load place details"
+                    voiceManager.reportError(msg)
+                    audioManager.speak("Unable to load destination details", queueFlush = true)
+                }
+            }.onFailure { err ->
+                voiceManager.reportError(err.localizedMessage ?: "Voice destination lookup failed")
+                audioManager.speak("Destination search failed", queueFlush = true)
             }
         }
     }

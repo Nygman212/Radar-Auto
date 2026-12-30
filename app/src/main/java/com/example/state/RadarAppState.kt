@@ -118,7 +118,11 @@ object RadarAppState {
     private var appContext: Context? = null
 
     fun bindAppContext(context: Context) {
-        appContext = runCatching { context.applicationContext }.getOrNull() ?: context
+        val resolved = runCatching { context.applicationContext }.getOrNull() ?: context
+        appContext = resolved
+        runCatching { resolved.filesDir }
+            .getOrNull()
+            ?.let { filesDir -> com.example.service.AppActivityLogger.bindFilesDir(filesDir) }
     }
 
     private val _serviceRunning = MutableStateFlow(false)
@@ -5541,16 +5545,37 @@ object RadarAppState {
         dispatch(RadarCommand.ProcessVoiceTranscript(transcript))
     }
 
+    fun formatDiagnosticActivityLogLine(entry: ActivityLogEntry): String {
+        val tsFormatter = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        val ts = tsFormatter.format(java.util.Date(entry.timestampMs))
+        val level = if (entry.isWarning) "WARN" else "INFO"
+        val cleanTag = entry.tag.replace('\r', ' ').replace('\n', ' ').trim()
+        val safeMsg = runCatching {
+            com.example.service.ApiKeyVault.redactSecrets(entry.message)
+        }.getOrDefault(entry.message)
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .trim()
+        return "[$ts] [$level] [$cleanTag] $safeMsg"
+    }
+
     fun appendLog(tag: String, message: String, isWarning: Boolean = false) {
         val safeMessage = runCatching {
             com.example.service.ApiKeyVault.redactSecrets(message)
         }.getOrDefault(message)
+        if (com.example.service.AppActivityLogger.isBanditCh19LogEntry(tag, safeMessage)) {
+            return
+        }
         val entry = ActivityLogEntry(tag = tag, message = safeMessage, isWarning = isWarning)
+        val formattedLine = formatDiagnosticActivityLogLine(entry)
         synchronized(diagnosticActivityRingLock) {
             if (diagnosticActivityRing.size >= DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES) {
                 diagnosticActivityRing.removeFirst()
             }
             diagnosticActivityRing.addLast(entry)
+            com.example.service.AppActivityLogger.appendLineAsync(formattedLine)
         }
         _activityLog.update { current ->
             (listOf(entry) + current).take(40)
@@ -5582,21 +5607,16 @@ object RadarAppState {
     fun formatDiagnosticActivityLogText(
         entries: List<ActivityLogEntry> = snapshotDiagnosticActivityLog()
     ): String {
-        if (entries.isEmpty()) {
+        val safeEntries = entries.filterNot {
+            com.example.service.AppActivityLogger.isBanditCh19LogEntry(it.tag, it.message)
+        }
+        if (safeEntries.isEmpty()) {
             return "=== RadarHUD App Activity Log (0/$DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES) ===\nNo app activity log entries recorded."
         }
-        val tsFormatter = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }
         return buildString {
-            appendLine("=== RadarHUD App Activity Log (${entries.size}/$DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES) ===")
-            entries.forEach { entry ->
-                val ts = tsFormatter.format(java.util.Date(entry.timestampMs))
-                val level = if (entry.isWarning) "WARN" else "INFO"
-                val safeMsg = runCatching {
-                    com.example.service.ApiKeyVault.redactSecrets(entry.message)
-                }.getOrDefault(entry.message)
-                appendLine("[$ts] [$level] [${entry.tag}] $safeMsg")
+            appendLine("=== RadarHUD App Activity Log (${safeEntries.size}/$DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES) ===")
+            safeEntries.forEach { entry ->
+                appendLine(formatDiagnosticActivityLogLine(entry))
             }
         }.trimEnd()
     }
@@ -6040,6 +6060,7 @@ object RadarAppState {
             _aaViewportDiagnostics.value = null
         }
         appContext = null
+        com.example.service.AppActivityLogger.unbindForTest()
         SettingsStore.resetLastSeenAaViewportPersisterForTest()
         resetPassengerMotionLockState()
         _tripCompleted.value = false

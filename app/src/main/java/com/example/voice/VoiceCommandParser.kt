@@ -14,6 +14,7 @@ sealed interface VoiceIntent {
     data object AiDriveBrief : VoiceIntent
     data object SummarizeR8Threat : VoiceIntent
     data object SaveTrip : VoiceIntent
+    data class NavigateToDestination(val destination: String) : VoiceIntent
     data class FindNearest(val query: String) : VoiceIntent
     data class AskCopilot(val question: String) : VoiceIntent
 }
@@ -22,6 +23,23 @@ sealed interface VoiceIntent {
  * Pure parser converting SpeechRecognizer driving transcripts into actionable VoiceIntent commands.
  */
 object VoiceCommandParser {
+
+    val NAVIGATION_PREFIXES: List<String> = listOf(
+        "navigate to",
+        "go to",
+        "take me to",
+        "directions to",
+        "route to",
+        "destination",
+        "set course for",
+        "teleport me to",
+        "plot a course to",
+        "beam me to",
+        "launch control to",
+        "engage warp drive to",
+        "let's cruise to",
+        "punch it to"
+    )
 
     fun parse(rawTranscript: String): VoiceIntent {
         val text = rawTranscript.trim()
@@ -32,6 +50,17 @@ object VoiceCommandParser {
 
         if (lower.isBlank()) {
             return VoiceIntent.AskCopilot(rawTranscript)
+        }
+
+        if (lower.contains("stop navigation") || lower.contains("cancel navigation") ||
+            lower.contains("stop route") || lower.contains("cancel route") ||
+            lower.contains("end route")
+        ) {
+            return VoiceIntent.StopNavigation
+        }
+
+        extractNavigationDestination(text)?.let { destination ->
+            return VoiceIntent.NavigateToDestination(destination)
         }
 
         return when {
@@ -52,10 +81,6 @@ object VoiceCommandParser {
 
             lower.contains("user mark") || lower.contains("drop mark") ||
                 lower == "mark" || lower.contains("mark location") -> VoiceIntent.UserMark
-
-            lower.contains("stop navigation") || lower.contains("cancel navigation") ||
-                lower.contains("stop route") || lower.contains("cancel route") ||
-                lower.contains("end route") -> VoiceIntent.StopNavigation
 
             lower.contains("threat summary") || lower.contains("summarize radar") ||
                 lower.contains("radar summary") || lower.contains("threat level") ||
@@ -120,6 +145,28 @@ object VoiceCommandParser {
         "lock out"
     ).map(::phraseRegex)
 
+    fun extractNavigationDestination(rawTranscript: String): String? {
+        val normalized = rawTranscript
+            .replace('’', '\'')
+            .replace('‘', '\'')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isEmpty()) return null
+        if (EXPLICIT_NEAREST_OVERRIDE_REGEX.matches(normalized)) {
+            return null
+        }
+        val match = NAVIGATE_DESTINATION_PREFIX_REGEX.matchEntire(normalized) ?: return null
+        val remainder = match.groupValues.getOrNull(1)
+            ?.trim()
+            ?.trimStart(':', '-', ',', ';')
+            ?.trim()
+            ?.trimEnd('!', '?', '.')
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            .orEmpty()
+        return remainder.takeIf { it.isNotBlank() }
+    }
+
     private fun extractDestinationQuery(original: String): String? {
         val cleaned = original.replace(Regex("[^\\p{L}\\p{N}\\s'-]"), " ")
             .replace(Regex("\\s+"), " ")
@@ -129,8 +176,18 @@ object VoiceCommandParser {
         return remainder.takeIf { it.isNotBlank() }
     }
 
+    private val EXPLICIT_NEAREST_OVERRIDE_REGEX = Regex(
+        pattern = "^(?:navigate\\s+to|take\\s+me\\s+to|route\\s+to|go\\s+to)\\s+(?:the\\s+)?(?:nearest|closest)\\s+.+$",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
+    private val NAVIGATE_DESTINATION_PREFIX_REGEX = Regex(
+        pattern = "^(?:engage\\s+warp\\s+drive\\s+to|launch\\s+control\\s+to|plot\\s+a\\s+course\\s+to|teleport\\s+me\\s+to|set\\s+course\\s+for|let'?s\\s+cruise\\s+to|directions\\s+to|navigate\\s+to|punch\\s+it\\s+to|take\\s+me\\s+to|beam\\s+me\\s+to|destination|route\\s+to|go\\s+to)(?:\\s+|\\s*[:,;-]\\s*)(.+)$",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
     private val DESTINATION_PREFIX_REGEX = Regex(
-        pattern = "^(?:find\\s+the\\s+nearest|find\\s+nearest|find\\s+the\\s+closest|find\\s+closest|find\\s+a|find|search\\s+for|navigate\\s+to\\s+the\\s+nearest|navigate\\s+to\\s+nearest|navigate\\s+to|take\\s+me\\s+to\\s+the\\s+nearest|take\\s+me\\s+to|drive\\s+to|route\\s+to|where\\s+is\\s+the\\s+nearest|nearest|closest)\\s+(.+)$",
+        pattern = "^(?:find\\s+the\\s+nearest|find\\s+nearest|find\\s+the\\s+closest|find\\s+closest|find\\s+a|find|search\\s+for|navigate\\s+to\\s+the\\s+nearest|navigate\\s+to\\s+nearest|take\\s+me\\s+to\\s+the\\s+nearest|take\\s+me\\s+to\\s+nearest|route\\s+to\\s+the\\s+nearest|route\\s+to\\s+nearest|go\\s+to\\s+the\\s+nearest|go\\s+to\\s+nearest|drive\\s+to|where\\s+is\\s+the\\s+nearest|nearest|closest)\\s+(.+)$",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 }

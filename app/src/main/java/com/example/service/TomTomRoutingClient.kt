@@ -755,18 +755,21 @@ object TomTomRoutingClient {
                                     } else {
                                         null
                                     }
-                                val rawName = stepObj.optString("name", "").trim()
-                                val rawRef = stepObj.optString("ref", "").trim()
+                                val rawName = sanitizeRoutingRoadLabel(stepObj.optString("name", "").trim())
+                                val rawRef = sanitizeRoutingRoadLabel(stepObj.optString("ref", "").trim())
+                                val cleanedDestinations = UniversalRoadFormatter.cleanLeakedParenthesizedSignageAndCoSignedRoutes(
+                                    UniversalRoadFormatter.rewriteTappanZeeAliases(destinationsRaw)
+                                ).ifBlank { UniversalRoadFormatter.rewriteTappanZeeAliases(destinationsRaw) }
                                 val baseRoadName = rawName.ifBlank { rawRef }
                                 val isOsrmInterchange = type.equals("fork", ignoreCase = true) ||
                                     type.equals("off ramp", ignoreCase = true) ||
                                     type.equals("on ramp", ignoreCase = true) ||
                                     type.equals("merge", ignoreCase = true) ||
                                     type.equals("new name", ignoreCase = true)
-                                val destinationShield = if (destinationsRaw.isNotBlank() && (isOsrmInterchange || baseRoadName.isBlank())) {
+                                val destinationShield = if (cleanedDestinations.isNotBlank() && (isOsrmInterchange || baseRoadName.isBlank())) {
                                     extractPromotedDestinationShield(
                                         currentRoadLabel = baseRoadName,
-                                        signpostText = destinationsRaw,
+                                        signpostText = cleanedDestinations,
                                         message = ""
                                     )
                                 } else {
@@ -775,12 +778,12 @@ object TomTomRoutingClient {
                                 val roadName = when {
                                     destinationShield != null && (baseRoadName.isBlank() || isOsrmInterchange) -> destinationShield
                                     baseRoadName.isNotBlank() -> baseRoadName
-                                    destinationsRaw.isNotBlank() -> destinationsRaw
+                                    cleanedDestinations.isNotBlank() -> cleanedDestinations
                                         .substringBefore(':')
                                         .substringBefore(',')
                                         .substringBefore('/')
                                         .trim()
-                                        .let { AddressDisplayFormatter.normalizeTriStateRoadName(it).ifBlank { it } }
+                                        .let { sanitizeRoutingRoadLabel(AddressDisplayFormatter.normalizeTriStateRoadName(it).ifBlank { it }) }
                                     else -> ""
                                 }
                                 if (primaryRoad.isBlank() && roadName.isNotBlank() && direction != ManeuverDirection.DEPART) {
@@ -791,7 +794,7 @@ object TomTomRoutingClient {
                                 val mLat = locArr?.optDouble(1, destination.lat) ?: destination.lat
                                 val segDist = stepObj.optDouble("distance", 0.0).roundToInt().coerceAtLeast(0)
                                 val segDur = stepObj.optDouble("duration", 0.0).roundToInt().coerceAtLeast(0)
-                                val instruction = when (direction) {
+                                val rawInstruction = when (direction) {
                                     ManeuverDirection.ARRIVE -> "Arrive at ${destination.name}"
                                     ManeuverDirection.DEPART -> if (roadName.isNotBlank()) "Head on $roadName" else "Depart"
                                     else -> when {
@@ -801,6 +804,11 @@ object TomTomRoutingClient {
                                         else -> direction.shortLabel
                                     }
                                 }
+                                val instruction = normalizeRoutingInstructionText(
+                                    rawMessage = rawInstruction,
+                                    direction = direction,
+                                    roadLabel = roadName
+                                )
                                 val isHighwayApproach = exitNumber != null ||
                                     direction == ManeuverDirection.RAMP_LEFT ||
                                     direction == ManeuverDirection.RAMP_RIGHT ||
@@ -1170,24 +1178,33 @@ object TomTomRoutingClient {
                     message = rawMessage,
                     turnAngleDeg = turnAngleDeg
                 )
-                val street = ins.optString("street", "").trim()
+                val rawStreet = ins.optString("street", "").trim()
+                val street = sanitizeRoutingRoadLabel(rawStreet)
                 val roadNumbersArr = ins.optJSONArray("roadNumbers")
-                val roadNum = if (roadNumbersArr != null && roadNumbersArr.length() > 0) {
-                    roadNumbersArr.optString(0, "").trim()
-                } else {
-                    ""
+                val rawRoadNumbers = buildList {
+                    if (roadNumbersArr != null) {
+                        for (rIdx in 0 until roadNumbersArr.length()) {
+                            val token = roadNumbersArr.optString(rIdx, "").trim()
+                            if (token.isNotEmpty()) add(token)
+                        }
+                    }
                 }
-                val baseRoadLabel = when {
-                    roadNum.isNotBlank() && street.isNotBlank() && !street.contains(roadNum, ignoreCase = true) ->
-                        "$roadNum • $street"
-                    street.isNotBlank() -> street
-                    roadNum.isNotBlank() -> roadNum
-                    else -> ""
-                }
+                val resolvedRoadNumbers = resolveCoSignedRoadNumbers(
+                    rawRoadNumbers = rawRoadNumbers,
+                    street = rawStreet
+                )
+                val roadNum = resolvedRoadNumbers.firstOrNull().orEmpty()
+                val baseRoadLabel = buildCoSignedBaseRoadLabel(
+                    roadNumbers = resolvedRoadNumbers,
+                    street = street
+                )
                 val signpostObj = ins.optJSONObject("signpost")
-                val signpostText = ins.optString("signpostText", "").trim()
+                val rawSignpostText = ins.optString("signpostText", "").trim()
                     .ifBlank { signpostObj?.optString("signpostText", "")?.trim().orEmpty() }
                     .ifBlank { signpostObj?.optString("towardName", "")?.trim().orEmpty() }
+                val signpostText = UniversalRoadFormatter.cleanLeakedParenthesizedSignageAndCoSignedRoutes(
+                    UniversalRoadFormatter.rewriteTappanZeeAliases(rawSignpostText)
+                ).ifBlank { UniversalRoadFormatter.rewriteTappanZeeAliases(rawSignpostText) }
 
                 val upperManeuver = maneuverRaw.trim().uppercase(Locale.US)
                 val isInterchangeManeuver = upperManeuver.contains("KEEP_LEFT") ||
@@ -1214,7 +1231,18 @@ object TomTomRoutingClient {
                 } else {
                     null
                 }
-                val roadLabel = promotedInterchangeShield ?: baseRoadLabel
+                val fallbackOntoTarget = if (
+                    promotedInterchangeShield == null &&
+                    baseRoadLabel.isBlank() &&
+                    direction != ManeuverDirection.ARRIVE
+                ) {
+                    extractOntoRoadFromRoutingMessage(rawMessage)
+                } else {
+                    ""
+                }
+                val roadLabel = sanitizeRoutingRoadLabel(
+                    promotedInterchangeShield ?: baseRoadLabel.ifBlank { fallbackOntoTarget }
+                )
                 if (primaryRoadSummary.isBlank() && roadLabel.isNotBlank() && direction != ManeuverDirection.DEPART) {
                     primaryRoadSummary = roadLabel
                 }
@@ -1246,13 +1274,16 @@ object TomTomRoutingClient {
                 }
                 val segDur = (nextTimeSec - timeSec).coerceAtLeast(0)
 
-                val message = rawMessage.ifBlank {
-                    when (direction) {
-                        ManeuverDirection.ARRIVE -> "Arrive at ${destination.name}"
-                        ManeuverDirection.DEPART -> if (roadLabel.isNotBlank()) "Head on $roadLabel" else "Depart"
-                        else -> if (roadLabel.isNotBlank()) "${direction.shortLabel} onto $roadLabel" else direction.shortLabel
-                    }
+                val fallbackMessage = when (direction) {
+                    ManeuverDirection.ARRIVE -> "Arrive at ${destination.name}"
+                    ManeuverDirection.DEPART -> if (roadLabel.isNotBlank()) "Head on $roadLabel" else "Depart"
+                    else -> if (roadLabel.isNotBlank()) "${direction.shortLabel} onto $roadLabel" else direction.shortLabel
                 }
+                val message = normalizeRoutingInstructionText(
+                    rawMessage = rawMessage.ifBlank { fallbackMessage },
+                    direction = direction,
+                    roadLabel = roadLabel
+                )
 
                 val exitNumber = extractExitNumber(
                     explicitExitNumber = ins.optString("exitNumber", ""),
@@ -1266,6 +1297,9 @@ object TomTomRoutingClient {
                     upperManeuver.contains("HIGHWAY") ||
                     direction == ManeuverDirection.RAMP_LEFT ||
                     direction == ManeuverDirection.RAMP_RIGHT ||
+                    resolvedRoadNumbers.any {
+                        it.startsWith("I-", ignoreCase = true) || it.startsWith("US-", ignoreCase = true)
+                    } ||
                     roadNum.startsWith("I-", ignoreCase = true) ||
                     roadNum.startsWith("US-", ignoreCase = true) ||
                     roadLabel.startsWith("I-", ignoreCase = true) ||
@@ -1474,9 +1508,199 @@ object TomTomRoutingClient {
     )
 
     private val MESSAGE_STAY_ON_ROAD_REGEX = Regex(
-        """\b(?:stay|continue)\s+on\s+([^,.;]+?)(?:\s+toward\b|$)""",
+        """\b(?:stay|continue|keep)\s+on\s+(?!(?:the\s+)?(?:left|right|middle|center|fork)\b)([^,.;]+?)(?:\s+toward\b|$)""",
         RegexOption.IGNORE_CASE
     )
+
+    private val LEAKED_BARE_ROAD_NUMBER_REGEX = Regex(
+        """^(?:\(\s*[^()]+\s*\)|\#?(?:SH[\s-]+|REF[\s-]+)?(?:885|9\d{2}[A-Za-z]))$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val INSTRUCTION_FORK_VERB_FIX_REGEX = Regex(
+        """^(?:(keep|bear|stay|take)\s+(?:(?:on|to|in)\s+)?the\s+(left|right|middle|center)|(keep|bear|stay)\s+(?:on|to)\s+(left|right)|(?:(?:on|to|in)\s+)?the\s+(left|right))\b(?:\s+(onto|into|toward|towards|on)\b(?:\s*(.*))?)?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val DANGLING_FORK_PREPOSITION_ONLY_REGEX = Regex(
+        """^(keep|bear|stay)\s+(left|right|straight)\s+(?:onto|into|toward|towards|on)[.,:;]*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Pure-JVM sanitizer for TomTom / OSRM step `roadName` and `routeSummary` strings:
+     * - Permanently rewrites Mario Cuomo Bridge / `MCB` variants to `"Tappan Zee Bridge"`.
+     * - Strips fork/maneuver verb prefixes (including pre-clipped `"the right onto..."`) cleanly
+     *   to the target road/shield token or renders a properly capitalized phrase (`"Keep Right"`).
+     * - Cleans leaked parenthesized signage and resolves Tri-State co-signed state routes
+     *   (e.g., `"(885) Tarrytown Rd"` -> `"Tarrytown Rd • NY-119"`).
+     */
+    fun sanitizeRoutingRoadLabel(rawRoadLabel: String?): String {
+        val trimmed = AddressDisplayFormatter.normalizeWhitespace(rawRoadLabel)
+        if (trimmed.isEmpty()) return ""
+        if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(trimmed)) return trimmed
+        val tzbRewritten = UniversalRoadFormatter.rewriteTappanZeeAliases(trimmed)
+        val forkCleaned = UniversalRoadFormatter.sanitizeForkAndManeuverPhrase(tzbRewritten)
+        val signageCleaned = UniversalRoadFormatter.cleanLeakedParenthesizedSignageAndCoSignedRoutes(
+            forkCleaned.ifBlank { tzbRewritten }
+        )
+        return AddressDisplayFormatter.normalizeWhitespace(signageCleaned.ifBlank { forkCleaned })
+    }
+
+    /**
+     * Pure-JVM normalizer for TomTom / OSRM human-readable turn instructions:
+     * - Fixes malformed or clipped fork phrasing (`"Keep the right onto X"`,
+     *   `"Keep on the right onto X"`, `"the right onto X"` -> `"Keep right onto X"`, and dangling
+     *   `"Keep the right onto"` / `"the right onto"` -> `"Keep right onto <roadLabel>"` or `"Keep right"`).
+     * - Rewrites Mario Cuomo Bridge / `MCB` to `"Tappan Zee Bridge"` and cleans leaked
+     *   `"(885) Tarrytown Rd"` parenthesized signage inside the instruction body.
+     * - Guarantees leading uppercase capitalization so lowercase fragments never leak to HUD/TTS.
+     */
+    fun normalizeRoutingInstructionText(
+        rawMessage: String?,
+        direction: ManeuverDirection? = null,
+        roadLabel: String = ""
+    ): String {
+        var working = AddressDisplayFormatter.normalizeWhitespace(rawMessage)
+        if (working.isEmpty()) {
+            val cleanRoad = sanitizeRoutingRoadLabel(roadLabel)
+            val fallbackVerb = direction?.shortLabel.orEmpty()
+            return when {
+                fallbackVerb.isNotEmpty() && cleanRoad.isNotEmpty() -> "$fallbackVerb onto $cleanRoad"
+                fallbackVerb.isNotEmpty() -> fallbackVerb
+                else -> cleanRoad
+            }
+        }
+        working = UniversalRoadFormatter.rewriteTappanZeeAliases(working)
+
+        INSTRUCTION_FORK_VERB_FIX_REGEX.matchEntire(working)?.let { m ->
+            val rawVerb = m.groupValues[1].ifBlank { m.groupValues[3] }.lowercase(Locale.US)
+            val side = (m.groupValues[2].ifBlank { m.groupValues[4] }.ifBlank { m.groupValues[5] })
+                .lowercase(Locale.US)
+                .let { if (it == "middle" || it == "center") "straight" else it }
+            val prep = m.groupValues[6].lowercase(Locale.US)
+            val rawRest = AddressDisplayFormatter.normalizeWhitespace(m.groupValues[7])
+                .trimEnd('.', ',', ';', ':')
+            val canonicalVerb = when (rawVerb) {
+                "bear" -> "Bear"
+                else -> "Keep"
+            }
+            val cleanedRest = if (rawRest.isNotEmpty()) {
+                UniversalRoadFormatter.cleanLeakedParenthesizedSignageAndCoSignedRoutes(rawRest)
+                    .ifBlank { rawRest }
+            } else {
+                sanitizeRoutingRoadLabel(roadLabel)
+            }
+            working = when {
+                prep.isNotEmpty() && cleanedRest.isNotEmpty() ->
+                    "$canonicalVerb $side ${if (prep == "on") "onto" else prep} $cleanedRest"
+                cleanedRest.isNotEmpty() && prep.isNotEmpty() ->
+                    "$canonicalVerb $side onto $cleanedRest"
+                else ->
+                    "$canonicalVerb $side"
+            }
+        }
+
+        DANGLING_FORK_PREPOSITION_ONLY_REGEX.matchEntire(working)?.let { m ->
+            val verb = m.groupValues[1].lowercase(Locale.US).replaceFirstChar { it.titlecase(Locale.US) }
+            val side = m.groupValues[2].lowercase(Locale.US)
+            val cleanRoad = sanitizeRoutingRoadLabel(roadLabel)
+            working = if (cleanRoad.isNotEmpty()) "$verb $side onto $cleanRoad" else "$verb $side"
+        }
+
+        if (working.contains("(885)") && working.contains("Tarrytown", ignoreCase = true)) {
+            working = working.replace(Regex("""\(\s*885\s*\)\s*Tarrytown\s+(?:Road|Rd\.?)""", RegexOption.IGNORE_CASE), "Tarrytown Rd • NY-119")
+        }
+
+        working = AddressDisplayFormatter.normalizeWhitespace(working)
+        return working.replaceFirstChar { ch ->
+            if (ch.isLowerCase()) ch.titlecase(Locale.US) else ch.toString()
+        }
+    }
+
+    /**
+     * Pure-JVM filter/normalizer for TomTom's multi-entry `roadNumbers` array so co-signed state
+     * routes (e.g., `["(885)", "NY-119"]` or `["US-9", "NY-119"]`) drop leaked parenthesized
+     * codes while preserving up to [UniversalRoadFormatter.MAX_CONCURRENT_SHIELDS] real shields.
+     */
+    fun resolveCoSignedRoadNumbers(
+        rawRoadNumbers: List<String>,
+        street: String = ""
+    ): List<String> {
+        if (rawRoadNumbers.isEmpty()) return emptyList()
+        val hasTarrytown = street.contains("Tarrytown", ignoreCase = true)
+        val cleanedList = ArrayList<String>(rawRoadNumbers.size)
+        val seenKeys = LinkedHashSet<String>(rawRoadNumbers.size)
+        var sawLeaked885OnTarrytown = false
+
+        for (rawToken in rawRoadNumbers) {
+            val trimmed = AddressDisplayFormatter.normalizeWhitespace(rawToken)
+            if (trimmed.isEmpty()) continue
+            if (hasTarrytown && (trimmed == "(885)" || trimmed == "885")) {
+                sawLeaked885OnTarrytown = true
+                continue
+            }
+            if (LEAKED_BARE_ROAD_NUMBER_REGEX.matches(trimmed)) {
+                val unwrapped = trimmed.trim().removePrefix("(").removeSuffix(")").trim()
+                val formattedCheck = UniversalRoadFormatter.formatRoad(
+                    raw = unwrapped,
+                    supportsRouteShields = true,
+                    preserveHouseNumber = false
+                )
+                if (formattedCheck.badges.isEmpty()) {
+                    continue
+                }
+                val cleanShield = formattedCheck.plainText
+                val key = com.example.state.ActiveNavigationState.roadNameComparisonKey(cleanShield)
+                if (key.isNotEmpty() && seenKeys.add(key)) {
+                    cleanedList.add(cleanShield)
+                }
+                continue
+            }
+            val normalized = sanitizeRoutingRoadLabel(AddressDisplayFormatter.normalizeTriStateRoadName(trimmed).ifBlank { trimmed })
+            if (normalized.isEmpty()) continue
+            val key = com.example.state.ActiveNavigationState.roadNameComparisonKey(normalized)
+            if (key.isNotEmpty() && seenKeys.add(key)) {
+                cleanedList.add(normalized)
+            }
+        }
+
+        if (sawLeaked885OnTarrytown) {
+            val ny119Key = com.example.state.ActiveNavigationState.roadNameComparisonKey("NY-119")
+            if (seenKeys.add(ny119Key)) {
+                cleanedList.add("NY-119")
+            }
+        }
+
+        return cleanedList.take(UniversalRoadFormatter.MAX_CONCURRENT_SHIELDS)
+    }
+
+    private fun buildCoSignedBaseRoadLabel(
+        roadNumbers: List<String>,
+        street: String
+    ): String {
+        val cleanStreet = AddressDisplayFormatter.normalizeWhitespace(street)
+        val distinctNums = roadNumbers.filter { num ->
+            num.isNotBlank() && !cleanStreet.contains(num, ignoreCase = true)
+        }
+        return when {
+            distinctNums.isNotEmpty() && cleanStreet.isNotBlank() ->
+                "${distinctNums.joinToString(" • ")} • $cleanStreet"
+            cleanStreet.isNotBlank() -> cleanStreet
+            roadNumbers.isNotEmpty() -> roadNumbers.joinToString(" • ")
+            else -> ""
+        }
+    }
+
+    private fun extractOntoRoadFromRoutingMessage(rawMessage: String): String {
+        if (rawMessage.isBlank()) return ""
+        val rewritten = UniversalRoadFormatter.rewriteTappanZeeAliases(rawMessage)
+        val match = MESSAGE_ONTO_ROAD_REGEX.find(rewritten) ?: return ""
+        val candidate = AddressDisplayFormatter.normalizeWhitespace(match.groupValues[1])
+        if (candidate.isEmpty()) return ""
+        val sanitized = UniversalRoadFormatter.extractForkOrManeuverTargetRoad("Keep right onto $candidate")
+        return if (sanitized.isNotEmpty()) sanitizeRoutingRoadLabel(sanitized) else ""
+    }
 
     private val TRAILING_CARDINAL_TOKEN_REGEX = Regex(
         """\b(north|south|east|west|northbound|southbound|eastbound|westbound|nb|sb|eb|wb|n|s|e|w)\s*$""",
@@ -1673,8 +1897,13 @@ object TomTomRoutingClient {
         val currentShields = extractCanonicalShieldTokens(currentRoadLabel)
         fun findDistinctShield(source: String): String? {
             if (source.isBlank()) return null
+            val preparedSource = AddressDisplayFormatter.normalizeTriStateRoadName(
+                UniversalRoadFormatter.cleanLeakedParenthesizedSignageAndCoSignedRoutes(
+                    UniversalRoadFormatter.rewriteTappanZeeAliases(source)
+                ).ifBlank { UniversalRoadFormatter.rewriteTappanZeeAliases(source) }
+            ).ifBlank { source }
             var checkedFirstShield = false
-            for (match in INTERCHANGE_HIGHWAY_SHIELD_REGEX.findAll(source)) {
+            for (match in INTERCHANGE_HIGHWAY_SHIELD_REGEX.findAll(preparedSource)) {
                 val normalized = AddressDisplayFormatter.normalizeTriStateRoadName(match.groupValues[1])
                 if (normalized.isBlank()) continue
                 val candidateTokens = extractCanonicalShieldTokens(normalized)

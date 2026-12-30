@@ -11,13 +11,17 @@ import com.example.db.PerformanceRunEntity
 import com.example.db.RejectedSuggestionEntity
 import com.example.db.RouteBreadcrumbEntity
 import com.example.db.TrafficCameraEntity
+import com.example.state.AaVehicleDisplayConfig
 import com.example.state.AlertEncounter
 import com.example.state.PerformanceRunRecord
+import com.example.state.VehicleProfile
+import com.example.state.VehicleProfileJsonCodec
 import java.io.Reader
 import java.io.StringReader
 import java.io.StringWriter
 import java.io.Writer
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Typed key-value preference entry supporting lossless round-trip serialization across
@@ -96,6 +100,21 @@ object MasterBackupCodec {
     const val COUNT_SAVED_TRIPS: String = "savedTrips"
     const val COUNT_FAVORITES: String = "favorites"
     const val COUNT_CUSTOM_THEMES: String = "customThemes"
+
+    const val PREF_KEY_VEHICLE_PROFILES_JSON: String = "vehicle_profiles_json"
+    const val PREF_KEY_LAST_SEEN_AA_VIEWPORT_JSON: String = "last_seen_aa_viewport_json"
+    const val DEFAULT_AA_CAR_VERTICAL_ANCHOR_PCT: Int =
+        AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+    const val MIN_AA_CAR_VERTICAL_ANCHOR_PCT: Int =
+        AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT
+    const val MAX_AA_CAR_VERTICAL_ANCHOR_PCT: Int =
+        AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+
+    private const val FIELD_AA_CAR_VERTICAL_ANCHOR_PCT: String = "aaCarVerticalAnchorPct"
+    private const val FIELD_LEGACY_CAR_VERTICAL_ANCHOR_PCT: String = "carVerticalAnchorPct"
+    private const val FIELD_NESTED_AA_DISPLAY_CONFIG: String = "aaDisplayConfig"
+    private const val FIELD_ACTIVE_DISPLAY_CONFIG: String = "activeDisplayConfig"
+    private const val FIELD_VEHICLES: String = "vehicles"
 
     private const val UNIX_FILE_TYPE_MASK: Int = 0xF000
     private const val UNIX_SYMLINK_MODE: Int = 0xA000
@@ -232,7 +251,11 @@ object MasterBackupCodec {
             is Long -> TypedPrefEntry(key = key, type = TYPE_LONG, stringValue = value.toString())
             is Float -> TypedPrefEntry(key = key, type = TYPE_FLOAT, stringValue = encodeFloatToString(value))
             is Double -> TypedPrefEntry(key = key, type = TYPE_DOUBLE, stringValue = encodeDoubleToString(value))
-            is String -> TypedPrefEntry(key = key, type = TYPE_STRING, stringValue = value)
+            is String -> TypedPrefEntry(
+                key = key,
+                type = TYPE_STRING,
+                stringValue = normalizeBackupPreferenceString(key, value)
+            )
             is Set<*> -> TypedPrefEntry(
                 key = key,
                 type = TYPE_STRING_SET,
@@ -269,7 +292,7 @@ object MasterBackupCodec {
                 ?: throw IllegalArgumentException("Invalid long value '${entry.stringValue}' for key '${entry.key}'")
             TYPE_FLOAT -> decodeFloatFromString(entry.stringValue)
             TYPE_DOUBLE -> decodeDoubleFromString(entry.stringValue)
-            TYPE_STRING -> entry.stringValue
+            TYPE_STRING -> normalizeBackupPreferenceString(entry.key, entry.stringValue)
             TYPE_STRING_SET -> LinkedHashSet(entry.stringSetValue)
             else -> throw IllegalArgumentException("Unsupported preference type '${entry.type}' for key '${entry.key}'")
         }
@@ -303,8 +326,13 @@ object MasterBackupCodec {
                     }
                     writer.write("]")
                 } else {
+                    val serializedStringValue = if (e.type == TYPE_STRING) {
+                        normalizeBackupPreferenceString(e.key, e.stringValue)
+                    } else {
+                        e.stringValue
+                    }
                     writer.write(",\"stringValue\":")
-                    writeJsonString(writer, e.stringValue)
+                    writeJsonString(writer, serializedStringValue)
                     if (e.type == TYPE_FLOAT) {
                         runCatching { decodeFloatFromString(e.stringValue).toBits() }.getOrNull()?.let { bits ->
                             writer.write(",\"floatBits\":")
@@ -402,6 +430,7 @@ object MasterBackupCodec {
                         encodeDoubleToString(exact)
                     }
                 }
+                resolvedType == TYPE_STRING -> normalizeBackupPreferenceString(resolvedKey, stringValue)
                 else -> stringValue
             }
             val entry = TypedPrefEntry(
@@ -415,6 +444,239 @@ object MasterBackupCodec {
             list.add(entry)
         }
         return list
+    }
+
+    // -------------------------------------------------------------------------
+    // Vehicle Profile & AA Vertical Anchor Pure-JVM Normalization (Default 68)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Pure-JVM lossless serializer for [VehicleProfile] maps ensuring `aaCarVerticalAnchorPct`
+     * is normalized in `50..80` (default `68`).
+     */
+    fun encodeVehicleProfiles(profiles: Map<String, VehicleProfile>): String =
+        normalizeVehicleProfilesJson(VehicleProfileJsonCodec.encode(profiles))
+
+    /**
+     * Pure-JVM deserializer for [VehicleProfile] maps ensuring legacy backups without
+     * `aaCarVerticalAnchorPct` safely default to `68`.
+     */
+    fun decodeVehicleProfiles(rawJson: String?): Map<String, VehicleProfile> {
+        if (rawJson.isNullOrBlank()) return emptyMap()
+        return VehicleProfileJsonCodec.decode(normalizeVehicleProfilesJson(rawJson))
+    }
+
+    /**
+     * Normalizes a `"vehicle_profiles_json"` payload (either a top-level JSON array of vehicle
+     * profile objects or a `{ "vehicles": [ ... ] }` envelope) using pure-JVM streaming tokens:
+     * - Preserves every existing vehicle field and value token losslessly.
+     * - Round-trips `aaCarVerticalAnchorPct` clamped to `50..80`.
+     * - Backfills `aaCarVerticalAnchorPct = 68` when missing, `null`, or invalid in legacy backups
+     *   (checking legacy `"carVerticalAnchorPct"` and nested `"aaDisplayConfig.carVerticalAnchorPct"`
+     *   aliases first).
+     * - Returns [rawJson] untouched if [rawJson] is not valid JSON.
+     */
+    fun normalizeVehicleProfilesJson(rawJson: String): String {
+        val trimmed = rawJson.trimStart('\uFEFF').trim()
+        if (trimmed.isEmpty()) return rawJson
+        if (trimmed[0] != '[' && trimmed[0] != '{') return rawJson
+        return try {
+            val parsed = parseBackupJsonValue(trimmed)
+            val normalized = when (parsed) {
+                is BackupJsonValue.Arr -> normalizeVehicleArrayNode(parsed)
+                is BackupJsonValue.Obj -> {
+                    val vehiclesNode = parsed.fields[FIELD_VEHICLES]
+                    if (vehiclesNode is BackupJsonValue.Arr) {
+                        val updatedRoot = LinkedHashMap<String, BackupJsonValue>(parsed.fields.size)
+                        for ((k, v) in parsed.fields) {
+                            updatedRoot[k] = if (k == FIELD_VEHICLES) {
+                                normalizeVehicleArrayNode(vehiclesNode)
+                            } else {
+                                v
+                            }
+                        }
+                        BackupJsonValue.Obj(updatedRoot)
+                    } else {
+                        return rawJson
+                    }
+                }
+                else -> return rawJson
+            }
+            stringifyBackupJsonValue(normalized)
+        } catch (_: Throwable) {
+            rawJson
+        }
+    }
+
+    /**
+     * Normalizes `"last_seen_aa_viewport_json"` so legacy viewport snapshots lacking
+     * `activeDisplayConfig.carVerticalAnchorPct` safely default to `68`.
+     */
+    fun normalizeAaViewportSnapshotJson(rawJson: String): String {
+        val trimmed = rawJson.trimStart('\uFEFF').trim()
+        if (trimmed.isEmpty() || trimmed[0] != '{') return rawJson
+        return try {
+            val parsed = parseBackupJsonValue(trimmed) as? BackupJsonValue.Obj ?: return rawJson
+            val activeCfg = parsed.fields[FIELD_ACTIVE_DISPLAY_CONFIG] as? BackupJsonValue.Obj
+                ?: return rawJson
+            val anchorPct = (
+                parseLenientAnchorPct(activeCfg.fields[FIELD_LEGACY_CAR_VERTICAL_ANCHOR_PCT])
+                    ?: parseLenientAnchorPct(activeCfg.fields[FIELD_AA_CAR_VERTICAL_ANCHOR_PCT])
+                    ?: DEFAULT_AA_CAR_VERTICAL_ANCHOR_PCT
+                ).coerceIn(MIN_AA_CAR_VERTICAL_ANCHOR_PCT, MAX_AA_CAR_VERTICAL_ANCHOR_PCT)
+            val updatedCfgFields = LinkedHashMap<String, BackupJsonValue>(activeCfg.fields.size + 1)
+            updatedCfgFields.putAll(activeCfg.fields)
+            updatedCfgFields[FIELD_LEGACY_CAR_VERTICAL_ANCHOR_PCT] =
+                BackupJsonValue.Num(anchorPct.toString())
+            val updatedRootFields = LinkedHashMap<String, BackupJsonValue>(parsed.fields.size)
+            for ((k, v) in parsed.fields) {
+                updatedRootFields[k] = if (k == FIELD_ACTIVE_DISPLAY_CONFIG) {
+                    BackupJsonValue.Obj(updatedCfgFields)
+                } else {
+                    v
+                }
+            }
+            stringifyBackupJsonValue(BackupJsonValue.Obj(updatedRootFields))
+        } catch (_: Throwable) {
+            rawJson
+        }
+    }
+
+    private fun normalizeBackupPreferenceString(key: String, rawValue: String): String =
+        when (key) {
+            PREF_KEY_VEHICLE_PROFILES_JSON -> normalizeVehicleProfilesJson(rawValue)
+            PREF_KEY_LAST_SEEN_AA_VIEWPORT_JSON -> normalizeAaViewportSnapshotJson(rawValue)
+            else -> rawValue
+        }
+
+    private fun normalizeVehicleArrayNode(arr: BackupJsonValue.Arr): BackupJsonValue.Arr {
+        if (arr.items.isEmpty()) return arr
+        val out = ArrayList<BackupJsonValue>(arr.items.size)
+        for (item in arr.items) {
+            out.add(
+                if (item is BackupJsonValue.Obj) {
+                    normalizeVehicleProfileObjectNode(item)
+                } else {
+                    item
+                }
+            )
+        }
+        return BackupJsonValue.Arr(out)
+    }
+
+    private fun normalizeVehicleProfileObjectNode(obj: BackupJsonValue.Obj): BackupJsonValue.Obj {
+        val nestedAa = obj.fields[FIELD_NESTED_AA_DISPLAY_CONFIG] as? BackupJsonValue.Obj
+        val resolvedAnchorPct = (
+            parseLenientAnchorPct(obj.fields[FIELD_AA_CAR_VERTICAL_ANCHOR_PCT])
+                ?: parseLenientAnchorPct(obj.fields[FIELD_LEGACY_CAR_VERTICAL_ANCHOR_PCT])
+                ?: nestedAa?.let { parseLenientAnchorPct(it.fields[FIELD_LEGACY_CAR_VERTICAL_ANCHOR_PCT]) }
+                ?: nestedAa?.let { parseLenientAnchorPct(it.fields[FIELD_AA_CAR_VERTICAL_ANCHOR_PCT]) }
+                ?: DEFAULT_AA_CAR_VERTICAL_ANCHOR_PCT
+            ).coerceIn(MIN_AA_CAR_VERTICAL_ANCHOR_PCT, MAX_AA_CAR_VERTICAL_ANCHOR_PCT)
+
+        val updated = LinkedHashMap<String, BackupJsonValue>(obj.fields.size + 1)
+        updated.putAll(obj.fields)
+        updated[FIELD_AA_CAR_VERTICAL_ANCHOR_PCT] = BackupJsonValue.Num(resolvedAnchorPct.toString())
+        return BackupJsonValue.Obj(updated)
+    }
+
+    private fun parseLenientAnchorPct(node: BackupJsonValue?): Int? = when (node) {
+        null, BackupJsonValue.Null -> null
+        is BackupJsonValue.Num -> node.rawToken.toIntOrNull()
+            ?: node.rawToken.toDoubleOrNull()?.takeIf { it.isFinite() }?.roundToInt()
+        is BackupJsonValue.Str -> {
+            val s = node.value.trim()
+            s.toIntOrNull()
+                ?: s.toDoubleOrNull()?.takeIf { it.isFinite() }?.roundToInt()
+        }
+        is BackupJsonValue.Bool, is BackupJsonValue.Arr, is BackupJsonValue.Obj -> null
+    }
+
+    private sealed interface BackupJsonValue {
+        data class Obj(val fields: LinkedHashMap<String, BackupJsonValue>) : BackupJsonValue
+        data class Arr(val items: List<BackupJsonValue>) : BackupJsonValue
+        data class Str(val value: String) : BackupJsonValue
+        data class Num(val rawToken: String) : BackupJsonValue
+        data class Bool(val value: Boolean) : BackupJsonValue
+        data object Null : BackupJsonValue
+    }
+
+    private fun parseBackupJsonValue(rawJson: String): BackupJsonValue {
+        val jr = JsonTokenReader(StringReader(rawJson))
+        val root = readBackupJsonNode(jr, depth = 0)
+        jr.ensureFullyConsumed()
+        return root
+    }
+
+    private fun readBackupJsonNode(jr: JsonTokenReader, depth: Int): BackupJsonValue {
+        require(depth <= 64) { "JSON nesting depth exceeded" }
+        return when (val ch = jr.peekNextNonWhitespaceChar()) {
+            '{' -> {
+                val map = LinkedHashMap<String, BackupJsonValue>()
+                jr.forEachObjectField { key ->
+                    map[key] = readBackupJsonNode(jr, depth + 1)
+                }
+                BackupJsonValue.Obj(map)
+            }
+            '[' -> {
+                val list = ArrayList<BackupJsonValue>()
+                jr.forEachArrayElement {
+                    list.add(readBackupJsonNode(jr, depth + 1))
+                }
+                BackupJsonValue.Arr(list)
+            }
+            '"' -> BackupJsonValue.Str(jr.readString())
+            't', 'f' -> BackupJsonValue.Bool(jr.readBoolean())
+            'n' -> {
+                if (!jr.tryConsumeNull()) {
+                    throw IllegalArgumentException("Malformed null literal")
+                }
+                BackupJsonValue.Null
+            }
+            '-', in '0'..'9' -> {
+                val token = jr.readNumberToken()
+                val asDouble = token.toDoubleOrNull()
+                if (asDouble == null || !asDouble.isFinite() || token.startsWith("+")) {
+                    throw IllegalArgumentException("Malformed JSON number '$token'")
+                }
+                BackupJsonValue.Num(token)
+            }
+            else -> throw IllegalArgumentException("Unexpected JSON token '${ch ?: "EOF"}'")
+        }
+    }
+
+    private fun stringifyBackupJsonValue(root: BackupJsonValue): String {
+        val sw = StringWriter()
+        writeBackupJsonNode(sw, root)
+        return sw.toString()
+    }
+
+    private fun writeBackupJsonNode(writer: Writer, node: BackupJsonValue) {
+        when (node) {
+            is BackupJsonValue.Obj -> {
+                writer.write("{")
+                var first = true
+                for ((k, v) in node.fields) {
+                    if (!first) writer.write(",") else first = false
+                    writeJsonString(writer, k)
+                    writer.write(":")
+                    writeBackupJsonNode(writer, v)
+                }
+                writer.write("}")
+            }
+            is BackupJsonValue.Arr -> {
+                writer.write("[")
+                for (i in node.items.indices) {
+                    if (i > 0) writer.write(",")
+                    writeBackupJsonNode(writer, node.items[i])
+                }
+                writer.write("]")
+            }
+            is BackupJsonValue.Str -> writeJsonString(writer, node.value)
+            is BackupJsonValue.Num -> writer.write(node.rawToken)
+            is BackupJsonValue.Bool -> writer.write(if (node.value) "true" else "false")
+            BackupJsonValue.Null -> writer.write("null")
+        }
     }
 
     // -------------------------------------------------------------------------

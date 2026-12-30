@@ -644,6 +644,9 @@ internal fun GarageVehicleExpandedEditor(
     val vehicleProfilesMap by RadarAppState.vehicleProfiles.collectAsState()
     val latestProfile by rememberUpdatedState(profile)
     val latestOnSaveProfile by rememberUpdatedState(onSaveProfile)
+    val profileForCurrentIdState = remember(profile.id) { mutableStateOf(profile) }.apply {
+        value = profile
+    }
 
     val incomingAaConfig = remember(
         profile.id,
@@ -656,12 +659,20 @@ internal fun GarageVehicleExpandedEditor(
         profile.aaBottomTrimDp,
         profile.aaDialogOffsetXDp,
         profile.aaDialogOffsetYDp,
-        profile.aaAutoWingConfirmed
+        profile.aaAutoWingConfirmed,
+        profile.aaCarVerticalAnchorPct
     ) {
         profile.toAaDisplayConfig()
     }
     var aaDraft by remember(profile.id) { mutableStateOf(profile.toAaDisplayConfig()) }
     var hasPendingAaDraftCommit by remember(profile.id) { mutableStateOf(false) }
+
+    val flushPendingAaConfigImmediate: () -> Unit = {
+        if (hasPendingAaDraftCommit) {
+            hasPendingAaDraftCommit = false
+            latestOnSaveProfile(profileForCurrentIdState.value.withAaDisplayConfig(aaDraft))
+        }
+    }
 
     LaunchedEffect(profile.id, incomingAaConfig) {
         if (!hasPendingAaDraftCommit && aaDraft != incomingAaConfig) {
@@ -672,24 +683,19 @@ internal fun GarageVehicleExpandedEditor(
     LaunchedEffect(profile.id, aaDraft, hasPendingAaDraftCommit) {
         if (hasPendingAaDraftCommit) {
             delay(AA_DRAFT_DEBOUNCE_MS)
-            hasPendingAaDraftCommit = false
-            latestOnSaveProfile(latestProfile.withAaDisplayConfig(aaDraft))
+            flushPendingAaConfigImmediate()
         }
     }
 
     LaunchedEffect(editsLocked) {
-        if (editsLocked && hasPendingAaDraftCommit) {
-            hasPendingAaDraftCommit = false
-            latestOnSaveProfile(latestProfile.withAaDisplayConfig(aaDraft))
+        if (editsLocked) {
+            flushPendingAaConfigImmediate()
         }
     }
 
     DisposableEffect(profile.id) {
         onDispose {
-            if (hasPendingAaDraftCommit) {
-                hasPendingAaDraftCommit = false
-                latestOnSaveProfile(latestProfile.withAaDisplayConfig(aaDraft))
-            }
+            flushPendingAaConfigImmediate()
         }
     }
 
@@ -697,7 +703,7 @@ internal fun GarageVehicleExpandedEditor(
         val next = rawNext.normalized()
         hasPendingAaDraftCommit = false
         aaDraft = next
-        latestOnSaveProfile(latestProfile.withAaDisplayConfig(next))
+        latestOnSaveProfile(profileForCurrentIdState.value.withAaDisplayConfig(next))
     }
 
     val stageDebouncedAaConfig: (AaVehicleDisplayConfig) -> Unit = { rawNext ->
@@ -1475,6 +1481,7 @@ internal fun GarageVehicleExpandedEditor(
                 context = context,
                 onCommitImmediate = commitAaConfigImmediately,
                 onStageDebounced = stageDebouncedAaConfig,
+                onFlushPendingDraft = flushPendingAaConfigImmediate,
                 onApplyFullProfileImmediate = { updatedProfile ->
                     val nextConfig = updatedProfile.toAaDisplayConfig()
                     hasPendingAaDraftCommit = false
@@ -2868,11 +2875,21 @@ private fun GarageAaDisplayTrimsSectionContent(
     context: Context,
     onCommitImmediate: (AaVehicleDisplayConfig) -> Unit,
     onStageDebounced: (AaVehicleDisplayConfig) -> Unit,
+    onFlushPendingDraft: () -> Unit,
     onApplyFullProfileImmediate: (VehicleProfile) -> Unit
 ) {
     val colors = RadarTheme.colors
     var presetFeedbackMessage by remember(profile.id) { mutableStateOf<String?>(null) }
     var presetFeedbackIsError by remember(profile.id) { mutableStateOf(false) }
+    val flushForProfileState = remember(profile.id) { mutableStateOf(onFlushPendingDraft) }.apply {
+        value = onFlushPendingDraft
+    }
+
+    DisposableEffect(profile.id) {
+        onDispose {
+            flushForProfileState.value()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -3036,6 +3053,16 @@ private fun GarageAaDisplayTrimsSectionContent(
                     )
                 }
             }
+        }
+
+        // 2e. Heading-Up Car Position (50f..80f, default 68) — hidden behind passenger gate (!editsLocked)
+        if (!editsLocked) {
+            GarageAaCarVerticalAnchorSliderCard(
+                profileId = profile.id,
+                aaDraft = aaDraft,
+                onStageDebounced = onStageDebounced,
+                onFlushPendingDraft = onFlushPendingDraft
+            )
         }
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
@@ -3283,6 +3310,193 @@ private fun GarageAaModeOptionPill(
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun GarageAaCarVerticalAnchorSliderCard(
+    profileId: String,
+    aaDraft: AaVehicleDisplayConfig,
+    onStageDebounced: (AaVehicleDisplayConfig) -> Unit,
+    onFlushPendingDraft: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    val minPctFloat = AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT.toFloat()
+    val maxPctFloat = AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT.toFloat()
+    val sliderSteps =
+        AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT -
+            AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT - 1
+
+    val initialPct = aaDraft.carVerticalAnchorPct.coerceIn(
+        AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+        AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+    )
+    var sliderDraftFloat by remember(profileId) {
+        mutableFloatStateOf(initialPct.toFloat())
+    }
+    val snappedPct = sliderDraftFloat.roundToInt().coerceIn(
+        AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+        AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+    )
+    val isNonDefault = snappedPct != AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
+    val formattedPct = "${snappedPct}%"
+
+    val aaDraftForProfileState = remember(profileId) { mutableStateOf(aaDraft) }.apply {
+        value = aaDraft
+    }
+    val stageForProfileState = remember(profileId) { mutableStateOf(onStageDebounced) }.apply {
+        value = onStageDebounced
+    }
+    val flushForProfileState = remember(profileId) { mutableStateOf(onFlushPendingDraft) }.apply {
+        value = onFlushPendingDraft
+    }
+
+    LaunchedEffect(profileId, aaDraft.carVerticalAnchorPct) {
+        val targetPct = aaDraft.carVerticalAnchorPct.coerceIn(
+            AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+            AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+        )
+        if (sliderDraftFloat.roundToInt() != targetPct) {
+            sliderDraftFloat = targetPct.toFloat()
+        }
+    }
+
+    DisposableEffect(profileId) {
+        onDispose {
+            val finalPct = sliderDraftFloat.roundToInt().coerceIn(
+                AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+                AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+            )
+            val currentDraft = aaDraftForProfileState.value
+            if (finalPct != currentDraft.carVerticalAnchorPct) {
+                stageForProfileState.value(currentDraft.copy(carVerticalAnchorPct = finalPct))
+            }
+            flushForProfileState.value()
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, colors.outline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("garage_aa_car_anchor_container_$profileId")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Heading-Up Car Position",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isNonDefault) {
+                        colors.accent.copy(alpha = 0.16f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isNonDefault) colors.accent.copy(alpha = 0.65f) else colors.outline
+                    )
+                ) {
+                    Text(
+                        text = formattedPct,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isNonDefault) colors.accent else colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("garage_aa_car_anchor_value_$profileId")
+                    )
+                }
+            }
+
+            Slider(
+                value = sliderDraftFloat,
+                onValueChange = { raw ->
+                    val clamped = raw.coerceIn(minPctFloat, maxPctFloat)
+                    sliderDraftFloat = clamped
+                    val nextPct = clamped.roundToInt().coerceIn(
+                        AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+                        AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+                    )
+                    val currentDraft = aaDraftForProfileState.value
+                    if (nextPct != currentDraft.carVerticalAnchorPct) {
+                        stageForProfileState.value(currentDraft.copy(carVerticalAnchorPct = nextPct))
+                    }
+                },
+                onValueChangeFinished = {
+                    val nextPct = sliderDraftFloat.roundToInt().coerceIn(
+                        AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+                        AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+                    )
+                    sliderDraftFloat = nextPct.toFloat()
+                    val currentDraft = aaDraftForProfileState.value
+                    if (nextPct != currentDraft.carVerticalAnchorPct) {
+                        stageForProfileState.value(currentDraft.copy(carVerticalAnchorPct = nextPct))
+                    }
+                },
+                valueRange = minPctFloat..maxPctFloat,
+                steps = sliderSteps,
+                colors = SliderDefaults.colors(
+                    thumbColor = colors.accent,
+                    activeTrackColor = colors.accent,
+                    inactiveTrackColor = colors.outline
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .semantics {
+                        contentDescription = "Heading-Up Car Position $formattedPct"
+                    }
+                    .testTag("garage_aa_car_anchor_slider_$profileId")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "50% (Centered)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    color = colors.textMuted
+                )
+                Text(
+                    text = "68% Default",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    color = if (!isNonDefault) colors.accent else colors.textMuted
+                )
+                Text(
+                    text = "80% (Look-Ahead)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    color = colors.textMuted
+                )
+            }
         }
     }
 }

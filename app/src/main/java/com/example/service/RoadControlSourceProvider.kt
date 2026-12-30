@@ -109,14 +109,19 @@ interface RoadControlSourceProvider {
 /**
  * Zero-key OpenStreetMap Overpass implementation of [RoadControlSourceProvider].
  *
- * - Reuses the established Overpass mirror failover order (`overpass.private.coffee` ->
- *   `overpass-api.de` -> `overpass.kumi.systems`) plus optional custom endpoint override
- *   normalized via [OverpassCameraClient.normalizeCustomEndpointUrl] and optional API key header.
- * - Executes a compact **node-only** Overpass QL query (`highway=traffic_signals`,
- *   `highway=stop`, `traffic_sign=stop`) to avoid public mirror timeouts in dense metros.
- * - Performs bounded 5-attempt round-robin mirror retries with pure-JVM backoff, single-pass
- *   fail-closed JSON validation/parsing, batch-constant `cos(lat)`-scaled `O(N)` spatial-grid
- *   deduplication, and non-fatal offline error handling.
+ * - Prioritizes the regional North America Overpass mirror (`https://ovp.dresel.systems/api-na/interpreter`)
+ *   first when query coordinates lie inside the NA bounding box, failing over across
+ *   `overpass.private.coffee`, `overpass-api.de`, and `maps.mail.ru/osm/tools/overpass` (excluding
+ *   the NA-only extract outside North America), plus optional custom endpoint override normalized
+ *   via [OverpassCameraClient.normalizeCustomEndpointUrl] and optional API key header.
+ * - Executes a compact **node-only** Overpass QL query using exact `=` indexed tag selectors
+ *   (`highway=traffic_signals`, `highway=stop`, `traffic_sign=stop`) to avoid public mirror
+ *   timeouts in dense metros.
+ * - Performs bounded 5-attempt round-robin mirror retries with pure-JVM backoff (including
+ *   `HTTP 406` backoff), pre-detection of leading `<?xml` / `<html` error bodies prior to JSON
+ *   parsing for structured status logs, single-pass fail-closed JSON validation/parsing,
+ *   batch-constant `cos(lat)`-scaled `O(N)` spatial-grid deduplication, and non-fatal offline
+ *   error handling.
  */
 class OverpassRoadControlProvider(
     private val httpClient: OkHttpClient = defaultHttpClient,
@@ -164,11 +169,14 @@ class OverpassRoadControlProvider(
         private const val OVERPASS_READ_TIMEOUT_SEC: Long = 35L
         const val OPPORTUNISTIC_READ_TIMEOUT_SEC: Long = 20L
 
-        val DEFAULT_MIRRORS: List<String> = listOf(
-            OverpassCameraClient.PRIMARY_OVERPASS_URL,
-            OverpassCameraClient.FALLBACK_1_OVERPASS_URL,
-            OverpassCameraClient.FALLBACK_2_OVERPASS_URL
-        )
+        const val NA_OVERPASS_URL: String = OverpassCameraClient.NA_OVERPASS_URL
+        const val PRIMARY_OVERPASS_URL: String = OverpassCameraClient.PRIMARY_OVERPASS_URL
+        const val FALLBACK_1_OVERPASS_URL: String = OverpassCameraClient.FALLBACK_1_OVERPASS_URL
+        const val FALLBACK_2_OVERPASS_URL: String = OverpassCameraClient.FALLBACK_2_OVERPASS_URL
+
+        val DEFAULT_MIRRORS: List<String> = OverpassCameraClient.OVERPASS_MIRRORS
+
+        val NA_DEFAULT_MIRRORS: List<String> = OverpassCameraClient.NA_OVERPASS_MIRRORS
 
         internal val APP_USER_AGENT: String
             get() = OverpassEndpointCircuitBreaker.buildUserAgent()
@@ -178,7 +186,20 @@ class OverpassRoadControlProvider(
             readTimeoutSec = OVERPASS_READ_TIMEOUT_SEC
         )
 
-        private class OverpassHttpException(val statusCode: Int, message: String) : IllegalStateException(message)
+        private class OverpassHttpException(
+            val statusCode: Int,
+            message: String,
+            val structuredReason: String = "HTTP $statusCode",
+            val extractedRemark: String? = null
+        ) : IllegalStateException(message)
+
+        private class OverpassPayloadFormatException(
+            val statusCode: Int?,
+            val structuredStatus: String,
+            val extractedRemark: String? = null,
+            diagnosticMessage: String = structuredStatus
+        ) : IllegalStateException(diagnosticMessage)
+
         private class OverpassRemarkException(val remark: String) : IllegalStateException("Overpass remark error: $remark")
 
         /**
@@ -219,20 +240,48 @@ class OverpassRoadControlProvider(
                 (httpCode != null && (httpCode == 408 || httpCode == 429 || httpCode == 406 || httpCode in 500..599))
         }
 
+        fun isWithinNorthAmericaBoundingBox(lat: Double, lon: Double): Boolean =
+            OverpassEndpointCircuitBreaker.isWithinNorthAmericaBoundingBox(lat, lon)
+
         /**
          * Pure-JVM helper resolving the ordered endpoint list for a road-control fetch:
-         * uses the normalized custom endpoint exclusively when configured, or falls back
-         * to the established 3-mirror Overpass chain.
+         * uses the normalized custom endpoint exclusively when configured, or prioritizes
+         * [NA_OVERPASS_URL] (`https://ovp.dresel.systems/api-na/interpreter`) first when
+         * `([centerLat], [centerLon])` lies inside the North America bounding box before
+         * falling back across `overpass.private.coffee`, `overpass-api.de`, and
+         * `maps.mail.ru/osm/tools/overpass` (excluding the NA-only extract outside NA).
          */
         fun resolveEndpoints(
             customEndpointUrl: String? = null,
-            mirrors: List<String> = DEFAULT_MIRRORS
+            mirrors: List<String> = DEFAULT_MIRRORS,
+            centerLat: Double = Double.NaN,
+            centerLon: Double = Double.NaN
         ): List<String> {
             val trimmed = customEndpointUrl?.trim().orEmpty()
-            if (trimmed.isEmpty()) return mirrors
-            val normalized = OverpassCameraClient.normalizeCustomEndpointUrl(trimmed)
-            return if (normalized != null) listOf(normalized) else emptyList()
+            if (trimmed.isNotEmpty()) {
+                val normalized = OverpassCameraClient.normalizeCustomEndpointUrl(trimmed)
+                return if (normalized != null) listOf(normalized) else emptyList()
+            }
+            return OverpassCameraClient.prioritizeMirrorsForCoordinates(centerLat, centerLon, mirrors)
         }
+
+        /**
+         * Pure-JVM Overpass road-control POST request builder delegating to
+         * [OverpassEndpointCircuitBreaker.buildOverpassPostRequest] so road-control and regional
+         * camera requests share identical `Accept`, `Content-Type`, `User-Agent`, optional
+         * `Authorization: Bearer`, and UTF-8 URL-encoded `data=<query>` POST form bodies.
+         */
+        fun buildOverpassPostRequest(
+            endpointUrl: String,
+            query: String,
+            apiKey: String? = null,
+            userAgent: String = APP_USER_AGENT
+        ): Request = OverpassEndpointCircuitBreaker.buildOverpassPostRequest(
+            endpointUrl = endpointUrl,
+            query = query,
+            apiKey = apiKey,
+            userAgent = userAgent
+        )
 
         /**
          * Pure-JVM helper building a compact **node-only** Overpass QL query for
@@ -375,6 +424,9 @@ class OverpassRoadControlProvider(
             dedupeToleranceMeters: Double = DUPLICATE_NODE_TOLERANCE_METERS
         ): List<ExternalRoadControlNode> {
             if (json.isBlank()) return emptyList()
+            if (OverpassEndpointCircuitBreaker.preDetectLeadingXmlOrHtmlErrorBody(json) != null) {
+                return emptyList()
+            }
             val root = MiniJsonParser.parseObject(json) ?: return emptyList()
             return parseOverpassRoadControlsFromRoot(
                 root = root,
@@ -469,21 +521,25 @@ class OverpassRoadControlProvider(
 
         /**
          * Pure-JVM fail-closed Overpass payload inspector:
+         * - Pre-detects leading `<?xml` / `<html` error bodies prior to JSON parsing.
          * - Rejects blank, malformed, missing-elements, and empty-elements payloads.
          * - Rejects mid-stream Overpass error remarks even when `elements` contains partial rows.
          * - Allows benign informational remarks on valid HTTP 200 payloads.
          */
         internal fun inspectOverpassPayloadForErrors(rawJson: String): String? {
             if (rawJson.isBlank()) return "Empty Overpass response"
+            val preDetected = OverpassEndpointCircuitBreaker.preDetectLeadingXmlOrHtmlErrorBody(rawJson)
+            if (preDetected != null) return preDetected.structuredStatus
             val root = MiniJsonParser.parseObject(rawJson)
                 ?: return "Invalid Overpass JSON response"
             return inspectOverpassRootForErrors(root)
         }
 
         /**
-         * Single-pass pure-JVM validator & parser so live Overpass responses are decoded
-         * once via [MiniJsonParser], validated fail-closed (remarks + empty elements + zero
-         * valid road-control nodes), and deduplicated from the same parsed root map.
+         * Single-pass pure-JVM validator & parser so live Overpass responses pre-detect leading
+         * `<?xml` / `<html` error bodies prior to JSON parsing, decode valid JSON once via
+         * [MiniJsonParser], validate fail-closed (remarks + empty elements + zero valid
+         * road-control nodes), and deduplicate from the same parsed root map.
          */
         internal fun parseAndValidateOverpassResponse(
             rawJson: String,
@@ -492,6 +548,13 @@ class OverpassRoadControlProvider(
         ): OverpassParsedResponse {
             if (rawJson.isBlank()) {
                 return OverpassParsedResponse(errorMessage = "Empty Overpass response")
+            }
+            val preDetected = OverpassEndpointCircuitBreaker.preDetectLeadingXmlOrHtmlErrorBody(rawJson)
+            if (preDetected != null) {
+                return OverpassParsedResponse(
+                    errorMessage = preDetected.structuredStatus,
+                    errorRemark = preDetected.extractedRemark
+                )
             }
             val root = MiniJsonParser.parseObject(rawJson)
                 ?: return OverpassParsedResponse(errorMessage = "Invalid Overpass JSON response")
@@ -575,7 +638,12 @@ class OverpassRoadControlProvider(
 
             val rawCustomUrl = request.customEndpointUrl?.trim().orEmpty()
             val isCustomEndpoint = rawCustomUrl.isNotEmpty()
-            val endpoints = resolveEndpoints(rawCustomUrl, defaultMirrors)
+            val endpoints = resolveEndpoints(
+                customEndpointUrl = rawCustomUrl,
+                mirrors = defaultMirrors,
+                centerLat = request.centerLat,
+                centerLon = request.centerLon
+            )
             if (endpoints.isEmpty()) {
                 return@withContext RoadControlFetchResult(
                     success = false,
@@ -649,6 +717,7 @@ class OverpassRoadControlProvider(
             }
 
             var executedHttpRequests = 0
+            var lastFailedHttpCode: Int? = null
             for (attemptIndex in 0 until MAX_FETCH_ATTEMPTS) {
                 var endpointIndex = -1
                 for (offset in endpoints.indices) {
@@ -668,7 +737,13 @@ class OverpassRoadControlProvider(
 
                 if (executedHttpRequests >= 1) {
                     val jitterMs = ThreadLocalRandom.current().nextLong(0L, MAX_RETRY_JITTER_MS + 1L)
-                    val retryDelayMs = computeRoadControlRetryDelayMs(executedHttpRequests, jitterMs)
+                    val baseDelayMs = computeRoadControlRetryDelayMs(executedHttpRequests, jitterMs)
+                    val http406DelayMs = if (lastFailedHttpCode == 406) {
+                        OverpassEndpointCircuitBreaker.computeHttp406FailoverBackoffMs(executedHttpRequests)
+                    } else {
+                        0L
+                    }
+                    val retryDelayMs = maxOf(baseDelayMs, http406DelayMs)
                     if (retryDelayMs > 0L) {
                         delay(retryDelayMs)
                     }
@@ -685,22 +760,25 @@ class OverpassRoadControlProvider(
 
                 var succeededResult: Pair<Int, List<ExternalRoadControlNode>>? = null
                 var attemptError: Throwable? = null
+                var observedHttpCode: Int? = null
                 try {
-                    val requestBody = OverpassEndpointCircuitBreaker.buildUrlEncodedQueryBody(query)
-                    val reqBuilder = Request.Builder()
-                        .url(endpointUrl)
-                        .header("User-Agent", APP_USER_AGENT)
-                        .header("Accept", OverpassEndpointCircuitBreaker.OVERPASS_ACCEPT_HEADER)
-                        .header("Content-Type", OverpassEndpointCircuitBreaker.OVERPASS_FORM_CONTENT_TYPE)
-                        .post(requestBody)
-                    if (cleanApiKey != null) {
-                        reqBuilder.header("Authorization", "Bearer $cleanApiKey")
-                    }
-                    effectiveHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val httpRequest = buildOverpassPostRequest(
+                        endpointUrl = endpointUrl,
+                        query = query,
+                        apiKey = cleanApiKey,
+                        userAgent = APP_USER_AGENT
+                    )
+                    effectiveHttpClient.newCall(httpRequest).execute().use { resp ->
                         val code = resp.code
+                        observedHttpCode = code
                         val contentType = resp.header("Content-Type")
                         val respNowMs = System.currentTimeMillis()
                         if (!resp.isSuccessful) {
+                            val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                            val preDetected = OverpassEndpointCircuitBreaker.preDetectLeadingXmlOrHtmlErrorBody(
+                                rawBody = errBody,
+                                httpStatusCode = code
+                            )
                             if (code == 429) {
                                 OverpassEndpointCircuitBreaker.recordHttp429(
                                     endpointUrl = endpointUrl,
@@ -712,30 +790,80 @@ class OverpassRoadControlProvider(
                             } else if (code == 406) {
                                 OverpassEndpointCircuitBreaker.recordHttp406(
                                     endpointUrl = endpointUrl,
-                                    nowMs = respNowMs
+                                    nowMs = respNowMs,
+                                    retryAfterHeader = resp.header("Retry-After")
                                 )
                                 nonTransientFailedEndpoints.add(endpointIndex)
                             }
-                            val reason = when {
+                            val humanReason = when {
                                 code == 408 -> "HTTP 408 (request timeout)"
                                 code == 429 -> "HTTP 429 (rate limited)"
                                 code == 406 -> "HTTP 406 (client/header rejected)"
                                 code in 500..599 -> "HTTP $code (server error)"
                                 else -> "HTTP $code"
                             }
-                            throw OverpassHttpException(code, "Overpass $reason")
+                            val structuredReason = if (preDetected != null) {
+                                "HTTP $code (${preDetected.format.shortLabel} Error Body)"
+                            } else {
+                                "HTTP $code"
+                            }
+                            if (code == 406 || preDetected != null) {
+                                RadarAppState.appendLog(
+                                    "ROAD CTRL",
+                                    "$label: $structuredReason",
+                                    isWarning = true
+                                )
+                            }
+                            throw OverpassHttpException(
+                                statusCode = code,
+                                message = "Overpass $humanReason",
+                                structuredReason = structuredReason,
+                                extractedRemark = preDetected?.extractedRemark
+                            )
                         }
                         val body = resp.body?.string().orEmpty()
-                        val trimmedBody = body.trimStart()
-                        if (trimmedBody.isEmpty() || !trimmedBody.startsWith("{")) {
+                        val preDetected = OverpassEndpointCircuitBreaker.preDetectLeadingXmlOrHtmlErrorBody(
+                            rawBody = body,
+                            httpStatusCode = code
+                        )
+                        if (preDetected != null) {
                             val diag = OverpassEndpointCircuitBreaker.formatNonJsonPayloadDiagnostic(
                                 httpStatusCode = code,
                                 contentType = contentType,
                                 rawBody = body
                             )
-                            runCatching { Log.w(TAG, "$label mirror returned non-JSON: $diag") }
-                            RadarAppState.appendLog("ROAD CTRL", "$label: $diag", isWarning = true)
-                            error(diag)
+                            runCatching { Log.w(TAG, "$label mirror returned ${preDetected.structuredStatus}: $diag") }
+                            RadarAppState.appendLog(
+                                "ROAD CTRL",
+                                "$label: ${preDetected.structuredStatus}",
+                                isWarning = true
+                            )
+                            throw OverpassPayloadFormatException(
+                                statusCode = code,
+                                structuredStatus = preDetected.structuredStatus,
+                                extractedRemark = preDetected.extractedRemark,
+                                diagnosticMessage = "${preDetected.structuredStatus} — $diag"
+                            )
+                        }
+                        val trimmedBody = body.trimStart()
+                        if (trimmedBody.isEmpty() || !trimmedBody.startsWith("{")) {
+                            val structured = if (trimmedBody.isEmpty()) {
+                                "HTTP $code Empty Response Body"
+                            } else {
+                                "HTTP $code Non-JSON Payload"
+                            }
+                            val diag = OverpassEndpointCircuitBreaker.formatNonJsonPayloadDiagnostic(
+                                httpStatusCode = code,
+                                contentType = contentType,
+                                rawBody = body
+                            )
+                            runCatching { Log.w(TAG, "$label mirror returned non-JSON ($structured): $diag") }
+                            RadarAppState.appendLog("ROAD CTRL", "$label: $structured", isWarning = true)
+                            throw OverpassPayloadFormatException(
+                                statusCode = code,
+                                structuredStatus = structured,
+                                diagnosticMessage = diag
+                            )
                         }
                         val parsedResponse = parseAndValidateOverpassResponse(
                             rawJson = body,
@@ -798,14 +926,20 @@ class OverpassRoadControlProvider(
                 }
 
                 val err = attemptError
-                val httpCode = (err as? OverpassHttpException)?.statusCode
+                val httpErr = err as? OverpassHttpException
+                val payloadErr = err as? OverpassPayloadFormatException
+                val httpCode = httpErr?.statusCode ?: payloadErr?.statusCode ?: observedHttpCode
+                lastFailedHttpCode = httpCode
                 val remark = (err as? OverpassRemarkException)?.remark
+                    ?: payloadErr?.extractedRemark
+                    ?: httpErr?.extractedRemark
                 val isTimeout = err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException
-                val isOverpassRemark = remark != null
+                val isOverpassRemark = remark != null || payloadErr != null
                 val safeErrMsg = ApiKeyVault.redactSecrets(err?.localizedMessage.orEmpty())
                 val reason = when {
-                    httpCode != null -> "HTTP $httpCode"
-                    remark != null -> "Overpass Remark"
+                    httpErr != null -> httpErr.structuredReason
+                    payloadErr != null -> payloadErr.structuredStatus
+                    err is OverpassRemarkException -> "Overpass Remark"
                     isTimeout -> "Timeout"
                     err is java.net.UnknownHostException -> "DNS Error"
                     err is java.net.ConnectException -> "Connect Failed"

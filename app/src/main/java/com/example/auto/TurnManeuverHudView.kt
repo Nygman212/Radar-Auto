@@ -80,6 +80,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         const val END_TRIP_PROGRESS_CLEARANCE_DP: Float = 8f
         const val ARRIVAL_BADGE_THRESHOLD_FEET: Int = 150
         const val SECONDARY_PILL_SUPPRESS_REMAINING_FEET: Int = 300
+        const val FINAL_ARRIVAL_THEN_DEDUPE_MAX_FEET: Int = 500
         const val ETA_COLUMN_MIN_WIDTH_DP: Float = 116f
         const val ETA_COLUMN_COMPACT_MIN_WIDTH_DP: Float = 100f
         const val ETA_COLUMN_MAX_WIDTH_RATIO: Float = 0.56f
@@ -520,6 +521,98 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         fun isDuplicateRoadName(primaryRoad: String?, secondaryRoad: String?): Boolean =
             TurnManeuverArrowRenderer.isDuplicateRoadName(primaryRoad, secondaryRoad)
 
+        /**
+         * Pure-JVM predicate returning `true` when `THEN` is the final arrival step (`<= 500 ft`)
+         * on the exact same normalized street already shown in `NEXT`.
+         */
+        fun isFinalArrivalThenSameStreetEcho(
+            nextRoadOrExitText: String?,
+            thenRoadName: String?,
+            thenInstruction: String? = null,
+            thenManeuverDirection: ManeuverDirection = ManeuverDirection.ARRIVE,
+            thenDistanceMeters: Int,
+            isFinalStep: Boolean = true,
+            maxArrivalFeet: Int = FINAL_ARRIVAL_THEN_DEDUPE_MAX_FEET
+        ): Boolean = TurnSubPillBinder.isFinalArrivalThenSameStreetEcho(
+            nextRoadOrExitText = nextRoadOrExitText,
+            thenRoadName = thenRoadName,
+            thenInstruction = thenInstruction,
+            thenManeuverDirection = thenManeuverDirection,
+            thenDistanceMeters = thenDistanceMeters,
+            isFinalStep = isFinalStep,
+            maxArrivalFeet = maxArrivalFeet
+        )
+
+        /**
+         * Pure-JVM formatter resolving a clean destination arrival label (`"Destination"` or
+         * distinct non-street POI/Favorite title) for `THEN` when a `<= 500 ft` final arrival step
+         * lands on the exact same normalized street already displayed in `NEXT`.
+         */
+        fun formatFinalArrivalThenDestinationLabel(
+            nextRoadOrExitText: String?,
+            thenRoadName: String?,
+            thenInstruction: String? = null,
+            destinationName: String? = null,
+            primaryRoadOrExitText: String? = null
+        ): String = TurnSubPillBinder.resolveFinalArrivalThenLabel(
+            nextRoadOrExitText = nextRoadOrExitText,
+            thenRoadName = thenRoadName,
+            thenInstruction = thenInstruction,
+            destinationName = destinationName,
+            primaryRoadOrExitText = primaryRoadOrExitText
+        )
+
+        /**
+         * Pure-JVM final-approach current-road selector preserving exact house-number arrival holds
+         * (e.g., `"18 Vermont Ave"`): never allows an unnumbered fallback snap (`"Vermont Ave"`)
+         * to overwrite a house-numbered [navCurrentRoad], while still promoting a house-numbered
+         * [fallbackCurrentRoadName] on the destination street when [navCurrentRoad] is unnumbered.
+         */
+        fun resolveArrivalAwareCurrentRoadRaw(
+            navCurrentRoad: String?,
+            fallbackCurrentRoadName: String?,
+            navState: ActiveNavigationState,
+            stepRoadFallback: String = ""
+        ): String {
+            val cleanNavRoad = navCurrentRoad?.trim().orEmpty()
+            val cleanFallback = fallbackCurrentRoadName?.trim().orEmpty()
+            val navOnFinalDestStreet = cleanNavRoad.isNotEmpty() &&
+                AddressDisplayFormatter.isOnFinalApproachDestinationStreet(cleanNavRoad, navState)
+            val fallbackOnFinalDestStreet = cleanFallback.isNotEmpty() &&
+                AddressDisplayFormatter.isOnFinalApproachDestinationStreet(cleanFallback, navState)
+            val navHasHouse = cleanNavRoad.isNotEmpty() && AddressDisplayFormatter.hasLeadingHouseNumber(cleanNavRoad)
+            val fallbackHasHouse = cleanFallback.isNotEmpty() && AddressDisplayFormatter.hasLeadingHouseNumber(cleanFallback)
+
+            return when {
+                navOnFinalDestStreet && navHasHouse && (!fallbackOnFinalDestStreet || !fallbackHasHouse) ->
+                    cleanNavRoad
+                fallbackOnFinalDestStreet && (fallbackHasHouse || !navOnFinalDestStreet) ->
+                    cleanFallback
+                cleanNavRoad.isNotEmpty() -> cleanNavRoad
+                cleanFallback.isNotEmpty() -> cleanFallback
+                else -> stepRoadFallback.trim()
+            }
+        }
+
+        /**
+         * Pure-JVM guard preserving exact house-number arrival holds (e.g., `"18 Vermont Ave"`)
+         * on the Primary Turn Card's top target row during [ManeuverDirection.ARRIVE] maneuvers,
+         * while continuing to strip parcel building numbers on en-route turn steps.
+         */
+        fun shouldPreservePrimaryManeuverHouseNumber(
+            maneuverDirection: ManeuverDirection,
+            rawRoadText: String?,
+            preserveCurrentRoadHouseNumber: Boolean = false
+        ): Boolean {
+            if (maneuverDirection != ManeuverDirection.ARRIVE) {
+                return false
+            }
+            return TurnSubPillBinder.shouldPreserveSubPillArrivalHouseNumber(
+                maneuverDirection = maneuverDirection,
+                rawTargetText = rawRoadText
+            )
+        }
+
         internal fun normalizePersistentCurrentRoadCandidate(
             candidate: String?,
             preserveHouseNumber: Boolean
@@ -676,6 +769,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     private var lastCurrentRoadShieldRenderKey: String = ""
     private var lastFreeDriveStreetShieldRenderKey: String = ""
     private var lastRoadRawForShieldRebind: String = ""
+    private var lastRoadPreserveHouse: Boolean = false
     private var lastCurrentRoadRawForShieldRebind: String = ""
     private var lastCurrentRoadPreserveHouse: Boolean = false
     private var lastFreeDriveRawForShieldRebind: String = ""
@@ -1359,7 +1453,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             val (formatted, key) = bindShieldedRoadTextView(
                 textView = roadView,
                 rawRoadText = lastRoadRawForShieldRebind,
-                preserveHouseNumber = false,
+                preserveHouseNumber = lastRoadPreserveHouse,
                 lastKey = lastRoadShieldRenderKey
             )
             lastRoadPlainText = formatted.plainText
@@ -1412,7 +1506,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         textView.maxLines = 1
         textView.ellipsize = TextUtils.TruncateAt.END
         val textSizePx = textView.textSize.coerceAtLeast(12f)
-        val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${textSizePx.roundToInt()}"
+        val renderKey = "${formatted.plainText}|${formatted.badges.size}|${isSatelliteHalo}|${preserveHouseNumber}|${textSizePx.roundToInt()}"
         if (renderKey != lastKey ||
             (textView.text.isEmpty() && formatted.plainText.isNotEmpty()) ||
             (formatted.badges.isNotEmpty() && textView.text !is Spanned)
@@ -1702,12 +1796,12 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             activeStepPreview
         }
-        val rawCurrentRoad = fallbackCurrentRoadName?.takeIf {
-            it.isNotBlank() && AddressDisplayFormatter.isOnFinalApproachDestinationStreet(it, navState)
-        } ?: navState.currentRoad.ifBlank {
-            fallbackCurrentRoadName?.takeIf { it.isNotBlank() }
-                ?: reconciledStepPreview.roadName.ifBlank { reconciledStepPreview.instruction }
-        }
+        val rawCurrentRoad = resolveArrivalAwareCurrentRoadRaw(
+            navCurrentRoad = navState.currentRoad,
+            fallbackCurrentRoadName = fallbackCurrentRoadName,
+            navState = navState,
+            stepRoadFallback = reconciledStepPreview.roadName.ifBlank { reconciledStepPreview.instruction }
+        )
         val isFinalApproachHouseRoad = AddressDisplayFormatter.isOnFinalApproachDestinationStreet(
             currentRoadRaw = rawCurrentRoad,
             activeNavState = navState
@@ -1959,6 +2053,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             nextAction = "UPDATING"
             nextRoad = "Calculating new route..."
             lastRoadRawForShieldRebind = ""
+            lastRoadPreserveHouse = false
             lastRoadShieldRenderKey = ""
             lastRoadPlainText = nextRoad
             roadView.isSingleLine = true
@@ -1989,11 +2084,17 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             } else {
                 cleanedPrimaryRoad
             }
+            val preservePrimaryHouse = shouldPreservePrimaryManeuverHouseNumber(
+                maneuverDirection = step.maneuverDirection,
+                rawRoadText = primaryRoadForShields,
+                preserveCurrentRoadHouseNumber = preserveCurrentRoadHouseNumber
+            )
             lastRoadRawForShieldRebind = primaryRoadForShields
+            lastRoadPreserveHouse = preservePrimaryHouse
             val (formattedPrimary, roadKey) = bindShieldedRoadTextView(
                 textView = roadView,
                 rawRoadText = primaryRoadForShields,
-                preserveHouseNumber = false,
+                preserveHouseNumber = preservePrimaryHouse,
                 lastKey = lastRoadShieldRenderKey
             )
             lastRoadShieldRenderKey = roadKey
