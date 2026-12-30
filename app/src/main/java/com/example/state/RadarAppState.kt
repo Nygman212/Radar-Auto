@@ -1471,6 +1471,9 @@ object RadarAppState {
                     "Queued cold-start destination '${command.destination.name}' until service collector attaches"
                 )
             }
+            if (!_serviceRunning.value && !commandCollectorAttached && _commands.subscriptionCount.value > 0) {
+                _commands.tryEmit(command)
+            }
             return true
         }
         val emitted = _commands.tryEmit(command)

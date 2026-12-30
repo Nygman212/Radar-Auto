@@ -1452,7 +1452,7 @@ internal class RadarNavSurfaceController(
         val offsetChanged = syncVerticalMapCenterOffsetAfterRotation(map)
         if (offsetChanged) {
             if (isFollowLocked) {
-                val targetGeo = screen.interpolatedAvatarPoint?.let { GeoPoint(it.lat, it.lon) }
+                val targetGeo = screen.interpolatedAvatarPoint?.let { GeoPoint(it.lat, it.lng) }
                     ?: RadarAppState.currentLocation.value?.let { GeoPoint(it.latitude, it.longitude) }
                     ?: screen.lastCameraCenterPoint
                 if (targetGeo != null) {
@@ -1911,7 +1911,7 @@ internal class RadarNavSurfaceController(
                         !screen.isRouteOverviewMode &&
                         screen.completedTripSummary == null
                     ) {
-                        val targetGeo = screen.interpolatedAvatarPoint?.let { GeoPoint(it.lat, it.lon) }
+                        val targetGeo = screen.interpolatedAvatarPoint?.let { GeoPoint(it.lat, it.lng) }
                             ?: screen.lastCameraCenterPoint
                         if (targetGeo != null) {
                             screen.lastCameraCenterPoint = targetGeo
@@ -2368,7 +2368,7 @@ internal class RadarNavSurfaceController(
         // Strictly AFTER map rotation is applied:
         val offsetChanged = syncVerticalMapCenterOffsetAfterRotation(map)
         if (offsetChanged && isFollowLocked) {
-            val targetGeo = screen.interpolatedAvatarPoint?.let { GeoPoint(it.lat, it.lon) }
+            val targetGeo = screen.interpolatedAvatarPoint?.let { GeoPoint(it.lat, it.lng) }
                 ?: loc?.let { GeoPoint(it.latitude, it.longitude) }
                 ?: screen.lastCameraCenterPoint
             if (targetGeo != null) {
