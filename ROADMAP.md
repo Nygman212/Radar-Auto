@@ -2,7 +2,13 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 117 (`117.11.21.7` — Phase 11.21.7 — Tag `v117.11.21.7`)
+## Current Baseline: Build 119 (`119.11.21.9` — Phase 11.21.9 — Tag `v119.11.21.9`)
+* **Build 119 (`119.11.21.9` — Phase 11.21.9 — Tag `v119.11.21.9`):** Road-test navigation clarity, per-car Heading-Up positioning, faster OpenStreetMap syncs, parked G-force guarding, and expanded voice navigation.
+  * **Active-Navigation Street Tracking, Stop-Sign Recovery & Parked Address Refresh:** Immediate current-road updates across turns, speed-limit shifts, and highway ramps (without prematurely promoting upcoming turns on unnamed ramps or parking-lot departures); improved stop-sign detection along active route corridors and unnamed ramps while preserving traffic-light priority at signalized junctions; and automatic 75-meter Free-Drive parked address refresh so starting street numbers do not linger after driving away.
+  * **Cleaner `NEXT` / `THEN` Turn Cards & Highway Shields:** Fixed clipped fork phrasing, cleaned parenthesized exit/signage tokens and co-signed state routes (preserving Tappan Zee Bridge naming and Interstate-only shield-first ordering), and removed duplicate back-to-back street echoes on short final arrival legs while keeping exact destination house numbers visible.
+  * **Per-Car Heading-Up Car Position (`50%–80%`, Default `68%`):** Added a parked/passenger-gated **Heading-Up Car Position** slider inside each vehicle's Garage **Advanced AA HUD & Dialog Trims** settings (saved across Garage and Master Backups), anchoring the car lower in the safe forward corridor while cruising in Heading-Up mode and resetting automatically when stationary, panning, in North-Up mode, in Route Overview, or on Arrival Debrief.
+  * **Faster North America & Global OpenStreetMap Syncs:** Switched camera and road-control queries to fast exact tag filters, prioritized a dedicated North America Overpass server with automatic international fallbacks, and hardened server error handling so cached cameras and road controls stay protected during mirror hiccups.
+  * **Parked G-Force Peak Guard, Persistent Activity Log & Expanded Voice Navigation:** Blocked false peak G-force spikes from handling the phone while parked and unprojected; preserved recent diagnostic activity logs across background service restarts with full API-key and privacy scrubbing on export; added 14 natural and enthusiast voice navigation phrases (`"Navigate to ..."`, `"Directions to ..."`, `"Set course for ..."`, etc., while preserving `"nearest"` and `"closest"` place searches); and auto-dismissed Android Auto voice status banners after 4 seconds.
 * **Build 117 (`117.11.21.7` — Phase 11.21.7 — Tag `v117.11.21.7`):** Zero-feature runtime performance, thermal, and storage-durability pass.
   * **Road-Control Cache Durability:** Low-memory streaming loading for downloaded traffic lights and stop signs, fail-closed protection so an unreadable or truncated cache never overwrites your multi-region downloads, and atomic background file writes.
   * **Master Backup & Restore Hardening:** Restores install new data before pruning old data, staging uses same-volume atomic writes with disk sync, `.zip` archives get stricter validation, and interrupted staging folders are cleaned up automatically at startup.
@@ -75,9 +81,11 @@ This document outlines the current baseline, upcoming release phases, future fea
 ---
 
 ## Upcoming Queue
-* **Next (Phase 11 Closeout):** Phase 11 Closeout bundle — Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Commands & 5-minute Alert Recap.
-* **Phase 12:** OBD-II & Vehicle Telemetry (BLE/SPP on-demand adapter, VIN auto-ID, 4-corner TPMS, EV PIDs, 99.9 MPG decimal gas gauges, parked DTC scan/clear).
-* **Phase 13:** Google Play Store Release (`NavigationTemplate` compliance & Closed Testing).
+* **Build 120 (`v120.11.21.10`) — Phase 11 Closeout:** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Alert Recap & Cheat Sheet.
+* **Build 121 — Silent Visual Turn Clarity:** Clearer silent visual turn cues for drivers running muted or low-chime guidance.
+* **Phase 11.23 — Optional 3D Perspective View:** Optional tilted 3D driving perspective view alongside classic 2D Heading-Up and North-Up modes.
+* **Phase 12 — OBD-II & Vehicle Telemetry:** On-demand Bluetooth OBD-II adapter support, VIN auto-ID, 4-corner TPMS, deeper EV PIDs, silent threshold watchdogs, and parked-only DTC scan/clear with archived CSV history.
+* **Phase 13 — Google Play Store Release:** Official Google Play Store release (`NavigationTemplate` compliance & Closed Testing).
 
 ---
 

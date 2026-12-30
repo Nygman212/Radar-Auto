@@ -1,6 +1,6 @@
 # RadarHUD Owner's Manual
 
-**Version:** 116.11.21.6 • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
+**Version:** `v119.11.21.9` (Build 119) • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
 
 RadarHUD is an open-source driving cockpit for Android and Android Auto. It brings your radar detector, navigation, road-control alerts, speed and red-light cameras, and vehicle telemetry into one calm, glanceable screen—so real threats and driving decisions stand out while everyday false alarms stay quiet.
 
@@ -115,7 +115,7 @@ RadarHUD supports two Android Auto layouts:
 | **Telemetry Pod** (Enthusiast Mode) | On mid-width screens set to `Both`, tap to swap between G-Force and Altimeter |
 
 ### Navigation, Route Shields & Quick Reroute
-- **Clear Street Names, Highway Shields & Parkway Exits:** Interstates display shield-first (`I-287 E`), while US Highways, State Routes, and County Routes show the local street name alongside the shield (`Boston Post Rd • [US-1 N]`, street-first county route shields). Co-signed US/State highway shields (such as `US-9W`) are deduplicated automatically, parkway maneuvers show crisp **`[EXIT]`** badges, active navigation tracks live surface-street names continuously, and arrival keeps your Home/Favorite house number steady. Long street names in the **NEXT** and **THEN** preview pills trim cleanly instead of disappearing, and highway traffic slowdowns won't let nearby residential side streets bleed onto your HUD.
+- **Clear Street Names, Cleaner Turn Cards & Highway Shields:** Interstates stay shield-first (`I-287 E`), while US Highways, State Routes, and County Routes show the local street name alongside the shield (`Boston Post Rd • [US-1 N]`, street-first county route shields). Co-signed US/State highway shields (such as `US-9W`) and parenthesized exit/signage tokens are cleaned up automatically while preserving Tappan Zee Bridge naming and parkway **`[EXIT]`** badges. Active navigation updates your current road immediately across turns, speed-limit shifts, and highway ramps, Free Drive automatically refreshes parked starting addresses once you drive more than 75 meters away, fork phrasing is kept clear, and short final arrival legs suppress duplicate back-to-back street echoes while keeping exact destination house numbers visible. Long street names in the **NEXT** and **THEN** preview pills trim cleanly instead of disappearing, and highway traffic slowdowns won't let nearby residential side streets bleed onto your HUD.
 - **Route Overview & Quick Reroute:** Picking a destination shows route alternatives on the map so you can tap a route card or polyline before tapping **Go**. While driving, tap **Detour** on the right rail for a 1-tap **Quick Reroute** around unexpected traffic or closures.
 - **Driver's Route (Enthusiast Mode):** On initial route plans longer than **5 miles**, Enthusiast Mode can automatically look for a more engaging **Twisty / Driver's Route** within sensible detour limits and highlight it with a steering-wheel badge on the route overview.
 - **Speed Auto-Zoom & Auto-Recenter:** The map zooms in automatically for city turns and pulls back on the highway (choose **Tight** or **Wide** highway zoom in **Settings → Navigation & Map**). If you pan or zoom manually, the map automatically recenters after **20 seconds** while moving (or **150 seconds** while stopped).
@@ -134,7 +134,7 @@ In Enthusiast Mode, choose **G-Force**, **Altimeter**, **Both**, or **None** und
 - **Standard Widescreen Displays:** Shows one gauge at a time; tap it to swap between G-Force and Altimeter when set to **Both**.
 - **Compact 800×480 Screens (e.g., SYNC 3):** Automatically hides the gauge pod to keep speed, speed limits, and radar alerts unobstructed.
 
-You can also track **Live (L)**, **Trip 1**, and **Trip 2** peak G-force and elevation stats (press and hold **1** or **2** to reset), and calibrate resting phone-mount offsets while parked.
+You can also track **Live (L)**, **Trip 1**, and **Trip 2** peak G-force and elevation stats (press and hold **1** or **2** to reset), and calibrate resting phone-mount offsets while parked. False peak G-force spikes from picking up or handling your phone while parked and unprojected are automatically ignored.
 
 ### Entrance Pins, Parked-Car Pin & Underground Garage Exits
 - **Favorite Entrance Pins:** When saving a Favorite (like a shopping center or office park), you can drop the **Entrance Pin** right on the actual driveway entrance so routing doesn't send you to the wrong side of the building.
@@ -182,8 +182,8 @@ Parking inside a covered deck or home garage often causes detectors to pick up s
 ## 5. Road Controls, Verified Cameras & Heatmap Triage
 
 ### Traffic Lights & Stop Signs Ahead
-Under **Settings → Road Controls**, turn on upcoming **Traffic Lights** and **Stop Signs** within 0.5 miles along your route or heading cone (powered by OpenStreetMap, refreshed additively on Wi-Fi every 7 days with a `10 / 15 / 25 mi` radius and a manual **Sync Now** button).
-- **Smart Intersection Priority & Compact Camera Cards:** When an intersection has a Red-Light Camera or Traffic Light, RadarHUD hides subordinate cross-street stop signs right next to it so the map stays clean, displays compact **`RED LIGHT`** and **`SPEED CAM`** alert cards, and waits to show stop signs around sharp turns until you actually make the turn.
+Under **Settings → Road Controls**, turn on upcoming **Traffic Lights** and **Stop Signs** within 0.5 miles along your route or heading cone (powered by OpenStreetMap, refreshed additively on Wi-Fi every 7 days with a `10 / 15 / 25 mi` radius and a manual **Sync Now** button). OpenStreetMap camera and road-control syncs use fast exact tag filters, prioritize a dedicated North America Overpass server with automatic international fallbacks, and protect your cached cameras and road controls if a server has a temporary hiccup.
+- **Smart Intersection Priority, Corridor Stop Signs & Compact Camera Cards:** Improved stop-sign detection keeps active route corridors and unnamed ramps covered while still hiding subordinate cross-street stop signs right next to a Red-Light Camera or Traffic Light, displays compact **`RED LIGHT`** and **`SPEED CAM`** alert cards, and waits to show stop signs around sharp turns until you actually make the turn.
 - **Two-Pass Behavioral Stop-Sign Auto-Hide:** In either Free Drive or Active Navigation, stop-sign alerts that you pass twice without stopping (above `5.5 mph`) automatically hide for that approach direction. Making a valid stop resets the count, and manually locked pins are always kept protected.
 
 ### MRCD-Verified Red-Light Cameras (No Double-Chiming)
@@ -241,7 +241,7 @@ RadarHUD automatically scrubs personal driving patterns before anything leaves y
 - **Automatic Bluetooth Switching:** Link each vehicle profile to your car's Bluetooth head unit. Whenever your phone connects to that car, RadarHUD automatically loads that vehicle's avatar, EV/ICE settings, and preferences.
 - **16+ Customizable Top-Down Avatars:** Choose from 5 featured models (**Mustang Mach-E**, **Mustang Fastback/Convertible**, **Ford Flex**, **BMW E93**, **Lucid Air**), 10 everyday archetypes (**Sedan**, **Station Wagon**, **Hot Hatch**, **Sports Coupe**, **Muscle Car**, **Convertible**, **Crossover**, **SUV / 4×4**, **Pickup Truck**, **Motorcycle**), plus 5 fun **Mystery (`?`)** vehicles with animated effects (and a **Test Animations** switch while parked).
 - **Paint, Roof & Reactive Effects:** Pick factory paint swatches or any custom hex color, **Gloss / Matte / Metallic** finishes, racing stripes, headlight color temperature, **Weather-Actuated Convertible/Sunroof** (automatically opens when dry and above your chosen temperature, closes if rain starts), and opt-in **Reactive Brake Lights**, **Alert Halo**, and **High-Speed Slipstream**.
-- **Per-Car Android Auto Screen Shape & HUD/Dialog Trims (`Advanced AA HUD & Dialog Trims`):** Auto-detect or override your car's display shape (**Standard Rectangle**, **Right-Wing / Teardrop**, **Slanted / Trapezoid**, or **Circular / 4-Corner**), choose **Session** bar placement (`Auto`, `Standard Top-Right`, `Compact Left-Tuck`) and map action orientation (`Auto`, `Vertical Right Rail`, `Horizontal Above Pod`), dial in top/left/right/bottom HUD edge trims and dialog X/Y offsets for curved bezels, and copy/paste shareable trim presets with drivers of the same car model.
+- **Per-Car Android Auto Screen Shape, Heading-Up Car Position & HUD/Dialog Trims (`Advanced AA HUD & Dialog Trims`):** Auto-detect or override your car's display shape (**Standard Rectangle**, **Right-Wing / Teardrop**, **Slanted / Trapezoid**, or **Circular / 4-Corner**), choose **Session** bar placement (`Auto`, `Standard Top-Right`, `Compact Left-Tuck`) and map action orientation (`Auto`, `Vertical Right Rail`, `Horizontal Above Pod`), adjust the parked/passenger-gated **Heading-Up Car Position** slider (`50%–80%`, default `68%`, saved across Garage and Master Backups) to anchor the car lower in the safe forward viewing corridor while cruising in Heading-Up mode (resetting automatically when stationary, panning, in North-Up mode, in Route Overview, or on Arrival Debrief), dial in top/left/right/bottom HUD edge trims and dialog X/Y offsets for curved bezels, and copy/paste shareable trim presets with drivers of the same car model.
 
 ### Cockpit Themes & Custom `.zip` Theme Packs
 Open **Garage → Cockpit Themes** to customize your look and audio cues:
@@ -249,7 +249,7 @@ Open **Garage → Cockpit Themes** to customize your look and audio cues:
 - **Custom `.zip` Theme Packs:** Import up to **10 community `.zip` theme packs** with custom colors, typography, vehicle sprites, and short audio cues. Themes never modify your saved Garage profiles and can never override critical threat colors. See [`THEME_SPEC.md`](THEME_SPEC.md) for creating your own packs.
 
 ### Hands-Free Voice Commands
-Trigger voice control from the Phone Map, Android Auto Search, or Android Auto Quick Actions. Commands run locally first for instant response:
+Trigger voice control from the Phone Map, Android Auto Search, or Android Auto Quick Actions. Commands run locally first for instant response, and Android Auto voice status banners auto-dismiss cleanly after 4 seconds:
 
 | Goal | Example Phrases |
 | :--- | :--- |
@@ -258,7 +258,7 @@ Trigger voice control from the Phone Map, Android Auto Search, or Android Auto Q
 | **Vote on Road Alert** | `"still there"`, `"confirm police"`, `"not there"`, `"all clear"` |
 | **Report Police** | `"report police"`, `"report speed trap"` *(requires WzSabre)* |
 | **Drop User Mark** | `"user mark"`, `"drop mark"` *(Uniden R4/R8/R9)* |
-| **Navigation** | `"navigate to <place>"`, `"find nearest <place>"`, `"stop route"`, `"cancel navigation"` |
+| **Navigation** | 14 direct phrases (`"navigate to <place>"`, `"go to ..."`, `"take me to ..."`, `"directions to ..."`, `"route to ..."`, `"destination ..."`, `"set course for ..."`, `"beam me to ..."`, `"plot a course to ..."`, `"teleport me to ..."`, `"launch control to ..."`, `"engage warp drive to ..."`, `"let's cruise to ..."`, `"punch it to ..."`), plus `"nearest"` / `"closest"` place searches with any phrase, `"find nearest <place>"`, `"stop route"`, `"cancel navigation"` |
 | **Summaries & Trips** | `"threat summary"`, `"brief me"`, `"save trip"`, `"end trip"` |
 | **AI Co-Pilot** | Any other natural question *(when a Gemini API key is configured)* |
 
@@ -280,7 +280,7 @@ RadarHUD has **zero developer servers, zero accounts, and zero ads**. Everything
 - **Master App Backup & Restore (`.zip`):** Under **Settings → Trips & Storage** (and right on the **First-Install Welcome** screen when upgrading builds or switching phones), export or restore your entire RadarHUD setup in a single `.zip` file—including all Standard and Enthusiast settings, optional saved API keys (via the **Include & Restore Saved API Keys** toggle), Garage & Guest vehicles with Android Auto display trims, custom themes, downloaded speed & red-light cameras, traffic lights & stop signs, heatmap history & lockouts (keeping `Ka`, `Laser`, and `POP` permanently protected), favorites, saved trips, 7-day breadcrumbs, and performance runs.
 - **Heatmap & Lockouts Backup:** In **Heatmap**, export or import `.json` backups in **Curated** mode (manual lockouts, garage mute zones, and your road-control edits) or **Full** mode (also includes auto-learned lockouts and cached cameras). API keys are never exported in JSON backups.
 - **Garage Backup:** In **Garage**, export or import all your vehicle profiles as `.json`.
-- **1-Button Diagnostic `.zip` Export:** When sharing logs for troubleshooting or bug reports, use **Export Diagnostics (.zip)** to save a single portable archive using Android's standard file picker (no broad storage permissions required). It defaults to **Sanitized** mode—automatically redacting API keys and sensitive tokens—with an optional **Full / Raw** mode if you need unredacted logs for your own inspection.
+- **1-Button Diagnostic `.zip` Export & Persistent Activity Log:** Recent diagnostic activity logs persist cleanly across background service restarts. When sharing logs for troubleshooting or bug reports, use **Export Diagnostics (.zip)** to save a single portable archive using Android's standard file picker (no broad storage permissions required). It defaults to **Sanitized** mode—automatically redacting API keys and sensitive tokens—with an optional **Full / Raw** mode if you need unredacted logs for your own inspection.
 
 ### Troubleshooting & FAQ
 
