@@ -6671,10 +6671,9 @@ object NavigatorHolder {
                 preVertexStaleRoadName = null
             }
             val passedManeuverVertexActive = justPassedManeuverVertex || isHoldingPreVertexStaleRoad
-            val candidateLegRoadForRegime = enteredLegRoadName
-                ?: reconciledCurrentStepRoadName.takeIf {
-                    it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
-                }
+            val candidateLegRoadForRegime = enteredLegRoadName?.takeIf {
+                it.isNotBlank() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
+            }
             val isGarageLossLockedAtLowSpeed = RadarAppState.gpsLossMuteState.value.isMutedForGpsLoss &&
                 speedMph.isFinite() &&
                 speedMph <= GpsSignalLossMonitor.GARAGE_GEOFENCE_MAX_SPEED_MPH
@@ -7142,8 +7141,11 @@ object NavigatorHolder {
 
     /**
      * Resolves the road name of the newly entered route leg after passing maneuver vertex
-     * `[activeStepIndex] - 1` (or the current non-`ARRIVE` step on single-step / cleared-final
-     * legs), reconciling continuation-maneuver trailing cardinals against [outgoingBearingDeg].
+     * `[activeStepIndex] - 1` (or the current non-`ARRIVE` step on `activeStepIndex == 0`
+     * departure legs and cleared-final legs), returning `null` when an entered leg's step
+     * `roadName` is blank (such as an unnamed parking-lot `DEPART` or unnamed ramp) rather than
+     * falling through to the upcoming un-entered maneuver at `steps[activeStepIndex]`, and
+     * reconciling continuation-maneuver trailing cardinals against [outgoingBearingDeg].
      */
     internal fun resolveEnteredRouteLegRoadName(
         steps: List<OpenRouteStep>,
@@ -7151,7 +7153,7 @@ object NavigatorHolder {
         outgoingBearingDeg: Double? = null,
         clearedPassedFinalStep: Boolean = false
     ): String? {
-        if (steps.isEmpty()) return null
+        if (steps.isEmpty() || activeStepIndex < 0) return null
         fun sanitizeStepRoad(step: OpenRouteStep?): String? {
             if (step == null) return null
             val raw = step.roadName.trim()
@@ -7173,10 +7175,14 @@ object NavigatorHolder {
                 ?.takeIf { it.maneuverDirection != ManeuverDirection.ARRIVE }
                 ?.let(::sanitizeStepRoad)
             if (currentNonArrive != null) return currentNonArrive
+            if (activeStepIndex > 0) {
+                val passedVertexRoad = sanitizeStepRoad(steps.getOrNull(activeStepIndex - 1))
+                if (passedVertexRoad != null) return passedVertexRoad
+            }
+            return sanitizeStepRoad(steps.getOrNull(activeStepIndex))
         }
         if (activeStepIndex > 0) {
-            val passedVertexRoad = sanitizeStepRoad(steps.getOrNull(activeStepIndex - 1))
-            if (passedVertexRoad != null) return passedVertexRoad
+            return sanitizeStepRoad(steps.getOrNull(activeStepIndex - 1))
         }
         val activeNonArrive = steps.getOrNull(activeStepIndex)
             ?.takeIf { it.maneuverDirection != ManeuverDirection.ARRIVE }
@@ -7188,14 +7194,16 @@ object NavigatorHolder {
     /**
      * Pure-JVM road-name precedence resolver for `ActiveNavigationState.currentRoad`:
      * - When [passedManeuverVertex] or [regimeUnstickTriggered] is `true`, promotes the newly
-     *   entered route leg road name (`[enteredLegRoadName] ?: [activeStepRoadName]`) whenever
-     *   [currentRoadName] is null/placeholder or still holds a distinct pre-maneuver street, while
-     *   preserving same-road house-number / cardinal enrichment.
+     *   entered route leg road name ([enteredLegRoadName] alone, never falling back to the
+     *   upcoming turn road [activeStepRoadName] to overwrite a non-null [currentRoadName])
+     *   whenever [currentRoadName] is null/placeholder or still holds a distinct pre-maneuver
+     *   street, while preserving same-road house-number / cardinal enrichment.
      * - When [isHighway] is `true` (including whenever `carPointIndex in plan.motorwayPointRanges`),
      *   never allows a non-highway [currentRoadName] (such as an underpass or frontage road) to
      *   overwrite a non-blank motorway step/leg road name.
      * - Otherwise preserves `currentRoadName ?: enteredLegRoadName ?: activeStepRoadName`
-     *   (including `<= 20 m` `routeStartLegStreet` priority).
+     *   (including `<= 20 m` `routeStartLegStreet` priority and last-resort fallback when
+     *   [currentRoadName] is null).
      */
     internal fun resolveCurrentRoadForNavState(
         currentRoadName: String?,
@@ -7216,7 +7224,7 @@ object NavigatorHolder {
         }
 
         if (passedManeuverVertex || regimeUnstickTriggered) {
-            val promotedLegRoad = cleanEnteredLeg ?: cleanStep
+            val promotedLegRoad = cleanEnteredLeg
             if (promotedLegRoad != null) {
                 val currentMatchesPromoted = cleanCurrent != null &&
                     AddressDisplayFormatter.doStreetNamesMatch(cleanCurrent, promotedLegRoad) &&

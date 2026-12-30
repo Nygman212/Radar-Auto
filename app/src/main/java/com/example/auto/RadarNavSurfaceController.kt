@@ -59,6 +59,7 @@ import com.example.state.SabreAlertType
 import com.example.state.SabreHistoricalAlert
 import com.example.state.TelemetryRenderDataHub
 import com.example.state.VehicleAvatarAppearance
+import com.example.state.ViewportBoundsPx
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
@@ -481,6 +482,175 @@ internal class RadarNavSurfaceController(
                 aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
                 safeTopInsetPx = safeTopInsetPx,
                 safeBottomInsetPx = safeBottomInsetPx
+            )
+        }
+
+        /**
+         * Pure-JVM authoritative 2D `(offsetX, offsetY)` map-center offset resolver reconciling
+         * stationary safe-box centering with moving [aaCarVerticalAnchorPct] (`50..80`, default `68`)
+         * Heading-Up follow anchoring.
+         *
+         * - Returns `CameraFocalOffsetPx(0, 0)` whenever `!mapHeadingUp || !isFollowLocked ||
+         *   isOverviewMode || hasCompletedTripSummary || canvasHeightPx <= 0`.
+         * - When stationary (`isStationarySpeedMph(liveSpeedMph) == true`), centers inside the
+         *   unobstructed `stableBoundsPx` corridor below the top HUD card while preserving
+         *   asymmetric wing/left-tuck horizontal centering `(offsetX, offsetY)`.
+         * - When moving (`isStationary == false`), returns `CameraFocalOffsetPx(0, offsetY)` using
+         *   [resolveHeadingUpFollowOffsetYPx] and [aaCarVerticalAnchorPct].
+         */
+        internal fun resolveAuthoritativeMapCenterOffsetPx(
+            mapHeadingUp: Boolean,
+            isFollowLocked: Boolean,
+            isOverviewMode: Boolean = false,
+            hasCompletedTripSummary: Boolean = false,
+            canvasWidthPx: Int = canvasHeightPx.coerceAtLeast(0),
+            canvasHeightPx: Int,
+            liveSpeedMph: Double = 0.0,
+            isCompactLowDpi: Boolean = false,
+            aaCarVerticalAnchorPct: Int = AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT,
+            stableBoundsPx: ViewportBoundsPx = ViewportBoundsPx(
+                left = 0,
+                top = 0,
+                right = canvasWidthPx.coerceAtLeast(0),
+                bottom = canvasHeightPx.coerceAtLeast(0)
+            ),
+            visibleTopInsetPx: Int = 0,
+            topContainerTopMarginPx: Int = 0,
+            visibleBottomInsetPx: Int = 0,
+            safeBottomInsetPx: Int = 0,
+            bottomSafeMarginPx: Int = 0,
+            measuredTopOccupiedPx: Int = 0,
+            measuredBottomOccupiedPx: Int = 0,
+            measuredLeftOccupiedPx: Int = 0,
+            measuredRightOccupiedPx: Int = 0
+        ): CameraFocalOffsetPx {
+            if (!mapHeadingUp ||
+                !isFollowLocked ||
+                isOverviewMode ||
+                hasCompletedTripSummary ||
+                canvasHeightPx <= 0
+            ) {
+                return CameraFocalOffsetPx(0, 0)
+            }
+            val isStationary = if (isCompactLowDpi) {
+                liveSpeedMph <= SpeedAutoZoomController.COMPACT_LOW_SPEED_MAX_MPH
+            } else {
+                liveSpeedMph < SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH
+            }
+            if (isStationary) {
+                if (canvasWidthPx <= 0) {
+                    return CameraFocalOffsetPx(0, 0)
+                }
+                val effLeft = maxOf(stableBoundsPx.left, measuredLeftOccupiedPx.coerceAtLeast(0))
+                    .coerceAtMost((canvasWidthPx * 0.42f).roundToInt())
+                val effRight = maxOf(canvasWidthPx - stableBoundsPx.right, measuredRightOccupiedPx.coerceAtLeast(0))
+                    .coerceAtMost((canvasWidthPx * 0.42f).roundToInt())
+                val stableCenterX = (effLeft + (canvasWidthPx - effRight)) / 2f
+                val maxShiftX = (canvasWidthPx / 6).coerceAtLeast(0)
+                val offsetX = (stableCenterX - canvasWidthPx / 2f)
+                    .roundToInt()
+                    .coerceIn(-maxShiftX, maxShiftX)
+
+                val stableTop = maxOf(stableBoundsPx.top, measuredTopOccupiedPx.coerceAtLeast(0))
+                    .coerceAtMost((canvasHeightPx * 0.55f).roundToInt())
+                val stableBottom = minOf(
+                    stableBoundsPx.bottom,
+                    canvasHeightPx - measuredBottomOccupiedPx.coerceAtLeast(0)
+                ).coerceAtLeast(stableTop)
+                val stableCenterY = (stableTop + stableBottom) / 2f
+                val maxShiftY = (canvasHeightPx / 4).coerceAtLeast(0)
+                val offsetY = (stableCenterY - canvasHeightPx / 2f)
+                    .roundToInt()
+                    .coerceIn(-maxShiftY, maxShiftY)
+                return CameraFocalOffsetPx(offsetX = offsetX, offsetY = offsetY)
+            }
+            val maxCorridorInsetPx =
+                (canvasHeightPx * AutoViewportMetrics.MAX_SAFE_CORRIDOR_INSET_FRACTION).roundToInt()
+            val safeTopPx = maxOf(
+                visibleTopInsetPx,
+                topContainerTopMarginPx,
+                measuredTopOccupiedPx.coerceAtLeast(0)
+            ).coerceIn(0, maxCorridorInsetPx)
+            val safeBottomPx = maxOf(
+                visibleBottomInsetPx,
+                safeBottomInsetPx,
+                bottomSafeMarginPx,
+                measuredBottomOccupiedPx.coerceAtLeast(0)
+            ).coerceIn(0, maxCorridorInsetPx)
+            return CameraFocalOffsetPx(
+                offsetX = 0,
+                offsetY = resolveHeadingUpFollowOffsetYPx(
+                    mapHeadingUp = true,
+                    isFollowLocked = true,
+                    isOverviewMode = false,
+                    canvasHeightPx = canvasHeightPx,
+                    aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+                    safeTopInsetPx = safeTopPx,
+                    safeBottomInsetPx = safeBottomPx
+                )
+            )
+        }
+
+        /**
+         * Authoritative 2D `(offsetX, offsetY)` map-center offset resolver backed directly by
+         * [AutoViewportMetrics.isStationarySpeedMph] and [AutoViewportMetrics.computeCameraFocalOffset].
+         */
+        internal fun resolveAuthoritativeMapCenterOffsetPx(
+            metrics: AutoViewportMetrics,
+            mapHeadingUp: Boolean,
+            isFollowLocked: Boolean,
+            isOverviewMode: Boolean = false,
+            hasCompletedTripSummary: Boolean = false,
+            canvasHeightPx: Int = metrics.surfaceHeightPx,
+            liveSpeedMph: Double = 0.0,
+            aaCarVerticalAnchorPct: Int = metrics.appliedDisplayConfig.carVerticalAnchorPct,
+            measuredTopOccupiedPx: Int = 0,
+            measuredBottomOccupiedPx: Int = 0,
+            measuredLeftOccupiedPx: Int = 0,
+            measuredRightOccupiedPx: Int = 0
+        ): CameraFocalOffsetPx {
+            if (!mapHeadingUp ||
+                !isFollowLocked ||
+                isOverviewMode ||
+                hasCompletedTripSummary ||
+                canvasHeightPx <= 0
+            ) {
+                return CameraFocalOffsetPx(0, 0)
+            }
+            if (metrics.isStationarySpeedMph(liveSpeedMph)) {
+                return metrics.computeCameraFocalOffset(
+                    topOccupiedPx = measuredTopOccupiedPx,
+                    bottomOccupiedPx = measuredBottomOccupiedPx,
+                    leftOccupiedPx = measuredLeftOccupiedPx,
+                    rightOccupiedPx = measuredRightOccupiedPx,
+                    isOverviewOrSummary = false,
+                    isStationary = true
+                )
+            }
+            val maxCorridorInsetPx =
+                (canvasHeightPx * AutoViewportMetrics.MAX_SAFE_CORRIDOR_INSET_FRACTION).roundToInt()
+            val safeTopPx = maxOf(
+                metrics.visibleTopInsetPx,
+                metrics.topContainerTopMarginPx,
+                measuredTopOccupiedPx.coerceAtLeast(0)
+            ).coerceIn(0, maxCorridorInsetPx)
+            val safeBottomPx = maxOf(
+                metrics.visibleBottomInsetPx,
+                metrics.safeBottomInsetPx,
+                metrics.bottomSafeMarginPx,
+                measuredBottomOccupiedPx.coerceAtLeast(0)
+            ).coerceIn(0, maxCorridorInsetPx)
+            return CameraFocalOffsetPx(
+                offsetX = 0,
+                offsetY = resolveHeadingUpFollowOffsetYPx(
+                    mapHeadingUp = true,
+                    isFollowLocked = true,
+                    isOverviewMode = false,
+                    canvasHeightPx = canvasHeightPx,
+                    aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+                    safeTopInsetPx = safeTopPx,
+                    safeBottomInsetPx = safeBottomPx
+                )
             )
         }
 
@@ -1254,6 +1424,7 @@ internal class RadarNavSurfaceController(
     private var lastLiveTrailSampleAtMs: Long = 0L
     private var lastObservedBreadcrumbSessionStartedAtMs: Long = 0L
     private var lastLoggedAutoMapThemeMessage: String? = null
+    private var lastAppliedHorizontalOffsetXPx: Int = Int.MIN_VALUE
     private var lastAppliedVerticalOffsetYPx: Int = Int.MIN_VALUE
     private var isApplyingAuthoritativeMapOffset: Boolean = false
     private var attachedSurfaceRootRef: WeakReference<View>? = null
@@ -1263,7 +1434,7 @@ internal class RadarNavSurfaceController(
     private val rootPreDrawOffsetGuard = android.view.ViewTreeObserver.OnPreDrawListener {
         val map = screen.osmMapView
         if (map != null &&
-            lastAppliedVerticalOffsetYPx != 0 &&
+            (lastAppliedHorizontalOffsetXPx != 0 || lastAppliedVerticalOffsetYPx != 0) &&
             (!RadarAppState.settings.value.mapHeadingUp ||
                 screen.isMapPanned ||
                 screen.isInPanMode ||
@@ -1275,6 +1446,48 @@ internal class RadarNavSurfaceController(
             }
         }
         true
+    }
+
+    private fun resolveViewHorizontalSpanInMap(
+        map: MapView,
+        view: View?,
+        returnRight: Boolean
+    ): Int {
+        if (view == null || view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+            return -1
+        }
+        val mapParent = map.parent as? View
+        var accX = 0f
+        var cur: View? = view
+        var reachedMapAncestor = false
+        while (cur != null) {
+            if (cur.visibility != View.VISIBLE) return -1
+            if (cur === map) {
+                reachedMapAncestor = true
+                break
+            }
+            if (mapParent != null && cur === mapParent) {
+                accX -= (map.left + map.translationX)
+                reachedMapAncestor = true
+                break
+            }
+            val parentView = cur.parent as? View
+            accX += cur.left + cur.translationX - (parentView?.scrollX ?: 0)
+            cur = parentView
+        }
+        val leftPx = if (reachedMapAncestor) {
+            accX.roundToInt()
+        } else {
+            var p: android.view.ViewParent? = view.parent
+            while (p is View) {
+                if (p.visibility != View.VISIBLE) return -1
+                p = p.parent
+            }
+            map.getLocationInWindow(mapWindowLocScratch)
+            view.getLocationInWindow(viewWindowLocScratch)
+            viewWindowLocScratch[0] - mapWindowLocScratch[0]
+        }
+        return if (returnRight) leftPx + view.width else leftPx
     }
 
     private fun resolveViewVerticalSpanInMap(
@@ -1319,14 +1532,24 @@ internal class RadarNavSurfaceController(
         return if (returnBottom) topPx + view.height else topPx
     }
 
-    private fun resolveCurrentLiveMapOffsetYPx(map: MapView): Int {
-        val isOverviewMode = screen.isRouteOverviewMode || screen.completedTripSummary != null
-        val isFollowLocked = !screen.isMapPanned && !screen.isInPanMode && !isOverviewMode
+    private fun resolveCurrentLiveMapOffsetPx(map: MapView): CameraFocalOffsetPx {
+        val hasCompletedTripSummary = screen.completedTripSummary != null
+        val isOverviewMode = screen.isRouteOverviewMode
+        val isFollowLocked = !screen.isMapPanned &&
+            !screen.isInPanMode &&
+            !isOverviewMode &&
+            !hasCompletedTripSummary
         val mapHeadingUp = RadarAppState.settings.value.mapHeadingUp
         val metrics = screen.viewportMetrics
+        val canvasW = map.width.takeIf { it > 0 } ?: metrics.surfaceWidthPx
         val canvasH = map.height.takeIf { it > 0 } ?: metrics.surfaceHeightPx
-        if (!mapHeadingUp || !isFollowLocked || isOverviewMode || canvasH <= 0) {
-            return 0
+        if (!mapHeadingUp ||
+            !isFollowLocked ||
+            isOverviewMode ||
+            hasCompletedTripSummary ||
+            canvasH <= 0
+        ) {
+            return CameraFocalOffsetPx(0, 0)
         }
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val sessionBottom = resolveViewVerticalSpanInMap(
@@ -1362,37 +1585,49 @@ internal class RadarNavSurfaceController(
         val measuredBottomLeft = if (bottomLeftTop in 0..canvasH) canvasH - bottomLeftTop else 0
         val measuredBottomRight = if (bottomRightTop in 0..canvasH) canvasH - bottomRightTop else 0
         val measuredBottomOccupied = maxOf(measuredBottomLeft, measuredBottomRight)
-
-        val maxCorridorInsetPx = (canvasH * AutoViewportMetrics.MAX_SAFE_CORRIDOR_INSET_FRACTION).roundToInt()
-        val safeTopPx = maxOf(
-            metrics.visibleTopInsetPx,
-            metrics.topContainerTopMarginPx,
-            measuredTopOccupied
-        ).coerceIn(0, maxCorridorInsetPx)
-        val safeBottomPx = maxOf(
-            metrics.visibleBottomInsetPx,
-            metrics.safeBottomInsetPx,
-            metrics.bottomSafeMarginPx,
-            measuredBottomOccupied
-        ).coerceIn(0, maxCorridorInsetPx)
+        val measuredLeftOccupied = if (playCompliant) metrics.visibleLeftInsetPx else 0
+        val measuredRightOccupied = if (playCompliant) {
+            metrics.visibleRightInsetPx
+        } else {
+            val railLeft = resolveViewHorizontalSpanInMap(
+                map = map,
+                view = screen.rightActionRailView,
+                returnRight = false
+            )
+            if (canvasW > 0 && railLeft in 0..canvasW) (canvasW - railLeft).coerceAtLeast(0) else 0
+        }
+        val liveSpeedMph = resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value)
         val anchorPct = RadarAppState.activeVehicleProfile.value.aaCarVerticalAnchorPct
-        return resolveHeadingUpFollowOffsetYPx(
+        return resolveAuthoritativeMapCenterOffsetPx(
+            metrics = metrics,
             mapHeadingUp = true,
             isFollowLocked = true,
             isOverviewMode = false,
+            hasCompletedTripSummary = false,
             canvasHeightPx = canvasH,
+            liveSpeedMph = liveSpeedMph,
             aaCarVerticalAnchorPct = anchorPct,
-            safeTopInsetPx = safeTopPx,
-            safeBottomInsetPx = safeBottomPx
+            measuredTopOccupiedPx = measuredTopOccupied,
+            measuredBottomOccupiedPx = measuredBottomOccupied,
+            measuredLeftOccupiedPx = measuredLeftOccupied,
+            measuredRightOccupiedPx = measuredRightOccupied
         )
     }
 
-    private fun applyAuthoritativeMapCenterOffset(map: MapView, offsetYPx: Int): Boolean {
-        val changed = lastAppliedVerticalOffsetYPx != offsetYPx
+    private fun applyAuthoritativeMapCenterOffset(
+        map: MapView,
+        offsetXPx: Int,
+        offsetYPx: Int
+    ): Boolean {
+        val changed = lastAppliedHorizontalOffsetXPx != offsetXPx ||
+            lastAppliedVerticalOffsetYPx != offsetYPx
+        lastAppliedHorizontalOffsetXPx = offsetXPx
         lastAppliedVerticalOffsetYPx = offsetYPx
+        screen.lastCameraSafeOffsetX = offsetXPx
+        screen.lastCameraSafeOffsetY = offsetYPx
         isApplyingAuthoritativeMapOffset = true
         try {
-            map.setMapCenterOffset(0, offsetYPx)
+            map.setMapCenterOffset(offsetXPx, offsetYPx)
         } finally {
             isApplyingAuthoritativeMapOffset = false
         }
@@ -1400,20 +1635,24 @@ internal class RadarNavSurfaceController(
     }
 
     private fun syncVerticalMapCenterOffsetAfterRotation(map: MapView): Boolean {
-        val targetOffsetYPx = resolveCurrentLiveMapOffsetYPx(map)
-        if (lastAppliedVerticalOffsetYPx == targetOffsetYPx) {
+        val target = resolveCurrentLiveMapOffsetPx(map)
+        if (lastAppliedHorizontalOffsetXPx == target.offsetX &&
+            lastAppliedVerticalOffsetYPx == target.offsetY
+        ) {
+            screen.lastCameraSafeOffsetX = target.offsetX
+            screen.lastCameraSafeOffsetY = target.offsetY
             return false
         }
-        return applyAuthoritativeMapCenterOffset(map, targetOffsetYPx)
+        return applyAuthoritativeMapCenterOffset(map, target.offsetX, target.offsetY)
     }
 
-    private fun resetVerticalMapCenterOffsetImmediate(map: MapView): Boolean {
+    internal fun resetVerticalMapCenterOffsetImmediate(map: MapView): Boolean {
         screen.lastCameraSafeOffsetX = 0
         screen.lastCameraSafeOffsetY = 0
-        if (lastAppliedVerticalOffsetYPx == 0) {
+        if (lastAppliedHorizontalOffsetXPx == 0 && lastAppliedVerticalOffsetYPx == 0) {
             return false
         }
-        return applyAuthoritativeMapCenterOffset(map, 0)
+        return applyAuthoritativeMapCenterOffset(map, 0, 0)
     }
 
     private fun syncMapRotationAndVerticalOffsetForActiveState(invalidateMap: Boolean) {
@@ -1900,18 +2139,24 @@ internal class RadarNavSurfaceController(
                         super.setMapCenterOffset(mapCenterOffsetX, mapCenterOffsetY)
                         return
                     }
-                    val authoritativeY = resolveCurrentLiveMapOffsetYPx(this)
+                    val authoritative = resolveCurrentLiveMapOffsetPx(this)
+                    val prevX = lastAppliedHorizontalOffsetXPx
                     val prevY = lastAppliedVerticalOffsetYPx
-                    lastAppliedVerticalOffsetYPx = authoritativeY
-                    super.setMapCenterOffset(0, authoritativeY)
-                    if (prevY != Int.MIN_VALUE &&
-                        prevY != authoritativeY &&
+                    lastAppliedHorizontalOffsetXPx = authoritative.offsetX
+                    lastAppliedVerticalOffsetYPx = authoritative.offsetY
+                    screen.lastCameraSafeOffsetX = authoritative.offsetX
+                    screen.lastCameraSafeOffsetY = authoritative.offsetY
+                    super.setMapCenterOffset(authoritative.offsetX, authoritative.offsetY)
+                    if (prevX != Int.MIN_VALUE &&
+                        prevY != Int.MIN_VALUE &&
+                        (prevX != authoritative.offsetX || prevY != authoritative.offsetY) &&
                         !screen.isMapPanned &&
                         !screen.isInPanMode &&
                         !screen.isRouteOverviewMode &&
                         screen.completedTripSummary == null
                     ) {
                         val targetGeo = screen.interpolatedAvatarPoint?.let { GeoPoint(it.lat, it.lng) }
+                            ?: RadarAppState.currentLocation.value?.let { GeoPoint(it.latitude, it.longitude) }
                             ?: screen.lastCameraCenterPoint
                         if (targetGeo != null) {
                             screen.lastCameraCenterPoint = targetGeo
@@ -1927,7 +2172,8 @@ internal class RadarNavSurfaceController(
                         screen.isRouteOverviewMode ||
                         screen.completedTripSummary != null
                     ) {
-                        if (lastAppliedVerticalOffsetYPx != 0) {
+                        if (lastAppliedHorizontalOffsetXPx != 0 || lastAppliedVerticalOffsetYPx != 0) {
+                            lastAppliedHorizontalOffsetXPx = 0
                             lastAppliedVerticalOffsetYPx = 0
                             screen.lastCameraSafeOffsetX = 0
                             screen.lastCameraSafeOffsetY = 0
@@ -3725,6 +3971,7 @@ internal class RadarNavSurfaceController(
         screen.lastHudSabreKey = null
         screen.lastCameraSafeOffsetX = Int.MIN_VALUE
         screen.lastCameraSafeOffsetY = Int.MIN_VALUE
+        lastAppliedHorizontalOffsetXPx = Int.MIN_VALUE
         lastAppliedVerticalOffsetYPx = Int.MIN_VALUE
         isApplyingAuthoritativeMapOffset = false
         attachedSurfaceRootRef?.get()?.let { rootView ->

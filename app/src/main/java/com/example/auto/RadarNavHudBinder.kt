@@ -895,6 +895,109 @@ internal class RadarNavHudBinder(
         }
 
         /**
+         * Pure-JVM HUD safe-zone camera focal offset resolver aligned 1:1 with
+         * [RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx].
+         *
+         * - Gates focal offset strictly to `CameraFocalOffsetPx(0, 0)` whenever `!mapHeadingUp ||
+         *   isMapPanned || isInPanMode || isRouteOverviewMode || hasCompletedTripSummary` (or
+         *   `canvasHeightPx <= 0`).
+         * - When active Heading-Up follow is locked, returns stationary safe-box `(offsetX, offsetY)`
+         *   when `isStationary` and `(0, movingAnchorOffsetYPx)` when moving (`!isStationary`).
+         */
+        internal fun resolveHudSafeZoneCameraFocalOffsetPx(
+            mapHeadingUp: Boolean,
+            isMapPanned: Boolean,
+            isInPanMode: Boolean,
+            isRouteOverviewMode: Boolean = false,
+            hasCompletedTripSummary: Boolean = false,
+            canvasWidthPx: Int = canvasHeightPx.coerceAtLeast(0),
+            canvasHeightPx: Int,
+            liveSpeedMph: Double = 0.0,
+            isCompactLowDpi: Boolean = false,
+            aaCarVerticalAnchorPct: Int = AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT,
+            stableBoundsPx: ViewportBoundsPx = ViewportBoundsPx(
+                left = 0,
+                top = 0,
+                right = canvasWidthPx.coerceAtLeast(0),
+                bottom = canvasHeightPx.coerceAtLeast(0)
+            ),
+            visibleTopInsetPx: Int = 0,
+            topContainerTopMarginPx: Int = 0,
+            visibleBottomInsetPx: Int = 0,
+            safeBottomInsetPx: Int = 0,
+            bottomSafeMarginPx: Int = 0,
+            measuredTopOccupiedPx: Int = 0,
+            measuredBottomOccupiedPx: Int = 0,
+            measuredLeftOccupiedPx: Int = 0,
+            measuredRightOccupiedPx: Int = 0
+        ): CameraFocalOffsetPx {
+            val isFollowLocked = !isMapPanned &&
+                !isInPanMode &&
+                !isRouteOverviewMode &&
+                !hasCompletedTripSummary
+            return RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+                mapHeadingUp = mapHeadingUp,
+                isFollowLocked = isFollowLocked,
+                isOverviewMode = isRouteOverviewMode,
+                hasCompletedTripSummary = hasCompletedTripSummary,
+                canvasWidthPx = canvasWidthPx,
+                canvasHeightPx = canvasHeightPx,
+                liveSpeedMph = liveSpeedMph,
+                isCompactLowDpi = isCompactLowDpi,
+                aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+                stableBoundsPx = stableBoundsPx,
+                visibleTopInsetPx = visibleTopInsetPx,
+                topContainerTopMarginPx = topContainerTopMarginPx,
+                visibleBottomInsetPx = visibleBottomInsetPx,
+                safeBottomInsetPx = safeBottomInsetPx,
+                bottomSafeMarginPx = bottomSafeMarginPx,
+                measuredTopOccupiedPx = measuredTopOccupiedPx,
+                measuredBottomOccupiedPx = measuredBottomOccupiedPx,
+                measuredLeftOccupiedPx = measuredLeftOccupiedPx,
+                measuredRightOccupiedPx = measuredRightOccupiedPx
+            )
+        }
+
+        /**
+         * HUD safe-zone camera focal offset resolver backed directly by [AutoViewportMetrics] and
+         * [RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx].
+         */
+        internal fun resolveHudSafeZoneCameraFocalOffsetPx(
+            metrics: AutoViewportMetrics,
+            mapHeadingUp: Boolean,
+            isMapPanned: Boolean,
+            isInPanMode: Boolean,
+            isRouteOverviewMode: Boolean = false,
+            hasCompletedTripSummary: Boolean = false,
+            canvasHeightPx: Int = metrics.surfaceHeightPx,
+            liveSpeedMph: Double = 0.0,
+            aaCarVerticalAnchorPct: Int = metrics.appliedDisplayConfig.carVerticalAnchorPct,
+            measuredTopOccupiedPx: Int = 0,
+            measuredBottomOccupiedPx: Int = 0,
+            measuredLeftOccupiedPx: Int = 0,
+            measuredRightOccupiedPx: Int = 0
+        ): CameraFocalOffsetPx {
+            val isFollowLocked = !isMapPanned &&
+                !isInPanMode &&
+                !isRouteOverviewMode &&
+                !hasCompletedTripSummary
+            return RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+                metrics = metrics,
+                mapHeadingUp = mapHeadingUp,
+                isFollowLocked = isFollowLocked,
+                isOverviewMode = isRouteOverviewMode,
+                hasCompletedTripSummary = hasCompletedTripSummary,
+                canvasHeightPx = canvasHeightPx,
+                liveSpeedMph = liveSpeedMph,
+                aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+                measuredTopOccupiedPx = measuredTopOccupiedPx,
+                measuredBottomOccupiedPx = measuredBottomOccupiedPx,
+                measuredLeftOccupiedPx = measuredLeftOccupiedPx,
+                measuredRightOccupiedPx = measuredRightOccupiedPx
+            )
+        }
+
+        /**
          * Pure-JVM left-column tucked `SESSION` card width resolver (`Opus §A.2`), capping width
          * to `minOf(topRightSessionCardMaxWidthPx, topLeftTurnColumnMaxWidthPx)` so the tucked pill
          * never extends rightward under sloping upper bezels (e.g. Lucid Gravity).
@@ -3264,24 +3367,51 @@ internal class RadarNavHudBinder(
         } else {
             rightRailRect?.let { (mapW - it.left).roundToInt().coerceAtLeast(0) } ?: 0
         }
-        val isStationary = metrics.isStationarySpeedMph(
-            screen.surfaceController.resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value)
+        val liveSpeedMph = screen.surfaceController.resolveLiveVehicleSpeedMph(
+            RadarAppState.currentLocation.value
         )
+        val isStationary = metrics.isStationarySpeedMph(liveSpeedMph)
         screen.lastCameraStationaryState = isStationary
-        val focal = metrics.computeCameraFocalOffset(
-            topOccupiedPx = topOccupiedPx,
-            bottomOccupiedPx = bottomOccupiedPx,
-            leftOccupiedPx = leftOccupiedPx,
-            rightOccupiedPx = rightOccupiedPx,
-            isOverviewOrSummary = screen.isRouteOverviewMode || screen.completedTripSummary != null,
-            isStationary = isStationary
+        val mapHeadingUp = RadarAppState.settings.value.mapHeadingUp
+        val isOverviewMode = screen.isRouteOverviewMode
+        val hasCompletedTripSummary = screen.completedTripSummary != null
+        val shouldResetFocalOffset = !mapHeadingUp ||
+            screen.isMapPanned ||
+            screen.isInPanMode ||
+            isOverviewMode ||
+            hasCompletedTripSummary
+        val focal = resolveHudSafeZoneCameraFocalOffsetPx(
+            metrics = metrics,
+            mapHeadingUp = mapHeadingUp,
+            isMapPanned = screen.isMapPanned,
+            isInPanMode = screen.isInPanMode,
+            isRouteOverviewMode = isOverviewMode,
+            hasCompletedTripSummary = hasCompletedTripSummary,
+            canvasHeightPx = mapH,
+            liveSpeedMph = liveSpeedMph,
+            aaCarVerticalAnchorPct = RadarAppState.activeVehicleProfile.value.aaCarVerticalAnchorPct,
+            measuredTopOccupiedPx = topOccupiedPx,
+            measuredBottomOccupiedPx = bottomOccupiedPx,
+            measuredLeftOccupiedPx = leftOccupiedPx,
+            measuredRightOccupiedPx = rightOccupiedPx
         )
-        val offsetChanged = focal.offsetX != screen.lastCameraSafeOffsetX ||
-            focal.offsetY != screen.lastCameraSafeOffsetY
-        if (offsetChanged) {
-            screen.lastCameraSafeOffsetX = focal.offsetX
-            screen.lastCameraSafeOffsetY = focal.offsetY
-            map.setMapCenterOffset(focal.offsetX, focal.offsetY)
+        val offsetChanged = if (shouldResetFocalOffset) {
+            val prevCachedNonZero =
+                (screen.lastCameraSafeOffsetX != 0 && screen.lastCameraSafeOffsetX != Int.MIN_VALUE) ||
+                    (screen.lastCameraSafeOffsetY != 0 && screen.lastCameraSafeOffsetY != Int.MIN_VALUE)
+            screen.lastCameraSafeOffsetX = 0
+            screen.lastCameraSafeOffsetY = 0
+            val resetApplied = screen.surfaceController.resetVerticalMapCenterOffsetImmediate(map)
+            prevCachedNonZero || resetApplied
+        } else {
+            val changed = focal.offsetX != screen.lastCameraSafeOffsetX ||
+                focal.offsetY != screen.lastCameraSafeOffsetY
+            if (changed) {
+                screen.lastCameraSafeOffsetX = focal.offsetX
+                screen.lastCameraSafeOffsetY = focal.offsetY
+                map.setMapCenterOffset(focal.offsetX, focal.offsetY)
+            }
+            changed
         }
         if (badgesChanged || vectorLabelsChanged || offsetChanged) {
             map.invalidate()
@@ -6380,6 +6510,21 @@ internal class RadarNavHudBinder(
         val unifiedMuted = RadarAppState.isUnifiedHudMuted()
         val riskBadgeMuted = resolveRiskBadgeMutedState()
         screen.riskCircleBadgeView?.updateMuted(isMuted = riskBadgeMuted)
+
+        if (!currentSettings.mapHeadingUp ||
+            screen.isMapPanned ||
+            screen.isInPanMode ||
+            screen.isRouteOverviewMode ||
+            screen.completedTripSummary != null
+        ) {
+            screen.osmMapView?.let { map ->
+                if (screen.surfaceController.resetVerticalMapCenterOffsetImmediate(map) &&
+                    !screen.isOsmMapPaused
+                ) {
+                    map.invalidate()
+                }
+            }
+        }
 
         val effectiveSpeedLimitMph = screen.stateObserver.resolveActiveSegmentLockedSpeedLimit(screen.speedLimitMph)
         gaugeView.updateTelemetry(

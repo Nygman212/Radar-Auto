@@ -145,10 +145,11 @@ object VoiceCommandParser {
         "lock out"
     ).map(::phraseRegex)
 
+    internal fun normalizeTypographicApostrophes(raw: String): String =
+        raw.replace('’', '\'').replace('‘', '\'')
+
     fun extractNavigationDestination(rawTranscript: String): String? {
-        val normalized = rawTranscript
-            .replace('’', '\'')
-            .replace('‘', '\'')
+        val normalized = normalizeTypographicApostrophes(rawTranscript)
             .replace(Regex("\\s+"), " ")
             .trim()
         if (normalized.isEmpty()) return null
@@ -167,8 +168,9 @@ object VoiceCommandParser {
         return remainder.takeIf { it.isNotBlank() }
     }
 
-    private fun extractDestinationQuery(original: String): String? {
-        val cleaned = original.replace(Regex("[^\\p{L}\\p{N}\\s'-]"), " ")
+    internal fun extractDestinationQuery(original: String): String? {
+        val cleaned = normalizeTypographicApostrophes(original)
+            .replace(Regex("[^\\p{L}\\p{N}\\s'-]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         val match = DESTINATION_PREFIX_REGEX.matchEntire(cleaned) ?: return null
@@ -176,18 +178,30 @@ object VoiceCommandParser {
         return remainder.takeIf { it.isNotBlank() }
     }
 
+    internal const val DIRECT_NAV_PREFIX_PATTERN: String =
+        "(?:engage\\s+warp\\s+drive\\s+to|launch\\s+control\\s+to|plot\\s+a\\s+course\\s+to|" +
+            "teleport\\s+me\\s+to|set\\s+course\\s+for|let'?s\\s+cruise\\s+to|directions\\s+to|" +
+            "navigate\\s+to|punch\\s+it\\s+to|take\\s+me\\s+to|beam\\s+me\\s+to|destination|" +
+            "route\\s+to|go\\s+to)"
+
+    private const val DIRECT_NAV_SEPARATOR_PATTERN: String =
+        "(?:\\s+|(?:\\s*[:,;-]\\s*)+)"
+
     private val EXPLICIT_NEAREST_OVERRIDE_REGEX = Regex(
-        pattern = "^(?:navigate\\s+to|take\\s+me\\s+to|route\\s+to|go\\s+to)\\s+(?:the\\s+)?(?:nearest|closest)\\s+.+$",
+        pattern = "^${DIRECT_NAV_PREFIX_PATTERN}${DIRECT_NAV_SEPARATOR_PATTERN}(?:the\\s+)?(?:nearest|closest)\\s+.+$",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 
     private val NAVIGATE_DESTINATION_PREFIX_REGEX = Regex(
-        pattern = "^(?:engage\\s+warp\\s+drive\\s+to|launch\\s+control\\s+to|plot\\s+a\\s+course\\s+to|teleport\\s+me\\s+to|set\\s+course\\s+for|let'?s\\s+cruise\\s+to|directions\\s+to|navigate\\s+to|punch\\s+it\\s+to|take\\s+me\\s+to|beam\\s+me\\s+to|destination|route\\s+to|go\\s+to)(?:\\s+|\\s*[:,;-]\\s*)(.+)$",
+        pattern = "^${DIRECT_NAV_PREFIX_PATTERN}${DIRECT_NAV_SEPARATOR_PATTERN}(.+)$",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 
     private val DESTINATION_PREFIX_REGEX = Regex(
-        pattern = "^(?:find\\s+the\\s+nearest|find\\s+nearest|find\\s+the\\s+closest|find\\s+closest|find\\s+a|find|search\\s+for|navigate\\s+to\\s+the\\s+nearest|navigate\\s+to\\s+nearest|take\\s+me\\s+to\\s+the\\s+nearest|take\\s+me\\s+to\\s+nearest|route\\s+to\\s+the\\s+nearest|route\\s+to\\s+nearest|go\\s+to\\s+the\\s+nearest|go\\s+to\\s+nearest|drive\\s+to|where\\s+is\\s+the\\s+nearest|nearest|closest)\\s+(.+)$",
+        pattern = "^(?:(?:find\\s+the\\s+nearest|find\\s+nearest|find\\s+the\\s+closest|" +
+            "find\\s+closest|find\\s+a|find|search\\s+for|drive\\s+to|" +
+            "where\\s+is\\s+the\\s+nearest|nearest|closest)\\s+|" +
+            "${DIRECT_NAV_PREFIX_PATTERN}${DIRECT_NAV_SEPARATOR_PATTERN}(?:the\\s+)?(?:nearest|closest)\\s+)(.+)$",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 }
