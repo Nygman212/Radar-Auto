@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.auto.AutoViewportMetrics
+import com.example.auto.CameraFocalOffsetPx
 import com.example.auto.RadarNavHudBinder
 import com.example.auto.RadarNavSurfaceController
 import com.example.auto.TurnManeuverHudView
@@ -1176,5 +1177,542 @@ class Step11219VerificationTest {
         assertFalse(latestVisible)
         assertNull(latestText)
         assertTrue(removedCount >= 1)
+    }
+
+    @Test
+    fun workstreamF_postAudit_all14NavigationPrefixes_nearestClosestCurlyApostrophes_and1To10HzVoiceTimerLock() {
+        // 1. Full 14-prefix matrix for direct destination, "the nearest", "the closest", and "closest"
+        val prefixes = VoiceCommandParser.NAVIGATION_PREFIXES
+        assertEquals(14, prefixes.size)
+
+        for (prefix in prefixes) {
+            val directTranscript = "$prefix White Plains Public Library"
+            val directIntent = VoiceCommandParser.parse(directTranscript)
+            assertEquals(
+                "Expected NavigateToDestination for prefix='$prefix'",
+                VoiceIntent.NavigateToDestination("White Plains Public Library"),
+                directIntent
+            )
+            assertTrue(VoiceCommandCoordinator.shouldBypassCopilotFallback(directIntent))
+
+            val nearestTranscript = "$prefix the nearest Starbucks"
+            val nearestIntent = VoiceCommandParser.parse(nearestTranscript)
+            assertEquals(
+                "Expected FindNearest(Starbucks) for '$nearestTranscript'",
+                VoiceIntent.FindNearest("Starbucks"),
+                nearestIntent
+            )
+            assertTrue(VoiceCommandCoordinator.shouldBypassCopilotFallback(nearestIntent))
+
+            val theClosestTranscript = "$prefix the closest Starbucks"
+            val theClosestIntent = VoiceCommandParser.parse(theClosestTranscript)
+            assertEquals(
+                "Expected FindNearest(Starbucks) for '$theClosestTranscript'",
+                VoiceIntent.FindNearest("Starbucks"),
+                theClosestIntent
+            )
+            assertTrue(VoiceCommandCoordinator.shouldBypassCopilotFallback(theClosestIntent))
+
+            val closestGasTranscript = "$prefix closest gas station"
+            val closestGasIntent = VoiceCommandParser.parse(closestGasTranscript)
+            assertEquals(
+                "Expected FindNearest(gas station) for '$closestGasTranscript'",
+                VoiceIntent.FindNearest("gas station"),
+                closestGasIntent
+            )
+            assertTrue(VoiceCommandCoordinator.shouldBypassCopilotFallback(closestGasIntent))
+        }
+
+        // 2. Typographic curly apostrophes (U+2019 / U+2018) normalize cleanly in both direct & nearest/closest paths
+        assertEquals(
+            "Let's cruise to",
+            VoiceCommandParser.normalizeTypographicApostrophes("Let\u2019s cruise to")
+        )
+        assertEquals(
+            "Let's cruise to",
+            VoiceCommandParser.normalizeTypographicApostrophes("Let\u2018s cruise to")
+        )
+        assertEquals(
+            VoiceIntent.NavigateToDestination("White Plains Public Library"),
+            VoiceCommandParser.parse("Let\u2019s cruise to White Plains Public Library")
+        )
+        assertEquals(
+            VoiceIntent.FindNearest("diner"),
+            VoiceCommandParser.parse("Let\u2019s cruise to the closest diner")
+        )
+
+        // 3. 1-10 Hz repeated state ticks & view release lifecycle on VoiceStatusHudController
+        var activeScheduledRunnable: Runnable? = null
+        var postDelayedCount = 0
+        var removeCallbacksCount = 0
+        var presentationApplyCount = 0
+        var currentText: String? = null
+        var currentVisible = false
+
+        val controller = RadarNavHudBinder.VoiceStatusHudController(
+            removeCallbacks = { runnable ->
+                if (activeScheduledRunnable === runnable) {
+                    activeScheduledRunnable = null
+                }
+                removeCallbacksCount++
+            },
+            postDelayed = { runnable, delayMs ->
+                assertEquals(4000L, delayMs)
+                activeScheduledRunnable = runnable
+                postDelayedCount++
+            },
+            onApplyPresentation = { text, visible ->
+                currentText = text
+                currentVisible = visible
+                presentationApplyCount++
+            }
+        )
+
+        val executedState = VoiceListeningState.Executed(
+            transcript = "Let\u2019s cruise to White Plains Public Library",
+            feedback = "Navigating to **White Plains Public Library**"
+        )
+        controller.onVoiceStateObserved(executedState)
+        assertTrue(currentVisible)
+        assertEquals("VOICE: Navigating to White Plains Public Library", currentText)
+        assertEquals(1, postDelayedCount)
+        assertEquals(1, presentationApplyCount)
+        assertNotNull(activeScheduledRunnable)
+        val removeCountAfterInitialShow = removeCallbacksCount
+
+        // Repeated 1-10 Hz HUD refresh ticks BEFORE 4,000 ms runnable fires must NOT reschedule/reset timer
+        repeat(10) {
+            controller.onVoiceStateObserved(
+                VoiceListeningState.Executed(
+                    transcript = "Let\u2019s cruise to White Plains Public Library",
+                    feedback = "Navigating to **White Plains Public Library**"
+                )
+            )
+        }
+        assertEquals(1, postDelayedCount)
+        assertEquals(removeCountAfterInitialShow, removeCallbacksCount)
+        assertEquals(1, presentationApplyCount)
+        assertTrue(currentVisible)
+        assertNotNull(activeScheduledRunnable)
+
+        // Fire 4,000 ms auto-dismiss runnable
+        activeScheduledRunnable!!.run()
+        assertFalse(currentVisible)
+        assertNull(currentText)
+        assertEquals(2, presentationApplyCount)
+
+        // Repeated 1-10 Hz HUD refresh ticks AFTER 4,000 ms runnable fires must NOT re-show dismissed banner
+        repeat(10) {
+            controller.onVoiceStateObserved(
+                VoiceListeningState.Executed(
+                    transcript = "Let\u2019s cruise to White Plains Public Library",
+                    feedback = "Navigating to **White Plains Public Library**"
+                )
+            )
+        }
+        assertFalse(currentVisible)
+        assertNull(currentText)
+        assertEquals(1, postDelayedCount)
+        assertEquals(2, presentationApplyCount)
+
+        // Next Executed state followed by onViewReleased() cancels pending callbacks cleanly
+        val secondExecutedState = VoiceListeningState.Executed(
+            transcript = "Let\u2019s cruise to the closest diner",
+            feedback = "Searching nearest diner"
+        )
+        controller.onVoiceStateObserved(secondExecutedState)
+        assertTrue(currentVisible)
+        assertEquals("VOICE: Searching nearest diner", currentText)
+        assertEquals(2, postDelayedCount)
+        assertNotNull(activeScheduledRunnable)
+
+        val removeCountBeforeRelease = removeCallbacksCount
+        controller.onViewReleased()
+        assertTrue(removeCallbacksCount > removeCountBeforeRelease)
+        assertNull(activeScheduledRunnable)
+    }
+
+    @Test
+    fun workstreamA_postAudit_unnamedEnteredLegReturnsNull_andPreservesCurrentRoadAgainstUpcomingTurnLeakage() {
+        // 1. Unnamed parking-lot DEPART (steps[0].roadName = "") approaching "Tarrytown Rd" at steps[1]
+        val parkingLotDepartureSteps = listOf(
+            OpenRouteStep(
+                instruction = "Head east",
+                roadName = "",
+                maneuverLat = 41.0310,
+                maneuverLng = -73.7650,
+                distanceMeters = 90,
+                durationSeconds = 18,
+                maneuverDirection = ManeuverDirection.DEPART
+            ),
+            OpenRouteStep(
+                instruction = "Turn right onto Tarrytown Rd",
+                roadName = "Tarrytown Rd",
+                maneuverLat = 41.0315,
+                maneuverLng = -73.7640,
+                distanceMeters = 600,
+                durationSeconds = 55,
+                maneuverDirection = ManeuverDirection.RIGHT
+            ),
+            OpenRouteStep(
+                instruction = "Take ramp onto I-287 E",
+                roadName = "I-287 E",
+                maneuverLat = 41.0360,
+                maneuverLng = -73.7700,
+                distanceMeters = 2400,
+                durationSeconds = 110,
+                maneuverDirection = ManeuverDirection.MERGE
+            )
+        )
+        assertNull(
+            NavigatorHolder.resolveEnteredRouteLegRoadName(
+                steps = parkingLotDepartureSteps,
+                activeStepIndex = 1,
+                clearedPassedFinalStep = false
+            )
+        )
+
+        // Populated steps[activeStepIndex - 1].roadName resolves sanitized entered leg road name
+        assertEquals(
+            "Tarrytown Rd",
+            NavigatorHolder.resolveEnteredRouteLegRoadName(
+                steps = parkingLotDepartureSteps,
+                activeStepIndex = 2,
+                clearedPassedFinalStep = false
+            )
+        )
+
+        // 2. Unnamed connector/ramp at steps[1] approaching "I-287 E" at steps[2] returns null (never leaks "I-287 E")
+        val unnamedRampSteps = listOf(
+            OpenRouteStep(
+                instruction = "Depart on Martine Ave",
+                roadName = "  Martine Ave  ",
+                maneuverLat = 41.0310,
+                maneuverLng = -73.7650,
+                distanceMeters = 250,
+                durationSeconds = 30,
+                maneuverDirection = ManeuverDirection.DEPART
+            ),
+            OpenRouteStep(
+                instruction = "Keep right onto ramp",
+                roadName = "   ",
+                maneuverLat = 41.0325,
+                maneuverLng = -73.7660,
+                distanceMeters = 180,
+                durationSeconds = 16,
+                maneuverDirection = ManeuverDirection.FORK_RIGHT
+            ),
+            OpenRouteStep(
+                instruction = "Merge onto I-287 E",
+                roadName = "I-287 E",
+                maneuverLat = 41.0340,
+                maneuverLng = -73.7680,
+                distanceMeters = 3200,
+                durationSeconds = 135,
+                maneuverDirection = ManeuverDirection.MERGE
+            )
+        )
+        assertEquals(
+            "Martine Ave",
+            NavigatorHolder.resolveEnteredRouteLegRoadName(
+                steps = unnamedRampSteps,
+                activeStepIndex = 1,
+                clearedPassedFinalStep = false
+            )
+        )
+        assertNull(
+            NavigatorHolder.resolveEnteredRouteLegRoadName(
+                steps = unnamedRampSteps,
+                activeStepIndex = 2,
+                clearedPassedFinalStep = false
+            )
+        )
+
+        // 3. resolveCurrentRoadForNavState preserves "Martine Ave" when enteredLegRoadName is null
+        //    even when passedManeuverVertex = true and regimeUnstickTriggered = true
+        assertEquals(
+            "Martine Ave",
+            NavigatorHolder.resolveCurrentRoadForNavState(
+                currentRoadName = "Martine Ave",
+                activeStepRoadName = "I-287 E",
+                isHighway = false,
+                passedManeuverVertex = true,
+                enteredLegRoadName = null,
+                regimeUnstickTriggered = true
+            )
+        )
+    }
+
+    @Test
+    fun workstreamC_postAudit_stationaryFocalVsMovingVerticalAnchorParity_andNonFollowZeroReset() {
+        val canvasW = 1280
+        val canvasH = 720
+        val asymmetricStableBounds = ViewportBoundsPx(
+            left = 100,
+            top = 0,
+            right = 1260,
+            bottom = 700
+        )
+        val topOccupiedPx = 180
+        val bottomOccupiedPx = 80
+        val leftOccupiedPx = 120
+        val rightOccupiedPx = 40
+
+        // 1. Stationary Heading-Up follow (liveSpeedMph = 0.0): exact 1:1 parity & matches
+        //    AutoViewportMetrics.computeCameraFocalOffset(..., isStationary = true) safe-box centering
+        val stationarySurfaceFocal = RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+            mapHeadingUp = true,
+            isFollowLocked = true,
+            isOverviewMode = false,
+            hasCompletedTripSummary = false,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            liveSpeedMph = 0.0,
+            isCompactLowDpi = false,
+            aaCarVerticalAnchorPct = 72,
+            stableBoundsPx = asymmetricStableBounds,
+            visibleTopInsetPx = 24,
+            topContainerTopMarginPx = 32,
+            visibleBottomInsetPx = 20,
+            safeBottomInsetPx = 20,
+            bottomSafeMarginPx = 36,
+            measuredTopOccupiedPx = topOccupiedPx,
+            measuredBottomOccupiedPx = bottomOccupiedPx,
+            measuredLeftOccupiedPx = leftOccupiedPx,
+            measuredRightOccupiedPx = rightOccupiedPx
+        )
+        val stationaryHudFocal = RadarNavHudBinder.resolveHudSafeZoneCameraFocalOffsetPx(
+            mapHeadingUp = true,
+            isMapPanned = false,
+            isInPanMode = false,
+            isRouteOverviewMode = false,
+            hasCompletedTripSummary = false,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            liveSpeedMph = 0.0,
+            isCompactLowDpi = false,
+            aaCarVerticalAnchorPct = 72,
+            stableBoundsPx = asymmetricStableBounds,
+            visibleTopInsetPx = 24,
+            topContainerTopMarginPx = 32,
+            visibleBottomInsetPx = 20,
+            safeBottomInsetPx = 20,
+            bottomSafeMarginPx = 36,
+            measuredTopOccupiedPx = topOccupiedPx,
+            measuredBottomOccupiedPx = bottomOccupiedPx,
+            measuredLeftOccupiedPx = leftOccupiedPx,
+            measuredRightOccupiedPx = rightOccupiedPx
+        )
+        // Expected stationary safe-box center from AutoViewportMetrics.computeCameraFocalOffset(isStationary = true):
+        // effLeft = max(100, 120) = 120, effRight = max(1280 - 1260, 40) = 40 -> centerX = (120 + 1240)/2 = 680 -> +40
+        // stableTop = max(0, 180) = 180, stableBottom = min(700, 720 - 80) = 640 -> centerY = (180 + 640)/2 = 410 -> +50
+        val expectedStationaryFocal = CameraFocalOffsetPx(offsetX = 40, offsetY = 50)
+        assertEquals(expectedStationaryFocal, stationarySurfaceFocal)
+        assertEquals(stationarySurfaceFocal, stationaryHudFocal)
+        assertTrue(stationarySurfaceFocal.offsetX != 0)
+        assertTrue(stationarySurfaceFocal.offsetY != 0)
+
+        // 2. Moving Heading-Up follow (liveSpeedMph = 35.0, aaCarVerticalAnchorPct = 72):
+        //    returns (0, anchorOffsetYPx) with offsetX == 0 and offsetY > 0
+        val movingSurfaceFocal = RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+            mapHeadingUp = true,
+            isFollowLocked = true,
+            isOverviewMode = false,
+            hasCompletedTripSummary = false,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            liveSpeedMph = 35.0,
+            isCompactLowDpi = false,
+            aaCarVerticalAnchorPct = 72,
+            stableBoundsPx = asymmetricStableBounds,
+            visibleTopInsetPx = 24,
+            topContainerTopMarginPx = 32,
+            visibleBottomInsetPx = 20,
+            safeBottomInsetPx = 20,
+            bottomSafeMarginPx = 36,
+            measuredTopOccupiedPx = topOccupiedPx,
+            measuredBottomOccupiedPx = bottomOccupiedPx,
+            measuredLeftOccupiedPx = leftOccupiedPx,
+            measuredRightOccupiedPx = rightOccupiedPx
+        )
+        val movingHudFocal = RadarNavHudBinder.resolveHudSafeZoneCameraFocalOffsetPx(
+            mapHeadingUp = true,
+            isMapPanned = false,
+            isInPanMode = false,
+            isRouteOverviewMode = false,
+            hasCompletedTripSummary = false,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            liveSpeedMph = 35.0,
+            isCompactLowDpi = false,
+            aaCarVerticalAnchorPct = 72,
+            stableBoundsPx = asymmetricStableBounds,
+            visibleTopInsetPx = 24,
+            topContainerTopMarginPx = 32,
+            visibleBottomInsetPx = 20,
+            safeBottomInsetPx = 20,
+            bottomSafeMarginPx = 36,
+            measuredTopOccupiedPx = topOccupiedPx,
+            measuredBottomOccupiedPx = bottomOccupiedPx,
+            measuredLeftOccupiedPx = leftOccupiedPx,
+            measuredRightOccupiedPx = rightOccupiedPx
+        )
+        val expectedMovingOffsetY = AutoViewportMetrics.computeCarVerticalAnchorOffsetYPx(
+            canvasHeightPx = canvasH,
+            aaCarVerticalAnchorPct = 72,
+            safeTopInsetPx = topOccupiedPx,
+            safeBottomInsetPx = bottomOccupiedPx
+        )
+        assertEquals(movingSurfaceFocal, movingHudFocal)
+        assertEquals(0, movingSurfaceFocal.offsetX)
+        assertTrue(movingSurfaceFocal.offsetY > 0)
+        assertEquals(expectedMovingOffsetY, movingSurfaceFocal.offsetY)
+
+        // 3. North-Up, Panned / Pan Mode, Route Overview, and Arrival Debrief -> CameraFocalOffsetPx(0, 0)
+        val zeroFocal = CameraFocalOffsetPx(0, 0)
+        for (testSpeedMph in listOf(0.0, 35.0)) {
+            // North-Up (mapHeadingUp = false)
+            assertEquals(
+                zeroFocal,
+                RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+                    mapHeadingUp = false,
+                    isFollowLocked = true,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+            assertEquals(
+                zeroFocal,
+                RadarNavHudBinder.resolveHudSafeZoneCameraFocalOffsetPx(
+                    mapHeadingUp = false,
+                    isMapPanned = false,
+                    isInPanMode = false,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+
+            // Panned / Pan Mode
+            assertEquals(
+                zeroFocal,
+                RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+                    mapHeadingUp = true,
+                    isFollowLocked = false,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+            assertEquals(
+                zeroFocal,
+                RadarNavHudBinder.resolveHudSafeZoneCameraFocalOffsetPx(
+                    mapHeadingUp = true,
+                    isMapPanned = true,
+                    isInPanMode = false,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+            assertEquals(
+                zeroFocal,
+                RadarNavHudBinder.resolveHudSafeZoneCameraFocalOffsetPx(
+                    mapHeadingUp = true,
+                    isMapPanned = false,
+                    isInPanMode = true,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+
+            // Route Overview
+            assertEquals(
+                zeroFocal,
+                RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+                    mapHeadingUp = true,
+                    isFollowLocked = true,
+                    isOverviewMode = true,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+            assertEquals(
+                zeroFocal,
+                RadarNavHudBinder.resolveHudSafeZoneCameraFocalOffsetPx(
+                    mapHeadingUp = true,
+                    isMapPanned = false,
+                    isInPanMode = false,
+                    isRouteOverviewMode = true,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+
+            // Arrival Debrief (hasCompletedTripSummary = true)
+            assertEquals(
+                zeroFocal,
+                RadarNavSurfaceController.resolveAuthoritativeMapCenterOffsetPx(
+                    mapHeadingUp = true,
+                    isFollowLocked = true,
+                    hasCompletedTripSummary = true,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+            assertEquals(
+                zeroFocal,
+                RadarNavHudBinder.resolveHudSafeZoneCameraFocalOffsetPx(
+                    mapHeadingUp = true,
+                    isMapPanned = false,
+                    isInPanMode = false,
+                    hasCompletedTripSummary = true,
+                    canvasWidthPx = canvasW,
+                    canvasHeightPx = canvasH,
+                    liveSpeedMph = testSpeedMph,
+                    aaCarVerticalAnchorPct = 72,
+                    stableBoundsPx = asymmetricStableBounds,
+                    measuredTopOccupiedPx = topOccupiedPx,
+                    measuredBottomOccupiedPx = bottomOccupiedPx
+                )
+            )
+        }
     }
 }

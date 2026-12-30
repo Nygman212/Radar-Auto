@@ -503,7 +503,7 @@ internal class RadarNavSurfaceController(
             isFollowLocked: Boolean,
             isOverviewMode: Boolean = false,
             hasCompletedTripSummary: Boolean = false,
-            canvasWidthPx: Int = canvasHeightPx.coerceAtLeast(0),
+            canvasWidthPx: Int = Int.MIN_VALUE,
             canvasHeightPx: Int,
             liveSpeedMph: Double = 0.0,
             isCompactLowDpi: Boolean = false,
@@ -511,7 +511,7 @@ internal class RadarNavSurfaceController(
             stableBoundsPx: ViewportBoundsPx = ViewportBoundsPx(
                 left = 0,
                 top = 0,
-                right = canvasWidthPx.coerceAtLeast(0),
+                right = (if (canvasWidthPx != Int.MIN_VALUE) canvasWidthPx else canvasHeightPx).coerceAtLeast(0),
                 bottom = canvasHeightPx.coerceAtLeast(0)
             ),
             visibleTopInsetPx: Int = 0,
@@ -532,22 +532,23 @@ internal class RadarNavSurfaceController(
             ) {
                 return CameraFocalOffsetPx(0, 0)
             }
+            val effectiveWidthPx = if (canvasWidthPx != Int.MIN_VALUE) canvasWidthPx else canvasHeightPx.coerceAtLeast(0)
             val isStationary = if (isCompactLowDpi) {
                 liveSpeedMph <= SpeedAutoZoomController.COMPACT_LOW_SPEED_MAX_MPH
             } else {
                 liveSpeedMph < SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH
             }
             if (isStationary) {
-                if (canvasWidthPx <= 0) {
+                if (effectiveWidthPx <= 0) {
                     return CameraFocalOffsetPx(0, 0)
                 }
                 val effLeft = maxOf(stableBoundsPx.left, measuredLeftOccupiedPx.coerceAtLeast(0))
-                    .coerceAtMost((canvasWidthPx * 0.42f).roundToInt())
-                val effRight = maxOf(canvasWidthPx - stableBoundsPx.right, measuredRightOccupiedPx.coerceAtLeast(0))
-                    .coerceAtMost((canvasWidthPx * 0.42f).roundToInt())
-                val stableCenterX = (effLeft + (canvasWidthPx - effRight)) / 2f
-                val maxShiftX = (canvasWidthPx / 6).coerceAtLeast(0)
-                val offsetX = (stableCenterX - canvasWidthPx / 2f)
+                    .coerceAtMost((effectiveWidthPx * 0.42f).roundToInt())
+                val effRight = maxOf(effectiveWidthPx - stableBoundsPx.right, measuredRightOccupiedPx.coerceAtLeast(0))
+                    .coerceAtMost((effectiveWidthPx * 0.42f).roundToInt())
+                val stableCenterX = (effLeft + (effectiveWidthPx - effRight)) / 2f
+                val maxShiftX = (effectiveWidthPx / 6).coerceAtLeast(0)
+                val offsetX = (stableCenterX - effectiveWidthPx / 2f)
                     .roundToInt()
                     .coerceIn(-maxShiftX, maxShiftX)
 

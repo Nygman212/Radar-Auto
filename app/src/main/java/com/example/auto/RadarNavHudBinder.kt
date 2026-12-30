@@ -910,7 +910,7 @@ internal class RadarNavHudBinder(
             isInPanMode: Boolean,
             isRouteOverviewMode: Boolean = false,
             hasCompletedTripSummary: Boolean = false,
-            canvasWidthPx: Int = canvasHeightPx.coerceAtLeast(0),
+            canvasWidthPx: Int = Int.MIN_VALUE,
             canvasHeightPx: Int,
             liveSpeedMph: Double = 0.0,
             isCompactLowDpi: Boolean = false,
@@ -918,7 +918,7 @@ internal class RadarNavHudBinder(
             stableBoundsPx: ViewportBoundsPx = ViewportBoundsPx(
                 left = 0,
                 top = 0,
-                right = canvasWidthPx.coerceAtLeast(0),
+                right = (if (canvasWidthPx != Int.MIN_VALUE) canvasWidthPx else canvasHeightPx).coerceAtLeast(0),
                 bottom = canvasHeightPx.coerceAtLeast(0)
             ),
             visibleTopInsetPx: Int = 0,
@@ -931,6 +931,7 @@ internal class RadarNavHudBinder(
             measuredLeftOccupiedPx: Int = 0,
             measuredRightOccupiedPx: Int = 0
         ): CameraFocalOffsetPx {
+            val effectiveWidthPx = if (canvasWidthPx != Int.MIN_VALUE) canvasWidthPx else canvasHeightPx.coerceAtLeast(0)
             val isFollowLocked = !isMapPanned &&
                 !isInPanMode &&
                 !isRouteOverviewMode &&
@@ -940,7 +941,7 @@ internal class RadarNavHudBinder(
                 isFollowLocked = isFollowLocked,
                 isOverviewMode = isRouteOverviewMode,
                 hasCompletedTripSummary = hasCompletedTripSummary,
-                canvasWidthPx = canvasWidthPx,
+                canvasWidthPx = effectiveWidthPx,
                 canvasHeightPx = canvasHeightPx,
                 liveSpeedMph = liveSpeedMph,
                 isCompactLowDpi = isCompactLowDpi,
