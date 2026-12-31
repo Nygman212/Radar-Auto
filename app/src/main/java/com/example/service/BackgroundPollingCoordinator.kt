@@ -34,15 +34,18 @@ internal class BackgroundPollingCoordinator(
     private val onAnnounceAerialPatrol: (com.example.state.AircraftTarget) -> Unit = {},
     private val lockedFavoriteIdProvider: () -> String? = { null },
     private val lastDestinationPointProvider: () -> LatLngPoint? = { null },
-    private val staleGarageStreetProvider: () -> String? = { null }
+    private val staleGarageStreetProvider: () -> String? = { null },
+    private val handledByServiceDebounce: Boolean = false
 ) {
     companion object {
         /**
-         * Pure-JVM guard (`[BUG-04]` / `[BUG-02a]`) ensuring background TomTom speed-limit polling
-         * never overwrites an existing house-numbered `RadarAppState.currentRoadName` (e.g.,
-         * `"18 Vermont Ave"`) with an unnumbered same-street road-snapper label (`"Vermont Avenue"`)
-         * while `speedMph < 25.0`, while a Favorite/Garage street lock is held, or while within
-         * `<= 75.0 m` of the active or just-arrived destination.
+         * Pure-JVM guard (`[BUG-04]` / `[BUG-02a]` / `[AUD-120-07]`) ensuring background TomTom
+         * speed-limit polling never overwrites an existing house-numbered `RadarAppState.currentRoadName`
+         * (e.g., `"18 Vermont Ave"`) with an unnumbered same-street road-snapper label (`"Vermont Avenue"`)
+         * while `speedMph < 25.0`, while a Favorite/Garage street lock is held, while within
+         * `<= 75.0 m` of the active or just-arrived destination, when [resolvedSource] is
+         * `"REJECTED_PARALLEL_STREET"`, or when [handledByServiceDebounce] is `true` and a
+         * non-placeholder committed road is already published.
          */
         internal fun shouldAllowPolledRoadNameOverwrite(
             currentRoadName: String?,
@@ -53,8 +56,19 @@ internal class BackgroundPollingCoordinator(
             isExplicitHighway: Boolean = false,
             isActiveNav: Boolean = false,
             isActiveNavHighwayStep: Boolean = false,
-            staleGarageStreet: String? = null
+            staleGarageStreet: String? = null,
+            resolvedSource: String? = null,
+            handledByServiceDebounce: Boolean = false
         ): Boolean {
+            if (resolvedSource == "REJECTED_PARALLEL_STREET") {
+                return false
+            }
+            if (handledByServiceDebounce &&
+                !currentRoadName.isNullOrBlank() &&
+                !AddressDisplayFormatter.isUncommittedPlaceholderStreet(currentRoadName)
+            ) {
+                return false
+            }
             val cleanCandidate = AddressDisplayFormatter.stripLeadingBareStatePrefix(candidateRoadName).trim()
             if (!RadarForegroundService.shouldPublishCurrentRoadNameUpdate(
                     currentPublishedRoad = currentRoadName,
@@ -206,7 +220,9 @@ internal class BackgroundPollingCoordinator(
                                 isExplicitHighway = isHighway,
                                 isActiveNav = navSnapshot.isActive,
                                 isActiveNavHighwayStep = isActiveNavHighwayStep,
-                                staleGarageStreet = staleGarageStreetProvider()
+                                staleGarageStreet = staleGarageStreetProvider(),
+                                resolvedSource = resolved.source,
+                                handledByServiceDebounce = this.handledByServiceDebounce
                             ) &&
                             RadarAppState.currentRoadName.value != resolved.roadName
                         ) {

@@ -298,6 +298,11 @@ object NavigatorHolder {
     private var lastNavCommittedHeadingDeg: Double? = null
 
     @Volatile
+    private var isMidDriveReroutePlan: Boolean = false
+
+    fun isMidDriveRerouteActive(): Boolean = isMidDriveReroutePlan
+
+    @Volatile
     private var currentStepInitialDistanceMeters: Int = 0
 
     @Volatile
@@ -856,6 +861,10 @@ object NavigatorHolder {
             )
         }
     }
+
+    internal fun lastNavCommittedRoadNameForTest(): String? = lastNavCommittedRoadName
+
+    internal fun lastNavCommittedHeadingDegForTest(): Double? = lastNavCommittedHeadingDeg
 
     internal fun enqueuePendingPrefetchForTest(
         origin: LatLngPoint,
@@ -4614,13 +4623,19 @@ object NavigatorHolder {
         } else {
             0
         }
+        val isMidDriveSameDestReroute = previousPlan != null &&
+            !destinationChanged &&
+            !isDirectCorridorPreviewPlan(previousPlan)
+        isMidDriveReroutePlan = isMidDriveSameDestReroute
         activeStepIndex = initialIdx
         trackedStepIndex = initialIdx
         promotedLegStepIndex = -1
         preVertexStaleRoadName = null
         lastNavRegimeLimitMph = RadarAppState.speedLimitMph.value
-        lastNavCommittedRoadName = null
-        lastNavCommittedHeadingDeg = null
+        if (!isMidDriveSameDestReroute) {
+            lastNavCommittedRoadName = null
+            lastNavCommittedHeadingDeg = null
+        }
         lastMonotonicRemainingMeters = null
         stepWatchdog.resetStepProgress(initialIdx)
         etaStabilizer.reset()
@@ -6440,9 +6455,6 @@ object NavigatorHolder {
                 preVertexStaleRoadName = RadarAppState.currentRoadName.value
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it) }
-                if (vehicleBearingDeg != null && vehicleBearingDeg.isFinite()) {
-                    lastNavCommittedHeadingDeg = vehicleBearingDeg
-                }
             }
             if (RadarAppState.activeRoutePlan.value !== plan || RadarAppState.activeRouteStepIndex.value != idx) {
                 RadarAppState.updateActiveRouteStepState(plan, idx)
@@ -6687,24 +6699,67 @@ object NavigatorHolder {
                 currentSpeedMph = speedMph,
                 hasLockedStreet = isGarageLossLockedAtLowSpeed
             )
+            val activeLegBearingForCorridor = guardedProjection?.segmentBearingDeg?.takeIf { it.isFinite() }
+                ?: currentLegBearing?.takeIf { it.isFinite() }
+            val onActiveCorridor = crossTrackMeters.isFinite() &&
+                crossTrackMeters <= TbtStepWatchdog.OFF_ROUTE_HYSTERESIS_CROSS_TRACK_METERS &&
+                (vehicleBearingDeg == null ||
+                    !vehicleBearingDeg.isFinite() ||
+                    activeLegBearingForCorridor == null ||
+                    AheadFilter.shortestCircularAngleDiffDeg(
+                        vehicleBearingDeg,
+                        activeLegBearingForCorridor
+                    ) < TbtStepWatchdog.OFF_ROUTE_HYSTERESIS_HEADING_DIVERGENCE_DEG)
+            val clearedStaleMidDriveRerouteRoad = isMidDriveReroutePlan &&
+                enteredLegRoadName == null &&
+                activeNavRegimeUnstick &&
+                !isGarageLossLockedAtLowSpeed
+            if (clearedStaleMidDriveRerouteRoad) {
+                RadarAppState.updateCurrentRoadName(null)
+                lastNavCommittedHeadingDeg = vehicleBearingDeg?.takeIf { it.isFinite() }
+                lastNavCommittedRoadName = null
+            }
+            val currentRoadInputForNavState = if (clearedStaleMidDriveRerouteRoad) {
+                null
+            } else {
+                RadarAppState.currentRoadName.value
+            }
+            val arrivalDestMatchesCurrentRoad = totalRemainingMeters in 1..75 && (
+                AddressDisplayFormatter.doStreetNamesMatch(currentRoadInputForNavState, plan.destination.address) ||
+                    AddressDisplayFormatter.doStreetNamesMatch(currentRoadInputForNavState, plan.destination.name) ||
+                    AddressDisplayFormatter.doStreetNamesMatch(enteredLegRoadName, plan.destination.address) ||
+                    AddressDisplayFormatter.doStreetNamesMatch(enteredLegRoadName, plan.destination.name)
+                )
+            val hasLockedOrArrivalHold = isGarageLossLockedAtLowSpeed ||
+                allowFinalApproachHouseNumber ||
+                arrivalDestMatchesCurrentRoad
             val rawCurrentRoadForNavState = resolveCurrentRoadForNavState(
-                currentRoadName = RadarAppState.currentRoadName.value,
-                activeStepRoadName = reconciledCurrentStepRoadName,
+                currentRoadName = currentRoadInputForNavState,
+                activeStepRoadName = if (isMidDriveReroutePlan &&
+                    enteredLegRoadName == null &&
+                    !isCurrentSegmentOnHighway
+                ) {
+                    null
+                } else {
+                    reconciledCurrentStepRoadName
+                },
                 isHighway = isCurrentSegmentOnHighway,
                 passedManeuverVertex = passedManeuverVertexActive,
                 enteredLegRoadName = enteredLegRoadName,
-                regimeUnstickTriggered = activeNavRegimeUnstick
+                regimeUnstickTriggered = activeNavRegimeUnstick,
+                onActiveRouteCorridor = onActiveCorridor,
+                hasLockedOrArrivalHold = hasLockedOrArrivalHold
             )
-            val arrivalDestMatchesCurrentRoad = totalRemainingMeters in 1..75 && (
-                AddressDisplayFormatter.doStreetNamesMatch(rawCurrentRoadForNavState, plan.destination.address) ||
-                    AddressDisplayFormatter.doStreetNamesMatch(rawCurrentRoadForNavState, plan.destination.name)
-                )
             val guardedCurrentRoadForNavState = if (allowFinalApproachHouseNumber || arrivalDestMatchesCurrentRoad) {
                 rawCurrentRoadForNavState
             } else {
                 AddressDisplayFormatter.stripHouseNumber(rawCurrentRoadForNavState)
             }
-            if ((justPassedManeuverVertex || activeNavRegimeUnstick) &&
+            var streetCommitBlockedByRouteStart = false
+            if (!clearedStaleMidDriveRerouteRoad &&
+                ((onActiveCorridor && !hasLockedOrArrivalHold && enteredLegRoadName != null) ||
+                    justPassedManeuverVertex ||
+                    activeNavRegimeUnstick) &&
                 !isGarageLossLockedAtLowSpeed &&
                 !guardedCurrentRoadForNavState.isNullOrBlank() &&
                 !AddressDisplayFormatter.isUncommittedPlaceholderStreet(guardedCurrentRoadForNavState)
@@ -6712,18 +6767,24 @@ object NavigatorHolder {
                 val outsideRouteStartPreference = plan.points.firstOrNull()?.let { startPt ->
                     AheadFilter.haversineMeters(carPt, startPt) > AddressDisplayFormatter.ROUTE_START_PREFERENCE_RADIUS_METERS
                 } ?: true
-                if (outsideRouteStartPreference &&
-                    livePublishedCurrentRoad != null &&
+                val allowRouteStartCommit = outsideRouteStartPreference || isMidDriveReroutePlan
+                if (livePublishedCurrentRoad != null &&
                     !AddressDisplayFormatter.doStreetNamesMatch(livePublishedCurrentRoad, guardedCurrentRoadForNavState)
                 ) {
-                    RadarAppState.updateCurrentRoadName(guardedCurrentRoadForNavState)
+                    if (allowRouteStartCommit) {
+                        RadarAppState.updateCurrentRoadName(guardedCurrentRoadForNavState)
+                    } else {
+                        streetCommitBlockedByRouteStart = true
+                    }
                 }
             }
             val effectiveLimitNow = (lockedSpeedLimit ?: currentPostedLimit)?.takeIf { it > 0 }
             if (effectiveLimitNow != null) {
                 lastNavRegimeLimitMph = effectiveLimitNow
             }
-            if (!guardedCurrentRoadForNavState.isNullOrBlank() &&
+            if (!clearedStaleMidDriveRerouteRoad &&
+                !streetCommitBlockedByRouteStart &&
+                !guardedCurrentRoadForNavState.isNullOrBlank() &&
                 !AddressDisplayFormatter.isUncommittedPlaceholderStreet(guardedCurrentRoadForNavState)
             ) {
                 val navRoadChanged = lastNavCommittedRoadName == null ||
@@ -6731,7 +6792,7 @@ object NavigatorHolder {
                 lastNavCommittedRoadName = guardedCurrentRoadForNavState
                 if (vehicleBearingDeg != null &&
                     vehicleBearingDeg.isFinite() &&
-                    (navRoadChanged || activeNavRegimeUnstick || lastNavCommittedHeadingDeg == null)
+                    (justPassedManeuverVertex || navRoadChanged || activeNavRegimeUnstick || lastNavCommittedHeadingDeg == null)
                 ) {
                     lastNavCommittedHeadingDeg = vehicleBearingDeg
                 }
@@ -6853,6 +6914,7 @@ object NavigatorHolder {
         lastNavRegimeLimitMph = null
         lastNavCommittedRoadName = null
         lastNavCommittedHeadingDeg = null
+        isMidDriveReroutePlan = false
         lastValidRoadSnappedPoint = null
         lastDeadReckonedPoint = null
         lastDeadReckonedTimeMs = 0L
@@ -6888,6 +6950,7 @@ object NavigatorHolder {
         lastNavRegimeLimitMph = null
         lastNavCommittedRoadName = null
         lastNavCommittedHeadingDeg = null
+        isMidDriveReroutePlan = false
         currentStepInitialDistanceMeters = 0
         lastMonotonicRemainingMeters = null
         lastMatchedRoutePointIndex = 0
@@ -7140,12 +7203,52 @@ object NavigatorHolder {
     )
 
     /**
+     * Checks whether [location] currently projects within the active route corridor width
+     * (`<= 35.0 m`) with finite vehicle heading aligned within `< 45.0°` of the active route leg.
+     */
+    internal fun isLocationOnActiveRouteCorridor(location: Location?): Boolean {
+        val plan = activePlan ?: RadarAppState.activeRoutePlan.value
+            ?: return RadarAppState.activeNavigationState.value.isActive
+        if (plan.points.size < 2) {
+            return RadarAppState.activeNavigationState.value.isActive
+        }
+        if (location == null || !location.latitude.isFinite() || !location.longitude.isFinite()) {
+            return false
+        }
+        val carPt = LatLngPoint(location.latitude, location.longitude)
+        val bearingDeg = location.takeIf { it.hasBearing() && it.bearing.isFinite() }?.bearing?.toDouble()
+        val projection = TomTomRoadSnapper.projectWithOverpassGuard(
+            point = carPt,
+            route = plan.points,
+            headingDeg = bearingDeg,
+            motorwayPointRanges = plan.motorwayPointRanges,
+            currentRoadTier = stepWatchdog.currentRoadTier(),
+            traversedRampLink = stepWatchdog.hasTraversedRampLink(),
+            elevationDeltaMeters = stepWatchdog.elevationDeltaFromBaselineMeters(),
+            minSegmentIndex = (lastMatchedRoutePointIndex - 6).coerceAtLeast(0)
+        )
+        val crossTrack = projection?.lateralMeters ?: computeDistanceToPolylineMeters(carPt, plan.points)
+        if (!crossTrack.isFinite() || crossTrack > TbtStepWatchdog.OFF_ROUTE_HYSTERESIS_CROSS_TRACK_METERS) {
+            return false
+        }
+        val segBearing = projection?.segmentBearingDeg?.takeIf { it.isFinite() }
+        if (bearingDeg != null && segBearing != null) {
+            if (AheadFilter.shortestCircularAngleDiffDeg(bearingDeg, segBearing) >=
+                TbtStepWatchdog.OFF_ROUTE_HYSTERESIS_HEADING_DIVERGENCE_DEG
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
      * Resolves the road name of the newly entered route leg after passing maneuver vertex
-     * `[activeStepIndex] - 1` (or the current non-`ARRIVE` step on `activeStepIndex == 0`
-     * departure legs and cleared-final legs), returning `null` when an entered leg's step
-     * `roadName` is blank (such as an unnamed parking-lot `DEPART` or unnamed ramp) rather than
-     * falling through to the upcoming un-entered maneuver at `steps[activeStepIndex]`, and
-     * reconciling continuation-maneuver trailing cardinals against [outgoingBearingDeg].
+     * `[activeStepIndex] - 1` (or an entered initial `DEPART` / `<= 0 m` `STRAIGHT` leg when
+     * `activeStepIndex == 0` and `!clearedPassedFinalStep`), returning `null` when an entered
+     * leg's step `roadName` is blank or when `steps[0]` is an upcoming un-entered maneuver ahead
+     * (`routeOffsetMeters > 0` or non-`DEPART` turn/ramp/fork/merge/arrive), and reconciling
+     * continuation-maneuver trailing cardinals against [outgoingBearingDeg].
      */
     internal fun resolveEnteredRouteLegRoadName(
         steps: List<OpenRouteStep>,
@@ -7184,20 +7287,20 @@ object NavigatorHolder {
         if (activeStepIndex > 0) {
             return sanitizeStepRoad(steps.getOrNull(activeStepIndex - 1))
         }
-        val activeNonArrive = steps.getOrNull(activeStepIndex)
-            ?.takeIf { it.maneuverDirection != ManeuverDirection.ARRIVE }
-            ?.let(::sanitizeStepRoad)
-        if (activeNonArrive != null) return activeNonArrive
-        return sanitizeStepRoad(steps.getOrNull(activeStepIndex))
+        val firstStep = steps.getOrNull(0) ?: return null
+        val isEnteredInitialLeg = firstStep.maneuverDirection == ManeuverDirection.DEPART ||
+            (firstStep.routeOffsetMeters <= 0 && firstStep.maneuverDirection == ManeuverDirection.STRAIGHT)
+        return if (isEnteredInitialLeg) sanitizeStepRoad(firstStep) else null
     }
 
     /**
      * Pure-JVM road-name precedence resolver for `ActiveNavigationState.currentRoad`:
-     * - When [passedManeuverVertex] or [regimeUnstickTriggered] is `true`, promotes the newly
-     *   entered route leg road name ([enteredLegRoadName] alone, never falling back to the
-     *   upcoming turn road [activeStepRoadName] to overwrite a non-null [currentRoadName])
-     *   whenever [currentRoadName] is null/placeholder or still holds a distinct pre-maneuver
-     *   street, while preserving same-road house-number / cardinal enrichment.
+     * - When `([onActiveRouteCorridor] && ![hasLockedOrArrivalHold])`, [passedManeuverVertex], or
+     *   [regimeUnstickTriggered] is `true`, promotes the entered route leg road name
+     *   ([enteredLegRoadName] alone, never falling back to the upcoming turn road
+     *   [activeStepRoadName] to overwrite a non-null [currentRoadName]) whenever [currentRoadName]
+     *   is null/placeholder or still holds a distinct pre-maneuver street, while preserving
+     *   same-road house-number / cardinal enrichment.
      * - When [isHighway] is `true` (including whenever `carPointIndex in plan.motorwayPointRanges`),
      *   never allows a non-highway [currentRoadName] (such as an underpass or frontage road) to
      *   overwrite a non-blank motorway step/leg road name.
@@ -7211,7 +7314,9 @@ object NavigatorHolder {
         isHighway: Boolean,
         passedManeuverVertex: Boolean = false,
         enteredLegRoadName: String? = null,
-        regimeUnstickTriggered: Boolean = false
+        regimeUnstickTriggered: Boolean = false,
+        onActiveRouteCorridor: Boolean = false,
+        hasLockedOrArrivalHold: Boolean = false
     ): String? {
         val cleanCurrent = currentRoadName?.trim()?.takeIf {
             it.isNotEmpty() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
@@ -7223,13 +7328,15 @@ object NavigatorHolder {
             it.isNotEmpty() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it)
         }
 
-        if (passedManeuverVertex || regimeUnstickTriggered) {
-            val promotedLegRoad = cleanEnteredLeg
-            if (promotedLegRoad != null) {
+        if ((onActiveRouteCorridor && !hasLockedOrArrivalHold) ||
+            passedManeuverVertex ||
+            regimeUnstickTriggered
+        ) {
+            if (cleanEnteredLeg != null) {
                 val currentMatchesPromoted = cleanCurrent != null &&
-                    AddressDisplayFormatter.doStreetNamesMatch(cleanCurrent, promotedLegRoad) &&
-                    (!isHighway || looksLikeHighwayRoadName(cleanCurrent) || !looksLikeHighwayRoadName(promotedLegRoad))
-                return if (currentMatchesPromoted) cleanCurrent else promotedLegRoad
+                    AddressDisplayFormatter.doStreetNamesMatch(cleanCurrent, cleanEnteredLeg) &&
+                    (!isHighway || looksLikeHighwayRoadName(cleanCurrent) || !looksLikeHighwayRoadName(cleanEnteredLeg))
+                return if (currentMatchesPromoted) cleanCurrent else cleanEnteredLeg
             }
         }
 

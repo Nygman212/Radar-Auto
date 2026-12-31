@@ -1336,6 +1336,13 @@ object AddressDisplayFormatter {
         fun currentAnchor(): AnchoredFreeDriveReverseGeocode? = currentAnchor
 
         @Synchronized
+        fun isCurrentAnchorInvalidatedAt(currentLat: Double?, currentLon: Double?): Boolean =
+            currentAnchor != null &&
+                currentLat != null &&
+                currentLon != null &&
+                currentAnchor!!.isInvalidatedAt(currentLat, currentLon, maxOriginDistanceMeters)
+
+        @Synchronized
         fun isPendingFreshLookupOnStop(): Boolean = invalidatedPendingStopLookup
 
         @Synchronized
@@ -1438,17 +1445,21 @@ object AddressDisplayFormatter {
     }
 
     /**
-     * Pure-JVM Free-Drive speed- and origin-distance-gated parcel house-number sanitizer:
+     * Pure-JVM mode-agnostic origin-distance- and Free-Drive speed-gated parcel house-number sanitizer:
      * - Returns `""` when [rawRoad] is null/blank and preserves `"Unknown"`
      *   ([isUncommittedPlaceholderStreet]) unchanged.
-     * - Preserves house numbers (after [stripLeadingBareStatePrefix]) during Active Navigation,
-     *   locked Home/Work/Garage favorites, and parked/crawl Free Drive (`<= [minMovingStripSpeedMph]`)
-     *   when still within `<= [maxOriginDistanceMeters]` (`75.0 m`) of `([originLat], [originLon])`.
+     * - Preserves house numbers (after [stripLeadingBareStatePrefix]) for locked Home/Work/Garage
+     *   favorites ([isLockedFavoriteOrGarage]), `<= 75.0 m` destination arrival holds
+     *   ([isNearDestinationArrivalHold]), Active Navigation within `<= [maxOriginDistanceMeters]`
+     *   (`75.0 m`) of `([originLat], [originLon])` (or when origin coordinates are absent), and
+     *   parked/crawl Free Drive (`<= [minMovingStripSpeedMph]`) within `<= [maxOriginDistanceMeters]`
+     *   of `([originLat], [originLon])`.
      * - Strips leading/parcel house numbers across single and `•`-joined co-signed road strings
      *   when moving `> [minMovingStripSpeedMph]` in Free Drive OR when Haversine displacement from
-     *   `([originLat], [originLon])` exceeds `> [maxOriginDistanceMeters]` (`75.0 m`), while
-     *   preserving route numbers + cardinals (`"95 S"`, `"I-95 S"`, `"US-1 N"`, `"SR-808"`, `"A1A"`)
-     *   and numbered/ordinal street names (`"NW 2nd St"`, `"5th Ave"`, `"NW 31st Ct"`).
+     *   `([originLat], [originLon])` exceeds `> [maxOriginDistanceMeters]` (`75.0 m`) in either
+     *   Free Drive or mid-route Active Navigation, while preserving route numbers + cardinals
+     *   (`"95 S"`, `"I-95 S"`, `"US-1 N"`, `"SR-808"`, `"A1A"`) and numbered/ordinal street names
+     *   (`"NW 2nd St"`, `"5th Ave"`, `"NW 31st Ct"`).
      */
     fun sanitizeFreeDriveRoadForSpeed(
         rawRoad: String?,
@@ -1460,7 +1471,8 @@ object AddressDisplayFormatter {
         originLon: Double? = null,
         currentLat: Double? = null,
         currentLon: Double? = null,
-        maxOriginDistanceMeters: Double = FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS
+        maxOriginDistanceMeters: Double = FREE_DRIVE_GEOCODE_MAX_ORIGIN_DISTANCE_METERS,
+        isNearDestinationArrivalHold: Boolean = false
     ): String {
         if (rawRoad.isNullOrBlank()) return ""
         val trimmed = normalizeWhitespace(rawRoad)
@@ -1471,7 +1483,7 @@ object AddressDisplayFormatter {
         if (stateStripped.isEmpty() || isUncommittedPlaceholderStreet(stateStripped)) {
             return stateStripped
         }
-        if (isActiveNavigation || isLockedFavoriteOrGarage) {
+        if (isLockedFavoriteOrGarage || isNearDestinationArrivalHold) {
             return stateStripped
         }
         val originInvalidated = isFreeDriveReverseGeocodeInvalidated(
@@ -1481,6 +1493,13 @@ object AddressDisplayFormatter {
             currentLon = currentLon,
             maxOriginDistanceMeters = maxOriginDistanceMeters
         )
+        if (isActiveNavigation) {
+            return if (!originInvalidated) {
+                stateStripped
+            } else {
+                stripFreeDriveParcelHouseNumbers(stateStripped)
+            }
+        }
         if ((!speedMph.isFinite() || speedMph <= minMovingStripSpeedMph) && !originInvalidated) {
             return stateStripped
         }

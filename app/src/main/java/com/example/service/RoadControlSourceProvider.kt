@@ -29,6 +29,9 @@ val ROAD_CONTROL_RADIUS_OPTIONS_MI: List<Int> = listOf(10, 15, 25)
 /** Default regional road-control sync radius in miles. */
 const val DEFAULT_ROAD_CONTROL_RADIUS_MI: Int = 15
 
+/** Fast local-core road-control sync radius in miles (`14x14 mi` bounding box). */
+const val LOCAL_CORE_ROAD_CONTROL_RADIUS_MI: Int = 7
+
 /**
  * Pure-JVM sanitizer snapping/clamping any requested road-control fetch radius to
  * `{10, 15, 25}` miles (defaulting non-positive values to [DEFAULT_ROAD_CONTROL_RADIUS_MI]).
@@ -54,7 +57,8 @@ data class RoadControlFetchRequest(
     val customEndpointUrl: String? = null,
     val apiKey: String? = null,
     val queryTimeoutSec: Int = OverpassRoadControlProvider.DEFAULT_QUERY_TIMEOUT_SEC,
-    val isManualRetry: Boolean = false
+    val isManualRetry: Boolean = false,
+    val allowLocalCoreRadius: Boolean = false
 )
 
 /**
@@ -286,17 +290,23 @@ class OverpassRoadControlProvider(
         /**
          * Pure-JVM helper building a compact **node-only** Overpass QL query for
          * `highway=traffic_signals`, `highway=stop`, and `traffic_sign=stop` within the
-         * sanitized regional bounding box (`10 / 15 / 25 mi`).
+         * sanitized regional bounding box (`10 / 15 / 25 mi`), or a fast local-core radius
+         * (`3..9 mi`) when [allowLocalCoreRadius] is `true`.
          */
         fun buildOverpassRoadControlsQuery(
             centerLat: Double,
             centerLon: Double,
             radiusMiles: Int = DEFAULT_ROAD_CONTROL_RADIUS_MI,
-            timeoutSec: Int = DEFAULT_QUERY_TIMEOUT_SEC
+            timeoutSec: Int = DEFAULT_QUERY_TIMEOUT_SEC,
+            allowLocalCoreRadius: Boolean = false
         ): String {
             val safeLat = (if (centerLat.isFinite()) centerLat else 0.0).coerceIn(-89.99999, 89.99999)
             val safeLon = (if (centerLon.isFinite()) centerLon else 0.0).coerceIn(-179.99999, 179.99999)
-            val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
+            val safeRadiusMi = if (allowLocalCoreRadius && radiusMiles in 3..9) {
+                radiusMiles
+            } else {
+                sanitizeRoadControlRadiusMi(radiusMiles)
+            }
             val safeTimeout = timeoutSec.coerceIn(5, 60)
 
             val radiusKm = safeRadiusMi * MILES_TO_KM
@@ -660,7 +670,11 @@ class OverpassRoadControlProvider(
                 OverpassEndpointCircuitBreaker.clearClientRejectionCooldownsForManualRetry()
             }
 
-            val safeRadiusMi = sanitizeRoadControlRadiusMi(request.radiusMiles)
+            val effectiveRadiusMi = if (request.allowLocalCoreRadius && request.radiusMiles in 3..9) {
+                request.radiusMiles
+            } else {
+                sanitizeRoadControlRadiusMi(request.radiusMiles)
+            }
             val effectiveQueryTimeoutSec = if (request.isManualRetry) {
                 request.queryTimeoutSec
             } else {
@@ -676,10 +690,11 @@ class OverpassRoadControlProvider(
             val query = buildOverpassRoadControlsQuery(
                 centerLat = request.centerLat,
                 centerLon = request.centerLon,
-                radiusMiles = safeRadiusMi,
-                timeoutSec = effectiveQueryTimeoutSec
+                radiusMiles = effectiveRadiusMi,
+                timeoutSec = effectiveQueryTimeoutSec,
+                allowLocalCoreRadius = request.allowLocalCoreRadius
             )
-            val maxDistanceMeters = safeRadiusMi * MILES_TO_METERS
+            val maxDistanceMeters = effectiveRadiusMi * MILES_TO_METERS
             val centerPt = LatLngPoint(request.centerLat, request.centerLon)
             val cleanApiKey = ApiKeyVault.sanitizeApiKey(request.apiKey)
 

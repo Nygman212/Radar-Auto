@@ -104,6 +104,7 @@ import com.example.service.ClusterPacketMirrorGateState
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
+import com.example.service.DEFAULT_ROAD_CONTROL_RADIUS_MI
 import com.example.service.DiagnosticBundleExporter
 import com.example.service.LinearAccelHealthSnapshot
 import com.example.service.LinearAccelHealthState
@@ -114,21 +115,28 @@ import com.example.service.LoopScriptSchema
 import com.example.service.MapTileCacheStats
 import com.example.service.ReplayBogeyPreset
 import com.example.service.ReplayFaultMode
+import com.example.service.RoadControlLearningEngine
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
 import com.example.service.TelemetryGaugeTracker
 import com.example.service.TelemetryLogStorageStats
+import com.example.service.sanitizeRoadControlRadiusMi
 import com.example.state.AaVehicleDisplayConfig
 import com.example.state.AaViewportDiagnosticsSnapshot
 import com.example.state.ActiveTripTelemetry
 import com.example.state.AiKeyTier
 import com.example.state.AiModelOverrides
 import com.example.state.AiTriageHealthState
+import com.example.state.CachedOsmRoadControl
 import com.example.state.DriverMode
+import com.example.state.LearnedRoadControl
 import com.example.state.NavStepPreview
 import com.example.state.PollingModeState
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
+import com.example.state.RoadControlCacheSyncState
+import com.example.state.RoadControlStatus
+import com.example.state.RoadControlType
 import com.example.state.RouteDestination
 import com.example.state.SettingsStore
 import com.example.state.TelemetryGaugeState
@@ -266,7 +274,13 @@ data class DiagnosticsSystemSnapshot(
     val bleSummaryLine: String,
     val sabreSummaryLine: String,
     val aiCopilotModelId: String = RadarAppState.aiCopilotModelId.value,
-    val aiTaggingModelId: String = RadarAppState.aiTaggingModelId.value
+    val aiTaggingModelId: String = RadarAppState.aiTaggingModelId.value,
+    val roadControlCacheItem: DiagnosticsHealthItem = DiagnosticsHealthItem(
+        label = "OSM Road Control Cache",
+        value = "TL 0 • STOP 0 • Total 0 • Ignored 0",
+        isOk = true,
+        badgeText = "[IDLE]"
+    )
 ) {
     val permissionsAndPowerItems: List<DiagnosticsHealthItem>
         get() = listOf(
@@ -304,7 +318,8 @@ data class DiagnosticsSystemSnapshot(
             firebaseAppCheckItem,
             tileCacheSummaryItem,
             tileCacheTtlSavingsItem,
-            trafficCameraCacheItem
+            trafficCameraCacheItem,
+            roadControlCacheItem
         )
 
     fun formatFullSystemSnapshotReport(): String {
@@ -368,6 +383,88 @@ internal fun buildAndroidAutoCarDataHealthItem(
         label = "Android Auto Car Data",
         value = "Denied (Enable Car Info Permission for EV / Fuel)",
         isOk = false
+    )
+}
+
+/**
+ * Pure-JVM helper building the `OSM Road Control Cache` health row (`[AUD-120-04]`) for Phone
+ * Diagnostics and `system_snapshot.txt` export without requiring an Android [Context].
+ */
+@Suppress("UNUSED_PARAMETER")
+internal fun buildRoadControlCacheHealthItem(
+    syncState: RoadControlCacheSyncState,
+    cachedOsmControls: List<CachedOsmRoadControl>,
+    learnedControls: List<LearnedRoadControl>,
+    ignoredConfirmedCount: Int = 0,
+    ignoredPendingCount: Int = 0,
+    rawCachedTrafficLightCount: Int? = null,
+    rawCachedStopSignCount: Int? = null,
+    radiusMiles: Int = DEFAULT_ROAD_CONTROL_RADIUS_MI,
+    weeklyWifiEnabled: Boolean = true,
+    showRoadControlsEnabled: Boolean = true,
+    nowMs: Long = System.currentTimeMillis()
+): DiagnosticsHealthItem {
+    val tlCount = (rawCachedTrafficLightCount?.takeIf { it > 0 || cachedOsmControls.isEmpty() }
+        ?: cachedOsmControls.count { it.controlType == RoadControlType.TRAFFIC_LIGHT })
+        .coerceAtLeast(0)
+    val stopCount = (rawCachedStopSignCount?.takeIf { it > 0 || cachedOsmControls.isEmpty() }
+        ?: cachedOsmControls.count { it.controlType == RoadControlType.STOP_SIGN })
+        .coerceAtLeast(0)
+    val total = tlCount + stopCount
+    val safeIgnoredConfirmed = ignoredConfirmedCount.coerceAtLeast(0)
+    val safeIgnoredPending = ignoredPendingCount.coerceAtLeast(0)
+    val activeLearnedControls = learnedControls.filter {
+        !it.userDeleted && it.status != RoadControlStatus.DISMISSED
+    }
+    val activeLearned = activeLearnedControls.size
+    val lockedCount = activeLearnedControls.count { it.userLocked }
+    val safeRadiusMi = sanitizeRoadControlRadiusMi(radiusMiles)
+    val weeklyLabel = if (weeklyWifiEnabled) "ON" else "OFF"
+    val lastUpdatedLabel = if (syncState.lastSyncEpochMs > 0L) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(syncState.lastSyncEpochMs))
+    } else {
+        "Never"
+    }
+    val providerLabel = syncState.lastProviderName?.trim()?.takeIf { it.isNotEmpty() }
+    val sourceSuffix = providerLabel?.let { " • Source: $it" }.orEmpty()
+    val sanitizedError = syncState.lastError
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { com.example.service.ApiKeyVault.redactSecrets(it).trim() }
+        ?.takeIf { it.isNotEmpty() }
+    val errorSuffix = sanitizedError?.let { " • Last error: $it" }.orEmpty()
+    val formattedValue =
+        "TL $tlCount • STOP $stopCount • Total $total • " +
+            "Ignored $safeIgnoredConfirmed (Pending $safeIgnoredPending) • " +
+            "Learned $activeLearned (Locked $lockedCount) • " +
+            "Radius $safeRadiusMi mi • " +
+            "Weekly Wi-Fi $weeklyLabel • " +
+            "Last Updated: $lastUpdatedLabel$sourceSuffix$errorSuffix"
+
+    val hasCachedOrSyncedData = total > 0 || syncState.lastSyncEpochMs > 0L
+    val isOk = when {
+        !showRoadControlsEnabled -> true
+        hasCachedOrSyncedData -> true
+        sanitizedError != null -> false
+        else -> true
+    }
+    val badgeText = when {
+        !showRoadControlsEnabled -> "[OFF]"
+        hasCachedOrSyncedData -> if (
+            com.example.service.OverpassCameraClient.isFallbackLabel(providerLabel)
+        ) {
+            "[FALLBACK]"
+        } else {
+            "[OK]"
+        }
+        sanitizedError != null -> "[WARN]"
+        else -> "[IDLE]"
+    }
+    return DiagnosticsHealthItem(
+        label = "OSM Road Control Cache",
+        value = formattedValue,
+        isOk = isOk,
+        badgeText = badgeText
     )
 }
 
@@ -931,6 +1028,38 @@ fun buildDiagnosticsSystemSnapshot(
         }
     )
 
+    val roadControlSyncState = SettingsStore.roadControlCacheSyncState.value
+    val roadControlDiagSnapshot = RoadControlLearningEngine.latestCacheDiagnosticsSnapshot
+    val cachedOsmRoadControls = RadarAppState.cachedOsmRoadControls.value
+    val learnedRoadControls = RadarAppState.learnedRoadControls.value
+    val hasEngineRoadControlCounts =
+        roadControlDiagSnapshot.trafficLightCount > 0 || roadControlDiagSnapshot.stopSignCount > 0
+    val rawRoadControlTlCount = when {
+        hasEngineRoadControlCounts -> roadControlDiagSnapshot.trafficLightCount
+        cachedOsmRoadControls.isEmpty() && roadControlSyncState.cachedTrafficLightCount > 0 ->
+            roadControlSyncState.cachedTrafficLightCount
+        else -> null
+    }
+    val rawRoadControlStopCount = when {
+        hasEngineRoadControlCounts -> roadControlDiagSnapshot.stopSignCount
+        cachedOsmRoadControls.isEmpty() && roadControlSyncState.cachedStopSignCount > 0 ->
+            roadControlSyncState.cachedStopSignCount
+        else -> null
+    }
+    val roadControlCacheItem = buildRoadControlCacheHealthItem(
+        syncState = roadControlSyncState,
+        cachedOsmControls = cachedOsmRoadControls,
+        learnedControls = learnedRoadControls,
+        ignoredConfirmedCount = roadControlDiagSnapshot.ignoredConfirmedCount,
+        ignoredPendingCount = roadControlDiagSnapshot.ignoredPendingCount,
+        rawCachedTrafficLightCount = rawRoadControlTlCount,
+        rawCachedStopSignCount = rawRoadControlStopCount,
+        radiusMiles = settings.roadControlDownloadRadiusMi,
+        weeklyWifiEnabled = settings.roadControlWeeklyWifiAutoRefreshEnabled,
+        showRoadControlsEnabled = settings.showRoadControlsEnabled,
+        nowMs = nowMs
+    )
+
     // 5. BLE & SABRE IPC summaries
     val detectorSummaryLine = if (unidenState is UnidenConnectionState.Connected) {
         "${detectorCapabilities.modelName.ifBlank { "Radar Detector" }} [BLE]"
@@ -990,7 +1119,8 @@ fun buildDiagnosticsSystemSnapshot(
         bleSummaryLine = bleSummaryLine,
         sabreSummaryLine = sabreSummaryLine,
         aiCopilotModelId = aiCopilotModelId,
-        aiTaggingModelId = aiTaggingModelId
+        aiTaggingModelId = aiTaggingModelId,
+        roadControlCacheItem = roadControlCacheItem
     )
 }
 
