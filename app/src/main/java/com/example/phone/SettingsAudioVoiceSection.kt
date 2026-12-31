@@ -428,6 +428,18 @@ internal fun SettingsAudioVoiceContent(
                 },
                 testTag = "toggle_geiger_ticks"
             )
+            ToggleSettingRow(
+                icon = Icons.Default.GraphicEq,
+                title = "Duck Music on Alert Tones",
+                subtitle = "Lower music during band tones and active Geiger ticking (off = mix over music)",
+                checked = settings.duckMusicOnAlertTones,
+                onCheckedChange = { enabled ->
+                    guardPassengerEdit {
+                        viewModel.saveSettings(settings.copy(duckMusicOnAlertTones = enabled))
+                    }
+                },
+                testTag = "toggle_duck_music_alert_tones"
+            )
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
             ToggleSettingRow(
                 icon = Icons.AutoMirrored.Filled.VolumeOff,

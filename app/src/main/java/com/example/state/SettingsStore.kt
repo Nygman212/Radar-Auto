@@ -77,6 +77,7 @@ class SettingsStore(private val context: Context) {
         val AVOID_HIGHWAYS = booleanPreferencesKey("avoid_highways")
         val ALERT_TONES_ENABLED = booleanPreferencesKey("alert_tones_enabled")
         val GEIGER_TICKS_ENABLED = booleanPreferencesKey("geiger_ticks_enabled")
+        val DUCK_MUSIC_ON_ALERT_TONES = booleanPreferencesKey("duck_music_on_alert_tones")
         val BSM_FILTER_ENABLED = booleanPreferencesKey("bsm_filter_enabled")
         val BSM_SUPPRESSION_THRESHOLD = intPreferencesKey("bsm_suppression_threshold")
         val ENABLED_BSM_MANUFACTURERS = stringPreferencesKey("enabled_bsm_manufacturers")
@@ -374,6 +375,7 @@ class SettingsStore(private val context: Context) {
             avoidHighways = prefs[Keys.AVOID_HIGHWAYS] ?: false,
             alertTonesEnabled = prefs[Keys.ALERT_TONES_ENABLED] ?: true,
             geigerTicksEnabled = prefs[Keys.GEIGER_TICKS_ENABLED] ?: true,
+            duckMusicOnAlertTones = prefs[Keys.DUCK_MUSIC_ON_ALERT_TONES] ?: false,
             bsmFilterEnabled = prefs[Keys.BSM_FILTER_ENABLED] ?: true,
             bsmSuppressionThreshold = (prefs[Keys.BSM_SUPPRESSION_THRESHOLD] ?: 3).coerceIn(1, 8),
             enabledBsmManufacturers = enabledBsmMfrs,
@@ -1389,6 +1391,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.AVOID_HIGHWAYS] = settings.avoidHighways
         prefs[Keys.ALERT_TONES_ENABLED] = settings.alertTonesEnabled
         prefs[Keys.GEIGER_TICKS_ENABLED] = settings.geigerTicksEnabled
+        prefs[Keys.DUCK_MUSIC_ON_ALERT_TONES] = settings.duckMusicOnAlertTones
         prefs[Keys.BSM_FILTER_ENABLED] = settings.bsmFilterEnabled
         prefs[Keys.BSM_SUPPRESSION_THRESHOLD] = settings.bsmSuppressionThreshold.coerceIn(1, 8)
         prefs[Keys.ENABLED_BSM_MANUFACTURERS] = if (settings.enabledBsmManufacturers.isEmpty()) {
