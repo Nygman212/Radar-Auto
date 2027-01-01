@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -72,6 +73,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.AutoViewportMetrics
+import com.example.auto.CameraFocalOffsetInterpolator
+import com.example.auto.CameraFocalOffsetPx
 import com.example.auto.CarMapOverlayRenderer
 import com.example.auto.HeadingSmoother
 import com.example.auto.MapThemeResolver
@@ -85,6 +88,7 @@ import com.example.overlays.ZoneLabelBadgeOverlay
 import com.example.sabre.AheadFilter
 import com.example.sabre.RouteProjectionCache
 import com.example.service.MapsConfig
+import com.example.service.RoadControlLearningEngine
 import com.example.service.RouteBreadcrumbRepository
 import com.example.service.TomTomRoadSnapper
 import com.example.service.TrafficCameraRepository
@@ -93,6 +97,7 @@ import com.example.service.WzSabreBannerManager
 import java.util.WeakHashMap
 import com.example.state.AaVehicleDisplayConfig
 import com.example.state.AmbientWeatherSnapshot
+import com.example.state.CarVerticalAnchorPreviewState
 import com.example.state.DeadReckoningState
 import com.example.state.DetectorGpsPoi
 import com.example.state.LatLngPoint
@@ -1220,9 +1225,14 @@ internal fun computePhoneSafeVerticalCorridorInsetsPx(
 /**
  * Pure-JVM vertical map-center offset resolver for `NavigateMapCanvas` (`mapView.setMapCenterOffset(0, offsetYPx)`).
  *
- * Interpolates [aaCarVerticalAnchorPct] (`50..80`) inside the phone map's safe vertical corridor
- * ONLY when `mapHeadingUp == true` AND `isFollowLocked == true` (and `!isOverviewMode`);
- * immediately returns `0` whenever panned, in North-Up mode, or in route overview mode.
+ * - Immediately returns `0` whenever panned, in North-Up mode, in route overview mode, or when
+ *   [canvasHeightPx] `<= 0`.
+ * - When [previewAnchorPct] is finite, maps the fractional preview percentage smoothly inside the
+ *   phone map's safe vertical corridor.
+ * - When [liveSpeedMph] is non-finite and [previewAnchorPct] is `null`, preserves backward-compatible
+ *   moving [aaCarVerticalAnchorPct] (`50..80`) resolution.
+ * - When finite [liveSpeedMph] is supplied without [previewAnchorPct], applies hysteresis between
+ *   `50%` stationary centering and [aaCarVerticalAnchorPct] moving look-ahead.
  */
 internal fun resolvePhoneMapVerticalOffsetYPx(
     mapHeadingUp: Boolean,
@@ -1231,17 +1241,134 @@ internal fun resolvePhoneMapVerticalOffsetYPx(
     canvasHeightPx: Int,
     aaCarVerticalAnchorPct: Int = AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT,
     safeTopInsetPx: Int = 0,
-    safeBottomInsetPx: Int = 0
+    safeBottomInsetPx: Int = 0,
+    liveSpeedMph: Double = Double.NaN,
+    previousIsStationary: Boolean? = null,
+    previewAnchorPct: Float? = null
 ): Int {
     if (!mapHeadingUp || !isFollowLocked || isOverviewMode || canvasHeightPx <= 0) {
         return 0
     }
+    if (previewAnchorPct != null && previewAnchorPct.isFinite()) {
+        return AutoViewportMetrics.computeCarVerticalAnchorOffsetYPxFractional(
+            canvasHeightPx = canvasHeightPx,
+            aaCarVerticalAnchorPct = previewAnchorPct,
+            safeTopInsetPx = safeTopInsetPx,
+            safeBottomInsetPx = safeBottomInsetPx
+        )
+    }
+    if (!liveSpeedMph.isFinite()) {
+        return AutoViewportMetrics.computeCarVerticalAnchorOffsetYPx(
+            canvasHeightPx = canvasHeightPx,
+            aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+            safeTopInsetPx = safeTopInsetPx,
+            safeBottomInsetPx = safeBottomInsetPx
+        )
+    }
+    val isStationary = AutoViewportMetrics.resolveStationaryCameraStateWithHysteresis(
+        speedMph = liveSpeedMph,
+        previousIsStationary = previousIsStationary,
+        isCompactLowDpi = false
+    )
+    val effectiveAnchorPct = if (isStationary) {
+        AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT
+    } else {
+        aaCarVerticalAnchorPct
+    }
     return AutoViewportMetrics.computeCarVerticalAnchorOffsetYPx(
         canvasHeightPx = canvasHeightPx,
-        aaCarVerticalAnchorPct = aaCarVerticalAnchorPct,
+        aaCarVerticalAnchorPct = effectiveAnchorPct,
         safeTopInsetPx = safeTopInsetPx,
         safeBottomInsetPx = safeBottomInsetPx
     )
+}
+
+/**
+ * Pure-JVM signed-ahead distance resolver for Phone Map road-control markers (`[AUD-121-07]`),
+ * evaluating route-corridor progress when on-route (with off-route vehicle-cone fallback) and
+ * falling back to heading forward dot-product meters.
+ */
+internal fun resolvePhoneRoadControlSignedAheadMeters(
+    controlId: String,
+    controlLat: Double,
+    controlLng: Double,
+    carPoint: LatLngPoint?,
+    carHeadingDeg: Double?,
+    routePoints: List<LatLngPoint> = emptyList(),
+    routeProjection: RouteProjectionCache? = null,
+    precomputedCarRouteProgressMeters: Double? = null
+): Double? {
+    if (carPoint == null ||
+        !carPoint.lat.isFinite() ||
+        !carPoint.lng.isFinite() ||
+        !controlLat.isFinite() ||
+        !controlLng.isFinite()
+    ) {
+        return null
+    }
+    val targetPt = LatLngPoint(controlLat, controlLng)
+    val useConeFallback = RoadControlLearningEngine.shouldFallbackToVehicleConeDuringOffRouteActiveNav(
+        carPt = carPoint,
+        carHeadingDeg = carHeadingDeg,
+        routePoints = routePoints
+    )
+    if (!useConeFallback) {
+        val signed = when {
+            routeProjection != null && routeProjection.route.size >= 2 -> {
+                val carProgress = precomputedCarRouteProgressMeters
+                    ?: routeProjection.projectCarWindowed(carPoint)?.first
+                if (carProgress == null) {
+                    null
+                } else {
+                    val targetProj = if (controlId.isNotBlank()) {
+                        routeProjection.projectEventCached(controlId, targetPt)
+                    } else {
+                        routeProjection.projectUncached(targetPt)
+                    }
+                    targetProj?.let { (targetProgress, targetLateral) ->
+                        (targetProgress - carProgress) to targetLateral
+                    }
+                }
+            }
+            routePoints.size >= 2 -> AheadFilter.signedRouteAheadMeters(
+                carPt = carPoint,
+                targetPt = targetPt,
+                route = routePoints,
+                routeProjection = null,
+                targetKey = controlId
+            )
+            else -> null
+        }
+        if (signed != null && signed.first.isFinite() && signed.second <= 90.0) {
+            return signed.first
+        }
+    }
+    if (carHeadingDeg != null && carHeadingDeg.isFinite()) {
+        val forward = AheadFilter.forwardDotProductMeters(carPoint, carHeadingDeg, targetPt)
+        if (forward.isFinite()) return forward
+    }
+    return null
+}
+
+/**
+ * Pure-JVM under-car pre-cull predicate for Phone Map road-control markers (`[AUD-121-07]`):
+ * does NOT pre-cull [RoadControlType.STOP_SIGN] inside [underCarClearanceMeters] (`35.0 m`, e.g.
+ * `6.0 m` at the stop bar) while at or ahead of
+ * [RoadControlLearningEngine.resolveStopSignMinAheadMeters] for [liveSpeedMph].
+ */
+internal fun shouldPreCullPhoneRoadControlUnderCar(
+    controlType: RoadControlType,
+    distToCarMeters: Double?,
+    signedAheadMeters: Double?,
+    liveSpeedMph: Double? = null,
+    underCarClearanceMeters: Double = PhoneNavigateMapAlertFilter.UNDER_CAR_CLEARANCE_METERS
+): Boolean {
+    if (distToCarMeters == null || !distToCarMeters.isFinite()) return false
+    if (distToCarMeters > underCarClearanceMeters) return false
+    if (controlType != RoadControlType.STOP_SIGN) return true
+    if (signedAheadMeters == null || !signedAheadMeters.isFinite()) return false
+    val minAheadMeters = RoadControlLearningEngine.resolveStopSignMinAheadMeters(liveSpeedMph)
+    return signedAheadMeters < minAheadMeters
 }
 
 /**
@@ -2064,6 +2191,16 @@ internal fun RouteOverviewMapCanvas(
     val detectorGpsPois by RadarAppState.detectorGpsPois.collectAsStateWithLifecycle()
     val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val routeOverviewPendingDestination by RadarAppState.routeOverviewPendingDestination.collectAsStateWithLifecycle()
+    val carVerticalAnchorPreview by RadarAppState.carVerticalAnchorPreview.collectAsStateWithLifecycle()
+    val liveSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
+    val effectiveLiveSpeedMph = remember(liveSpeedMph, currentLocation?.speed) {
+        when {
+            liveSpeedMph > 0.0 -> liveSpeedMph
+            currentLocation != null && currentLocation.hasSpeed() && currentLocation.speed > 0f ->
+                currentLocation.speed * 2.23693629
+            else -> 0.0
+        }
+    }
     val activeHazardIconScale = remember(activeVehicleProfile) {
         activeVehicleProfile.effectiveHazardIconScale()
     }
@@ -2225,14 +2362,127 @@ internal fun RouteOverviewMapCanvas(
     val latestIsFollowLocked by rememberUpdatedState(isFollowLocked)
     val latestMapHeadingUp by rememberUpdatedState(settings.mapHeadingUp)
     val latestAaCarVerticalAnchorPct by rememberUpdatedState(aaCarVerticalAnchorPct)
+    val latestEffectiveLiveSpeedMph by rememberUpdatedState(effectiveLiveSpeedMph)
+    val latestTripCompleted by rememberUpdatedState(tripCompleted)
     val latestRecenterBottomPaddingDp by rememberUpdatedState(recenterBottomPadding.value)
     val latestHasThemeSelector by rememberUpdatedState(onMapViewThemeChange != null)
+    val phoneCameraOffsetInterpolator = remember { CameraFocalOffsetInterpolator() }
+    val phoneStationaryLatchedHolder = remember { arrayOfNulls<Boolean>(1) }
+    var phoneStationaryState by remember { mutableStateOf<Boolean?>(null) }
+    val lastPhoneFollowCenterHolder = remember {
+        arrayOf(
+            currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
+                ?: GeoPoint(34.0522, -118.2437)
+        )
+    }
+    if (currentLocation != null) {
+        lastPhoneFollowCenterHolder[0] = GeoPoint(currentLocation.latitude, currentLocation.longitude)
+    }
+
+    LaunchedEffect(effectiveLiveSpeedMph) {
+        val prev = phoneStationaryLatchedHolder[0]
+        val next = AutoViewportMetrics.resolveStationaryCameraStateWithHysteresis(
+            speedMph = effectiveLiveSpeedMph,
+            previousIsStationary = prev,
+            isCompactLowDpi = false
+        )
+        phoneStationaryLatchedHolder[0] = next
+        if (phoneStationaryState != next) {
+            phoneStationaryState = next
+        }
+    }
 
     fun resetPhoneMapCenterOffsetImmediate(): Boolean {
+        phoneCameraOffsetInterpolator.resetImmediate(CameraFocalOffsetPx(0, 0))
+        if (RadarAppState.carVerticalAnchorPreview.value != null) {
+            RadarAppState.clearCarVerticalAnchorPreview()
+        }
         if (lastAppliedPhoneOffsetYHolder[0] == 0) return false
         lastAppliedPhoneOffsetYHolder[0] = 0
         mapView.setMapCenterOffset(0, 0)
         return true
+    }
+
+    fun resolveSampledPhoneVerticalOffsetYPx(
+        mapHeadingUpNow: Boolean,
+        followLockedNow: Boolean,
+        overviewModeNow: Boolean,
+        anchorPctNow: Int,
+        nowUptimeMs: Long = SystemClock.uptimeMillis(),
+        forceImmediate: Boolean = false
+    ): Int {
+        val speedNow = latestEffectiveLiveSpeedMph
+        val preview = RadarAppState.carVerticalAnchorPreview.value
+        var activePreviewPct: Float? = null
+        var effectiveAnchorPct = anchorPctNow
+        if (preview != null) {
+            val shouldCancel = CarVerticalAnchorPreviewState.shouldCancelImmediate(
+                liveSpeedMph = speedNow,
+                mapHeadingUp = mapHeadingUpNow,
+                isFollowLocked = followLockedNow,
+                isOverviewMode = overviewModeNow,
+                hasCompletedTripSummary = latestTripCompleted
+            )
+            val totalDurationMs = preview.totalDurationMs
+            val elapsedMs = nowUptimeMs - preview.startedAtUptimeMs
+            if (shouldCancel || totalDurationMs <= 0L || elapsedMs >= totalDurationMs) {
+                RadarAppState.clearCarVerticalAnchorPreview()
+            } else {
+                val evaluatedPct = preview.evaluatePreviewAnchorPct(
+                    nowUptimeMs = nowUptimeMs,
+                    restAnchorPct = 50f
+                )
+                if (evaluatedPct != null && evaluatedPct.isFinite()) {
+                    activePreviewPct = evaluatedPct
+                    effectiveAnchorPct = preview.targetAnchorPct
+                } else if (nowUptimeMs >= preview.startedAtUptimeMs) {
+                    RadarAppState.clearCarVerticalAnchorPreview()
+                }
+            }
+        }
+        if (!mapHeadingUpNow || !followLockedNow || overviewModeNow) {
+            phoneCameraOffsetInterpolator.resetImmediate(CameraFocalOffsetPx(0, 0))
+            return 0
+        }
+        val canvasH = mapView.height.takeIf { it > 0 } ?: mapCanvasHeightPx
+        if (canvasH <= 0) return 0
+        val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val (safeTopPx, safeBottomPx) = computePhoneSafeVerticalCorridorInsetsPx(
+            canvasHeightPx = canvasH,
+            density = phoneDensity,
+            hasThemeSelector = latestHasThemeSelector,
+            recenterBottomPaddingDp = latestRecenterBottomPaddingDp
+        )
+        val prevStat = phoneStationaryLatchedHolder[0]
+        val nextStat = AutoViewportMetrics.resolveStationaryCameraStateWithHysteresis(
+            speedMph = speedNow,
+            previousIsStationary = prevStat,
+            isCompactLowDpi = false
+        )
+        phoneStationaryLatchedHolder[0] = nextStat
+        if (phoneStationaryState != nextStat) {
+            phoneStationaryState = nextStat
+        }
+        val targetOffsetYPx = resolvePhoneMapVerticalOffsetYPx(
+            mapHeadingUp = true,
+            isFollowLocked = true,
+            isOverviewMode = false,
+            canvasHeightPx = canvasH,
+            aaCarVerticalAnchorPct = effectiveAnchorPct,
+            safeTopInsetPx = safeTopPx,
+            safeBottomInsetPx = safeBottomPx,
+            liveSpeedMph = speedNow,
+            previousIsStationary = prevStat,
+            previewAnchorPct = activePreviewPct
+        )
+        val immediate = forceImmediate ||
+            activePreviewPct != null ||
+            lastAppliedPhoneOffsetYHolder[0] == Int.MIN_VALUE
+        return phoneCameraOffsetInterpolator.updateTarget(
+            target = CameraFocalOffsetPx(offsetX = 0, offsetY = targetOffsetYPx),
+            nowUptimeMs = nowUptimeMs,
+            immediate = immediate
+        ).offsetY
     }
 
     fun applyPhoneMapRotationAndVerticalOffset(
@@ -2240,7 +2490,9 @@ internal fun RouteOverviewMapCanvas(
         mapHeadingUpNow: Boolean,
         followLockedNow: Boolean,
         overviewModeNow: Boolean,
-        anchorPctNow: Int
+        anchorPctNow: Int,
+        nowUptimeMs: Long = SystemClock.uptimeMillis(),
+        forceImmediate: Boolean = false
     ): Boolean {
         val desiredOrientationDeg = when {
             overviewModeNow || !mapHeadingUpNow -> 0f
@@ -2256,22 +2508,19 @@ internal fun RouteOverviewMapCanvas(
             mutated = true
         }
         // Strictly AFTER map rotation is applied:
-        val canvasH = mapView.height.takeIf { it > 0 } ?: mapCanvasHeightPx
-        val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val (safeTopPx, safeBottomPx) = computePhoneSafeVerticalCorridorInsetsPx(
-            canvasHeightPx = canvasH,
-            density = phoneDensity,
-            hasThemeSelector = latestHasThemeSelector,
-            recenterBottomPaddingDp = latestRecenterBottomPaddingDp
-        )
-        val offsetYPx = resolvePhoneMapVerticalOffsetYPx(
-            mapHeadingUp = mapHeadingUpNow,
-            isFollowLocked = followLockedNow,
-            isOverviewMode = overviewModeNow,
-            canvasHeightPx = canvasH,
-            aaCarVerticalAnchorPct = anchorPctNow,
-            safeTopInsetPx = safeTopPx,
-            safeBottomInsetPx = safeBottomPx
+        if (!mapHeadingUpNow || !followLockedNow || overviewModeNow) {
+            if (resetPhoneMapCenterOffsetImmediate()) {
+                mutated = true
+            }
+            return mutated
+        }
+        val offsetYPx = resolveSampledPhoneVerticalOffsetYPx(
+            mapHeadingUpNow = mapHeadingUpNow,
+            followLockedNow = followLockedNow,
+            overviewModeNow = overviewModeNow,
+            anchorPctNow = anchorPctNow,
+            nowUptimeMs = nowUptimeMs,
+            forceImmediate = forceImmediate
         )
         if (lastAppliedPhoneOffsetYHolder[0] != offsetYPx) {
             lastAppliedPhoneOffsetYHolder[0] = offsetYPx
@@ -2398,7 +2647,9 @@ internal fun RouteOverviewMapCanvas(
         isFollowLocked,
         isOverviewMode,
         mapCanvasHeightPx,
-        recenterBottomPadding
+        recenterBottomPadding,
+        phoneStationaryState,
+        carVerticalAnchorPreview
     ) {
         if (!shouldKeepMapActive) {
             if (!isFollowLocked || isOverviewMode || !settings.mapHeadingUp) {
@@ -2409,8 +2660,10 @@ internal fun RouteOverviewMapCanvas(
                 // Strictly AFTER map rotation is applied:
                 resetPhoneMapCenterOffsetImmediate()
             }
+            phoneCameraOffsetInterpolator.clearForSurfaceRelease()
             return@LaunchedEffect
         }
+        val initialUptimeMs = SystemClock.uptimeMillis()
         val currentHeading = headingSession.currentHeadingDeg
             ?: latestCurrentLocation?.takeIf { it.hasBearing() }?.bearing
             ?: 0f
@@ -2420,20 +2673,75 @@ internal fun RouteOverviewMapCanvas(
             mapHeadingUpNow = settings.mapHeadingUp,
             followLockedNow = isFollowLocked,
             overviewModeNow = isOverviewMode,
-            anchorPctNow = aaCarVerticalAnchorPct
+            anchorPctNow = aaCarVerticalAnchorPct,
+            nowUptimeMs = initialUptimeMs
         )
         if (changed) {
             if (isFollowLocked &&
                 !isTouchGestureActive.get() &&
-                SystemClock.uptimeMillis() >= programmaticAnimUntilUptimeMs.get()
+                initialUptimeMs >= programmaticAnimUntilUptimeMs.get()
             ) {
-                latestCurrentLocation?.let { loc ->
-                    mapView.controller.setCenter(GeoPoint(loc.latitude, loc.longitude))
-                }
+                val targetGeo = latestCurrentLocation?.let { loc ->
+                    GeoPoint(loc.latitude, loc.longitude).also { lastPhoneFollowCenterHolder[0] = it }
+                } ?: lastPhoneFollowCenterHolder[0]
+                mapView.controller.setCenter(targetGeo)
             }
             mapView.invalidate()
         }
         endProgrammaticCameraStepOnNextPost()
+
+        while (latestShouldKeepMapActive) {
+            val checkUptimeMs = SystemClock.uptimeMillis()
+            val previewActive = RadarAppState.carVerticalAnchorPreview.value != null
+            val glideActive = phoneCameraOffsetInterpolator.isAnimating(checkUptimeMs)
+            if (!previewActive && !glideActive) {
+                break
+            }
+            withFrameNanos { }
+            if (!latestShouldKeepMapActive) break
+            val frameUptimeMs = SystemClock.uptimeMillis()
+            val frameHeading = headingSession.currentHeadingDeg
+                ?: latestCurrentLocation?.takeIf { it.hasBearing() }?.bearing
+                ?: 0f
+            val followNow = latestMapHeadingUp && latestIsFollowLocked && !latestIsOverviewMode
+            if (!followNow) {
+                beginProgrammaticCameraStep()
+                val resetChanged = applyPhoneMapRotationAndVerticalOffset(
+                    headingDeg = frameHeading,
+                    mapHeadingUpNow = latestMapHeadingUp,
+                    followLockedNow = latestIsFollowLocked,
+                    overviewModeNow = latestIsOverviewMode,
+                    anchorPctNow = latestAaCarVerticalAnchorPct,
+                    nowUptimeMs = frameUptimeMs
+                )
+                if (resetChanged) {
+                    mapView.invalidate()
+                }
+                endProgrammaticCameraStepOnNextPost()
+                break
+            }
+            if (!isTouchGestureActive.get()) {
+                beginProgrammaticCameraStep()
+                val stepChanged = applyPhoneMapRotationAndVerticalOffset(
+                    headingDeg = frameHeading,
+                    mapHeadingUpNow = true,
+                    followLockedNow = true,
+                    overviewModeNow = false,
+                    anchorPctNow = latestAaCarVerticalAnchorPct,
+                    nowUptimeMs = frameUptimeMs
+                )
+                if (stepChanged) {
+                    if (frameUptimeMs >= programmaticAnimUntilUptimeMs.get()) {
+                        val targetGeo = latestCurrentLocation?.let { loc ->
+                            GeoPoint(loc.latitude, loc.longitude).also { lastPhoneFollowCenterHolder[0] = it }
+                        } ?: lastPhoneFollowCenterHolder[0]
+                        mapView.controller.setCenter(targetGeo)
+                    }
+                    mapView.invalidate()
+                }
+                endProgrammaticCameraStepOnNextPost()
+            }
+        }
     }
 
     // Lifecycle binding for osmdroid MapView with unified active gating
@@ -2485,6 +2793,8 @@ internal fun RouteOverviewMapCanvas(
                 mapView.overlays.remove(existing)
             }
             labelsTileOverlay = null
+            phoneCameraOffsetInterpolator.clearForSurfaceRelease()
+            phoneStationaryLatchedHolder[0] = null
             mapView.overlays.clear()
             runCatching { mapView.setUseDataConnection(false) }
             runCatching { mapView.onPause() }
@@ -2504,6 +2814,7 @@ internal fun RouteOverviewMapCanvas(
             sabrePoolState.lastSignature = null
             cameraPoolState.lastSignature = null
             cameraMergeMemo.clear()
+            phoneCameraOffsetInterpolator.clearForSurfaceRelease()
             runCatching {
                 mapView.setUseDataConnection(false)
                 mapView.onPause()
@@ -2512,6 +2823,7 @@ internal fun RouteOverviewMapCanvas(
             val snapLoc = latestCurrentLocation
             if (snapLoc != null) {
                 val snapGeo = GeoPoint(snapLoc.latitude, snapLoc.longitude)
+                lastPhoneFollowCenterHolder[0] = snapGeo
                 val snapHeading = if (snapLoc.hasBearing()) {
                     HeadingSmoother.normalizeDegrees(snapLoc.bearing)
                 } else {
@@ -2530,7 +2842,8 @@ internal fun RouteOverviewMapCanvas(
                         mapHeadingUpNow = latestMapHeadingUp,
                         followLockedNow = true,
                         overviewModeNow = false,
-                        anchorPctNow = latestAaCarVerticalAnchorPct
+                        anchorPctNow = latestAaCarVerticalAnchorPct,
+                        forceImmediate = true
                     )
                     mapView.controller.setCenter(snapGeo)
                     endProgrammaticCameraStepOnNextPost()
@@ -2596,7 +2909,6 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
-    val liveSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
     val activeRadarAlert by RadarAppState.activeRadarAlert.collectAsStateWithLifecycle()
     val activeThreatUiState by RadarAppState.activeThreatUiState.collectAsStateWithLifecycle()
     val bandDashboard by RadarAppState.bandDashboardState.collectAsStateWithLifecycle()
@@ -2767,14 +3079,6 @@ internal fun RouteOverviewMapCanvas(
     val activeMapIconScale = activeVehicleProfile.effectiveMapIconScale()
     val convertibleTopDown = remember(avatarAppearance, ambientWeather) {
         avatarAppearance.isConvertibleTopDown(ambientWeather)
-    }
-    val effectiveLiveSpeedMph = remember(liveSpeedMph, currentLocation?.speed) {
-        when {
-            liveSpeedMph > 0.0 -> liveSpeedMph
-            currentLocation != null && currentLocation.hasSpeed() && currentLocation.speed > 0f ->
-                currentLocation.speed * 2.23693629
-            else -> 0.0
-        }
     }
     val hasLiveBogeyOrPoliceAlert = remember(
         shouldKeepMapActive,
@@ -3506,6 +3810,7 @@ internal fun RouteOverviewMapCanvas(
     // using a bounded reusable Marker pool (<= 32) and keyed Drawable cache (~28 dp with #CC0F172A dark halo).
     // Co-located Traffic Light icons within 50 m of an active rendered RLC/COMBINED camera are suppressed
     // when settings.redLightCameraAlertsEnabled is ON (matching Android Auto parity).
+    val isLowSpeedStopSignHold = effectiveLiveSpeedMph <= RoadControlLearningEngine.STOP_SIGN_HOLD_LOW_SPEED_MAX_MPH
     LaunchedEffect(
         mapView,
         isRouteInProgress,
@@ -3518,6 +3823,7 @@ internal fun RouteOverviewMapCanvas(
         currentLocation?.latitude,
         currentLocation?.longitude,
         currentLocation?.bearing,
+        isLowSpeedStopSignHold,
         routePoints,
         shouldKeepMapActive
     ) {
@@ -3559,8 +3865,29 @@ internal fun RouteOverviewMapCanvas(
                 } else {
                     null
                 }
-                if (distToCarMeters != null &&
+                val signedAheadMeters = if (rc.controlType == RoadControlType.STOP_SIGN &&
+                    distToCarMeters != null &&
                     distToCarMeters <= PhoneNavigateMapAlertFilter.UNDER_CAR_CLEARANCE_METERS
+                ) {
+                    resolvePhoneRoadControlSignedAheadMeters(
+                        controlId = rc.id,
+                        controlLat = rc.latitude,
+                        controlLng = rc.longitude,
+                        carPoint = carPoint,
+                        carHeadingDeg = carHeadingDeg,
+                        routePoints = routePoints,
+                        routeProjection = routeProjection,
+                        precomputedCarRouteProgressMeters = carRouteProgressMeters
+                    )
+                } else {
+                    null
+                }
+                if (shouldPreCullPhoneRoadControlUnderCar(
+                        controlType = rc.controlType,
+                        distToCarMeters = distToCarMeters,
+                        signedAheadMeters = signedAheadMeters,
+                        liveSpeedMph = latestEffectiveLiveSpeedMph
+                    )
                 ) {
                     continue
                 }

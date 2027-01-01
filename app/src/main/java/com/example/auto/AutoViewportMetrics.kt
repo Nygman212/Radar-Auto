@@ -31,6 +31,130 @@ data class CameraFocalOffsetPx(
 )
 
 /**
+ * Pure-JVM 2D camera focal offset interpolator with zero Android framework timing calls.
+ *
+ * - Before initialization (prior to first [resetImmediate] or [updateTarget], or immediately
+ *   following [clearForSurfaceRelease]), the first [updateTarget] snaps immediately to `target`.
+ * - Once initialized (including after [resetImmediate]), [updateTarget] glides smoothly from the
+ *   currently sampled `(offsetX, offsetY)` using [glideDownDurationMs] (`700 ms`) when
+ *   `target.offsetY > current.offsetY` and [floatUpDurationMs] (`850 ms`) otherwise via
+ *   [AutoViewportMetrics.cubicEaseInOut].
+ */
+class CameraFocalOffsetInterpolator(
+    private val glideDownDurationMs: Long = AutoViewportMetrics.MOVING_GLIDE_DOWN_DURATION_MS,
+    private val floatUpDurationMs: Long = AutoViewportMetrics.STATIONARY_FLOAT_UP_DURATION_MS
+) {
+    private val lock = Any()
+    private var initialized: Boolean = false
+    private var startOffset: CameraFocalOffsetPx = CameraFocalOffsetPx(0, 0)
+    private var targetOffset: CameraFocalOffsetPx = CameraFocalOffsetPx(0, 0)
+    private var animStartUptimeMs: Long = 0L
+    private var activeDurationMs: Long = 0L
+
+    fun updateTarget(
+        target: CameraFocalOffsetPx,
+        nowUptimeMs: Long,
+        immediate: Boolean = false,
+        customDurationMs: Long? = null
+    ): CameraFocalOffsetPx = synchronized(lock) {
+        if (!initialized || immediate) {
+            initialized = true
+            startOffset = target
+            targetOffset = target
+            animStartUptimeMs = nowUptimeMs
+            activeDurationMs = 0L
+            return@synchronized target
+        }
+        if (target == targetOffset) {
+            val sampled = sampleLocked(nowUptimeMs)
+            if (!isAnimatingLocked(nowUptimeMs)) {
+                startOffset = targetOffset
+                activeDurationMs = 0L
+            }
+            return@synchronized sampled
+        }
+        val current = sampleLocked(nowUptimeMs)
+        if (current == target) {
+            startOffset = target
+            targetOffset = target
+            animStartUptimeMs = nowUptimeMs
+            activeDurationMs = 0L
+            return@synchronized target
+        }
+        val resolvedDurationMs = (
+            customDurationMs ?: if (target.offsetY > current.offsetY) {
+                glideDownDurationMs
+            } else {
+                floatUpDurationMs
+            }
+            ).coerceAtLeast(0L)
+        if (resolvedDurationMs <= 0L) {
+            startOffset = target
+            targetOffset = target
+            animStartUptimeMs = nowUptimeMs
+            activeDurationMs = 0L
+            return@synchronized target
+        }
+        startOffset = current
+        targetOffset = target
+        animStartUptimeMs = nowUptimeMs
+        activeDurationMs = resolvedDurationMs
+        current
+    }
+
+    fun sample(nowUptimeMs: Long): CameraFocalOffsetPx = synchronized(lock) {
+        sampleLocked(nowUptimeMs)
+    }
+
+    fun resetImmediate(
+        offset: CameraFocalOffsetPx = CameraFocalOffsetPx(0, 0)
+    ): CameraFocalOffsetPx = synchronized(lock) {
+        initialized = true
+        startOffset = offset
+        targetOffset = offset
+        animStartUptimeMs = 0L
+        activeDurationMs = 0L
+        offset
+    }
+
+    fun clearForSurfaceRelease() {
+        synchronized(lock) {
+            initialized = false
+            startOffset = CameraFocalOffsetPx(0, 0)
+            targetOffset = CameraFocalOffsetPx(0, 0)
+            animStartUptimeMs = 0L
+            activeDurationMs = 0L
+        }
+    }
+
+    fun isAnimating(nowUptimeMs: Long): Boolean = synchronized(lock) {
+        isAnimatingLocked(nowUptimeMs)
+    }
+
+    private fun sampleLocked(nowUptimeMs: Long): CameraFocalOffsetPx {
+        if (!initialized) return CameraFocalOffsetPx(0, 0)
+        if (activeDurationMs <= 0L || startOffset == targetOffset) return targetOffset
+        if (nowUptimeMs <= animStartUptimeMs) return startOffset
+        val elapsedMs = nowUptimeMs - animStartUptimeMs
+        if (elapsedMs < 0L || elapsedMs >= activeDurationMs) return targetOffset
+        val fraction = elapsedMs.toFloat() / activeDurationMs.toFloat()
+        val eased = AutoViewportMetrics.cubicEaseInOut(fraction)
+        val x = (startOffset.offsetX + (targetOffset.offsetX - startOffset.offsetX) * eased)
+            .roundToInt()
+        val y = (startOffset.offsetY + (targetOffset.offsetY - startOffset.offsetY) * eased)
+            .roundToInt()
+        return CameraFocalOffsetPx(offsetX = x, offsetY = y)
+    }
+
+    private fun isAnimatingLocked(nowUptimeMs: Long): Boolean {
+        if (!initialized || activeDurationMs <= 0L || startOffset == targetOffset) return false
+        if (nowUptimeMs <= animStartUptimeMs) return true
+        val elapsedMs = nowUptimeMs - animStartUptimeMs
+        return elapsedMs in 0L until activeDurationMs
+    }
+}
+
+/**
  * Pure, deterministic multi-display viewport & aspect-ratio scaling calculator for the
  * Android Auto navigation surface.
  *
@@ -350,6 +474,19 @@ data class AutoViewportMetrics(
     }
 
     /**
+     * Hysteresis-aware stationary camera state resolver preventing 3.0 / 5.0 mph threshold jitter
+     * while preserving initial seed parity when [previousIsStationary] is `null`.
+     */
+    fun isStationarySpeedMph(
+        speedMph: Double,
+        previousIsStationary: Boolean?
+    ): Boolean = Companion.resolveStationaryCameraStateWithHysteresis(
+        speedMph = speedMph,
+        previousIsStationary = previousIsStationary,
+        isCompactLowDpi = isCompactLowDpi
+    )
+
+    /**
      * Applies per-vehicle `Map Icon Scale` (`1.0x / 1.25x / 1.5x / 2.0x / 2.5x`) directly on top of
      * the display-gated base avatar size:
      * - Compact/low-DPI (`isCompactLowDpi`): `clamp(14% * stableArea.height, 72..140)` × `mapIconScale`
@@ -409,6 +546,60 @@ data class AutoViewportMetrics(
         private const val COMPACT_VERTICAL_BOTTOM_FLOAT_DP = 16f
         private const val PORTRAIT_CORNER_SAFE_INSET_DP = 18f
         const val MAX_SAFE_CORRIDOR_INSET_FRACTION: Float = 0.42f
+        const val STANDARD_STATIONARY_ENTER_MPH: Double = 1.8
+        const val STANDARD_MOVING_EXIT_MPH: Double = 3.8
+        const val COMPACT_LOW_DPI_STATIONARY_ENTER_MPH: Double = 3.8
+        const val COMPACT_LOW_DPI_MOVING_EXIT_MPH: Double = 5.8
+        const val MOVING_GLIDE_DOWN_DURATION_MS: Long = 700L
+        const val STATIONARY_FLOAT_UP_DURATION_MS: Long = 850L
+
+        /**
+         * Pure-JVM hysteresis resolver for stationary vs. moving camera centering:
+         * - Non-finite or negative [speedMph] fails safe to stationary (`true`).
+         * - Compact/low-DPI (`isCompactLowDpi == true`): `<= 3.8 mph -> true`, `>= 5.8 mph -> false`,
+         *   deadband `(3.8, 5.8)` preserves `previousIsStationary ?: (speedMph <= 5.0)`.
+         * - Standard (`isCompactLowDpi == false`): `<= 1.8 mph -> true`, `>= 3.8 mph -> false`,
+         *   deadband `(1.8, 3.8)` preserves `previousIsStationary ?: (speedMph < 3.0)`.
+         */
+        fun resolveStationaryCameraStateWithHysteresis(
+            speedMph: Double,
+            previousIsStationary: Boolean? = null,
+            isCompactLowDpi: Boolean = false
+        ): Boolean {
+            if (!speedMph.isFinite() || speedMph < 0.0) return true
+            return if (isCompactLowDpi) {
+                when {
+                    speedMph <= COMPACT_LOW_DPI_STATIONARY_ENTER_MPH -> true
+                    speedMph >= COMPACT_LOW_DPI_MOVING_EXIT_MPH -> false
+                    else -> previousIsStationary
+                        ?: (speedMph <= com.example.service.SpeedAutoZoomController.COMPACT_LOW_SPEED_MAX_MPH)
+                }
+            } else {
+                when {
+                    speedMph <= STANDARD_STATIONARY_ENTER_MPH -> true
+                    speedMph >= STANDARD_MOVING_EXIT_MPH -> false
+                    else -> previousIsStationary
+                        ?: (speedMph < com.example.service.SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH)
+                }
+            }
+        }
+
+        /**
+         * Pure-JVM symmetric cubic ease-in-out curve (`4 * t^3` for `t < 0.5f`,
+         * `1 - (-2 * t + 2)^3 / 2` for `t >= 0.5f`), clamped strictly to `0f..1f`.
+         */
+        fun cubicEaseInOut(fraction: Float): Float {
+            if (fraction.isNaN()) return 0f
+            val t = fraction.coerceIn(0f, 1f)
+            if (t <= 0f) return 0f
+            if (t >= 1f) return 1f
+            return if (t < 0.5f) {
+                (4f * t * t * t).coerceIn(0f, 1f)
+            } else {
+                val u = -2f * t + 2f
+                (1f - (u * u * u) / 2f).coerceIn(0f, 1f)
+            }
+        }
 
         /**
          * Pure-JVM vertical map-center offset helper mapping [aaCarVerticalAnchorPct] (`50..80`,
@@ -426,10 +617,38 @@ data class AutoViewportMetrics(
             safeTopInsetPx: Int = 0,
             safeBottomInsetPx: Int = 0
         ): Int {
-            if (canvasHeightPx <= 0) return 0
             val clampedPct = aaCarVerticalAnchorPct.coerceIn(
                 AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
                 AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+            )
+            return computeCarVerticalAnchorOffsetYPxFractional(
+                canvasHeightPx = canvasHeightPx,
+                aaCarVerticalAnchorPct = clampedPct.toFloat(),
+                safeTopInsetPx = safeTopInsetPx,
+                safeBottomInsetPx = safeBottomInsetPx
+            )
+        }
+
+        /**
+         * Fractional pure-JVM vertical map-center offset helper mapping [aaCarVerticalAnchorPct]
+         * (`50f..80f`) continuously inside `[safeTopInsetPx, canvasHeightPx - safeBottomInsetPx]`
+         * for smooth preview and glide transitions without integer percentage stair-stepping.
+         */
+        fun computeCarVerticalAnchorOffsetYPxFractional(
+            canvasHeightPx: Int,
+            aaCarVerticalAnchorPct: Float,
+            safeTopInsetPx: Int = 0,
+            safeBottomInsetPx: Int = 0
+        ): Int {
+            if (canvasHeightPx <= 0) return 0
+            val safePct = if (aaCarVerticalAnchorPct.isNaN()) {
+                AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT.toFloat()
+            } else {
+                aaCarVerticalAnchorPct
+            }
+            val clampedPct = safePct.coerceIn(
+                AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT.toFloat(),
+                AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT.toFloat()
             )
             val cleanTop = safeTopInsetPx.coerceIn(0, canvasHeightPx)
             val cleanBottom = safeBottomInsetPx.coerceIn(0, canvasHeightPx)

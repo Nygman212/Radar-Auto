@@ -3494,6 +3494,15 @@ class RadarForegroundService : Service() {
     @Volatile private var carLocSolidLockStreak = GpsSignalLossMonitor.SolidLockSourceStreak()
     @Volatile private var detectorGpsSolidLockStreak = GpsSignalLossMonitor.SolidLockSourceStreak()
     @Volatile private var detectorGpsLostSinceMs: Long = 0L
+    @Volatile private var lastRawPhoneGnssFixAtMs: Long = 0L
+    @Volatile private var lastRawPhoneGnssAccuracyMeters: Float = Float.NaN
+    @Volatile private var lastRawPhoneGnssLat: Double = Double.NaN
+    @Volatile private var lastRawPhoneGnssLng: Double = Double.NaN
+    @Volatile private var lastRawPhoneGnssSpeedMph: Double = Double.NaN
+    @Volatile private var lastRawCarLocFixAtMs: Long = 0L
+    @Volatile private var lastRawCarLocAccuracyMeters: Float = Float.NaN
+    @Volatile private var lastSolidLockExitGatePassedAtMs: Long = 0L
+    @Volatile private var activeGarageMuteAnchorPoint: LatLngPoint? = null
     @Volatile private var lastGarageMuteHoldoffLogAtMs: Long = 0L
     @Volatile private var lastGarageMuteHoldoffReasonKey: String = ""
     private val garageMuteDiagnosticLogLock = Any()
@@ -4323,6 +4332,8 @@ class RadarForegroundService : Service() {
                 val receivedAtMs = System.currentTimeMillis()
                 if (sample == null) {
                     lastHealthyCarHardwareLocAtMs = 0L
+                    lastRawCarLocFixAtMs = 0L
+                    lastRawCarLocAccuracyMeters = Float.NaN
                     carLocSolidLockStreak = GpsSignalLossMonitor.updateSolidLockSourceStreak(
                         previous = carLocSolidLockStreak,
                         isSolidNow = false,
@@ -4340,6 +4351,8 @@ class RadarForegroundService : Service() {
                     (loc.latitude == 0.0 && loc.longitude == 0.0)
                 ) {
                     lastHealthyCarHardwareLocAtMs = 0L
+                    lastRawCarLocFixAtMs = 0L
+                    lastRawCarLocAccuracyMeters = Float.NaN
                     carLocSolidLockStreak = GpsSignalLossMonitor.updateSolidLockSourceStreak(
                         previous = carLocSolidLockStreak,
                         isSolidNow = false,
@@ -4354,6 +4367,8 @@ class RadarForegroundService : Service() {
                 }
                 if (loc.hasAccuracy() && !loc.accuracy.isFinite()) {
                     lastHealthyCarHardwareLocAtMs = 0L
+                    lastRawCarLocFixAtMs = 0L
+                    lastRawCarLocAccuracyMeters = Float.NaN
                     carLocSolidLockStreak = GpsSignalLossMonitor.updateSolidLockSourceStreak(
                         previous = carLocSolidLockStreak,
                         isSolidNow = false,
@@ -4383,6 +4398,8 @@ class RadarForegroundService : Service() {
                 )
                 if (!accuracyValid) {
                     lastHealthyCarHardwareLocAtMs = 0L
+                    lastRawCarLocFixAtMs = 0L
+                    lastRawCarLocAccuracyMeters = Float.NaN
                     carLocSolidLockStreak = GpsSignalLossMonitor.updateSolidLockSourceStreak(
                         previous = carLocSolidLockStreak,
                         isSolidNow = false,
@@ -4394,6 +4411,15 @@ class RadarForegroundService : Service() {
                         nowMs = sampleTs
                     )
                     return@collect
+                }
+                lastRawCarLocFixAtMs = sampleTs
+                lastRawCarLocAccuracyMeters = if (loc.hasAccuracy() &&
+                    loc.accuracy.isFinite() &&
+                    loc.accuracy > 0f
+                ) {
+                    loc.accuracy
+                } else {
+                    Float.NaN
                 }
                 val carHwMphNow = resolveCarHardwareSpeedMph(sampleTs)
                 val liveGnssMphNow = resolveLiveGnssLockSpeedMph(sampleTs)
@@ -4420,11 +4446,13 @@ class RadarForegroundService : Service() {
                     isRawDetectorGpsLostAtGarageSpeed(effectiveCarSpeedMph)
                 val indoorSatLossInSavedGarage = inSavedGarageAtGarageSpeed &&
                     isIndoorPhoneGnssSatelliteLossActive(sampleTs, alreadyLatchedNow)
+                val hasConfirmedOutdoorLock = computeHasConfirmedOutdoorSkyOrDepartureLock(sampleTs)
                 val qualifiedCarLocSolid = GpsSignalLossMonitor.canQualifyOutdoorSolidLockTick(
                     source = GpsSignalLossMonitor.Companion.SolidLockSource.CAR_LOC,
                     rawIsSolid = rawCarLocIsSolid,
                     isDetectorGpsLostInSavedGarageZone = rawDetectorLostInSavedGarage,
-                    isIndoorPhoneGnssSatelliteLossInSavedGarageZone = indoorSatLossInSavedGarage
+                    isIndoorPhoneGnssSatelliteLossInSavedGarageZone = indoorSatLossInSavedGarage,
+                    hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLock
                 )
                 carLocSolidLockStreak = GpsSignalLossMonitor.updateSolidLockSourceStreak(
                     previous = carLocSolidLockStreak,
@@ -4436,9 +4464,10 @@ class RadarForegroundService : Service() {
                     rawIsSolid = rawCarLocIsSolid,
                     nowMs = sampleTs,
                     isDetectorGpsLostInSavedGarageZone = rawDetectorLostInSavedGarage,
-                    isIndoorPhoneGnssSatelliteLossInSavedGarageZone = indoorSatLossInSavedGarage
+                    isIndoorPhoneGnssSatelliteLossInSavedGarageZone = indoorSatLossInSavedGarage,
+                    hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLock
                 )
-                maybeReleaseGarageMuteForPerSourceSolidLock(sampleTs)
+                maybeReleaseGarageMuteForPerSourceSolidLock(sampleTs, hasConfirmedOutdoorLock)
                 if (!deadReckoningEngine.isColdStartParkedPinActive()) {
                     lastHealthyCarHardwareLocAtMs = sampleTs
                 }
@@ -4494,6 +4523,8 @@ class RadarForegroundService : Service() {
                         closeSessionIfNoOtherTransport = RadarAppState.connectedVehicleIdentity.value == null
                     )
                     lastHealthyCarHardwareLocAtMs = 0L
+                    lastRawCarLocFixAtMs = 0L
+                    lastRawCarLocAccuracyMeters = Float.NaN
                     carLocSolidLockStreak = GpsSignalLossMonitor.SolidLockSourceStreak()
                     RadarAppState.updateCarHardwareLocation(null)
                     vehicleProfileMonitor.refreshNow()
@@ -4578,7 +4609,8 @@ class RadarForegroundService : Service() {
                         "State flip -> ${if (nextLocked) "GPS:LOCK" else "GPS:LOST"} (spd=$spdText$zoneSuffix)"
                     )
                 }
-                syncDetectorGpsSolidLockStreak(lockNowMs)
+                val hasConfirmedOutdoorLock = computeHasConfirmedOutdoorSkyOrDepartureLock(lockNowMs)
+                syncDetectorGpsSolidLockStreak(lockNowMs, hasConfirmedOutdoorLock)
                 if (shouldResetSpeedLimitJumpDebouncerOnGpsTransition(
                         previousGpsLost = false,
                         nextGpsLost = false,
@@ -4588,11 +4620,15 @@ class RadarForegroundService : Service() {
                 ) {
                     resetSpeedLimitJumpDebouncerForProvider(speedLimitProvider)
                 }
-                if (!maybeReleaseGarageMuteForPerSourceSolidLock(lockNowMs) &&
+                val skipOutdoorDetectorLostRearm = nextLocked == false &&
+                    hasConfirmedOutdoorLock &&
+                    !RadarAppState.gpsLossMuteState.value.isMutedForGpsLoss
+                if (!maybeReleaseGarageMuteForPerSourceSolidLock(lockNowMs, hasConfirmedOutdoorLock) &&
                     nextLocked != null &&
+                    !skipOutdoorDetectorLostRearm &&
                     (cachedGpsLossZones.any { it.enabled } || RadarAppState.gpsLossMuteState.value.isMutedForGpsLoss)
                 ) {
-                    reevaluateGeofenceGarageMuteNow(lockNowMs)
+                    reevaluateGeofenceGarageMuteNow(lockNowMs, hasConfirmedOutdoorLock)
                 }
             }
         }
@@ -4714,6 +4750,7 @@ class RadarForegroundService : Service() {
         activeVehicleSessionOpen = true
         if (!wasOpen) {
             sessionHadSolidGpsLock = false
+            lastSolidLockExitGatePassedAtMs = 0L
             coldStartEvaluatedForSessionVehicleId = null
         }
         val activeProfile = RadarAppState.activeVehicleProfile.value
@@ -4747,6 +4784,7 @@ class RadarForegroundService : Service() {
             activeVehicleSessionProfileId = null
             coldStartEvaluatedForSessionVehicleId = null
             sessionHadSolidGpsLock = false
+            lastSolidLockExitGatePassedAtMs = 0L
             if (deadReckoningEngine.isColdStartParkedPinActive()) {
                 deadReckoningEngine.exitColdStartParkedPinMode()
                 locationController.setColdStartParkedPinActive(false)
@@ -6041,15 +6079,47 @@ class RadarForegroundService : Service() {
         val nowMs = System.currentTimeMillis()
         val isCarHardwareLoc = !fromSimulation && location.provider == CAR_HARDWARE_LOCATION_PROVIDER
         if (!fromSimulation && !isCarHardwareLoc && !isSimulationIsolationActive()) {
-            // Advance phoneGnssSolidLockStreak ONLY on true satellite GPS_PROVIDER fixes (never
-            // Android FLP/network/Wi-Fi fallback or DR) with raw accuracy in (0, 25m] and real
-            // outdoor sky lock (never while R8w is GPS:LOST or GNSS satellites are lost indoors
-            // inside an enabled saved garage zone at <= 15 mph).
-            val isTrueSatelliteSolidFix = location.provider == LocationManager.GPS_PROVIDER &&
-                location.hasAccuracy() &&
+            val isSyntheticProvider =
+                location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING ||
+                    location.provider == SelfModeDriveReplayEngine.PROVIDER_SIMULATION_REPLAY
+            val hasValidRawAcc = location.hasAccuracy() &&
                 location.accuracy.isFinite() &&
-                location.accuracy > 0f &&
-                location.accuracy <= GpsSignalLossMonitor.GARAGE_SOLID_LOCK_MAX_ACCURACY_METERS
+                location.accuracy > 0f
+            val acc = if (hasValidRawAcc) location.accuracy else Float.NaN
+            if (!isSyntheticProvider && hasValidRawAcc) {
+                lastRawPhoneGnssFixAtMs = nowMs
+                lastRawPhoneGnssAccuracyMeters = acc
+                if (location.latitude.isFinite() &&
+                    location.longitude.isFinite() &&
+                    !(location.latitude == 0.0 && location.longitude == 0.0)
+                ) {
+                    lastRawPhoneGnssLat = location.latitude
+                    lastRawPhoneGnssLng = location.longitude
+                }
+                lastRawPhoneGnssSpeedMph = if (location.hasSpeed() &&
+                    location.speed.isFinite() &&
+                    location.speed >= 0f
+                ) {
+                    location.speed * SpeedSourceArbitrator.MPS_TO_MPH
+                } else {
+                    Double.NaN
+                }
+            }
+            // Advance phoneGnssSolidLockStreak on hardware GPS_PROVIDER fixes or FUSED fixes
+            // corroborated by an explicit fresh GnssStatus callback (>= 4 satellites usedInFix
+            // and raw accuracy <= 15.0m; never permissive 0L fallback or coarse Wi-Fi FLP).
+            val hasExplicitOutdoorPhoneSkyLock = lastGnssStatusAtMs > 0L &&
+                (nowMs - lastGnssStatusAtMs) in 0L..GpsSignalLossMonitor.GNSS_STATUS_FRESHNESS_MS &&
+                lastGnssSatellitesUsedInFix >= GpsSignalLossMonitor.OUTDOOR_SKY_LOCK_MIN_SATELLITES_USED &&
+                hasValidRawAcc &&
+                acc in 0.01f..GpsSignalLossMonitor.OUTDOOR_SKY_LOCK_MAX_ACCURACY_METERS
+            val isTrueSatelliteSolidFix = !isSyntheticProvider &&
+                GpsSignalLossMonitor.isEligiblePhoneGnssProviderForSolidLock(
+                    provider = location.provider,
+                    hasExplicitOutdoorPhoneSkyLock = hasExplicitOutdoorPhoneSkyLock
+                ) &&
+                hasValidRawAcc &&
+                acc <= GpsSignalLossMonitor.GARAGE_SOLID_LOCK_MAX_ACCURACY_METERS
             val effSpeedNow = resolveEffectiveGarageVehicleSpeedMph(nowMs)
             val alreadyLatchedNow = GpsSignalLossMonitor.isSavedGarageMuteActive(
                 RadarAppState.gpsLossMuteState.value
@@ -6064,13 +6134,15 @@ class RadarForegroundService : Service() {
                 isRawDetectorGpsLostAtGarageSpeed(effSpeedNow)
             val indoorSatLossInSavedGarage = inSavedGarageNow &&
                 isIndoorPhoneGnssSatelliteLossActive(nowMs, alreadyLatchedNow)
-            val hasSkyLock = hasRealOutdoorPhoneSatelliteSkyLock(nowMs)
+            val hasConfirmedOutdoorLock = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+            val hasSkyLock = hasExplicitOutdoorPhoneSkyLock || hasRealOutdoorPhoneSatelliteSkyLock(nowMs)
             val qualifiedPhoneSolid = GpsSignalLossMonitor.canQualifyOutdoorSolidLockTick(
                 source = GpsSignalLossMonitor.Companion.SolidLockSource.PHONE_GNSS,
                 rawIsSolid = isTrueSatelliteSolidFix,
                 isDetectorGpsLostInSavedGarageZone = rawR8LostInSavedGarage,
                 isIndoorPhoneGnssSatelliteLossInSavedGarageZone = indoorSatLossInSavedGarage,
-                hasRealPhoneSatelliteSkyLock = hasSkyLock
+                hasRealPhoneSatelliteSkyLock = hasSkyLock,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLock
             )
             phoneGnssSolidLockStreak = GpsSignalLossMonitor.updateSolidLockSourceStreak(
                 previous = phoneGnssSolidLockStreak,
@@ -6083,15 +6155,17 @@ class RadarForegroundService : Service() {
                 nowMs = nowMs,
                 isDetectorGpsLostInSavedGarageZone = rawR8LostInSavedGarage,
                 isIndoorPhoneGnssSatelliteLossInSavedGarageZone = indoorSatLossInSavedGarage,
-                hasRealPhoneSatelliteSkyLock = hasSkyLock
+                hasRealPhoneSatelliteSkyLock = hasSkyLock,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLock
             )
-            maybeReleaseGarageMuteForPerSourceSolidLock(nowMs)
+            maybeReleaseGarageMuteForPerSourceSolidLock(nowMs, hasConfirmedOutdoorLock)
         }
         if (!fromSimulation &&
             !isCarHardwareLoc &&
             !deadReckoningEngine.isColdStartParkedPinActive() &&
             isHealthyCarHardwareLocationActive(nowMs)
         ) {
+            RadarAppState.recordLivePhoneGnssFix(location, nowMs)
             return
         }
         val enrichedLocation = enrichLocationSpeed(location).apply {
@@ -6184,7 +6258,8 @@ class RadarForegroundService : Service() {
                 RadarAppState.updateDeadReckoningState(gateResult.state)
             }
             if (holdPinForDrivewayCreep || gateResult?.suppressedFix == true) {
-                if (isCarHardwareLoc) {
+                val hasConfirmedOutdoorLockNow = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+                if (isCarHardwareLoc || hasConfirmedOutdoorLockNow) {
                     val activeRoadForMonitor = RadarAppState.currentRoadName.value
                         ?: RadarAppState.navStepPreview.value?.roadName
                         ?: lastKnownStreet
@@ -6196,7 +6271,10 @@ class RadarForegroundService : Service() {
                         ).maxOrNull(),
                         nowMs = nowMs
                     )
-                    val hasSolidReleaseNow = computeHasPerSourceSolidLockRelease(nowMs)
+                    val hasSolidReleaseNow = computeHasPerSourceSolidLockRelease(
+                        nowMs = nowMs,
+                        hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLockNow
+                    )
                     val (carLossState, carMatchedZone) = gpsSignalLossMonitor.onLocationUpdate(
                         location = enrichedLocation,
                         roadName = activeRoadForMonitor,
@@ -6205,7 +6283,8 @@ class RadarForegroundService : Service() {
                         speedMph = arbitratedColdStart.speedMph,
                         carHardwareSpeedMph = carHwMph,
                         isDetectorGpsLost = isDetectorGpsLost,
-                        hasPerSourceSolidLockRelease = hasSolidReleaseNow
+                        hasPerSourceSolidLockRelease = hasSolidReleaseNow,
+                        hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLockNow
                     )
                     handleGpsLossStateTransition(carLossState, carMatchedZone, nowMs, hasSolidReleaseNow)
                 }
@@ -6228,6 +6307,7 @@ class RadarForegroundService : Service() {
             passedColdStartSolidLock = gateResult?.solidLockPassed == true
             if (passedColdStartSolidLock) {
                 sessionHadSolidGpsLock = true
+                lastSolidLockExitGatePassedAtMs = nowMs
                 resetSpeedLimitJumpDebouncerForProvider(speedLimitProvider)
                 locationController.setColdStartParkedPinActive(false)
                 if (isCarHardwareLoc) {
@@ -6325,7 +6405,11 @@ class RadarForegroundService : Service() {
                     arbitratedNow.speedMph.takeIf { it.isFinite() }
                 ).maxOrNull()
             )
-            val hasSolidReleaseNow = computeHasPerSourceSolidLockRelease(nowMs)
+            val hasConfirmedOutdoorLockNow = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+            val hasSolidReleaseNow = computeHasPerSourceSolidLockRelease(
+                nowMs = nowMs,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLockNow
+            )
             val (degradedLossState, degradedMatchedZone) = gpsSignalLossMonitor.onLocationUpdate(
                 location = enrichedLocation,
                 roadName = activeRoadForMonitor,
@@ -6334,7 +6418,8 @@ class RadarForegroundService : Service() {
                 speedMph = arbitratedNow.speedMph,
                 carHardwareSpeedMph = carHwSpeedNow,
                 isDetectorGpsLost = isDetectorGpsLost,
-                hasPerSourceSolidLockRelease = hasSolidReleaseNow
+                hasPerSourceSolidLockRelease = hasSolidReleaseNow,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorLockNow
             )
             handleGpsLossStateTransition(degradedLossState, degradedMatchedZone, nowMs, hasSolidReleaseNow)
             val externalWakeMph = maxOf(carHwMph, arbitratedNow.speedMph)
@@ -6551,10 +6636,18 @@ class RadarForegroundService : Service() {
             ).maxOrNull(),
             nowMs = nowMs
         )
+        val hasConfirmedOutdoorSkyOrDepartureLock = if (fromSimulation) {
+            false
+        } else {
+            computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+        }
         val hasPerSourceSolidLockRelease = if (fromSimulation) {
             false
         } else {
-            computeHasPerSourceSolidLockRelease(nowMs)
+            computeHasPerSourceSolidLockRelease(
+                nowMs = nowMs,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
+            )
         }
         val (gpsLossState, matchedLossZone) = gpsSignalLossMonitor.onLocationUpdate(
             location = enrichedLocation,
@@ -6564,7 +6657,8 @@ class RadarForegroundService : Service() {
             speedMph = speedMph,
             carHardwareSpeedMph = carHwSpeedForMonitor,
             isDetectorGpsLost = isDetectorGpsLost,
-            hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
+            hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+            hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
         )
         handleGpsLossStateTransition(gpsLossState, matchedLossZone, nowMs, hasPerSourceSolidLockRelease)
         val corroboratedCarSpeedMph = if (fromSimulation) null else carHwSpeedForMonitor
@@ -6752,10 +6846,19 @@ class RadarForegroundService : Service() {
                     continue
                 }
                 val nowMs = System.currentTimeMillis()
-                if (maybeReleaseGarageMuteForPerSourceSolidLock(nowMs)) {
+                val hasConfirmedOutdoorSkyOrDepartureLock =
+                    computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+                if (maybeReleaseGarageMuteForPerSourceSolidLock(
+                        nowMs = nowMs,
+                        hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
+                    )
+                ) {
                     continue
                 }
-                val hasPerSourceSolidLockRelease = computeHasPerSourceSolidLockRelease(nowMs)
+                val hasPerSourceSolidLockRelease = computeHasPerSourceSolidLockRelease(
+                    nowMs = nowMs,
+                    hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
+                )
                 val liveGnssMph = resolveLiveGnssLockSpeedMph(nowMs)
                 val carHwMph = resolveCarHardwareSpeedMph(nowMs)
                 val effectiveSpeedMph = listOfNotNull(
@@ -6777,7 +6880,8 @@ class RadarForegroundService : Service() {
                     isDetectorGpsLost = isDetectorGpsLost,
                     fallbackLat = fallbackLat,
                     fallbackLng = fallbackLng,
-                    hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
+                    hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+                    hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
                 )
                 handleGpsLossStateTransition(nextState, matchedZone, nowMs, hasPerSourceSolidLockRelease)
                 maybeLogGarageMuteHoldoffDiagnostic(
@@ -6785,6 +6889,7 @@ class RadarForegroundService : Service() {
                     fallbackLat = fallbackLat,
                     fallbackLng = fallbackLng,
                     hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+                    hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock,
                     nowMs = nowMs
                 )
             }
@@ -6968,11 +7073,210 @@ class RadarForegroundService : Service() {
         indoorGnssSatelliteLossSinceMs = 0L
     }
 
+    private fun hasExplicitFreshGnssStatusSample(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val statusAtMs = lastGnssStatusAtMs
+        if (statusAtMs <= 0L) return false
+        val ageMs = nowMs - statusAtMs
+        return ageMs in 0L..GpsSignalLossMonitor.GNSS_STATUS_FRESHNESS_MS
+    }
+
     private fun hasRealOutdoorPhoneSatelliteSkyLock(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (lastGnssStatusAtMs <= 0L) return true
         val ageMs = nowMs - lastGnssStatusAtMs
         if (ageMs < 0L || ageMs > GpsSignalLossMonitor.GNSS_STATUS_FRESHNESS_MS) return false
         return lastGnssSatellitesUsedInFix >= GpsSignalLossMonitor.GNSS_MIN_SATELLITES_FOR_OUTDOOR_LOCK
+    }
+
+    private fun resolveGarageAnchorPointForDeparture(): LatLngPoint? {
+        activeGarageMuteAnchorPoint?.let { return it }
+        deadReckoningEngine.activeColdStartPinPoint()
+            ?.takeIf { it.lat.isFinite() && it.lng.isFinite() && !(it.lat == 0.0 && it.lng == 0.0) }
+            ?.let { return it }
+        val lossState = RadarAppState.gpsLossMuteState.value
+        val entryLat = lossState.entryLat
+        val entryLng = lossState.entryLng
+        if (entryLat != null && entryLng != null &&
+            entryLat.isFinite() && entryLng.isFinite() &&
+            !(entryLat == 0.0 && entryLng == 0.0)
+        ) {
+            return LatLngPoint(entryLat, entryLng)
+        }
+        val monitorLoss = gpsSignalLossMonitor.currentState()
+        val monLat = monitorLoss.entryLat
+        val monLng = monitorLoss.entryLng
+        if (monLat != null && monLng != null &&
+            monLat.isFinite() && monLng.isFinite() &&
+            !(monLat == 0.0 && monLng == 0.0)
+        ) {
+            return LatLngPoint(monLat, monLng)
+        }
+        val parkedPin = RadarAppState.parkedVehiclePin.value?.takeIf { it.isValid() }
+        if (parkedPin != null) {
+            val pinPt = LatLngPoint(parkedPin.lat, parkedPin.lon)
+            val matchesSavedZone = cachedGpsLossZones.any { zone ->
+                zone.enabled &&
+                    zone.radiusMeters.isFinite() &&
+                    zone.radiusMeters > 0.0 &&
+                    zone.entryLat.isFinite() &&
+                    zone.entryLng.isFinite() &&
+                    AheadFilter.haversineMeters(pinPt, LatLngPoint(zone.entryLat, zone.entryLng)) <=
+                    zone.radiusMeters + GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS
+            }
+            if (matchesSavedZone) return pinPt
+        }
+        val matchedZoneId = lossState.matchedZoneId ?: monitorLoss.matchedZoneId
+        if (!matchedZoneId.isNullOrBlank()) {
+            cachedGpsLossZones.firstOrNull {
+                it.id == matchedZoneId && it.entryLat.isFinite() && it.entryLng.isFinite()
+            }?.let { return LatLngPoint(it.entryLat, it.entryLng) }
+        }
+        return null
+    }
+
+    private fun computeHasConfirmedOutdoorSkyOrDepartureLock(
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (isSimulationIsolationActive()) return false
+        val hasExplicitFreshGnss = hasExplicitFreshGnssStatusSample(nowMs)
+        val satsUsed = if (hasExplicitFreshGnss) lastGnssSatellitesUsedInFix else 0
+        val isIndoorSatLoss = isIndoorPhoneGnssSatelliteLossActive(
+            nowMs = nowMs,
+            isAlreadyLatched = true
+        )
+        val phoneFixAtMs = lastRawPhoneGnssFixAtMs
+        val isPhoneStale = phoneFixAtMs <= 0L ||
+            nowMs < phoneFixAtMs ||
+            (nowMs - phoneFixAtMs) > GpsSignalLossMonitor.GPS_LOSS_TIMEOUT_MS
+        val phoneAcc = if (!isPhoneStale &&
+            lastRawPhoneGnssAccuracyMeters.isFinite() &&
+            lastRawPhoneGnssAccuracyMeters > 0f
+        ) {
+            lastRawPhoneGnssAccuracyMeters
+        } else {
+            Float.NaN
+        }
+
+        val carSample = RadarAppState.carHardwareLocationSample.value
+        val carSampleFixAtMs = lastRawCarLocFixAtMs.takeIf { it > 0L }
+            ?: carSample?.updatedAtMs?.takeIf { it > 0L }
+            ?: 0L
+        val isCarSampleFresh = carSample != null &&
+            carSampleFixAtMs > 0L &&
+            (nowMs - carSampleFixAtMs) in 0L..GpsSignalLossMonitor.GPS_LOSS_TIMEOUT_MS &&
+            carSample.location.latitude.isFinite() &&
+            carSample.location.longitude.isFinite() &&
+            !(carSample.location.latitude == 0.0 && carSample.location.longitude == 0.0)
+        val carRawAcc = when {
+            isCarSampleFresh &&
+                lastRawCarLocAccuracyMeters.isFinite() &&
+                lastRawCarLocAccuracyMeters > 0f -> lastRawCarLocAccuracyMeters
+            isCarSampleFresh &&
+                carSample!!.location.hasAccuracy() &&
+                carSample.location.accuracy.isFinite() &&
+                carSample.location.accuracy > 0f -> carSample.location.accuracy
+            else -> Float.NaN
+        }
+
+        val bestLiveNonDrAcc = listOf(phoneAcc, carRawAcc)
+            .filter { it.isFinite() && it > 0f }
+            .minOrNull()
+            ?: Float.NaN
+
+        val isActiveTunnelOrDropoutDr = !deadReckoningEngine.isColdStartParkedPinActive() &&
+            RadarAppState.deadReckoningState.value.isActive
+        val isDeadReckoned = isActiveTunnelOrDropoutDr ||
+            (isPhoneStale && !isCarSampleFresh && RadarAppState.deadReckoningState.value.isActive)
+
+        val appLossState = RadarAppState.gpsLossMuteState.value
+        val monitorLossState = gpsSignalLossMonitor.currentState()
+        val minPostLossSinceMs = maxOf(
+            if (appLossState.isGpsLost && appLossState.lostSinceMs > 0L) appLossState.lostSinceMs else 0L,
+            if (monitorLossState.isGpsLost && monitorLossState.lostSinceMs > 0L) monitorLossState.lostSinceMs else 0L
+        )
+        val gatePassedAtMs = lastSolidLockExitGatePassedAtMs
+        val passedExitGate = sessionHadSolidGpsLock &&
+            !deadReckoningEngine.isColdStartParkedPinActive() &&
+            gatePassedAtMs > 0L &&
+            (minPostLossSinceMs <= 0L || gatePassedAtMs >= minPostLossSinceMs)
+
+        val carHwSpeedMph = resolveCarHardwareSpeedMph(nowMs)
+        val liveGnssSpeedMph = resolveLiveGnssLockSpeedMph(nowMs)
+        val rawPhoneSpeedMph = if (!isPhoneStale &&
+            lastRawPhoneGnssSpeedMph.isFinite() &&
+            lastRawPhoneGnssSpeedMph >= 0.0
+        ) {
+            lastRawPhoneGnssSpeedMph
+        } else {
+            null
+        }
+        val rawCarLocSpeedMph = if (isCarSampleFresh &&
+            carSample!!.location.hasSpeed() &&
+            carSample.location.speed.isFinite() &&
+            carSample.location.speed >= 0f
+        ) {
+            carSample.location.speed * SpeedSourceArbitrator.MPS_TO_MPH
+        } else {
+            null
+        }
+        val liveSpeedMph = listOfNotNull(
+            carHwSpeedMph?.takeIf { it.isFinite() && it >= 0.0 },
+            liveGnssSpeedMph?.takeIf { it.isFinite() && it >= 0.0 },
+            rawPhoneSpeedMph,
+            rawCarLocSpeedMph
+        ).maxOrNull() ?: 0.0
+
+        val liveNonDrPt = when {
+            !isPhoneStale &&
+                lastRawPhoneGnssLat.isFinite() &&
+                lastRawPhoneGnssLng.isFinite() &&
+                !(lastRawPhoneGnssLat == 0.0 && lastRawPhoneGnssLng == 0.0) ->
+                LatLngPoint(lastRawPhoneGnssLat, lastRawPhoneGnssLng)
+            isCarSampleFresh ->
+                LatLngPoint(carSample!!.location.latitude, carSample.location.longitude)
+            else -> RadarAppState.currentLocation.value?.takeIf { loc ->
+                loc.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+                    loc.provider != SelfModeDriveReplayEngine.PROVIDER_SIMULATION_REPLAY &&
+                    loc.latitude.isFinite() &&
+                    loc.longitude.isFinite() &&
+                    !(loc.latitude == 0.0 && loc.longitude == 0.0)
+            }?.let { LatLngPoint(it.latitude, it.longitude) }
+        }
+        val garageAnchorPt = resolveGarageAnchorPointForDeparture() ?: liveNonDrPt?.let { pt ->
+            cachedGpsLossZones
+                .filter { zone ->
+                    zone.enabled &&
+                        zone.radiusMeters.isFinite() &&
+                        zone.radiusMeters > 0.0 &&
+                        zone.entryLat.isFinite() &&
+                        zone.entryLng.isFinite()
+                }
+                .minByOrNull { zone ->
+                    AheadFilter.haversineMeters(pt, LatLngPoint(zone.entryLat, zone.entryLng))
+                }
+                ?.takeIf { zone ->
+                    AheadFilter.haversineMeters(pt, LatLngPoint(zone.entryLat, zone.entryLng)) <=
+                        zone.radiusMeters + GpsSignalLossMonitor.GARAGE_GEOFENCE_EXIT_HYSTERESIS_METERS
+                }
+                ?.let { zone -> LatLngPoint(zone.entryLat, zone.entryLng) }
+        }
+        val displacementMeters = if (liveNonDrPt != null && garageAnchorPt != null) {
+            AheadFilter.haversineMeters(liveNonDrPt, garageAnchorPt).takeIf { it.isFinite() } ?: 0.0
+        } else {
+            0.0
+        }
+
+        return GpsSignalLossMonitor.isConfirmedOutdoorSkyOrDepartureLock(
+            hasExplicitFreshGnssStatus = hasExplicitFreshGnss,
+            satellitesUsedInFix = satsUsed,
+            isIndoorSatelliteLoss = isIndoorSatLoss,
+            phoneAccuracyMeters = phoneAcc,
+            isPhoneFixStale = isPhoneStale,
+            bestLiveNonDrAccuracyMeters = bestLiveNonDrAcc,
+            isDeadReckoned = isDeadReckoned,
+            passedSolidLockExitGate = passedExitGate,
+            liveSpeedMph = liveSpeedMph,
+            displacementFromGarageAnchorMeters = displacementMeters
+        )
     }
 
     private fun isIndoorPhoneGnssSatelliteLossActive(
@@ -7128,6 +7432,7 @@ class RadarForegroundService : Service() {
         fallbackLat: Double?,
         fallbackLng: Double?,
         hasPerSourceSolidLockRelease: Boolean,
+        hasConfirmedOutdoorSkyOrDepartureLock: Boolean = false,
         nowMs: Long
     ) {
         val currentLoss = RadarAppState.gpsLossMuteState.value
@@ -7167,9 +7472,9 @@ class RadarForegroundService : Service() {
                 reasonKey = "AWAITING_2S_SUSTAIN"
                 reasonDetail = "awaiting 2s sustain (${lostDurationMs}ms) in '${matchedZone.label}'"
             }
-            hasPerSourceSolidLockRelease -> {
+            hasPerSourceSolidLockRelease || hasConfirmedOutdoorSkyOrDepartureLock -> {
                 reasonKey = "SOLID_LOCK_OVERRIDE"
-                reasonDetail = "outdoor 2s solid-lock active in '${matchedZone.label}'"
+                reasonDetail = "outdoor sky-lock / 2s solid-lock active in '${matchedZone.label}'"
             }
             else -> return
         }
@@ -7207,7 +7512,10 @@ class RadarForegroundService : Service() {
         return entryLat to entryLng
     }
 
-    private fun syncDetectorGpsSolidLockStreak(nowMs: Long = System.currentTimeMillis()) {
+    private fun syncDetectorGpsSolidLockStreak(
+        nowMs: Long = System.currentTimeMillis(),
+        hasConfirmedOutdoorSkyOrDepartureLock: Boolean = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+    ) {
         val isDetectorSolid = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected &&
             RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps &&
             RadarAppState.detectorGpsLocked.value == true
@@ -7232,13 +7540,17 @@ class RadarForegroundService : Service() {
             source = GpsSignalLossMonitor.Companion.SolidLockSource.R8W_GPS,
             rawIsSolid = isDetectorSolid,
             nowMs = nowMs,
-            isDetectorGpsLostInSavedGarageZone = rawDetectorLostInSavedGarage
+            isDetectorGpsLostInSavedGarageZone = rawDetectorLostInSavedGarage,
+            hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
         )
     }
 
-    private fun computeHasPerSourceSolidLockRelease(nowMs: Long = System.currentTimeMillis()): Boolean {
+    private fun computeHasPerSourceSolidLockRelease(
+        nowMs: Long = System.currentTimeMillis(),
+        hasConfirmedOutdoorSkyOrDepartureLock: Boolean = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+    ): Boolean {
         if (isSimulationIsolationActive()) return false
-        syncDetectorGpsSolidLockStreak(nowMs)
+        syncDetectorGpsSolidLockStreak(nowMs, hasConfirmedOutdoorSkyOrDepartureLock)
         val effSpeedNow = resolveEffectiveGarageVehicleSpeedMph(nowMs)
         val appLossState = RadarAppState.gpsLossMuteState.value
         val monitorLossState = gpsSignalLossMonitor.currentState()
@@ -7252,9 +7564,13 @@ class RadarForegroundService : Service() {
         ) != null
         val rawDetectorLostInSavedGarage = inSavedGarageNow &&
             isRawDetectorGpsLostAtGarageSpeed(effSpeedNow)
+        val effectiveDetectorLostInSavedGarage =
+            rawDetectorLostInSavedGarage && !hasConfirmedOutdoorSkyOrDepartureLock
         val indoorSatLossInSavedGarage = inSavedGarageNow &&
             isIndoorPhoneGnssSatelliteLossActive(nowMs, alreadyLatchedNow)
-        if (rawDetectorLostInSavedGarage || indoorSatLossInSavedGarage) {
+        if (!hasConfirmedOutdoorSkyOrDepartureLock &&
+            (effectiveDetectorLostInSavedGarage || indoorSatLossInSavedGarage)
+        ) {
             if (phoneGnssSolidLockStreak.consecutiveTicks > 0) {
                 phoneGnssSolidLockStreak = GpsSignalLossMonitor.SolidLockSourceStreak()
             }
@@ -7283,21 +7599,24 @@ class RadarForegroundService : Service() {
             carLoc = carLocSolidLockStreak,
             detectorGps = detectorGpsSolidLockStreak,
             nowMs = nowMs,
-            isDetectorGpsLostInSavedGarageZone = rawDetectorLostInSavedGarage,
+            isDetectorGpsLostInSavedGarageZone = effectiveDetectorLostInSavedGarage,
             isIndoorPhoneGnssSatelliteLossInSavedGarageZone = indoorSatLossInSavedGarage,
-            minPostLossSinceMs = minPostLossSinceMs
+            minPostLossSinceMs = minPostLossSinceMs,
+            hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
         )
         return GpsSignalLossMonitor.shouldHonorPerSourceSolidLockRelease(
             hasPerSourceSolidLockRelease = rawSolidRelease,
-            isDetectorGpsLost = rawDetectorLostInSavedGarage || indoorSatLossInSavedGarage,
-            isInMatchingSavedGarageZoneAtGarageSpeed = inSavedGarageNow
+            isDetectorGpsLost = effectiveDetectorLostInSavedGarage || indoorSatLossInSavedGarage,
+            isInMatchingSavedGarageZoneAtGarageSpeed = inSavedGarageNow,
+            hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock && !indoorSatLossInSavedGarage
         )
     }
 
     private fun maybeReleaseGarageMuteForPerSourceSolidLock(
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        hasConfirmedOutdoorSkyOrDepartureLock: Boolean = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
     ): Boolean {
-        if (!computeHasPerSourceSolidLockRelease(nowMs)) return false
+        if (!computeHasPerSourceSolidLockRelease(nowMs, hasConfirmedOutdoorSkyOrDepartureLock)) return false
         val isMutedOrLostNow = RadarAppState.gpsLossMuteState.value.let {
             it.isMutedForGpsLoss || it.isGpsLost || it.shouldPromptSaveZone
         } || gpsSignalLossMonitor.currentState().let {
@@ -7314,10 +7633,16 @@ class RadarForegroundService : Service() {
         return true
     }
 
-    private fun reevaluateGeofenceGarageMuteNow(nowMs: Long = System.currentTimeMillis()) {
+    private fun reevaluateGeofenceGarageMuteNow(
+        nowMs: Long = System.currentTimeMillis(),
+        hasConfirmedOutdoorSkyOrDepartureLock: Boolean = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+    ) {
         if (isSimulationIsolationActive()) return
-        if (maybeReleaseGarageMuteForPerSourceSolidLock(nowMs)) return
-        val hasPerSourceSolidLockRelease = computeHasPerSourceSolidLockRelease(nowMs)
+        if (maybeReleaseGarageMuteForPerSourceSolidLock(nowMs, hasConfirmedOutdoorSkyOrDepartureLock)) return
+        val hasPerSourceSolidLockRelease = computeHasPerSourceSolidLockRelease(
+            nowMs = nowMs,
+            hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
+        )
         val loc = RadarAppState.currentLocation.value
         val carHwMph = resolveCarHardwareSpeedMph(nowMs)
         val liveGnssMph = resolveLiveGnssLockSpeedMph(nowMs)
@@ -7333,7 +7658,7 @@ class RadarForegroundService : Service() {
         val activeRoadName = RadarAppState.currentRoadName.value
             ?: RadarAppState.navStepPreview.value?.roadName
             ?: lastKnownStreet
-        val hasLivePhoneGnss = RadarAppState.hasLivePhoneGnssFix(nowMs)
+        val hasLivePhoneGnss = RadarAppState.hasLivePhoneGnssFix(nowMs) || hasConfirmedOutdoorSkyOrDepartureLock
         val canEvaluateLiveCoords = loc != null &&
             loc.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
             (hasLivePhoneGnss || isDetectorGpsLost || loc.provider == CAR_HARDWARE_LOCATION_PROVIDER)
@@ -7354,7 +7679,8 @@ class RadarForegroundService : Service() {
                 carHardwareSpeedMph = carHwMph,
                 isDeadReckoning = false,
                 isDetectorGpsLost = isDetectorGpsLost,
-                hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
+                hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
             )
             handleGpsLossStateTransition(nextState, matchedZone, nowMs, hasPerSourceSolidLockRelease)
         } else {
@@ -7372,7 +7698,8 @@ class RadarForegroundService : Service() {
                     nowMs = nowMs,
                     isGpsSignalDegradedOrLost = currentLoss.isGpsLost,
                     isDetectorGpsLost = isDetectorGpsLost,
-                    hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
+                    hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+                    hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
                 )
                 if (!advanced.isMutedForGpsLoss) {
                     if (hasPerSourceSolidLockRelease) {
@@ -7400,7 +7727,8 @@ class RadarForegroundService : Service() {
                     isDetectorGpsLost = isDetectorGpsLost,
                     fallbackLat = fallbackLat,
                     fallbackLng = fallbackLng,
-                    hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
+                    hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+                    hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
                 )
                 handleGpsLossStateTransition(nextState, matchedZone, nowMs, hasPerSourceSolidLockRelease)
             }
@@ -7437,8 +7765,13 @@ class RadarForegroundService : Service() {
         val (fallbackLat, fallbackLng) = resolveGarageFallbackCoordinates()
         val checkLat = currentLoc?.latitude ?: nextState.entryLat ?: fallbackLat
         val checkLng = currentLoc?.longitude ?: nextState.entryLng ?: fallbackLng
+        val hasConfirmedOutdoorSkyOrDepartureLock = computeHasConfirmedOutdoorSkyOrDepartureLock(nowMs)
+        val effectiveDetectorGpsLost = isDetectorGpsLost && !hasConfirmedOutdoorSkyOrDepartureLock
         val hasPerSourceSolidLockRelease = forcePerSourceSolidLockRelease ||
-            computeHasPerSourceSolidLockRelease(nowMs)
+            computeHasPerSourceSolidLockRelease(
+                nowMs = nowMs,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
+            )
         val retainNextSavedZoneMute = GpsSignalLossMonitor.shouldRetainGeofenceGarageMute(
             state = nextState,
             lat = checkLat,
@@ -7447,10 +7780,11 @@ class RadarForegroundService : Service() {
             savedZones = effectiveZones,
             nowMs = nowMs,
             isGpsSignalDegradedOrLost = nextState.isGpsLost,
-            isDetectorGpsLost = isDetectorGpsLost,
-            hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
+            isDetectorGpsLost = effectiveDetectorGpsLost,
+            hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+            hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
         )
-        val detectorGarageEval = if (isDetectorGpsLost &&
+        val detectorGarageEval = if (effectiveDetectorGpsLost &&
             checkLat != null &&
             checkLng != null &&
             effectiveZones.isNotEmpty()
@@ -7463,12 +7797,13 @@ class RadarForegroundService : Service() {
                 activeZoneId = nextState.matchedZoneId ?: prevState.matchedZoneId,
                 isGpsSignalDegradedOrLost = nextState.isGpsLost,
                 isDetectorGpsLost = true,
-                hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
+                hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease,
+                hasConfirmedOutdoorSkyOrDepartureLock = hasConfirmedOutdoorSkyOrDepartureLock
             )
         } else {
             null
         }
-        val detectorGpsLostInMatchingGarageZone = isDetectorGpsLost &&
+        val detectorGpsLostInMatchingGarageZone = effectiveDetectorGpsLost &&
             detectorGarageEval?.isGeofenceGarageMuteActive == true &&
             detectorGarageEval.matchedZone != null
         val movingFalseGarageGuarded = !isInExplicitSavedTunnel(nowMs) &&
@@ -7482,12 +7817,38 @@ class RadarForegroundService : Service() {
             isNextSavedGarage = isNextSavedGarage,
             retainNextSavedZoneMute = retainNextSavedZoneMute,
             isSimulationIsolationActive = isSimulationIsolationActive(),
-            hasLivePhoneGnssFix = RadarAppState.hasLivePhoneGnssFix(nowMs),
+            hasLivePhoneGnssFix = RadarAppState.hasLivePhoneGnssFix(nowMs) || hasConfirmedOutdoorSkyOrDepartureLock,
             movingFalseGarageGuarded = movingFalseGarageGuarded,
-            isDetectorGpsLost = isDetectorGpsLost,
+            isDetectorGpsLost = effectiveDetectorGpsLost,
             isDetectorGpsLostInMatchingGarageZone = detectorGpsLostInMatchingGarageZone,
             hasPerSourceSolidLockRelease = hasPerSourceSolidLockRelease
         )
+        if (effectiveState.isMutedForGpsLoss) {
+            if (!prevState.isMutedForGpsLoss || activeGarageMuteAnchorPoint == null) {
+                activeGarageMuteAnchorPoint = deadReckoningEngine.activeColdStartPinPoint()
+                    ?.takeIf { it.lat.isFinite() && it.lng.isFinite() && !(it.lat == 0.0 && it.lng == 0.0) }
+                    ?: effectiveState.entryLat?.let { eLat ->
+                        effectiveState.entryLng?.let { eLng ->
+                            if (eLat.isFinite() && eLng.isFinite() && !(eLat == 0.0 && eLng == 0.0)) {
+                                LatLngPoint(eLat, eLng)
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                    ?: matchedZone?.let { zone ->
+                        if (zone.entryLat.isFinite() && zone.entryLng.isFinite()) {
+                            LatLngPoint(zone.entryLat, zone.entryLng)
+                        } else {
+                            null
+                        }
+                    }
+                    ?: RadarAppState.parkedVehiclePin.value?.takeIf { it.isValid() }
+                        ?.let { LatLngPoint(it.lat, it.lon) }
+            }
+        } else {
+            activeGarageMuteAnchorPoint = null
+        }
         RadarAppState.updateGpsLossMuteState(effectiveState)
         if (shouldResetSpeedLimitJumpDebouncerOnGpsTransition(
                 previousGpsLost = prevState.isGpsLost,
@@ -12190,6 +12551,15 @@ class RadarForegroundService : Service() {
         carLocSolidLockStreak = GpsSignalLossMonitor.SolidLockSourceStreak()
         detectorGpsSolidLockStreak = GpsSignalLossMonitor.SolidLockSourceStreak()
         detectorGpsLostSinceMs = 0L
+        lastRawPhoneGnssFixAtMs = 0L
+        lastRawPhoneGnssAccuracyMeters = Float.NaN
+        lastRawPhoneGnssLat = Double.NaN
+        lastRawPhoneGnssLng = Double.NaN
+        lastRawPhoneGnssSpeedMph = Double.NaN
+        lastRawCarLocFixAtMs = 0L
+        lastRawCarLocAccuracyMeters = Float.NaN
+        lastSolidLockExitGatePassedAtMs = 0L
+        activeGarageMuteAnchorPoint = null
         lastGarageMuteHoldoffLogAtMs = 0L
         lastGarageMuteHoldoffReasonKey = ""
         lastGarageMuteBleTxAtMs = 0L

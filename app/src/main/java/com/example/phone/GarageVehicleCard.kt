@@ -2,6 +2,7 @@ package com.example.phone
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -3060,6 +3061,7 @@ private fun GarageAaDisplayTrimsSectionContent(
             GarageAaCarVerticalAnchorSliderCard(
                 profileId = profile.id,
                 aaDraft = aaDraft,
+                editsLocked = editsLocked,
                 onStageDebounced = onStageDebounced,
                 onFlushPendingDraft = onFlushPendingDraft
             )
@@ -3318,6 +3320,7 @@ private fun GarageAaModeOptionPill(
 private fun GarageAaCarVerticalAnchorSliderCard(
     profileId: String,
     aaDraft: AaVehicleDisplayConfig,
+    editsLocked: Boolean = false,
     onStageDebounced: (AaVehicleDisplayConfig) -> Unit,
     onFlushPendingDraft: () -> Unit
 ) {
@@ -3341,6 +3344,33 @@ private fun GarageAaCarVerticalAnchorSliderCard(
     )
     val isNonDefault = snappedPct != AaVehicleDisplayConfig.DEFAULT_CAR_VERTICAL_ANCHOR_PCT
     val formattedPct = "${snappedPct}%"
+
+    val activePreview by RadarAppState.carVerticalAnchorPreview.collectAsState()
+    val previewForProfile = activePreview?.takeIf { it.profileId == profileId }
+    var isPreviewRunning by remember(profileId) { mutableStateOf(false) }
+
+    LaunchedEffect(previewForProfile) {
+        if (previewForProfile == null) {
+            isPreviewRunning = false
+        } else {
+            val nowMs = SystemClock.uptimeMillis()
+            val elapsedMs = (nowMs - previewForProfile.startedAtUptimeMs).coerceAtLeast(0L)
+            val remainingMs = previewForProfile.totalDurationMs - elapsedMs
+            if (remainingMs <= 0L) {
+                isPreviewRunning = false
+                if (RadarAppState.carVerticalAnchorPreview.value == previewForProfile) {
+                    RadarAppState.clearCarVerticalAnchorPreview()
+                }
+            } else {
+                isPreviewRunning = true
+                delay(remainingMs)
+                isPreviewRunning = false
+                if (RadarAppState.carVerticalAnchorPreview.value == previewForProfile) {
+                    RadarAppState.clearCarVerticalAnchorPreview()
+                }
+            }
+        }
+    }
 
     val aaDraftForProfileState = remember(profileId) { mutableStateOf(aaDraft) }.apply {
         value = aaDraft
@@ -3495,6 +3525,60 @@ private fun GarageAaCarVerticalAnchorSliderCard(
                     style = MaterialTheme.typography.labelSmall,
                     fontSize = 10.sp,
                     color = colors.textMuted
+                )
+            }
+
+            val showPreviewActive = isPreviewRunning && previewForProfile != null
+            val previewButtonLabel = if (isPreviewRunning && previewForProfile != null) {
+                "Previewing ${previewForProfile.targetAnchorPct}%..."
+            } else {
+                "Preview Slide"
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            OutlinedButton(
+                onClick = {
+                    if (!editsLocked) {
+                        val currentDraft = aaDraftForProfileState.value
+                        if (snappedPct != currentDraft.carVerticalAnchorPct) {
+                            stageForProfileState.value(
+                                currentDraft.copy(carVerticalAnchorPct = snappedPct)
+                            )
+                        }
+                        flushForProfileState.value()
+                        RadarAppState.triggerCarVerticalAnchorPreview(
+                            profileId = profileId,
+                            targetAnchorPct = snappedPct,
+                            startedAtUptimeMs = SystemClock.uptimeMillis()
+                        )
+                    }
+                },
+                enabled = !editsLocked,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(
+                    width = if (showPreviewActive) 1.5.dp else 1.dp,
+                    color = if (showPreviewActive) {
+                        colors.accent
+                    } else {
+                        colors.accent.copy(alpha = 0.6f)
+                    }
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .semantics {
+                        contentDescription = "Heading-Up Car Position $previewButtonLabel"
+                    }
+                    .testTag("garage_aa_car_anchor_preview_$profileId")
+            ) {
+                Text(
+                    text = previewButtonLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

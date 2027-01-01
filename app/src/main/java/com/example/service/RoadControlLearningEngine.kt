@@ -157,7 +157,9 @@ data class ResolvedRoadControl(
     val status: RoadControlStatus = RoadControlStatus.CONFIRMED,
     val userLocked: Boolean = false,
     val corroboratingRlcCameraId: String? = null,
-    val corroboratingRlcCameraType: TrafficCameraType? = null
+    val corroboratingRlcCameraType: TrafficCameraType? = null,
+    val highwayClass: String = "",
+    val isWayEnriched: Boolean = false
 ) {
     val isRlcCorroborated: Boolean
         get() = corroboratingRlcCameraId != null &&
@@ -270,12 +272,14 @@ class RoadControlLearningEngine(
         const val ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS: Double = 30.0
         const val STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG: Double = 35.0
         const val ACTIVE_ROUTE_TRAFFIC_LIGHT_CLUSTER_METERS: Double = 50.0
-        const val ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS: Double = 22.0
+        const val ACTIVE_ROUTE_STOP_SIGN_CLUSTER_METERS: Double = 32.0
         const val FREE_DRIVE_TRAFFIC_LIGHT_CLUSTER_METERS: Double = 55.0
         const val FREE_DRIVE_STOP_SIGN_CLUSTER_METERS: Double = 32.0
         const val FREE_DRIVE_SIGNAL_STOP_SUPPRESSION_METERS: Double = 40.0
         const val CRUISE_CONE_HALF_ANGLE_DEG: Double = 40.0
         const val MAX_UPCOMING_CONTROLS: Int = 12
+        const val MAX_DISPLAY_FORWARD_STOP_SIGNS: Int = 3
+        const val MAX_DISPLAY_FORWARD_TOTAL_CONTROLS: Int = 6
         const val SPHERICAL_METERS_PER_DEGREE_LAT: Double = 111_195.0
         const val LOCAL_CAMERA_PREFILTER_WINDOW_METERS: Double = 980.0
 
@@ -308,7 +312,16 @@ class RoadControlLearningEngine(
         const val AUTO_IGNORE_MIN_PASSES: Int = 2
         const val AUTO_IGNORE_MIN_PASS_INTERVAL_MS: Long = 5L * 60L * 1_000L
         const val STOP_SIGN_MIN_AHEAD_METERS: Double = 8.0
+        const val STOP_SIGN_HOLD_LOW_SPEED_MAX_MPH: Double = 15.0
+        const val STOP_SIGN_LOW_SPEED_MIN_AHEAD_METERS: Double = -12.0
+        const val STOP_SIGN_CRUISE_SPEED_MIN_AHEAD_METERS: Double = -4.0
         const val TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS: Double = -15.0
+
+        const val OFF_ROUTE_ACTIVE_NAV_MAX_CROSS_TRACK_METERS: Double = 22.0
+        const val OFF_ROUTE_ACTIVE_NAV_MAX_HEADING_DEVIATION_DEG: Double = 50.0
+        const val T_JUNCTION_BEVEL_STOP_VERTEX_TOLERANCE_METERS: Double = 14.0
+        const val UNENRICHED_ARTERIAL_STOP_MAX_CROSS_TRACK_METERS: Double = 3.5
+        const val UNENRICHED_ARTERIAL_STOP_MIN_SPEED_MPH: Double = 30.0
 
         const val SIGNAL_INTERSECTION_STOP_SUPPRESSION_METERS: Double = 28.0
         const val NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS: Double = 35.0
@@ -544,6 +557,10 @@ class RoadControlLearningEngine(
                     writeJsonString(writer, node.providerId)
                     writer.write(",\"sourceTag\":")
                     writeJsonString(writer, node.sourceTag)
+                    writer.write(",\"highwayClass\":")
+                    writeJsonString(writer, node.highwayClass)
+                    writer.write(",\"isWayEnriched\":")
+                    writer.write(if (node.isWayEnriched) "true" else "false")
                     writer.append('}')
                 }
                 writer.write("]}")
@@ -997,6 +1014,8 @@ class RoadControlLearningEngine(
             var roadName = ""
             var providerId = ""
             var sourceTag = ""
+            var highwayClass = ""
+            var isWayEnriched = false
 
             while (true) {
                 val key = cursor.readString() ?: return ItemParseOutcome.SYNTAX_ERROR
@@ -1117,6 +1136,16 @@ class RoadControlLearningEngine(
                         FieldReadStatus.PRESENT_VALID -> sourceTag = cursor.parsedString
                         FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> sourceTag = ""
                     }
+                    "highwayClass" -> when (cursor.readTrimmedStringField(depth = 2, capture = captureOptionalStrings)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.PRESENT_VALID -> highwayClass = cursor.parsedString
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> highwayClass = ""
+                    }
+                    "isWayEnriched" -> when (cursor.readBooleanField(depth = 2)) {
+                        FieldReadStatus.SYNTAX_ERROR -> return ItemParseOutcome.SYNTAX_ERROR
+                        FieldReadStatus.PRESENT_VALID -> isWayEnriched = cursor.parsedBoolean
+                        FieldReadStatus.NULL_VALUE, FieldReadStatus.PRESENT_INVALID -> isWayEnriched = false
+                    }
                     else -> {
                         if (!cursor.skipValue(depth = 3)) return ItemParseOutcome.SYNTAX_ERROR
                     }
@@ -1157,7 +1186,9 @@ class RoadControlLearningEngine(
                         longitude = lon,
                         roadName = roadName,
                         providerId = providerId.ifBlank { OverpassRoadControlProvider.PROVIDER_ID },
-                        sourceTag = sourceTag
+                        sourceTag = sourceTag,
+                        highwayClass = highwayClass,
+                        isWayEnriched = isWayEnriched
                     )
                 )
             }
@@ -2756,6 +2787,24 @@ class RoadControlLearningEngine(
                         if (isRoadNameMismatchForExternalStopSign(node.roadName, activeRouteRoadName)) {
                             continue
                         }
+                        val isBlock3TurnOrRamp = (!activeRouteRoadName.isNullOrBlank() &&
+                            (isUnnamedOrRampRoadLabel(activeRouteRoadName) ||
+                                RAMP_TRANSITION_ROAD_NAME_REGEX.containsMatchIn(activeRouteRoadName))) ||
+                            isAtUpcomingRouteTurnApproach(nodePt, routePoints)
+                        if (shouldSuppressUnenrichedBlankNameArterialStopSign(
+                                controlType = RoadControlType.STOP_SIGN,
+                                controlRoadName = node.roadName,
+                                isWayEnriched = node.isWayEnriched,
+                                crossTrackMeters = distToRoute,
+                                userLocked = false,
+                                isExternalOsm = true,
+                                activeRouteRoadName = activeRouteRoadName,
+                                currentSpeedMph = safeSpeedMph,
+                                isTurnOrRampApproach = isBlock3TurnOrRamp
+                            )
+                        ) {
+                            continue
+                        }
                         if (isSuppressedByNearbySignalOrRlc(nodePt)) {
                             continue
                         }
@@ -2896,8 +2945,27 @@ class RoadControlLearningEngine(
                 val priorIdx = indexByKey[key]
                 if (priorIdx != null) {
                     val prior = combined[priorIdx]
-                    if (prior.roadName.isBlank() && node.roadName.isNotBlank()) {
-                        combined[priorIdx] = prior.copy(roadName = node.roadName)
+                    val upgradeFromWayEnriched = !prior.isWayEnriched && node.isWayEnriched
+                    val nextRoadName = when {
+                        upgradeFromWayEnriched && node.roadName.isNotBlank() -> node.roadName
+                        prior.roadName.isBlank() && node.roadName.isNotBlank() -> node.roadName
+                        else -> prior.roadName
+                    }
+                    val nextHighwayClass = when {
+                        upgradeFromWayEnriched && node.highwayClass.isNotBlank() -> node.highwayClass
+                        prior.highwayClass.isBlank() && node.highwayClass.isNotBlank() -> node.highwayClass
+                        else -> prior.highwayClass
+                    }
+                    val nextWayEnriched = prior.isWayEnriched || node.isWayEnriched
+                    if (nextRoadName != prior.roadName ||
+                        nextHighwayClass != prior.highwayClass ||
+                        nextWayEnriched != prior.isWayEnriched
+                    ) {
+                        combined[priorIdx] = prior.copy(
+                            roadName = nextRoadName,
+                            highwayClass = nextHighwayClass,
+                            isWayEnriched = nextWayEnriched
+                        )
                     }
                 } else {
                     indexByKey[key] = combined.size
@@ -3493,7 +3561,9 @@ class RoadControlLearningEngine(
                     roadName = ext.roadName,
                     source = RoadControlSource.OSM,
                     status = RoadControlStatus.CONFIRMED,
-                    userLocked = false
+                    userLocked = false,
+                    highwayClass = ext.highwayClass,
+                    isWayEnriched = ext.isWayEnriched
                 )
                 merged.add(corroborateWithRlcCameras(base, trafficCameras, rlcCorroborationRadiusMeters))
             }
@@ -3549,6 +3619,32 @@ class RoadControlLearningEngine(
                                     LatLngPoint(existing.latitude, existing.longitude)
                                 ) <= safeDedupeRadius
                             ) {
+                                if (existing.source == RoadControlSource.OSM &&
+                                    item.source == RoadControlSource.OSM
+                                ) {
+                                    val upgradeWay = !existing.isWayEnriched && item.isWayEnriched
+                                    val nextName = when {
+                                        upgradeWay && item.roadName.isNotBlank() -> item.roadName
+                                        existing.roadName.isBlank() && item.roadName.isNotBlank() -> item.roadName
+                                        else -> existing.roadName
+                                    }
+                                    val nextClass = when {
+                                        upgradeWay && item.highwayClass.isNotBlank() -> item.highwayClass
+                                        existing.highwayClass.isBlank() && item.highwayClass.isNotBlank() -> item.highwayClass
+                                        else -> existing.highwayClass
+                                    }
+                                    val nextEnriched = existing.isWayEnriched || item.isWayEnriched
+                                    if (nextName != existing.roadName ||
+                                        nextClass != existing.highwayClass ||
+                                        nextEnriched != existing.isWayEnriched
+                                    ) {
+                                        deduped[existingIdx] = existing.copy(
+                                            roadName = nextName,
+                                            highwayClass = nextClass,
+                                            isWayEnriched = nextEnriched
+                                        )
+                                    }
+                                }
                                 isDuplicate = true
                                 break
                             }
@@ -3680,6 +3776,147 @@ class RoadControlLearningEngine(
             pattern = """(^|\b)(I-\d+[A-Za-z]?|INTERSTATE|TURNPIKE|TPKE|THRUWAY|THWY|FREEWAY|FWY|EXPRESSWAY|EXPY|PARKWAY|PKWY|TOLLWAY|MOTORWAY)(\b|$)""",
             option = RegexOption.IGNORE_CASE
         )
+
+        private val RAMP_TRANSITION_ROAD_NAME_REGEX = Regex(
+            pattern = """\b(TO|TOWARD|TOWARDS|EXIT|EXITS|RAMP|RAMPS|ON-?RAMP|OFF-?RAMP|CONNECTOR|LINK|JUGHANDLE)\b""",
+            option = RegexOption.IGNORE_CASE
+        )
+
+        private val NUMBERED_ARTERIAL_ROAD_NAME_REGEX = Regex(
+            pattern = """(^|[\s•(/])((I|US|SR|CR|RT|RTE|NY|NJ|CT|PA|MA|CA|FL|TX|VA|MD|IL|OH|MI|GA|NC|WA|OR|AZ|CO|NV|UT|MN|WI|IN|MO|TN|SC|AL|KY|LA|OK|KS|IA|AR|MS|NE|NM|ID|HI|NH|ME|RI|MT|DE|SD|ND|AK|VT|WY|WV|DC)[-\s]+\d{1,4}[A-Za-z]?|(U\.S\.|STATE\s+ROUTE|COUNTY\s+ROUTE|COUNTY\s+ROAD|COUNTY\s+RD|ROUTE|HIGHWAY|HWY)[-\s]+\d{1,4}[A-Za-z]?)\b""",
+            option = RegexOption.IGNORE_CASE
+        )
+
+        private fun isNumberedArterialRoadName(raw: String?): Boolean {
+            if (raw.isNullOrBlank()) return false
+            val trimmed = raw.trim()
+            if (AddressDisplayFormatter.isUncommittedPlaceholderStreet(trimmed)) return false
+            return NUMBERED_ARTERIAL_ROAD_NAME_REGEX.containsMatchIn(trimmed)
+        }
+
+        /**
+         * Pure-JVM speed-aware stop-sign minimum signed-ahead threshold resolver (`[AUD-121-07]` C2):
+         * keeps [STOP_SIGN_MIN_AHEAD_METERS] (`8.0 m`) intact while returning `-12.0 m` at low
+         * approach/stop-bar speeds (`<= 15.0 mph` or unknown `null` speed) and `-4.0 m` above
+         * `15.0 mph` so `🛑` holds cleanly through the stop bar before clearing.
+         */
+        fun resolveStopSignMinAheadMeters(
+            currentSpeedMph: Double? = null
+        ): Double {
+            if (currentSpeedMph == null || !currentSpeedMph.isFinite()) {
+                return STOP_SIGN_LOW_SPEED_MIN_AHEAD_METERS
+            }
+            return if (currentSpeedMph <= STOP_SIGN_HOLD_LOW_SPEED_MAX_MPH) {
+                STOP_SIGN_LOW_SPEED_MIN_AHEAD_METERS
+            } else {
+                STOP_SIGN_CRUISE_SPEED_MIN_AHEAD_METERS
+            }
+        }
+
+        /**
+         * Pure-JVM off-route Active-Navigation cone-fallback detector (`[AUD-121-07]` C1):
+         * returns `true` during Active Navigation (`routePoints.size >= 2`) with a valid finite
+         * [carHeadingDeg] whenever [carPt] diverges beyond [maxCrossTrackMeters] (`22.0 m`) from
+         * [routePoints] or deviates by more than [maxHeadingDeviationDeg] (`50.0 deg`) from every
+         * nearby route polyline segment within [maxCrossTrackMeters], allowing road-control
+         * evaluation to fall back to the live forward vehicle cruise cone before reroute completes.
+         */
+        fun shouldFallbackToVehicleConeDuringOffRouteActiveNav(
+            carPt: LatLngPoint,
+            carHeadingDeg: Double?,
+            routePoints: List<LatLngPoint>,
+            maxCrossTrackMeters: Double = 22.0,
+            maxHeadingDeviationDeg: Double = 50.0
+        ): Boolean {
+            if (routePoints.size < 2) return false
+            if (!carPt.lat.isFinite() || !carPt.lng.isFinite()) return false
+            if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return false
+
+            val safeMaxCrossTrack = if (maxCrossTrackMeters.isFinite()) {
+                maxCrossTrackMeters.coerceAtLeast(0.0)
+            } else {
+                OFF_ROUTE_ACTIVE_NAV_MAX_CROSS_TRACK_METERS
+            }
+            val safeMaxHeadingDev = if (maxHeadingDeviationDeg.isFinite()) {
+                maxHeadingDeviationDeg.coerceIn(5.0, 180.0)
+            } else {
+                OFF_ROUTE_ACTIVE_NAV_MAX_HEADING_DEVIATION_DEG
+            }
+
+            val crossTrackMeters = distanceToRoutePolylineMeters(carPt, routePoints)
+            if (!crossTrackMeters.isFinite()) return false
+            if (crossTrackMeters > safeMaxCrossTrack) return true
+
+            val normalizedHeading = normalizeHeadingDeg(carHeadingDeg)
+            var minNearbyHeadingDelta = Double.POSITIVE_INFINITY
+            var foundNearbySegment = false
+            for (i in 0 until routePoints.size - 1) {
+                val a = routePoints[i]
+                val b = routePoints[i + 1]
+                if (!a.lat.isFinite() || !a.lng.isFinite() || !b.lat.isFinite() || !b.lng.isFinite()) {
+                    continue
+                }
+                if (AheadFilter.haversineMeters(a, b) < 0.5) continue
+                val (perpDist, _) = AheadFilter.pointToSegmentMeters(carPt, a, b)
+                if (perpDist.isFinite() && perpDist <= safeMaxCrossTrack) {
+                    val segBearing = AheadFilter.bearingDegrees(a, b)
+                    if (segBearing.isFinite()) {
+                        foundNearbySegment = true
+                        val delta = angularDifferenceDeg(normalizedHeading, segBearing)
+                        if (delta < minNearbyHeadingDelta) {
+                            minNearbyHeadingDelta = delta
+                        }
+                    }
+                }
+            }
+            if (!foundNearbySegment) {
+                val nearestTangent = resolveNearestRouteTangentBearingDeg(carPt, routePoints)
+                if (nearestTangent != null && nearestTangent.isFinite()) {
+                    foundNearbySegment = true
+                    minNearbyHeadingDelta = angularDifferenceDeg(normalizedHeading, nearestTangent)
+                }
+            }
+            return foundNearbySegment && minNearbyHeadingDelta > safeMaxHeadingDev
+        }
+
+        /**
+         * Pure-JVM arterial un-enriched blank-name stop-sign guard (`[AUD-121-08]` C4):
+         * suppresses unlocked external `!isWayEnriched && controlRoadName.isBlank()`
+         * [RoadControlType.STOP_SIGN] nodes sitting at `crossTrackMeters > 3.5 m` along
+         * `>= 30 mph` or numbered arterials outside turn/ramp approaches.
+         */
+        internal fun shouldSuppressUnenrichedBlankNameArterialStopSign(
+            controlType: RoadControlType,
+            controlRoadName: String?,
+            isWayEnriched: Boolean,
+            crossTrackMeters: Double,
+            userLocked: Boolean = false,
+            isExternalOsm: Boolean = true,
+            activeRouteRoadName: String? = null,
+            postedSpeedLimitMph: Int? = null,
+            currentSpeedMph: Double? = null,
+            isTurnOrRampApproach: Boolean = false,
+            maxCrossTrackMeters: Double = UNENRICHED_ARTERIAL_STOP_MAX_CROSS_TRACK_METERS
+        ): Boolean {
+            if (userLocked || !isExternalOsm) return false
+            if (controlType != RoadControlType.STOP_SIGN) return false
+            if (isWayEnriched || !controlRoadName.isNullOrBlank()) return false
+            if (isTurnOrRampApproach) return false
+            val safeMaxCrossTrack = if (maxCrossTrackMeters.isFinite()) {
+                maxCrossTrackMeters.coerceAtLeast(0.0)
+            } else {
+                UNENRICHED_ARTERIAL_STOP_MAX_CROSS_TRACK_METERS
+            }
+            if (!crossTrackMeters.isFinite() || crossTrackMeters <= safeMaxCrossTrack) {
+                return false
+            }
+            val isArterialByPostedLimit = postedSpeedLimitMph != null && postedSpeedLimitMph >= 30
+            val isArterialByLiveSpeed = currentSpeedMph != null &&
+                currentSpeedMph.isFinite() &&
+                currentSpeedMph >= UNENRICHED_ARTERIAL_STOP_MIN_SPEED_MPH
+            val isNumberedArterial = isNumberedArterialRoadName(activeRouteRoadName)
+            return isArterialByPostedLimit || isArterialByLiveSpeed || isNumberedArterial
+        }
 
         private fun normalizeRoadNameTokens(raw: String?): Set<String> {
             if (raw.isNullOrBlank()) return emptySet()
@@ -3925,7 +4162,10 @@ class RoadControlLearningEngine(
             controlRoadName: String? = null,
             activeRouteRoadName: String? = null,
             carHeadingDeg: Double? = null,
-            bearingFallbackCorridorMeters: Double = ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS
+            bearingFallbackCorridorMeters: Double = ACTIVE_NAV_ROUTE_CORRIDOR_BEARING_FALLBACK_METERS,
+            currentSpeedMph: Double? = null,
+            isWayEnriched: Boolean = false,
+            postedSpeedLimitMph: Int? = null
         ): Boolean {
             if (routePoints.size < 2) return false
             if (!carPt.lat.isFinite() || !carPt.lng.isFinite() ||
@@ -3943,7 +4183,7 @@ class RoadControlLearningEngine(
             }
             val minAheadMeters = when (controlType) {
                 RoadControlType.TRAFFIC_LIGHT -> TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS
-                RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
+                RoadControlType.STOP_SIGN -> resolveStopSignMinAheadMeters(currentSpeedMph)
             }
             if (aheadMeters !in minAheadMeters..safeLookahead) return false
 
@@ -3966,9 +4206,30 @@ class RoadControlLearningEngine(
             val isDirectlyOnRouteCorridor = crossTrackMeters <= maxLateralMeters
             val routeTangentDeg = resolveNearestRouteTangentBearingDeg(targetPt, routePoints)
                 ?.takeIf { it.isFinite() }
+            val hasUpcomingTurnApproach = isAtUpcomingRouteTurnApproach(targetPt, routePoints)
             val isTurnOrRampApproach = (!activeRouteRoadName.isNullOrBlank() &&
                 ACTIVE_ROUTE_HIGHWAY_TO_RAMP_NAME_REGEX.containsMatchIn(activeRouteRoadName)) ||
-                isAtUpcomingRouteTurnApproach(targetPt, routePoints)
+                hasUpcomingTurnApproach
+            val isExplicitTurnOrRampTransition = hasUpcomingTurnApproach ||
+                (!activeRouteRoadName.isNullOrBlank() &&
+                    (isUnnamedOrRampRoadLabel(activeRouteRoadName) ||
+                        RAMP_TRANSITION_ROAD_NAME_REGEX.containsMatchIn(activeRouteRoadName)))
+
+            if (shouldSuppressUnenrichedBlankNameArterialStopSign(
+                    controlType = controlType,
+                    controlRoadName = controlRoadName,
+                    isWayEnriched = isWayEnriched,
+                    crossTrackMeters = crossTrackMeters,
+                    userLocked = userLocked,
+                    isExternalOsm = isExternalOsm,
+                    activeRouteRoadName = activeRouteRoadName,
+                    postedSpeedLimitMph = postedSpeedLimitMph,
+                    currentSpeedMph = currentSpeedMph,
+                    isTurnOrRampApproach = isExplicitTurnOrRampTransition
+                )
+            ) {
+                return false
+            }
 
             if (!isDirectlyOnRouteCorridor) {
                 if (crossTrackMeters > safeBearingFallbackMeters || routeTangentDeg == null) {
@@ -4092,7 +4353,7 @@ class RoadControlLearningEngine(
             if (distMeters < 0.05) return true
             val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
             val angleDeltaDeg = angularDifferenceDeg(carHeadingDeg, bearingToTarget)
-            if (angleDeltaDeg >= 90.0) return false
+            if (minForwardMeters >= 0.0 && angleDeltaDeg >= 90.0) return false
             val rayLateralMeters = distMeters * sin(Math.toRadians(angleDeltaDeg))
             return rayLateralMeters.isFinite() && rayLateralMeters <= maxRayLateralMeters
         }
@@ -4114,7 +4375,9 @@ class RoadControlLearningEngine(
             requestedCorridorMeters: Double = 25.0,
             activeRouteRoadName: String? = null,
             maxLookaheadMeters: Double = LOOKAHEAD_METERS,
-            carHeadingDeg: Double? = null
+            carHeadingDeg: Double? = null,
+            currentSpeedMph: Double? = null,
+            postedSpeedLimitMph: Int? = null
         ): Boolean {
             val isUserLocked = control.userLocked || control.source == RoadControlSource.USER_LOCKED
             val isExternalOsm = control.source == RoadControlSource.OSM && !isUserLocked
@@ -4130,7 +4393,10 @@ class RoadControlLearningEngine(
                 isExternalOsm = isExternalOsm,
                 controlRoadName = control.roadName,
                 activeRouteRoadName = activeRouteRoadName,
-                carHeadingDeg = carHeadingDeg
+                carHeadingDeg = carHeadingDeg,
+                currentSpeedMph = currentSpeedMph,
+                isWayEnriched = control.isWayEnriched,
+                postedSpeedLimitMph = postedSpeedLimitMph
             )
         }
 
@@ -4186,6 +4452,12 @@ class RoadControlLearningEngine(
             val representatives = ArrayList<UpcomingRoadControl>(prioritized.size)
             for (i in prioritized.indices) {
                 val candidate = prioritized[i]
+                if (candidate.source == RoadControlSource.USER_LOCKED) {
+                    if (representatives.none { it.id == candidate.id }) {
+                        representatives.add(candidate)
+                    }
+                    continue
+                }
                 val radiusMeters = when (candidate.controlType) {
                     RoadControlType.TRAFFIC_LIGHT -> safeTrafficLightRadius
                     RoadControlType.STOP_SIGN -> safeStopSignRadius
@@ -4349,6 +4621,40 @@ class RoadControlLearningEngine(
         }
 
         /**
+         * Pure-JVM forward display cap for clustered upcoming road controls (`[AUD-121-09]` C5):
+         * enforces nearest-first caps of [maxStopSigns] (`3`) and [maxTotalControls] (`6`) across
+         * non-locked controls while unconditionally exempting [RoadControlSource.USER_LOCKED] pins.
+         */
+        fun applyForwardRoadControlDisplayCap(
+            clustered: List<UpcomingRoadControl>,
+            maxStopSigns: Int = 3,
+            maxTotalControls: Int = 6
+        ): List<UpcomingRoadControl> {
+            if (clustered.isEmpty()) return emptyList()
+            val safeMaxStops = maxStopSigns.coerceAtLeast(0)
+            val safeMaxTotal = maxTotalControls.coerceAtLeast(0)
+            val ordered = clustered.sortedWith(UPCOMING_CONTROL_DISTANCE_ASC_COMPARATOR)
+            val capped = ArrayList<UpcomingRoadControl>(minOf(ordered.size, safeMaxTotal + 4))
+            var nonLockedStopCount = 0
+            var nonLockedTotalCount = 0
+            for (i in ordered.indices) {
+                val item = ordered[i]
+                if (item.source == RoadControlSource.USER_LOCKED) {
+                    capped.add(item)
+                    continue
+                }
+                if (nonLockedTotalCount >= safeMaxTotal) continue
+                if (item.controlType == RoadControlType.STOP_SIGN) {
+                    if (nonLockedStopCount >= safeMaxStops) continue
+                    nonLockedStopCount++
+                }
+                nonLockedTotalCount++
+                capped.add(item)
+            }
+            return capped
+        }
+
+        /**
          * Pure-JVM Free-Drive grade-separated motorway overpass gate suppressing surface-arterial
          * signals and stop signs on overpasses or underpasses while cruising on a confirmed
          * grade-separated motorway, while keeping signalized parkways (e.g. Bronx River Parkway
@@ -4405,7 +4711,10 @@ class RoadControlLearningEngine(
             userLocked: Boolean = false,
             isExternalOsm: Boolean = false,
             controlRoadName: String? = null,
-            activeRouteRoadName: String? = null
+            activeRouteRoadName: String? = null,
+            currentSpeedMph: Double? = null,
+            isWayEnriched: Boolean = false,
+            postedSpeedLimitMph: Int? = null
         ): Boolean {
             if (routePoints.size >= 2) {
                 val effectiveRouteCarHeading = resolveActiveNavRouteCorridorBearingFallbackDeg(
@@ -4424,21 +4733,33 @@ class RoadControlLearningEngine(
                     isExternalOsm = isExternalOsm,
                     controlRoadName = controlRoadName,
                     activeRouteRoadName = activeRouteRoadName,
-                    carHeadingDeg = effectiveRouteCarHeading
+                    carHeadingDeg = effectiveRouteCarHeading,
+                    currentSpeedMph = currentSpeedMph,
+                    isWayEnriched = isWayEnriched,
+                    postedSpeedLimitMph = postedSpeedLimitMph
                 )
             }
             if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return true
             val forwardMeters = AheadFilter.forwardDotProductMeters(carPt, carHeadingDeg, targetPt)
             val minForwardMeters = when (controlType) {
                 RoadControlType.TRAFFIC_LIGHT -> TRAFFIC_LIGHT_STOP_LINE_MIN_AHEAD_METERS
-                RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
+                RoadControlType.STOP_SIGN -> resolveStopSignMinAheadMeters(currentSpeedMph)
             }
             if (forwardMeters < minForwardMeters) return false
             val distMeters = AheadFilter.haversineMeters(carPt, targetPt)
             val isAtTrafficLightStopLine = controlType == RoadControlType.TRAFFIC_LIGHT &&
                 distMeters.isFinite() &&
                 distMeters <= TRAFFIC_LIGHT_ROUTE_CORRIDOR_MAX_LATERAL_METERS
-            if (!isAtTrafficLightStopLine) {
+            val isAtStopSignBar = controlType == RoadControlType.STOP_SIGN &&
+                distMeters.isFinite() &&
+                distMeters <= maxOf(abs(minForwardMeters), STOP_SIGN_ROUTE_CORRIDOR_MAX_LATERAL_METERS) &&
+                (distMeters < 0.05 ||
+                    distMeters * sin(
+                        Math.toRadians(
+                            angularDifferenceDeg(carHeadingDeg, AheadFilter.bearingDegrees(carPt, targetPt))
+                        )
+                    ) <= STOP_SIGN_ROUTE_CORRIDOR_MAX_LATERAL_METERS)
+            if (!isAtTrafficLightStopLine && !isAtStopSignBar) {
                 val bearingToTarget = AheadFilter.bearingDegrees(carPt, targetPt)
                 if (angularDifferenceDeg(carHeadingDeg, bearingToTarget) > CRUISE_CONE_HALF_ANGLE_DEG) {
                     return false
@@ -4773,7 +5094,10 @@ class RoadControlLearningEngine(
             carHeadingDeg: Double?,
             precomputedTurns: PrecomputedRouteTurnGeometry,
             revealDistanceToTurnMeters: Double = NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS,
-            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG
+            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG,
+            controlHeadingDeg: Double? = null,
+            controlRoadName: String? = null,
+            activeRouteRoadName: String? = null
         ): Boolean {
             if (!stopPt.lat.isFinite() || !stopPt.lng.isFinite()) {
                 return true
@@ -4813,12 +5137,28 @@ class RoadControlLearningEngine(
             }
 
             val validCarHeading = carHeadingDeg?.takeIf { it.isFinite() }
+            val validControlHeading = controlHeadingDeg?.takeIf { it.isFinite() }
+            val isDistinctPostTurnByName = isRoadNameMismatchForExternalStopSign(
+                controlRoadName = controlRoadName,
+                activeRouteRoadName = activeRouteRoadName
+            )
             for (v in (carSegIdx + 1)..stopSegIdx) {
                 val vertexProgress = cumDist[v]
                 if (vertexProgress < carProgressMeters) continue
                 if (stopProgressMeters <= vertexProgress + 1.0) continue
 
                 val inBearing = segBearings[v - 1]
+                val isDistinctPostTurnByHeading = validControlHeading != null &&
+                    angularDifferenceDeg(validControlHeading, inBearing) > STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG &&
+                    angularDifferenceDeg(validControlHeading, segBearings[carSegIdx]) > STOP_SIGN_HEADING_ALIGNMENT_MAX_DELTA_DEG
+                if (!isDistinctPostTurnByHeading &&
+                    !isDistinctPostTurnByName &&
+                    stopProgressMeters <= vertexProgress + T_JUNCTION_BEVEL_STOP_VERTEX_TOLERANCE_METERS &&
+                    AheadFilter.haversineMeters(stopPt, pts[v]) <= T_JUNCTION_BEVEL_STOP_VERTEX_TOLERANCE_METERS
+                ) {
+                    continue
+                }
+
                 var outSegIdx = v
                 var turnAngleDeg = angularDifferenceDeg(inBearing, segBearings[v])
 
@@ -4853,13 +5193,17 @@ class RoadControlLearningEngine(
         }
 
         /**
-         * Pure-JVM next-leg sharp-turn stop-sign reveal gate (Prospect St -> Vermont Ave fix):
+         * Pure-JVM next-leg sharp-turn stop-sign reveal gate (Prospect St -> Vermont Ave fix +
+         * `[AUD-121-07]` C3 `14.0 m` T-junction bevel tolerance):
          * Returns `false` (deferring display) when the active route path between [carPt] and
          * [stopPt] traverses an upcoming turn vertex of `>= minSharpTurnDeg` (`45.0°`) while the
          * vehicle is still `> revealDistanceToTurnMeters` (`35.0 m`) before that corner AND
          * [carHeadingDeg] is not yet aligned within `<= 35.0°` of the post-turn leg tangent.
          *
-         * Straight / slight-bend (`< 45.0°`) current-leg stop signs return `true` at full lookahead.
+         * Treats current-approach T-junction stops projecting within
+         * [T_JUNCTION_BEVEL_STOP_VERTEX_TOLERANCE_METERS] (`14.0 m`) of the turn vertex (when
+         * [controlHeadingDeg] / [controlRoadName] do not indicate a distinct post-turn cross street)
+         * as current-leg stops (`true`), while keeping `35.0 m` post-turn stops `false`.
          */
         fun isStopSignOnCurrentApproachBeforeSharpTurn(
             carPt: LatLngPoint,
@@ -4867,7 +5211,10 @@ class RoadControlLearningEngine(
             carHeadingDeg: Double?,
             routePoints: List<LatLngPoint>,
             revealDistanceToTurnMeters: Double = NEXT_LEG_STOP_SIGN_TURN_REVEAL_METERS,
-            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG
+            minSharpTurnDeg: Double = NEXT_LEG_TURN_ANGLE_MIN_DEG,
+            controlHeadingDeg: Double? = null,
+            controlRoadName: String? = null,
+            activeRouteRoadName: String? = null
         ): Boolean {
             if (routePoints.size < 3 ||
                 !carPt.lat.isFinite() || !carPt.lng.isFinite() ||
@@ -4881,7 +5228,10 @@ class RoadControlLearningEngine(
                 carHeadingDeg = carHeadingDeg,
                 precomputedTurns = precomputed,
                 revealDistanceToTurnMeters = revealDistanceToTurnMeters,
-                minSharpTurnDeg = minSharpTurnDeg
+                minSharpTurnDeg = minSharpTurnDeg,
+                controlHeadingDeg = controlHeadingDeg,
+                controlRoadName = controlRoadName,
+                activeRouteRoadName = activeRouteRoadName
             )
         }
 
@@ -5979,11 +6329,27 @@ class RoadControlLearningEngine(
         val carPt = LatLngPoint(location.latitude, location.longitude)
         val hasHeading = location.hasBearing() && (!location.hasSpeed() || location.speed >= 1.5f)
         val rawCarHeading = if (hasHeading) location.bearing.toDouble() else lastCruiseHeadingDeg
-        val carHeading = resolveActiveNavRouteCorridorBearingFallbackDeg(
-            point = carPt,
+        val effectiveCurrentSpeedMph = when {
+            currentSpeedMph != null && currentSpeedMph.isFinite() -> currentSpeedMph
+            location.hasSpeed() && location.speed.isFinite() -> location.speed.toDouble() * 2.23693629
+            else -> 0.0
+        }
+        val useOffRouteVehicleCone = shouldFallbackToVehicleConeDuringOffRouteActiveNav(
+            carPt = carPt,
             carHeadingDeg = rawCarHeading,
             routePoints = routePoints
         )
+        val effectiveRoutePoints = if (useOffRouteVehicleCone) emptyList() else routePoints
+        val effectiveActiveRouteRoadName = if (useOffRouteVehicleCone) null else activeRouteRoadName
+        val carHeading = if (useOffRouteVehicleCone) {
+            rawCarHeading?.takeIf { it.isFinite() }?.let { normalizeHeadingDeg(it) }
+        } else {
+            resolveActiveNavRouteCorridorBearingFallbackDeg(
+                point = carPt,
+                carHeadingDeg = rawCarHeading,
+                routePoints = routePoints
+            )
+        }
 
         val nearbyExternalNodes = filterExternalNodesWithinBoundingWindow(
             externalNodes = cachedExternalNodes,
@@ -6009,15 +6375,12 @@ class RoadControlLearningEngine(
         )
 
         var hoistedRouteTurnGeometry: PrecomputedRouteTurnGeometry? = null
-        var hoistedRouteTurnGeometryComputed = routePoints.size < 3
+        var hoistedRouteTurnGeometryComputed = effectiveRoutePoints.size < 3
         val upcoming = ArrayList<UpcomingRoadControl>(resolved.size)
         for (item in resolved) {
             val nodePt = LatLngPoint(item.latitude, item.longitude)
             val dist = AheadFilter.haversineMeters(carPt, nodePt)
-            val minDistanceMeters = when (item.controlType) {
-                RoadControlType.TRAFFIC_LIGHT -> 0.0
-                RoadControlType.STOP_SIGN -> STOP_SIGN_MIN_AHEAD_METERS
-            }
+            val minDistanceMeters = 0.0
             if (!dist.isFinite() || dist > LOOKAHEAD_METERS || dist < minDistanceMeters) continue
             val isUserLocked = item.userLocked || item.source == RoadControlSource.USER_LOCKED
             val isExternalOsm = item.source == RoadControlSource.OSM && !isUserLocked
@@ -6027,19 +6390,25 @@ class RoadControlLearningEngine(
                     targetPt = nodePt,
                     controlType = item.controlType,
                     controlHeadingDeg = item.headingDeg,
-                    routePoints = routePoints,
+                    routePoints = effectiveRoutePoints,
                     corridorWidthMeters = corridorWidthMeters,
                     userLocked = isUserLocked,
                     isExternalOsm = isExternalOsm,
                     controlRoadName = item.roadName,
-                    activeRouteRoadName = activeRouteRoadName
+                    activeRouteRoadName = effectiveActiveRouteRoadName,
+                    currentSpeedMph = effectiveCurrentSpeedMph,
+                    isWayEnriched = item.isWayEnriched,
+                    postedSpeedLimitMph = postedSpeedLimitMph
                 )
             ) {
                 continue
             }
-            if (routePoints.size >= 2 && item.controlType == RoadControlType.STOP_SIGN) {
+            if (!useOffRouteVehicleCone &&
+                effectiveRoutePoints.size >= 2 &&
+                item.controlType == RoadControlType.STOP_SIGN
+            ) {
                 if (!hoistedRouteTurnGeometryComputed) {
-                    hoistedRouteTurnGeometry = precomputeRouteTurnGeometry(carPt, routePoints)
+                    hoistedRouteTurnGeometry = precomputeRouteTurnGeometry(carPt, effectiveRoutePoints)
                     hoistedRouteTurnGeometryComputed = true
                 }
                 val precomputedTurns = hoistedRouteTurnGeometry
@@ -6047,7 +6416,10 @@ class RoadControlLearningEngine(
                     !isStopSignOnCurrentApproachBeforeSharpTurn(
                         stopPt = nodePt,
                         carHeadingDeg = carHeading,
-                        precomputedTurns = precomputedTurns
+                        precomputedTurns = precomputedTurns,
+                        controlHeadingDeg = item.headingDeg,
+                        controlRoadName = item.roadName,
+                        activeRouteRoadName = effectiveActiveRouteRoadName
                     )
                 ) {
                     continue
@@ -6074,17 +6446,12 @@ class RoadControlLearningEngine(
             trafficCameras = localTrafficCameras,
             carPt = carPt,
             carHeadingDeg = carHeading,
-            routePoints = routePoints,
+            routePoints = effectiveRoutePoints,
             corridorWidthMeters = corridorWidthMeters,
-            activeRouteRoadName = activeRouteRoadName
+            activeRouteRoadName = effectiveActiveRouteRoadName
         )
 
         val isFreeDrive = routePoints.size < 2
-        val effectiveCurrentSpeedMph = when {
-            currentSpeedMph != null && currentSpeedMph.isFinite() -> currentSpeedMph
-            location.hasSpeed() && location.speed.isFinite() -> location.speed.toDouble() * 2.23693629
-            else -> 0.0
-        }
         val motorwayFiltered = if (shouldSuppressFreeDriveControlsOnGradeSeparatedMotorway(
                 isFreeDrive = isFreeDrive,
                 activeRoadName = activeRouteRoadName,
@@ -6098,13 +6465,13 @@ class RoadControlLearningEngine(
             precedenceFiltered
         }
 
-        val displayControls = if (!isFreeDrive) {
+        val displayControls = if (effectiveRoutePoints.size >= 2) {
             clusterActiveRouteUpcomingRoadControls(motorwayFiltered)
         } else {
             clusterFreeDriveUpcomingRoadControls(motorwayFiltered)
         }
 
-        val surfaced = displayControls.take(MAX_UPCOMING_CONTROLS)
+        val surfaced = applyForwardRoadControlDisplayCap(displayControls)
         lastSurfacedUpcomingControls = surfaced
         return surfaced
     }
@@ -6120,7 +6487,10 @@ class RoadControlLearningEngine(
         userLocked: Boolean = false,
         isExternalOsm: Boolean = false,
         controlRoadName: String? = null,
-        activeRouteRoadName: String? = null
+        activeRouteRoadName: String? = null,
+        currentSpeedMph: Double? = null,
+        isWayEnriched: Boolean = false,
+        postedSpeedLimitMph: Int? = null
     ): Boolean = isAheadInCorridorOrConeStatic(
         carPt = carPt,
         carHeadingDeg = carHeadingDeg,
@@ -6132,6 +6502,9 @@ class RoadControlLearningEngine(
         userLocked = userLocked,
         isExternalOsm = isExternalOsm,
         controlRoadName = controlRoadName,
-        activeRouteRoadName = activeRouteRoadName
+        activeRouteRoadName = activeRouteRoadName,
+        currentSpeedMph = currentSpeedMph,
+        isWayEnriched = isWayEnriched,
+        postedSpeedLimitMph = postedSpeedLimitMph
     )
 }

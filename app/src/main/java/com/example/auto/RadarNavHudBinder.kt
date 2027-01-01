@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -40,6 +41,7 @@ import com.example.state.ActiveThreatSource
 import com.example.state.AverageSpeedZoneState
 import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
+import com.example.state.CarVerticalAnchorPreviewState
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
 import com.example.state.EvEfficiencyUnit
@@ -901,8 +903,9 @@ internal class RadarNavHudBinder(
          * - Gates focal offset strictly to `CameraFocalOffsetPx(0, 0)` whenever `!mapHeadingUp ||
          *   isMapPanned || isInPanMode || isRouteOverviewMode || hasCompletedTripSummary` (or
          *   `canvasHeightPx <= 0`).
-         * - When active Heading-Up follow is locked, returns stationary safe-box `(offsetX, offsetY)`
-         *   when `isStationary` and `(0, movingAnchorOffsetYPx)` when moving (`!isStationary`).
+         * - When active Heading-Up follow is locked, resolves hysteresis stationary vs. moving
+         *   focal offset (and blends fractional [previewAnchorPct] smoothly between `stationaryFocal`
+         *   at `50f` and `movingTargetFocal` at `targetPct`).
          */
         internal fun resolveHudSafeZoneCameraFocalOffsetPx(
             mapHeadingUp: Boolean,
@@ -929,7 +932,9 @@ internal class RadarNavHudBinder(
             measuredTopOccupiedPx: Int = 0,
             measuredBottomOccupiedPx: Int = 0,
             measuredLeftOccupiedPx: Int = 0,
-            measuredRightOccupiedPx: Int = 0
+            measuredRightOccupiedPx: Int = 0,
+            previousIsStationary: Boolean? = null,
+            previewAnchorPct: Float? = null
         ): CameraFocalOffsetPx {
             val effectiveWidthPx = if (canvasWidthPx != Int.MIN_VALUE) canvasWidthPx else canvasHeightPx.coerceAtLeast(0)
             val isFollowLocked = !isMapPanned &&
@@ -955,7 +960,9 @@ internal class RadarNavHudBinder(
                 measuredTopOccupiedPx = measuredTopOccupiedPx,
                 measuredBottomOccupiedPx = measuredBottomOccupiedPx,
                 measuredLeftOccupiedPx = measuredLeftOccupiedPx,
-                measuredRightOccupiedPx = measuredRightOccupiedPx
+                measuredRightOccupiedPx = measuredRightOccupiedPx,
+                previousIsStationary = previousIsStationary,
+                previewAnchorPct = previewAnchorPct
             )
         }
 
@@ -976,7 +983,9 @@ internal class RadarNavHudBinder(
             measuredTopOccupiedPx: Int = 0,
             measuredBottomOccupiedPx: Int = 0,
             measuredLeftOccupiedPx: Int = 0,
-            measuredRightOccupiedPx: Int = 0
+            measuredRightOccupiedPx: Int = 0,
+            previousIsStationary: Boolean? = null,
+            previewAnchorPct: Float? = null
         ): CameraFocalOffsetPx {
             val isFollowLocked = !isMapPanned &&
                 !isInPanMode &&
@@ -994,7 +1003,9 @@ internal class RadarNavHudBinder(
                 measuredTopOccupiedPx = measuredTopOccupiedPx,
                 measuredBottomOccupiedPx = measuredBottomOccupiedPx,
                 measuredLeftOccupiedPx = measuredLeftOccupiedPx,
-                measuredRightOccupiedPx = measuredRightOccupiedPx
+                measuredRightOccupiedPx = measuredRightOccupiedPx,
+                previousIsStationary = previousIsStationary,
+                previewAnchorPct = previewAnchorPct
             )
         }
 
@@ -3371,7 +3382,11 @@ internal class RadarNavHudBinder(
         val liveSpeedMph = screen.surfaceController.resolveLiveVehicleSpeedMph(
             RadarAppState.currentLocation.value
         )
-        val isStationary = metrics.isStationarySpeedMph(liveSpeedMph)
+        val previousStationary = screen.lastCameraStationaryState
+        val isStationary = metrics.isStationarySpeedMph(
+            speedMph = liveSpeedMph,
+            previousIsStationary = previousStationary
+        )
         screen.lastCameraStationaryState = isStationary
         val mapHeadingUp = RadarAppState.settings.value.mapHeadingUp
         val isOverviewMode = screen.isRouteOverviewMode
@@ -3381,6 +3396,26 @@ internal class RadarNavHudBinder(
             screen.isInPanMode ||
             isOverviewMode ||
             hasCompletedTripSummary
+        val nowUptimeMs = SystemClock.uptimeMillis()
+        val rawPreview = RadarAppState.carVerticalAnchorPreview.value
+        val activePreviewPct = if (rawPreview != null &&
+            !CarVerticalAnchorPreviewState.shouldCancelImmediate(
+                liveSpeedMph = liveSpeedMph,
+                mapHeadingUp = mapHeadingUp,
+                isFollowLocked = !shouldResetFocalOffset,
+                isOverviewMode = isOverviewMode,
+                hasCompletedTripSummary = hasCompletedTripSummary
+            )
+        ) {
+            rawPreview.evaluatePreviewAnchorPct(nowUptimeMs = nowUptimeMs, restAnchorPct = 50f)
+        } else {
+            null
+        }
+        val effectiveAnchorPct = if (rawPreview != null && activePreviewPct != null) {
+            rawPreview.targetAnchorPct
+        } else {
+            RadarAppState.activeVehicleProfile.value.aaCarVerticalAnchorPct
+        }
         val focal = resolveHudSafeZoneCameraFocalOffsetPx(
             metrics = metrics,
             mapHeadingUp = mapHeadingUp,
@@ -3390,11 +3425,13 @@ internal class RadarNavHudBinder(
             hasCompletedTripSummary = hasCompletedTripSummary,
             canvasHeightPx = mapH,
             liveSpeedMph = liveSpeedMph,
-            aaCarVerticalAnchorPct = RadarAppState.activeVehicleProfile.value.aaCarVerticalAnchorPct,
+            aaCarVerticalAnchorPct = effectiveAnchorPct,
             measuredTopOccupiedPx = topOccupiedPx,
             measuredBottomOccupiedPx = bottomOccupiedPx,
             measuredLeftOccupiedPx = leftOccupiedPx,
-            measuredRightOccupiedPx = rightOccupiedPx
+            measuredRightOccupiedPx = rightOccupiedPx,
+            previousIsStationary = previousStationary,
+            previewAnchorPct = activePreviewPct
         )
         val offsetChanged = if (shouldResetFocalOffset) {
             val prevCachedNonZero =
@@ -3405,14 +3442,15 @@ internal class RadarNavHudBinder(
             val resetApplied = screen.surfaceController.resetVerticalMapCenterOffsetImmediate(map)
             prevCachedNonZero || resetApplied
         } else {
-            val changed = focal.offsetX != screen.lastCameraSafeOffsetX ||
-                focal.offsetY != screen.lastCameraSafeOffsetY
-            if (changed) {
-                screen.lastCameraSafeOffsetX = focal.offsetX
-                screen.lastCameraSafeOffsetY = focal.offsetY
+            val prevAppliedX = screen.lastCameraSafeOffsetX
+            val prevAppliedY = screen.lastCameraSafeOffsetY
+            val targetDiffers = focal.offsetX != prevAppliedX ||
+                focal.offsetY != prevAppliedY
+            if (targetDiffers) {
                 map.setMapCenterOffset(focal.offsetX, focal.offsetY)
             }
-            changed
+            screen.lastCameraSafeOffsetX != prevAppliedX ||
+                screen.lastCameraSafeOffsetY != prevAppliedY
         }
         if (badgesChanged || vectorLabelsChanged || offsetChanged) {
             map.invalidate()

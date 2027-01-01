@@ -71,7 +71,9 @@ data class ExternalRoadControlNode(
     val longitude: Double,
     val roadName: String = "",
     val providerId: String = OverpassRoadControlProvider.PROVIDER_ID,
-    val sourceTag: String = ""
+    val sourceTag: String = "",
+    val highwayClass: String = "",
+    val isWayEnriched: Boolean = false
 ) {
     fun toCachedOsmRoadControl(): CachedOsmRoadControl = CachedOsmRoadControl(
         id = id,
@@ -288,10 +290,11 @@ class OverpassRoadControlProvider(
         )
 
         /**
-         * Pure-JVM helper building a compact **node-only** Overpass QL query for
-         * `highway=traffic_signals`, `highway=stop`, and `traffic_sign=stop` within the
-         * sanitized regional bounding box (`10 / 15 / 25 mi`), or a fast local-core radius
-         * (`3..9 mi`) when [allowLocalCoreRadius] is `true`.
+         * Pure-JVM helper building a compact Overpass QL query for `highway=traffic_signals`,
+         * `highway=stop`, and `traffic_sign=stop` control nodes plus their immediate parent
+         * `way(bn.ctrl)["highway"]` tags within the sanitized regional bounding box
+         * (`10 / 15 / 25 mi`), or a fast local-core radius (`3..9 mi`) when
+         * [allowLocalCoreRadius] is `true`.
          */
         fun buildOverpassRoadControlsQuery(
             centerLat: Double,
@@ -322,7 +325,79 @@ class OverpassRoadControlProvider(
                 "node[\"highway\"=\"traffic_signals\"]($bbox);" +
                 "node[\"highway\"=\"stop\"]($bbox);" +
                 "node[\"traffic_sign\"=\"stop\"]($bbox);" +
-                ");out body;"
+                ")->.ctrl;.ctrl out body qt;way(bn.ctrl)[\"highway\"];out body qt;"
+        }
+
+        private val EXCLUDED_NON_STREET_STOP_HIGHWAY_CLASSES: Set<String> = setOf(
+            "service",
+            "track",
+            "footway",
+            "path",
+            "cycleway",
+            "steps",
+            "pedestrian",
+            "corridor",
+            "bridleway",
+            "construction",
+            "proposed"
+        )
+
+        private val EXCLUDED_NON_STREET_SERVICE_TAGS: Set<String> = setOf(
+            "parking_aisle",
+            "driveway",
+            "drive-through",
+            "drive_through",
+            "alley",
+            "emergency_access",
+            "yard"
+        )
+
+        private val MAJOR_ARTERIAL_HIGHWAY_CLASSES: Set<String> = setOf(
+            "trunk",
+            "primary",
+            "secondary"
+        )
+
+        private val MINOR_LOCAL_STREET_HIGHWAY_CLASSES: Set<String> = setOf(
+            "residential",
+            "unclassified",
+            "living_street",
+            "tertiary"
+        )
+
+        private data class IndexedParentWay(
+            val wayId: Long,
+            val highwayClass: String,
+            val roadName: String,
+            val serviceTag: String,
+            val accessTag: String,
+            val isExcludedNonStreetStop: Boolean
+        )
+
+        /**
+         * Pure-JVM classifier returning `true` for non-street or private-access parent ways whose
+         * stop signs must never surface as public vehicular street controls (`[AUD-121-06]` C4).
+         */
+        internal fun isExcludedNonStreetStopHighwayClass(
+            highwayClass: String,
+            serviceTag: String = "",
+            accessTag: String = ""
+        ): Boolean {
+            val cleanHighway = highwayClass.trim().lowercase(Locale.US)
+            if (cleanHighway in EXCLUDED_NON_STREET_STOP_HIGHWAY_CLASSES) {
+                return true
+            }
+            val cleanService = serviceTag.trim().lowercase(Locale.US)
+            if (cleanService.isNotEmpty() && cleanService in EXCLUDED_NON_STREET_SERVICE_TAGS) {
+                return true
+            }
+            val cleanAccess = accessTag.trim().lowercase(Locale.US)
+            if (cleanAccess == "private" ||
+                (cleanAccess.isNotEmpty() && cleanAccess.split(';', ',').any { it.trim() == "private" })
+            ) {
+                return true
+            }
+            return false
         }
 
         /**
@@ -396,8 +471,27 @@ class OverpassRoadControlProvider(
 
                 if (minMatchIndex != Int.MAX_VALUE) {
                     val existing = deduped[minMatchIndex]
-                    if (existing.roadName.isBlank() && candidate.roadName.isNotBlank()) {
-                        deduped[minMatchIndex] = existing.copy(roadName = candidate.roadName)
+                    val upgradeFromWayEnriched = !existing.isWayEnriched && candidate.isWayEnriched
+                    val nextRoadName = when {
+                        upgradeFromWayEnriched && candidate.roadName.isNotBlank() -> candidate.roadName
+                        existing.roadName.isBlank() && candidate.roadName.isNotBlank() -> candidate.roadName
+                        else -> existing.roadName
+                    }
+                    val nextHighwayClass = when {
+                        upgradeFromWayEnriched && candidate.highwayClass.isNotBlank() -> candidate.highwayClass
+                        existing.highwayClass.isBlank() && candidate.highwayClass.isNotBlank() -> candidate.highwayClass
+                        else -> existing.highwayClass
+                    }
+                    val nextWayEnriched = existing.isWayEnriched || candidate.isWayEnriched
+                    if (nextRoadName != existing.roadName ||
+                        nextHighwayClass != existing.highwayClass ||
+                        nextWayEnriched != existing.isWayEnriched
+                    ) {
+                        deduped[minMatchIndex] = existing.copy(
+                            roadName = nextRoadName,
+                            highwayClass = nextHighwayClass,
+                            isWayEnriched = nextWayEnriched
+                        )
                     }
                     continue
                 }
@@ -453,6 +547,52 @@ class OverpassRoadControlProvider(
             val elements = root["elements"] as? List<*> ?: return emptyList()
             if (elements.isEmpty()) return emptyList()
 
+            // Pass 1: Index parent <way> elements having both "nodes" and "tags" by member node ID.
+            val waysByNodeId = HashMap<Long, MutableList<IndexedParentWay>>()
+            for (rawEl in elements) {
+                val el = rawEl as? Map<*, *> ?: continue
+                val elementType = (el["type"] as? String)?.trim()?.lowercase(Locale.US)
+                if (elementType != "way") continue
+                val rawMemberNodes = el["nodes"] as? List<*> ?: continue
+                if (rawMemberNodes.isEmpty()) continue
+                val wayTags = el["tags"] as? Map<*, *> ?: continue
+                val wayHighway = asTrimmedString(wayTags["highway"]).lowercase(Locale.US)
+                if (wayHighway.isEmpty()) continue
+
+                val wayId = asLong(el["id"]) ?: 0L
+                val wayService = asTrimmedString(wayTags["service"]).lowercase(Locale.US)
+                val wayAccess = asTrimmedString(wayTags["access"]).lowercase(Locale.US)
+                val wayRoadName = asTrimmedString(wayTags["name"])
+                    .ifBlank { asTrimmedString(wayTags["official_name"]) }
+                    .ifBlank { asTrimmedString(wayTags["ref"]) }
+                    .ifBlank { asTrimmedString(wayTags["addr:street"]) }
+                val parentWay = IndexedParentWay(
+                    wayId = wayId,
+                    highwayClass = wayHighway,
+                    roadName = wayRoadName,
+                    serviceTag = wayService,
+                    accessTag = wayAccess,
+                    isExcludedNonStreetStop = isExcludedNonStreetStopHighwayClass(
+                        highwayClass = wayHighway,
+                        serviceTag = wayService,
+                        accessTag = wayAccess
+                    )
+                )
+
+                for (rawMember in rawMemberNodes) {
+                    val memberNodeId = asLong(rawMember) ?: continue
+                    if (memberNodeId == 0L) continue
+                    val bucket = waysByNodeId[memberNodeId]
+                    if (bucket == null) {
+                        waysByNodeId[memberNodeId] = mutableListOf(parentWay)
+                    } else if (wayId == 0L || bucket.none { it.wayId == wayId }) {
+                        bucket.add(parentWay)
+                    }
+                }
+            }
+
+            // Pass 2: Extract control nodes, filtering excluded non-street stop signs and enriching
+            // roadName + highwayClass from indexed parent ways when present.
             val seenIds = HashSet<String>(elements.size)
             val extracted = ArrayList<ExternalRoadControlNode>(elements.size)
 
@@ -483,9 +623,49 @@ class OverpassRoadControlProvider(
                 val nodeId = "osm_rc_$idNum"
                 if (!seenIds.add(nodeId)) continue
 
-                val roadName = asTrimmedString(tags["name"])
+                val nodeRoadName = asTrimmedString(tags["name"])
                     .ifBlank { asTrimmedString(tags["ref"]) }
                     .ifBlank { asTrimmedString(tags["addr:street"]) }
+
+                val parentWays = waysByNodeId[idNum]
+                var resolvedRoadName = nodeRoadName
+                var resolvedHighwayClass = ""
+                var resolvedWayEnriched = false
+
+                if (!parentWays.isNullOrEmpty()) {
+                    if (classification.first == RoadControlType.STOP_SIGN) {
+                        if (parentWays.all { it.isExcludedNonStreetStop }) {
+                            continue
+                        }
+                        val streetWays = parentWays.filterNot { it.isExcludedNonStreetStop }
+                        val hasMajorArterial = streetWays.any { it.highwayClass in MAJOR_ARTERIAL_HIGHWAY_CLASSES }
+                        val minorWays = streetWays.filter { it.highwayClass in MINOR_LOCAL_STREET_HIGHWAY_CLASSES }
+                        if (hasMajorArterial && minorWays.isNotEmpty() && !hasAllWayStopTag(tags)) {
+                            val minorRoadName = joinDistinctParentRoadNames(minorWays)
+                            val majorNames = streetWays
+                                .filter { it.highwayClass in MAJOR_ARTERIAL_HIGHWAY_CLASSES }
+                                .mapNotNull { w -> w.roadName.trim().takeIf { it.isNotEmpty() } }
+                            val safeNodeFallback = nodeRoadName.takeIf { candidate ->
+                                candidate.isNotBlank() && majorNames.none { it.equals(candidate, ignoreCase = true) }
+                            }.orEmpty()
+                            resolvedRoadName = minorRoadName.ifBlank { safeNodeFallback }
+                            resolvedHighwayClass = minorWays.firstOrNull { it.roadName.isNotBlank() }?.highwayClass
+                                ?: minorWays.first().highwayClass
+                        } else {
+                            resolvedRoadName = joinDistinctParentRoadNames(streetWays).ifBlank { nodeRoadName }
+                            resolvedHighwayClass = streetWays.firstOrNull { it.roadName.isNotBlank() }?.highwayClass
+                                ?: streetWays.first().highwayClass
+                        }
+                        resolvedWayEnriched = true
+                    } else {
+                        val streetWays = parentWays.filterNot { it.isExcludedNonStreetStop }
+                            .ifEmpty { parentWays }
+                        resolvedRoadName = nodeRoadName.ifBlank { joinDistinctParentRoadNames(streetWays) }
+                        resolvedHighwayClass = streetWays.firstOrNull { it.roadName.isNotBlank() }?.highwayClass
+                            ?: streetWays.first().highwayClass
+                        resolvedWayEnriched = true
+                    }
+                }
 
                 extracted.add(
                     ExternalRoadControlNode(
@@ -493,9 +673,11 @@ class OverpassRoadControlProvider(
                         controlType = classification.first,
                         latitude = lat,
                         longitude = lon,
-                        roadName = roadName,
+                        roadName = resolvedRoadName,
                         providerId = providerId,
-                        sourceTag = classification.second
+                        sourceTag = classification.second,
+                        highwayClass = resolvedHighwayClass,
+                        isWayEnriched = resolvedWayEnriched
                     )
                 )
             }
@@ -504,6 +686,26 @@ class OverpassRoadControlProvider(
                 nodes = extracted,
                 toleranceMeters = dedupeToleranceMeters
             )
+        }
+
+        private fun joinDistinctParentRoadNames(ways: List<IndexedParentWay>): String {
+            if (ways.isEmpty()) return ""
+            val distinct = ArrayList<String>(ways.size)
+            for (i in ways.indices) {
+                val candidate = ways[i].roadName.trim()
+                if (candidate.isEmpty()) continue
+                if (distinct.none { it.equals(candidate, ignoreCase = true) }) {
+                    distinct.add(candidate)
+                }
+            }
+            return distinct.joinToString(" / ")
+        }
+
+        private fun hasAllWayStopTag(tags: Map<*, *>): Boolean {
+            val rawStop = asTrimmedString(tags["stop"]).lowercase(Locale.US)
+            if (rawStop.isEmpty()) return false
+            if (rawStop == "all") return true
+            return rawStop.split(';', ',').any { it.trim() == "all" }
         }
 
         internal fun inspectOverpassRoot(root: Map<String, Any?>): OverpassRootInspection {

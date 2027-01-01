@@ -106,6 +106,85 @@ internal fun RadarBandDashboardState.hasSameDisplayMeterAs(
 }
 
 /**
+ * Pure-JVM state descriptor for a timed Heading-Up Car Position preview slide triggered from
+ * the Garage vehicle card (`50% -> targetAnchorPct -> hold -> 50%`).
+ */
+data class CarVerticalAnchorPreviewState(
+    val profileId: String,
+    val targetAnchorPct: Int,
+    val startedAtUptimeMs: Long,
+    val slideDownDurationMs: Long = 750L,
+    val holdDurationMs: Long = 1_400L,
+    val floatBackDurationMs: Long = 900L
+) {
+    val totalDurationMs: Long
+        get() = slideDownDurationMs.coerceAtLeast(0L) +
+            holdDurationMs.coerceAtLeast(0L) +
+            floatBackDurationMs.coerceAtLeast(0L)
+
+    fun evaluatePreviewAnchorPct(
+        nowUptimeMs: Long,
+        restAnchorPct: Float = 50f
+    ): Float? {
+        val slideDown = slideDownDurationMs.coerceAtLeast(0L)
+        val hold = holdDurationMs.coerceAtLeast(0L)
+        val floatBack = floatBackDurationMs.coerceAtLeast(0L)
+        val total = slideDown + hold + floatBack
+        if (total <= 0L || nowUptimeMs < startedAtUptimeMs) return null
+        val elapsedMs = nowUptimeMs - startedAtUptimeMs
+        if (elapsedMs < 0L || elapsedMs >= total) return null
+
+        val minPct = AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT.toFloat()
+        val maxPct = AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT.toFloat()
+        val safeRest = if (restAnchorPct.isFinite()) {
+            restAnchorPct.coerceIn(minPct, maxPct)
+        } else {
+            minPct
+        }
+        val clampedTarget = targetAnchorPct
+            .coerceIn(
+                AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+                AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+            )
+            .toFloat()
+
+        return when {
+            elapsedMs < slideDown -> {
+                val t = elapsedMs.toFloat() / slideDown.toFloat()
+                val eased = com.example.auto.AutoViewportMetrics.cubicEaseInOut(t)
+                (safeRest + (clampedTarget - safeRest) * eased).coerceIn(minPct, maxPct)
+            }
+            elapsedMs < slideDown + hold -> clampedTarget
+            else -> {
+                val phaseElapsedMs = elapsedMs - (slideDown + hold)
+                val t = phaseElapsedMs.toFloat() / floatBack.toFloat()
+                val eased = com.example.auto.AutoViewportMetrics.cubicEaseInOut(t)
+                (clampedTarget + (safeRest - clampedTarget) * eased).coerceIn(minPct, maxPct)
+            }
+        }
+    }
+
+    companion object {
+        const val PREVIEW_CANCEL_SPEED_MPH: Double = 2.5
+
+        fun shouldCancelImmediate(
+            liveSpeedMph: Double,
+            mapHeadingUp: Boolean,
+            isFollowLocked: Boolean,
+            isOverviewMode: Boolean,
+            hasCompletedTripSummary: Boolean = false
+        ): Boolean {
+            val effectiveSpeedMph = if (liveSpeedMph.isFinite()) liveSpeedMph else 0.0
+            return effectiveSpeedMph > PREVIEW_CANCEL_SPEED_MPH ||
+                !mapHeadingUp ||
+                !isFollowLocked ||
+                isOverviewMode ||
+                hasCompletedTripSummary
+        }
+    }
+}
+
+/**
  * Shared singleton repository bridging the ForegroundService, Uniden BLE client,
  * SABRE ingestion/AheadFilter, Android Auto CarAppService screens, and Phone Compose UI.
  */
@@ -581,6 +660,30 @@ object RadarAppState {
     private val _aaViewportDiagnostics = MutableStateFlow<AaViewportDiagnosticsSnapshot?>(null)
     val aaViewportDiagnostics: StateFlow<AaViewportDiagnosticsSnapshot?> =
         _aaViewportDiagnostics.asStateFlow()
+
+    private val _carVerticalAnchorPreview = MutableStateFlow<CarVerticalAnchorPreviewState?>(null)
+    val carVerticalAnchorPreview: StateFlow<CarVerticalAnchorPreviewState?> =
+        _carVerticalAnchorPreview.asStateFlow()
+
+    fun triggerCarVerticalAnchorPreview(
+        profileId: String,
+        targetAnchorPct: Int,
+        startedAtUptimeMs: Long
+    ) {
+        val clampedPct = targetAnchorPct.coerceIn(
+            AaVehicleDisplayConfig.MIN_CAR_VERTICAL_ANCHOR_PCT,
+            AaVehicleDisplayConfig.MAX_CAR_VERTICAL_ANCHOR_PCT
+        )
+        _carVerticalAnchorPreview.value = CarVerticalAnchorPreviewState(
+            profileId = profileId,
+            targetAnchorPct = clampedPct,
+            startedAtUptimeMs = startedAtUptimeMs
+        )
+    }
+
+    fun clearCarVerticalAnchorPreview() {
+        _carVerticalAnchorPreview.value = null
+    }
 
     /**
      * Publishes a live Android Auto viewport diagnostics snapshot, normalizing `isLiveSession = true`
@@ -6062,6 +6165,7 @@ object RadarAppState {
         synchronized(aaViewportDiagnosticsLock) {
             _aaViewportDiagnostics.value = null
         }
+        clearCarVerticalAnchorPreview()
         appContext = null
         com.example.service.AppActivityLogger.unbindForTest()
         SettingsStore.resetLastSeenAaViewportPersisterForTest()
