@@ -962,6 +962,7 @@ data class RadarHudSettings(
     val avoidHighways: Boolean = false,
     val alertTonesEnabled: Boolean = true,
     val geigerTicksEnabled: Boolean = true,
+    val duckMusicOnAlertTones: Boolean = false,
     val bsmFilterEnabled: Boolean = true,
     val bsmSuppressionThreshold: Int = 3,
     val enabledBsmManufacturers: Set<BsmManufacturer> = BsmManufacturer.DEFAULT_ENABLED,

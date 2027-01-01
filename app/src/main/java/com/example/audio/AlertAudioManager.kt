@@ -36,7 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Handles spoken Text-to-Speech radar and road hazard alerts with transient audio focus ducking
  * (AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE + AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK),
- * utterance tracking, pending-init queueing, and cooldown deduplication.
+ * utterance tracking, pending-init queueing, and cooldown deduplication. Synthesized band tones
+ * and Geiger ticks play without requesting audio focus by default so they mix over background media;
+ * the persisted alert-tone ducking toggle can opt them back into transient ducking focus.
  */
 class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
@@ -47,6 +49,17 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         private const val AERIAL_COOLDOWN_MS = 300_000L
         internal const val KA_LETTER_PAUSE_MS = 120L
         internal const val AUDIO_FOCUS_WATCHDOG_TIMEOUT_MS = 12_000L
+        internal const val GEIGER_FOCUS_QUIET_TIMEOUT_MS = 2_500L
+
+        /**
+         * Band tones, SABRE chimes and Geiger ticks never request audio focus by default, so they
+         * mix over background media instead of ducking it. [RadarHudSettings.duckMusicOnAlertTones]
+         * independently restores the legacy AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK behavior for tone
+         * playback and active Geiger tick trains. Spoken TTS ducking remains controlled only by
+         * [RadarHudSettings.audioDuckingEnabled].
+         */
+        fun tonePlaybackRequestsAudioFocus(settings: RadarHudSettings): Boolean =
+            settings.duckMusicOnAlertTones
 
         const val CHANNEL_19_LASER_CALLOUT = "Laser! Smokey's got a bead on you!"
         const val CHANNEL_19_INSTANT_ON_KA_CALLOUT = "Instant-on! Smokey just popped K A."
@@ -512,6 +525,11 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     private val pendingQueue = ArrayDeque<PendingSpeech>()
     @Volatile private var lastGeigerTickAtMs: Long = 0L
 
+    private val geigerEpisodeLeaseLock = Any()
+    private var geigerEpisodeLease: CueLease? = null
+    private var geigerEpisodeTimeoutRunnable: Runnable? = null
+    private var geigerEpisodeGeneration = 0L
+
     private val focusWatchdogRunnable = Runnable {
         onAudioFocusWatchdogTimeout()
     }
@@ -722,7 +740,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             return
         }
         val pattern = AlertToneSynthesizer.patternForRadar(alert.band, isInstantOn)
-        val lease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
+        val lease = beginCueLease(duckAudio = tonePlaybackRequestsAudioFocus(settings))
         AlertToneSynthesizer.playPatternAsync(
             pattern = pattern,
             audioAttributes = navAudioAttributes,
@@ -765,9 +783,16 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
     /**
      * Emits a throttled bar-scaled Geiger ramp tick while an unmuted radar alert continues.
-     * Never interrupts active TTS speech or an in-flight primary alert tone.
+     * Never interrupts active TTS speech or an in-flight primary alert tone. When the alert-tone
+     * ducking toggle is enabled, closely spaced ticks share one episode-level cue lease instead of
+     * churning audio focus for every 28ms tick; the lease expires after a short quiet period.
      */
     fun maybePlayGeigerTick(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()) {
+        val settings = RadarAppState.settings.value
+        val duckTickEpisode = tonePlaybackRequestsAudioFocus(settings)
+        if (!duckTickEpisode) {
+            releaseGeigerEpisodeLeaseNow()
+        }
         if (alert.isJunked ||
             alert.isMuted ||
             isGlobalAudioMuted(nowMs) ||
@@ -775,12 +800,14 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             isStandaloneLockoutZoneMuted(alert.band) ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
         ) return
-        val settings = RadarAppState.settings.value
         if (!settings.alertTonesEnabled || !settings.geigerTicksEnabled) return
         if (activeUtteranceIds.isNotEmpty() || AlertToneSynthesizer.isPrimaryTonePlaying()) return
         val minGapMs = geigerIntervalMs(alert.signalBars)
         if ((nowMs - lastGeigerTickAtMs) < minGapMs) return
         lastGeigerTickAtMs = nowMs
+        if (duckTickEpisode) {
+            acquireOrRefreshGeigerEpisodeLease()
+        }
         AlertToneSynthesizer.playPatternAsync(
             pattern = AlertTonePattern.GEIGER_TICK,
             audioAttributes = navAudioAttributes,
@@ -813,7 +840,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             )
             return
         }
-        val lease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
+        val lease = beginCueLease(duckAudio = tonePlaybackRequestsAudioFocus(settings))
         AlertToneSynthesizer.playPatternAsync(
             pattern = AlertTonePattern.POLICE_AHEAD_CHIME,
             audioAttributes = navAudioAttributes,
@@ -994,7 +1021,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         )
         val settings = RadarAppState.settings.value
         val pattern = AlertToneSynthesizer.patternForRadar(band, isInstantOn)
-        val lease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
+        val lease = beginCueLease(duckAudio = tonePlaybackRequestsAudioFocus(settings))
         AlertToneSynthesizer.playPatternAsync(
             pattern = pattern,
             audioAttributes = navAudioAttributes,
@@ -1232,7 +1259,72 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         maybeAbandonFocusIfIdle()
     }
 
+    /**
+     * Acquires one cue lease for a sustained Geiger tick episode, or refreshes the existing lease
+     * when closely spaced ticks continue. Individual ticks deliberately do not request/abandon
+     * focus; this method uses the same cue lease, focus request, and watchdog path as other tones.
+     */
+    private fun acquireOrRefreshGeigerEpisodeLease() {
+        synchronized(geigerEpisodeLeaseLock) {
+            val existing = geigerEpisodeLease
+            if (existing == null || existing.cancelled.get() || existing.released.get()) {
+                geigerEpisodeLease = beginCueLease(duckAudio = true)
+            } else if (hasAudioFocus.get()) {
+                // Geiger episodes can legitimately run for minutes. Keep the watchdog as a quiet-
+                // episode backstop rather than letting it cancel a healthy, actively ticking lease.
+                armFocusWatchdog()
+            }
+            scheduleGeigerEpisodeTimeoutLocked()
+        }
+    }
+
+    private fun scheduleGeigerEpisodeTimeoutLocked() {
+        geigerEpisodeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val generation = ++geigerEpisodeGeneration
+        val timeoutRunnable = Runnable {
+            releaseGeigerEpisodeLeaseIfCurrent(generation)
+        }
+        geigerEpisodeTimeoutRunnable = timeoutRunnable
+        mainHandler.postDelayed(timeoutRunnable, GEIGER_FOCUS_QUIET_TIMEOUT_MS)
+    }
+
+    private fun releaseGeigerEpisodeLeaseIfCurrent(generation: Long) {
+        val leaseToRelease = synchronized(geigerEpisodeLeaseLock) {
+            if (generation != geigerEpisodeGeneration) {
+                null
+            } else {
+                geigerEpisodeTimeoutRunnable = null
+                geigerEpisodeLease.also { geigerEpisodeLease = null }
+            }
+        }
+        leaseToRelease?.let(::releaseCueLease)
+    }
+
+    private fun releaseGeigerEpisodeLeaseNow() {
+        val leaseToRelease = synchronized(geigerEpisodeLeaseLock) {
+            if (geigerEpisodeLease == null && geigerEpisodeTimeoutRunnable == null) {
+                null
+            } else {
+                geigerEpisodeGeneration++
+                geigerEpisodeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                geigerEpisodeTimeoutRunnable = null
+                geigerEpisodeLease.also { geigerEpisodeLease = null }
+            }
+        }
+        leaseToRelease?.let(::releaseCueLease)
+    }
+
+    private fun clearGeigerEpisodeLeaseStateOnly() {
+        synchronized(geigerEpisodeLeaseLock) {
+            geigerEpisodeGeneration++
+            geigerEpisodeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            geigerEpisodeTimeoutRunnable = null
+            geigerEpisodeLease = null
+        }
+    }
+
     private fun cancelAllCueLeases() {
+        clearGeigerEpisodeLeaseStateOnly()
         val snapshot = activeCueLeases.toList()
         activeCueLeases.clear()
         snapshot.forEach {
@@ -1795,6 +1887,11 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
     internal val activeUtteranceCountForTest: Int get() = activeUtteranceIds.size
     internal val hasAudioFocusForTest: Boolean get() = hasAudioFocus.get()
+    internal val activeCueLeaseCountForTest: Int get() = activeCueLeases.size
+    internal val geigerEpisodeLeaseActiveForTest: Boolean
+        get() = synchronized(geigerEpisodeLeaseLock) {
+            geigerEpisodeLease?.let { !it.cancelled.get() && !it.released.get() } == true
+        }
     internal val sabreCacheSizeForTest: Int get() = announcedSabreIds.size
     internal val radarCacheSizeForTest: Int get() = announcedRadarKeys.size
 
