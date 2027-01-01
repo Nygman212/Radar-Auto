@@ -222,7 +222,7 @@ internal class BackgroundPollingCoordinator(
                                 isActiveNavHighwayStep = isActiveNavHighwayStep,
                                 staleGarageStreet = staleGarageStreetProvider(),
                                 resolvedSource = resolved.source,
-                                handledByServiceDebounce = this.handledByServiceDebounce
+                                handledByServiceDebounce = this@BackgroundPollingCoordinator.handledByServiceDebounce
                             ) &&
                             RadarAppState.currentRoadName.value != resolved.roadName
                         ) {

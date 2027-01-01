@@ -1182,14 +1182,14 @@ class SpeedLimitProvider(
         distanceToDestinationMeters: Double? = null
     ): ResolvedRoadLimit {
         if (rawJson.isBlank()) return ResolvedRoadLimit(null)
-        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ResolvedRoadLimit(null)
-        val addresses = root.optJSONArray("addresses") ?: return ResolvedRoadLimit(null)
-        if (addresses.length() == 0) return ResolvedRoadLimit(null)
+        val root = MiniJsonParser.parseObject(rawJson) ?: return ResolvedRoadLimit(null)
+        val addresses = root["addresses"] as? List<*> ?: return ResolvedRoadLimit(null)
+        if (addresses.isEmpty()) return ResolvedRoadLimit(null)
 
         val candidates = mutableListOf<ResolvedRoadLimit>()
-        for (idx in 0 until addresses.length()) {
-            val item = addresses.optJSONObject(idx) ?: continue
-            val addr = item.optJSONObject("address") ?: continue
+        for (rawItem in addresses) {
+            val item = rawItem as? Map<*, *> ?: continue
+            val addr = item["address"] as? Map<*, *> ?: continue
             candidates.add(
                 parseSingleAddressCandidate(
                     addr = addr,
@@ -1382,24 +1382,41 @@ class SpeedLimitProvider(
         return chosen
     }
 
+    private fun Map<*, *>.optJsonString(key: String): String {
+        return when (val v = this[key]) {
+            null, is Map<*, *>, is List<*> -> ""
+            is String -> v
+            else -> v.toString()
+        }
+    }
+
+    private fun List<*>.optJsonString(index: Int): String {
+        if (index !in indices) return ""
+        return when (val v = this[index]) {
+            null, is Map<*, *>, is List<*> -> ""
+            is String -> v
+            else -> v.toString()
+        }
+    }
+
     private fun parseSingleAddressCandidate(
-        addr: JSONObject,
+        addr: Map<*, *>,
         currentSpeedMph: Double = 0.0,
         isActiveNavigation: Boolean = false
     ): ResolvedRoadLimit {
-        val speedLimitStr = addr.optString("speedLimit", "").trim()
+        val speedLimitStr = addr.optJsonString("speedLimit").trim()
         val parsedMph = parseTomTomSpeedLimitToMph(speedLimitStr)
 
-        val routeNumbers = addr.optJSONArray("routeNumbers")
-        val routeNum = if (routeNumbers != null && routeNumbers.length() > 0) {
-            routeNumbers.optString(0, "").trim()
+        val routeNumbers = addr["routeNumbers"] as? List<*>
+        val routeNum = if (!routeNumbers.isNullOrEmpty()) {
+            routeNumbers.optJsonString(0).trim()
         } else {
             ""
         }
-        val streetNumber = addr.optString("streetNumber", "").trim().takeIf { it.isNotEmpty() }
-        val street = addr.optString("streetName", "").trim()
-            .ifBlank { addr.optString("street", "").trim() }
-        val streetNameAndNumber = addr.optString("streetNameAndNumber", "").trim()
+        val streetNumber = addr.optJsonString("streetNumber").trim().takeIf { it.isNotEmpty() }
+        val street = addr.optJsonString("streetName").trim()
+            .ifBlank { addr.optJsonString("street").trim() }
+        val streetNameAndNumber = addr.optJsonString("streetNameAndNumber").trim()
         val formattedStreet = AddressDisplayFormatter.formatStreetAddressHouseNumberFirst(
             streetNumber = streetNumber,
             streetName = street,
@@ -1425,22 +1442,22 @@ class SpeedLimitProvider(
         }
 
         val roadUseTags = buildList {
-            val arr = addr.optJSONArray("roadUse")
+            val arr = addr["roadUse"] as? List<*>
             if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val tag = arr.optString(i, "").trim()
+                for (i in arr.indices) {
+                    val tag = arr.optJsonString(i).trim()
                     if (tag.isNotEmpty()) add(tag)
                 }
             }
         }
 
-        val city = addr.optString("municipality", "").trim()
-            .ifBlank { addr.optString("municipalitySubdivision", "").trim() }
-            .ifBlank { addr.optString("localName", "").trim() }
+        val city = addr.optJsonString("municipality").trim()
+            .ifBlank { addr.optJsonString("municipalitySubdivision").trim() }
+            .ifBlank { addr.optJsonString("localName").trim() }
             .ifBlank { null }
-        val state = addr.optString("countrySubdivisionCode", "").trim()
-            .ifBlank { addr.optString("countrySubdivisionName", "").trim() }
-            .ifBlank { addr.optString("countrySubdivision", "").trim() }
+        val state = addr.optJsonString("countrySubdivisionCode").trim()
+            .ifBlank { addr.optJsonString("countrySubdivisionName").trim() }
+            .ifBlank { addr.optJsonString("countrySubdivision").trim() }
             .ifBlank { null }
 
         return ResolvedRoadLimit(
