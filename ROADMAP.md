@@ -2,7 +2,11 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 119 (`119.11.21.9` — Phase 11.21.9 — Tag `v119.11.21.9`)
+## Current Baseline: Build 121 (`121.11.21.11` — Phase 11.21.11 — Tag `v121.11.21.11`)
+* **Build 121 (`121.11.21.11` — Phase 11.21.11 — Tag `v121.11.21.11`):** Smooth Heading-Up car-position glide & parked Garage preview, fast 3–5 second outdoor Garage Mode exit release, and street-matched stop-sign accuracy with intersection clutter filtering.
+  * **Smooth Heading-Up Car-Position Glide & Parked Garage Preview:** Added speed hysteresis and smooth cubic ease-in-out camera gliding between the centered stationary view and the forward-look moving position on Android Auto and phone maps, plus a parked `Preview Slide` button inside Garage display trims to preview the slide down, pause, and float back to center.
+  * **Fast 3–5 Second Outdoor Garage Mode Exit Release:** Allowed confirmed outdoor satellite sky-lock and corroborated vehicle departure fixes to release saved Garage Mute promptly upon exiting into open sky without waiting on slow windshield-detector cold GPS locks, while keeping multi-level concrete parking decks muted.
+  * **Street-Matched Stop-Sign Accuracy & Intersection Clutter Filtering:** Enriched OpenStreetMap road-control syncs with parent-street names and road classes to filter out parking-lot and driveway stop bars along main arterials, rescued T-junction and off-route detour stop signs, held active stop-sign icons through the stop line, and capped distant forward clutter.
 * **Build 119 (`119.11.21.9` — Phase 11.21.9 — Tag `v119.11.21.9`):** Road-test navigation clarity, per-car Heading-Up positioning, faster OpenStreetMap syncs, parked G-force guarding, and expanded voice navigation.
   * **Active-Navigation Street Tracking, Stop-Sign Recovery & Parked Address Refresh:** Immediate current-road updates across turns, speed-limit shifts, and highway ramps (without prematurely promoting upcoming turns on unnamed ramps or parking-lot departures); improved stop-sign detection along active route corridors and unnamed ramps while preserving traffic-light priority at signalized junctions; and automatic 75-meter Free-Drive parked address refresh so starting street numbers do not linger after driving away.
   * **Cleaner `NEXT` / `THEN` Turn Cards & Highway Shields:** Fixed clipped fork phrasing, cleaned parenthesized exit/signage tokens and co-signed state routes (preserving Tappan Zee Bridge naming and Interstate-only shield-first ordering), and removed duplicate back-to-back street echoes on short final arrival legs while keeping exact destination house numbers visible.
@@ -81,9 +85,9 @@ This document outlines the current baseline, upcoming release phases, future fea
 ---
 
 ## Upcoming Queue
-* **Build 120 (`v120.11.21.10`) — Phase 11 Closeout:** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Alert Recap & Cheat Sheet.
-* **Build 121 — Silent Visual Turn Clarity:** Clearer silent visual turn cues for drivers running muted or low-chime guidance.
-* **Phase 11.23 — Optional 3D Perspective View:** Optional tilted 3D driving perspective view alongside classic 2D Heading-Up and North-Up modes.
+* **Build 122 (`v122.11.21.12`) — Phase 11 Closeout:** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Alert Recap & Cheat Sheet.
+* **Build 123 (`v123.11.21.13`) — Silent Visual Turn Clarity:** Clearer silent visual turn cues for drivers running muted or low-chime guidance.
+* **Phase 11.23 (`Builds 124–126`) — Optional True 3D Perspective View:** Optional true 3D tilted driving perspective view alongside classic 2D Heading-Up and North-Up modes.
 * **Phase 12 — OBD-II & Vehicle Telemetry:** On-demand Bluetooth OBD-II adapter support, VIN auto-ID, 4-corner TPMS, deeper EV PIDs, silent threshold watchdogs, and parked-only DTC scan/clear with archived CSV history.
 * **Phase 13 — Google Play Store Release:** Official Google Play Store release (`NavigationTemplate` compliance & Closed Testing).
 
