@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.radarhud.v8k2n"
     minSdk = 26
     targetSdk = 36
-    versionCode = 120
-    versionName = "120.11.21.10"
+    versionCode = 121
+    versionName = "121.11.21.11"
 
     val isPlayStoreBuild =
       (providers.gradleProperty("isPlayStore").orNull
