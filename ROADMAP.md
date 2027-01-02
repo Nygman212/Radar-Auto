@@ -2,7 +2,12 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 121 (`121.11.21.11` — Phase 11.21.11 — Tag `v121.11.21.11`)
+## Current Baseline: Build 122 (`122.11.21.12` — Phase 11 Closeout [Complete] — `versionCode = 122` — Package `com.aistudio.radarhud.v8k2n` — Tag `v122.11.21.12`)
+* **Build 122 (`122.11.21.12` — Phase 11 Closeout [Complete] — `versionCode = 122` — Tag `v122.11.21.12`):** Compact Trip Pill ("Thin Nav") with per-mode ETA deadbands, Quick Reroute `+/-` ETA delta badges & prompt clearance, push-to-talk `< 8 s` alert recap & native Android Auto `NAVIGATE` handoff, and post-disconnect walk / crowd-polling / Heatmap polish.
+  * **Compact Trip Pill ("Thin Nav") & Per-Mode ETA Deadband Chips:** Added optional 1-line turn-card compaction during steady cruise (off by default in **Settings → HUD, Gauges & Timing**) with automatic turn-approach wake hysteresis, a 5-second new-leg hold, full-card expansion on high-priority alerts, a parked/low-speed (`<= 5 mph`) status-badge quick toggle, and `±2 / ±3 / ±5 min` Quick Reroute / ETA deadband chips stored independently per driver mode.
+  * **Quick Reroute `+/-` ETA Delta Badges & Prompt Clearance:** Added signed green (`-X min` faster) and amber (`+X min` slower) ETA delta badges outside the active deadband (preserving neutral styling within the deadband) on route alternatives and 1-tap Quick Reroute cycles, plus dynamic right-alert and top clearance for faster-route prompts.
+  * **Push-to-Talk Voice Commands, `< 8 s` Alert Recap & Native Android Auto `NAVIGATE` Handoff:** Added explicit push-to-talk 5-minute alert recap (`< 8 s`, summarizing up to 3 recent alerts from the past 5 minutes with instant live-alert audio preemption), active-mode catalog cockpit theme switching, spoken voice help plus an **About** screen **Voice Commands Cheat Sheet** card, and native Android Auto `geo:` / `NAVIGATE` destination handoff (preserving Quiet Ride with zero automatic navigation voice prompts).
+  * **Post-Disconnect Walk Guard, Crowd-Polling Hysteresis & Streamlined Heatmap Filters:** Added a post-disconnect `< 3.5 mph` walk reroute freeze and 3-minute `< 1.0 mi` auto-end after leaving Android Auto (keeping vehicle-Bluetooth and standalone phone drives active), `±2 mph` crowd-polling speed-tier hysteresis, and streamlined Phone Heatmap source-filter chips (hiding the standalone Radar chip when Waze-on-Heatmap is off while keeping `All Alerts` and `SABRE` chips when enabled).
 * **Build 121 (`121.11.21.11` — Phase 11.21.11 — Tag `v121.11.21.11`):** Smooth Heading-Up car-position glide & parked Garage preview, fast 3–5 second outdoor Garage Mode exit release, and street-matched stop-sign accuracy with intersection clutter filtering.
   * **Smooth Heading-Up Car-Position Glide & Parked Garage Preview:** Added speed hysteresis and smooth cubic ease-in-out camera gliding between the centered stationary view and the forward-look moving position on Android Auto and phone maps, plus a parked `Preview Slide` button inside Garage display trims to preview the slide down, pause, and float back to center.
   * **Fast 3–5 Second Outdoor Garage Mode Exit Release:** Allowed confirmed outdoor satellite sky-lock and corroborated vehicle departure fixes to release saved Garage Mute promptly upon exiting into open sky without waiting on slow windshield-detector cold GPS locks, while keeping multi-level concrete parking decks muted.
@@ -85,11 +90,10 @@ This document outlines the current baseline, upcoming release phases, future fea
 ---
 
 ## Upcoming Queue
-* **Build 122 (`v122.11.21.12`) — Phase 11 Closeout:** Compact Trip Pill ("Thin Nav"), Quick Reroute `+/-` ETA Delta badges, and explicit-mic Voice Alert Recap & Cheat Sheet.
 * **Build 123 (`v123.11.21.13`) — Silent Visual Turn Clarity:** Clearer silent visual turn cues for drivers running muted or low-chime guidance.
 * **Phase 11.23 (`Builds 124–126`) — Optional True 3D Perspective View:** Optional true 3D tilted driving perspective view alongside classic 2D Heading-Up and North-Up modes.
-* **Phase 12 — OBD-II & Vehicle Telemetry:** On-demand Bluetooth OBD-II adapter support, VIN auto-ID, 4-corner TPMS, deeper EV PIDs, silent threshold watchdogs, and parked-only DTC scan/clear with archived CSV history.
-* **Phase 13 — Google Play Store Release:** Official Google Play Store release (`NavigationTemplate` compliance & Closed Testing).
+* **Phase 12 — OBD-II & Vehicle Telemetry (Queued):** On-demand Bluetooth OBD-II adapter support, VIN auto-ID, 4-corner TPMS, deeper EV PIDs, silent threshold watchdogs, and parked-only DTC scan/clear with archived CSV history.
+* **Phase 13 — Google Play Store Release (Queued):** Official Google Play Store release (`NavigationTemplate` compliance & Closed Testing).
 
 ---
 

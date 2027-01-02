@@ -1,6 +1,6 @@
 # RadarHUD Owner's Manual
 
-**Version:** `v121.11.21.11` (Build 121) • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
+**Version:** `v122.11.21.12` (Build 122, `versionCode = 122`, package `com.aistudio.radarhud.v8k2n`) • **Platforms:** Android (8.0+) & Android Auto • **License:** GPL-3.0
 
 RadarHUD is an open-source driving cockpit for Android and Android Auto. It brings your radar detector, navigation, road-control alerts, speed and red-light cameras, and vehicle telemetry into one calm, glanceable screen—so real threats and driving decisions stand out while everyday false alarms stay quiet.
 
@@ -106,17 +106,20 @@ RadarHUD supports two Android Auto layouts:
 | **Active Radar Alert Card** | Mutes that signal (or **DISARM**s an active laser jammer) |
 | **Waze / Road Hazard Banner** | Dismisses and silences that alert (pin stays grayed out on the map until you pass it) |
 | **END TRIP** (on Turn Card) | Ends turn-by-turn guidance while keeping radar and camera monitoring active |
+| **Turn-Card Status Badge** (`<= 5 mph`) | Quick-toggles **Compact Trip Pill ("Thin Nav")** while parked or moving at `<= 5 mph` |
 | **Home / Work Startup Chips** | One-tap route launch when starting a drive (automatically hides the place you're already at) |
-| **Faster Route Offer** | Accepts a TomTom route that saves 3+ minutes (auto-dismisses after 30 seconds) |
+| **Faster Route Offer** | Accepts a faster TomTom route outside your ETA deadband with dynamic top and right-alert clearance (auto-dismisses after 30 seconds) |
 | **Right Rail — Search** | Opens destination search, Favorites (with live ETAs), Recents, and Voice |
-| **Right Rail — Detour / Radar Bands** | Shows **Detour** while navigating (1-tap **Quick Reroute** around traffic or closures) or **Radar Bands** in Free Drive |
+| **Right Rail — Detour / Radar Bands** | Shows **Detour** while navigating (1-tap **Quick Reroute** with signed green `-X min` / amber `+X min` ETA delta badges outside your deadband) or **Radar Bands** in Free Drive |
 | **Right Rail — Settings** | Opens quick car settings (Day/Night, TTS, Map Style, Quiet Filters, BLE Scan) |
 | **REPORT** (bottom-left) | Opens the 2×3 quick-report grid *(only shown if WzSabre is installed)* |
 | **Telemetry Pod** (Enthusiast Mode) | On mid-width screens set to `Both`, tap to swap between G-Force and Altimeter |
 
 ### Navigation, Route Shields & Quick Reroute
 - **Clear Street Names, Cleaner Turn Cards & Highway Shields:** Interstates stay shield-first (`I-287 E`), while US Highways, State Routes, and County Routes show the local street name alongside the shield (`Boston Post Rd • [US-1 N]`, street-first county route shields). Co-signed US/State highway shields (such as `US-9W`) and parenthesized exit/signage tokens are cleaned up automatically while preserving Tappan Zee Bridge naming and parkway **`[EXIT]`** badges. Active navigation updates your current road immediately across turns, speed-limit shifts, and highway ramps, Free Drive automatically refreshes parked starting addresses once you drive more than 75 meters away, fork phrasing is kept clear, and short final arrival legs suppress duplicate back-to-back street echoes while keeping exact destination house numbers visible. Long street names in the **NEXT** and **THEN** preview pills trim cleanly instead of disappearing, and highway traffic slowdowns won't let nearby residential side streets bleed onto your HUD.
-- **Route Overview & Quick Reroute:** Picking a destination shows route alternatives on the map so you can tap a route card or polyline before tapping **Go**. While driving, tap **Detour** on the right rail for a 1-tap **Quick Reroute** around unexpected traffic or closures.
+- **Compact Trip Pill ("Thin Nav") & Per-Mode ETA Deadbands:** Optional under **Settings → HUD, Gauges & Timing** (off by default), Compact Trip Pill collapses the turn card into a calm 1-line pill during steady cruise so more of the map stays open. It wakes back to the full turn card automatically as you approach a turn (with wake hysteresis to prevent threshold flicker), holds the full card for **5 seconds** at the start of every new leg, expands immediately whenever a high-priority alert arrives, can be quick-toggled via the turn-card status badge while parked or at **`<= 5 mph`**, and pairs with **`±2` / `±3` / `±5 min` Quick Reroute / ETA Deadband** chips stored independently for Standard and Enthusiast modes.
+- **Route Overview, Signed `+/-` Quick Reroute Badges & Native AA Handoff:** Picking a destination—or sending one natively through Android Auto (`geo:` / `NAVIGATE` handoff, which starts visual turn guidance immediately while preserving Quiet Ride with **zero** automatic navigation voice prompts)—shows route alternatives on the map with signed green (**`-X min`** faster) and amber (**`+X min`** slower) ETA delta badges outside your chosen deadband (staying neutral inside the deadband). While driving, tap **Detour** on the right rail for a 1-tap **Quick Reroute** with matching signed ETA delta badges, while faster-route prompts automatically maintain dynamic clearance below the top HUD and beside right-side alert cards.
+- **Post-Disconnect Walk Guard & Auto-End:** After disconnecting from Android Auto, walking away on foot (`< 3.5 mph`) freezes off-route walk reroutes and automatically ends any short remaining `< 1.0 mi` foot leg after **3 minutes**—while keeping vehicle-Bluetooth and standalone phone drives active without interruption.
 - **Driver's Route (Enthusiast Mode):** On initial route plans longer than **5 miles**, Enthusiast Mode can automatically look for a more engaging **Twisty / Driver's Route** within sensible detour limits and highlight it with a steering-wheel badge on the route overview.
 - **Speed Auto-Zoom & Auto-Recenter:** The map zooms in automatically for city turns and pulls back on the highway (choose **Tight** or **Wide** highway zoom in **Settings → Navigation & Map**). If you pan or zoom manually, the map automatically recenters after **20 seconds** while moving (or **150 seconds** while stopped).
 - **Instrument Cluster Turn-by-Turn:** On supported vehicles (such as Ford SYNC 4A and modern clusters that support Android Auto cluster projection), upcoming maneuvers, lane guidance, and ETAs project directly behind your steering wheel.
@@ -142,7 +145,7 @@ You can also track **Live (L)**, **Trip 1**, and **Trip 2** peak G-force and ele
 - **Smooth Garage Departures:** Leaving an underground garage without GPS uses your barometer and dead-reckoning to keep breadcrumbs tidy and your street name steady until your first crisp outdoor GPS fix arrives. You can also set an optional **Pin Zone Street Override** on a Favorite if you want a custom label while inside a dead zone.
 
 ### Phone Companion Cockpit & Adaptive Layout
-- **Phones (`< 600 dp`):** 4-tab bottom bar (**Cockpit**, **Map**, **Heatmap**, **Settings**) plus a **More** sheet for **Performance** *(Enthusiast)*, **Garage**, **Devices**, **Co-Pilot**, and **About**.
+- **Phones (`< 600 dp`):** 4-tab bottom bar (**Cockpit**, **Map**, **Heatmap**, **Settings**) plus a **More** sheet for **Performance** *(Enthusiast)*, **Garage**, **Devices**, **Co-Pilot**, and **About** (including the Help Guide and **Voice Commands Cheat Sheet**).
 - **Foldables & Tablets (`>= 600 dp`):** Persistent left-side navigation rail with side-by-side two-column layouts.
 - **Cockpit Highlights:** Live multi-bogey radar cards with 1-tap **Mute** and **Lockout**, a floating **60-second Instant Mute** button, Favorite speed dials, nearby WzSabre alerts, and a **30-trip Saved Trips** history (pin up to **5 trips** to keep them permanently).
 - **Phone Map Highlights & Thermal Saver:** Same turn-by-turn engine as Android Auto, compact **Street / Satellite / Hybrid** toggle, 7-day electric-cyan **Breadcrumbs** toggle, and a floating speed/limit/radar pod. During active Android Auto projection, the phone map automatically enters a thermal saver to keep long drives smooth and cool—tap the **60-second wake** button anytime you want to view the phone map directly.
@@ -194,14 +197,14 @@ Many modern red-light cameras use **MRCD** radar. RadarHUD combines your detecto
 
 ### Heatmap Triage & Manual Road-Control Pins
 Open the **Heatmap** tab on your phone to review your driving history:
-- **Filter by Band & Timeframe:** View historical Ka, K, X, MRCD, and Laser clusters over 7 days, 30 days, 90 days, or All Time. Heatmap defaults to **Radar-Only** for clarity, with an optional **Show Waze on Heatmap** toggle in Settings.
+- **Filter by Band, Timeframe & Source:** View historical Ka, K, X, MRCD, and Laser clusters over 7 days, 30 days, 90 days, or All Time. Heatmap defaults to **Radar-Only** for clarity—hiding the standalone Radar source chip when **Show Waze on Heatmap** is off, and presenting **`All Alerts`** and **`SABRE`** source chips whenever **Show Waze on Heatmap** is enabled in Settings.
 - **Organized Accordions:** Expand **Verified/Manual Road Controls**, **Auto-Mute Suggestions**, or **Mute Zones** and tap any item to jump straight to it on the map. Tap any map cluster to inspect its hit count, frequency breakdown, and direction spread.
 - **Long-Press to Add or Hide Pins:** Zoom in close on the Heatmap (`16.5×` or closer) and **long-press** any intersection to manually add a Traffic Light, Stop Sign, or Camera pin—or hide an inaccurate one (with a confirmation prompt before deleting and ignoring).
 
 ### Optional WzSabre Crowd Alerts
 If you have the separate **WzSabre (v2.3+)** companion app installed on your phone, RadarHUD receives live crowd-sourced **Police**, **Speed Trap**, **Crash**, **Hazard**, **Roadwork**, **Weather**, and **Traffic Jam** alerts locally on-device:
 - **Zero-Clutter When Not Installed:** If WzSabre isn't installed, the Android Auto `REPORT` button hides automatically with zero errors.
-- **Corridor Filtering & Voting:** Only alerts ahead of you along your road trigger banners and voice callouts. Confirm (**Still There**) or clear (**Not There**) alerts from Cockpit, Android Auto Quick Actions, or by voice. Dismissed pins stay grayed out on the map until you pass them.
+- **Corridor Filtering, Speed-Tier Hysteresis & Voting:** Crowd polling uses **`±2 mph` speed-tier hysteresis** so cruising near a speed boundary stays smooth, and only alerts ahead of you along your road trigger banners and voice callouts. Confirm (**Still There**) or clear (**Not There**) alerts from Cockpit, Android Auto Quick Actions, or by voice. Dismissed pins stay grayed out on the map until you pass them.
 - **Correlated Threats:** When a crowd Police/Speed Trap report lines up with a live radar hit, RadarHUD upgrades the callout to a confirmed correlated threat.
 - **Custom Filters:** Toggle each of the 7 Waze categories individually under **Settings → Cameras & WzSabre → Waze Filters** *(Stopped Car on Shoulder defaults to OFF)*.
 
@@ -248,18 +251,20 @@ Open **Garage → Cockpit Themes** to customize your look and audio cues:
 - **Built-In Themes:** Includes **Default**, **Retro**, **Outrun**, **Clean EV**, and the Enthusiast **Pit Wall** motorsport theme (with 5 race classes, 27 team liveries, custom car numbers `0–99`, and race-engineer voice callouts—you can keep your regular Garage car avatar if you prefer).
 - **Custom `.zip` Theme Packs:** Import up to **10 community `.zip` theme packs** with custom colors, typography, vehicle sprites, and short audio cues. Themes never modify your saved Garage profiles and can never override critical threat colors. See [`THEME_SPEC.md`](THEME_SPEC.md) for creating your own packs.
 
-### Hands-Free Voice Commands
-Trigger voice control from the Phone Map, Android Auto Search, or Android Auto Quick Actions. Commands run locally first for instant response, and Android Auto voice status banners auto-dismiss cleanly after 4 seconds:
+### Push-to-Talk Voice Commands & `< 8 s` Alert Recap
+Tap the explicit push-to-talk mic button on the Phone Map / Cockpit, Android Auto Search, or Android Auto Quick Actions (never always-on hotword listening). Commands run locally first for instant response, Android Auto voice status banners auto-dismiss cleanly after 4 seconds, and a full **Voice Commands Cheat Sheet** card is built right into **More → About**:
 
 | Goal | Example Phrases |
 | :--- | :--- |
 | **Mute / Unmute** | `"mute"`, `"mute radar"`, `"quiet"`, `"unmute"`, `"resume radar"` |
 | **Lockout False Alert** | `"lockout"`, `"mark false"`, `"false alert"` *(K/X/MRCD only; Ka & Laser are safely refused)* |
+| **5-Minute Alert Recap (`< 8 s`)** | `"what did I miss"`, `"alert recap"`, `"recent alerts"`, `"missed alerts"` *(summarizes up to 3 recent alerts from the past 5 minutes in under 8 seconds; immediately preempted if a live radar or laser alert arrives)* |
 | **Vote on Road Alert** | `"still there"`, `"confirm police"`, `"not there"`, `"all clear"` |
 | **Report Police** | `"report police"`, `"report speed trap"` *(requires WzSabre)* |
 | **Drop User Mark** | `"user mark"`, `"drop mark"` *(Uniden R4/R8/R9)* |
-| **Navigation** | 14 direct phrases (`"navigate to <place>"`, `"go to ..."`, `"take me to ..."`, `"directions to ..."`, `"route to ..."`, `"destination ..."`, `"set course for ..."`, `"beam me to ..."`, `"plot a course to ..."`, `"teleport me to ..."`, `"launch control to ..."`, `"engage warp drive to ..."`, `"let's cruise to ..."`, `"punch it to ..."`), plus `"nearest"` / `"closest"` place searches with any phrase, `"find nearest <place>"`, `"stop route"`, `"cancel navigation"` |
-| **Summaries & Trips** | `"threat summary"`, `"brief me"`, `"save trip"`, `"end trip"` |
+| **Switch Cockpit Theme** | `"switch theme to <name>"`, `"change theme to <name>"`, `"use <name> theme"` *(switches among themes available in your active driver mode)* |
+| **Navigation & AA Handoff** | 14 direct phrases (`"navigate to <place>"`, `"go to ..."`, `"take me to ..."`, `"directions to ..."`, `"route to ..."`, `"destination ..."`, `"set course for ..."`, `"beam me to ..."`, `"plot a course to ..."`, `"teleport me to ..."`, `"launch control to ..."`, `"engage warp drive to ..."`, `"let's cruise to ..."`, `"punch it to ..."`), `"nearest"` / `"closest"` place searches with any phrase, `"find nearest <place>"`, `"stop route"`, `"cancel navigation"`, plus native Android Auto `geo:` / `NAVIGATE` destination handoff *(zero automatic navigation voice prompts)* |
+| **Summaries, Trips & Help** | `"what can I say"`, `"voice commands"`, `"voice help"`, `"threat summary"`, `"brief me"`, `"save trip"`, `"end trip"` |
 | **AI Co-Pilot** | Any other natural question *(when a Gemini API key is configured)* |
 
 ### Settings Quick Reference (10 Accordions)
@@ -269,7 +274,7 @@ All settings live in 10 collapsible sections (stacked on phones, 5+5 columns on 
 3. **Lockouts & Garage Zones** — Manage active GPS lockouts and saved Garage Mute Zones (including which bands mute inside saved garages).
 4. **Audio & Voice** — Spoken TTS alerts, audio ducking, synthesized alert tones, Volume Key Quick Mute, and voice command controls.
 5. **Navigation & Map** — Map style (`Street / Satellite / Hybrid`), Orientation, Speed Auto-Zoom (`Tight / Wide`), Route Avoidances, Enthusiast Driver's Route, Live Traffic, Weather Radar, and ADS-B Aerial Patrol.
-6. **HUD, Gauges & Timing** — Android Auto top HUD text size, Altitude pill, Telemetry Gauge Slot (`None / G-Force / Altimeter / Both`), G-meter comet tail, IO Ka ghost tail, and Headlight / Cluster TBT options.
+6. **HUD, Gauges & Timing** — **Compact Trip Pill (Thin Nav)** toggle, **`±2 / ±3 / ±5 min` Quick Reroute / ETA Deadband** chips, Android Auto top HUD text size, Altitude pill, Telemetry Gauge Slot (`None / G-Force / Altimeter / Both`), G-meter comet tail, IO Ka ghost tail, and Headlight / Cluster TBT options.
 7. **Cameras & WzSabre** — Speed & Red-Light Camera alerts, regional camera sync (`25 / 50 / 100 mi`), and the **Waze Filters** sub-menu.
 8. **Road Controls** — Upcoming Traffic Lights & Stop Signs (`10 / 15 / 25 mi` radius), Directional Stop-Sign Auto-Ignore, 7-day Wi-Fi refresh, and **Sync Now**.
 9. **API Keys & Services** — Optional encrypted TomTom, Gemini, and custom API keys plus live service health badges.
