@@ -50,7 +50,8 @@ data class ThinNavMemory(
     val isApproachLatched: Boolean = false,
     val newLegHoldUntilElapsedMs: Long = 0L,
     val lastThinNavEnabled: Boolean = false,
-    val lastCorridorSwapGeneration: Long = 0L
+    val lastCorridorSwapGeneration: Long = 0L,
+    val lastSilentAtomicSwapGeneration: Long = 0L
 )
 
 /**
@@ -239,7 +240,8 @@ object ThinNavStateMachine {
         corridorSwapGeneration: Long = previous.lastCorridorSwapGeneration,
         isAtomicMultiRouteSwapTick: Boolean = false,
         isManualQuickRerouteCycleTick: Boolean = false,
-        nowElapsedMs: Long = 0L
+        nowElapsedMs: Long = 0L,
+        silentAtomicSwapGeneration: Long = previous.lastSilentAtomicSwapGeneration
     ): ThinNavEvaluation {
         val deadband = ThinNavEtaDeadbandMinutes.fromMinutes(etaDeadbandMinutes)
         val (wakeThresholdMiles, sleepThresholdMiles) = resolveWakeAndSleepThresholdsMiles(
@@ -260,7 +262,8 @@ object ThinNavStateMachine {
                 isApproachLatched = false,
                 newLegHoldUntilElapsedMs = 0L,
                 lastThinNavEnabled = thinNavEnabled,
-                lastCorridorSwapGeneration = corridorSwapGeneration
+                lastCorridorSwapGeneration = corridorSwapGeneration,
+                lastSilentAtomicSwapGeneration = silentAtomicSwapGeneration
             )
             return ThinNavEvaluation(
                 state = ThinNavHudState.OFF_FULL_CARD,
@@ -278,16 +281,19 @@ object ThinNavStateMachine {
             ?: "ACTIVE_ROUTE"
 
         val distanceMiles = resolveManeuverDistanceMiles(navState)
+        val isSilentSwapEvent = isAtomicMultiRouteSwapTick ||
+            (previous.activeStepSemanticKey != null &&
+                silentAtomicSwapGeneration != previous.lastSilentAtomicSwapGeneration)
         val isGenuineStepOrCorridorAdvance = previous.lastThinNavEnabled &&
             previous.activeStepSemanticKey != null &&
             (resolvedStepKey != previous.activeStepSemanticKey ||
                 corridorSwapGeneration != previous.lastCorridorSwapGeneration) &&
-            !isAtomicMultiRouteSwapTick
+            !isSilentSwapEvent
 
         val carryApproachLatch = previous.lastThinNavEnabled &&
             previous.isApproachLatched &&
             !isGenuineStepOrCorridorAdvance &&
-            (isAtomicMultiRouteSwapTick || previous.activeStepSemanticKey != null)
+            (isSilentSwapEvent || previous.activeStepSemanticKey != null)
 
         val nextApproachLatched = if (carryApproachLatch) {
             distanceMiles <= sleepThresholdMiles
@@ -336,7 +342,8 @@ object ThinNavStateMachine {
             isApproachLatched = nextApproachLatched,
             newLegHoldUntilElapsedMs = nextHoldUntilElapsedMs,
             lastThinNavEnabled = true,
-            lastCorridorSwapGeneration = corridorSwapGeneration
+            lastCorridorSwapGeneration = corridorSwapGeneration,
+            lastSilentAtomicSwapGeneration = silentAtomicSwapGeneration
         )
 
         return ThinNavEvaluation(

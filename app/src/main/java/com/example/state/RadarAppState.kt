@@ -496,6 +496,9 @@ object RadarAppState {
     private val _corridorSwapGeneration = MutableStateFlow(0L)
     val corridorSwapGeneration: StateFlow<Long> = _corridorSwapGeneration.asStateFlow()
 
+    private val _silentAtomicSwapGeneration = MutableStateFlow(0L)
+    val silentAtomicSwapGeneration: StateFlow<Long> = _silentAtomicSwapGeneration.asStateFlow()
+
     private val _lastRouteUpdateWasSilentAtomicSwap = MutableStateFlow(false)
     val lastRouteUpdateWasSilentAtomicSwap: StateFlow<Boolean> =
         _lastRouteUpdateWasSilentAtomicSwap.asStateFlow()
@@ -4574,19 +4577,45 @@ object RadarAppState {
 
     /**
      * Marks a Build 108 preserved-primary outdoor multi-route upgrade (`shouldSwapPrimary == false`)
-     * without incrementing [corridorSwapGeneration].
+     * by setting [lastRouteUpdateWasSilentAtomicSwap] to `true` and atomically incrementing
+     * [silentAtomicSwapGeneration] without incrementing [corridorSwapGeneration].
      */
-    fun markSilentAtomicMultiRouteSwap() {
-        synchronized(corridorSwapFenceLock) {
+    fun markSilentAtomicMultiRouteSwap(): Long {
+        val nextGeneration = synchronized(corridorSwapFenceLock) {
             _lastRouteUpdateWasSilentAtomicSwap.value = true
+            val next = _silentAtomicSwapGeneration.value + 1L
+            _silentAtomicSwapGeneration.value = next
+            next
         }
         _lastRouteUpdateWasSilentAtomicSwapLiveData.setOrPost(true)
+        return nextGeneration
     }
 
-    private fun resetCorridorSwapFence() {
+    /**
+     * Clears [lastRouteUpdateWasSilentAtomicSwap] to `false` on subsequent normal location and
+     * step ticks while keeping [silentAtomicSwapGeneration] monotonic.
+     */
+    fun clearSilentAtomicMultiRouteSwap() {
+        val wasLatched = synchronized(corridorSwapFenceLock) {
+            if (!_lastRouteUpdateWasSilentAtomicSwap.value) {
+                false
+            } else {
+                _lastRouteUpdateWasSilentAtomicSwap.value = false
+                true
+            }
+        }
+        if (wasLatched) {
+            _lastRouteUpdateWasSilentAtomicSwapLiveData.setOrPost(false)
+        }
+    }
+
+    private fun resetCorridorSwapFence(resetSilentSwapGeneration: Boolean = false) {
         synchronized(corridorSwapFenceLock) {
             _lastRouteUpdateWasSilentAtomicSwap.value = false
             _corridorSwapGeneration.value = 0L
+            if (resetSilentSwapGeneration) {
+                _silentAtomicSwapGeneration.value = 0L
+            }
         }
         _lastRouteUpdateWasSilentAtomicSwapLiveData.setOrPost(false)
         _corridorSwapGenerationLiveData.setOrPost(0L)
@@ -6821,7 +6850,7 @@ object RadarAppState {
             _aaViewportDiagnostics.value = null
         }
         clearCarVerticalAnchorPreview()
-        resetCorridorSwapFence()
+        resetCorridorSwapFence(resetSilentSwapGeneration = true)
         clearQuickRerouteCandidateDelta()
         clearQuickRerouteCycleDeltaNotice()
         clearAlertRecapEvents()

@@ -2742,14 +2742,9 @@ object NavigatorHolder {
             originCoord = origin,
             selectedIndex = activeAlternativeIndex
         )
-        RadarAppState.markSilentAtomicMultiRouteSwap()
-        RadarAppState.updatePassedPolylineIndex(passedPolylineIndex)
-        RadarAppState.updateRouteAlternatives(resolution.alternativePlans, activeAlternativeIndex)
 
         val steps = refreshedPrimary.steps
         val safeStepIdx = if (steps.isEmpty()) 0 else activeStepIndex.coerceIn(0, steps.lastIndex)
-        RadarAppState.updateActiveRouteStepState(refreshedPrimary, safeStepIdx)
-
         val prevNav = RadarAppState.activeNavigationState.value
         val prevPreview = RadarAppState.navStepPreview.value
         val activeStep = steps.getOrNull(safeStepIdx)
@@ -2850,8 +2845,12 @@ object NavigatorHolder {
             activeStepPreview = updatedPreview,
             nowEpochMs = nowMs
         )
-        RadarAppState.updateActiveNavigationState(atomicNavState)
+        RadarAppState.markSilentAtomicMultiRouteSwap()
+        RadarAppState.updatePassedPolylineIndex(passedPolylineIndex)
+        RadarAppState.updateActiveRouteStepState(refreshedPrimary, safeStepIdx)
         RadarAppState.updateNavStepPreview(updatedPreview)
+        RadarAppState.updateActiveNavigationState(atomicNavState)
+        RadarAppState.updateRouteAlternatives(resolution.alternativePlans, activeAlternativeIndex)
         publishRoutingFallbackNoticeForPlan(
             plan = refreshedPrimary,
             usedOsrmFallback = usedOsrmFallback,
@@ -6447,6 +6446,7 @@ object NavigatorHolder {
             val emptyStepsCurrentRoad = RadarAppState.currentRoadName.value?.let { raw ->
                 if (allowEmptyStepsFinalApproachHouse) raw else AddressDisplayFormatter.stripHouseNumber(raw)
             }
+            RadarAppState.clearSilentAtomicMultiRouteSwap()
             RadarAppState.updateActiveNavigationState(
                 ActiveNavigationState.fromRoute(
                     destination = plan.destination,
@@ -6665,11 +6665,11 @@ object NavigatorHolder {
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() && !AddressDisplayFormatter.isUncommittedPlaceholderStreet(it) }
             }
+            val currentStep = steps.getOrNull(idx) ?: return
+            RadarAppState.clearSilentAtomicMultiRouteSwap()
             if (RadarAppState.activeRoutePlan.value !== plan || RadarAppState.activeRouteStepIndex.value != idx) {
                 RadarAppState.updateActiveRouteStepState(plan, idx)
             }
-
-            val currentStep = steps.getOrNull(idx) ?: return
             val onRoutePolyline = guardedProjection != null &&
                 guardedProjection.lateralMeters <= OFF_ROUTE_THRESHOLD_METERS
             val currentStepOffsetMeters: Double? = currentStep.routeOffsetMeters
@@ -7006,6 +7006,7 @@ object NavigatorHolder {
                     lastNavCommittedHeadingDeg = vehicleBearingDeg
                 }
             }
+            RadarAppState.clearSilentAtomicMultiRouteSwap()
             RadarAppState.updateActiveNavigationState(
                 ActiveNavigationState.fromRoute(
                     destination = plan.destination,

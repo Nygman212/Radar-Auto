@@ -5108,7 +5108,8 @@ internal class RadarNavHudBinder(
                 isApproachLatched = false,
                 newLegHoldUntilElapsedMs = 0L,
                 lastThinNavEnabled = currentSettings.thinNavEnabled,
-                lastCorridorSwapGeneration = RadarAppState.corridorSwapGeneration.value
+                lastCorridorSwapGeneration = RadarAppState.corridorSwapGeneration.value,
+                lastSilentAtomicSwapGeneration = RadarAppState.silentAtomicSwapGeneration.value
             )
             if (playCompliant) {
                 stopStartupChipsTimeoutLoop()
@@ -5195,9 +5196,9 @@ internal class RadarNavHudBinder(
             redLightCameraAlertsEnabled = currentSettings.redLightCameraAlertsEnabled,
             hasHighPriorityCrowdAlert = computeCurrentThinNavHighPriorityCrowdAlert(activeCameraAlert),
             corridorSwapGeneration = RadarAppState.corridorSwapGeneration.value,
-            isAtomicMultiRouteSwapTick = RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value,
             isManualQuickRerouteCycleTick = manualCycleTick,
-            nowElapsedMs = nowElapsedMs
+            nowElapsedMs = nowElapsedMs,
+            silentAtomicSwapGeneration = RadarAppState.silentAtomicSwapGeneration.value
         )
         thinNavMemory = thinNavEval.nextMemory
         cancelThinNavHoldExpiry()
