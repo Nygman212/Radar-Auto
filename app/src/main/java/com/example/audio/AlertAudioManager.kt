@@ -13,6 +13,8 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.example.service.TrafficCameraAlertEngine
 import com.example.service.VoiceAlertPolicy
+import com.example.state.AlertRecapEvent
+import com.example.state.AlertRecapKind
 import com.example.state.GeoLockoutRule
 import com.example.state.LowLevelAlertPolicy
 import com.example.state.RadarAppState
@@ -32,6 +34,7 @@ import com.example.uniden.RadarSignalIntelligence
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Handles spoken Text-to-Speech radar and road hazard alerts with transient audio focus ducking
@@ -483,7 +486,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         val radarBand: RadarBand? = null,
         val exemptFromStandaloneCue: Boolean = false,
         val onComplete: (() -> Unit)? = null,
-        val onCancel: (() -> Unit)? = onComplete
+        val onCancel: (() -> Unit)? = null
     )
 
     private data class UtteranceCompletion(
@@ -511,6 +514,12 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     private val utteranceCallbacks = ConcurrentHashMap<String, UtteranceCompletion>()
     private val pendingQueue = ArrayDeque<PendingSpeech>()
     @Volatile private var lastGeigerTickAtMs: Long = 0L
+    @Volatile private var activePreemptibleRecapSession: Boolean = false
+    private val recapSessionSeq = AtomicLong(0L)
+    @Volatile private var activeRecapSessionId: Long = 0L
+
+    internal val isPreemptibleRecapActiveForTest: Boolean
+        get() = activePreemptibleRecapSession
 
     private val focusWatchdogRunnable = Runnable {
         onAudioFocusWatchdogTimeout()
@@ -577,11 +586,14 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             flushPendingQueue()
         } else {
             Log.w(TAG, "TTS init failed: status=$status")
-            synchronized(pendingQueue) {
-                val dropped = pendingQueue.toList()
+            activePreemptibleRecapSession = false
+            activeRecapSessionId = 0L
+            val dropped = synchronized(pendingQueue) {
+                val copy = pendingQueue.toList()
                 pendingQueue.clear()
-                dropped.forEach { it.onComplete?.invoke() }
+                copy
             }
+            dropped.forEach { runCatching { it.onCancel?.invoke() } }
             maybeAbandonFocusIfIdle()
         }
     }
@@ -697,6 +709,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             isStandaloneLockoutZoneMuted(alert.band) ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
         ) return
+        preemptActiveRecapAtZeroMs("RADAR_ALERT")
         val settings = RadarAppState.settings.value
         val useTone = settings.alertTonesEnabled
         val channel19Active = isChannel19VoiceActive()
@@ -796,6 +809,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             isStandaloneLockoutZoneMuted() ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
         ) return
+        preemptActiveRecapAtZeroMs("SABRE_ALERT")
         val settings = RadarAppState.settings.value
         val useTone = settings.alertTonesEnabled
         val channel19Active = isChannel19VoiceActive()
@@ -855,6 +869,20 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         nowMs: Long = System.currentTimeMillis()
     ) {
         if (!target.isLikelyLawEnforcementOrbit) return
+        val key = target.icao24.trim().ifBlank { target.callsign.trim() }.ifBlank { "le_aircraft" }
+        pruneExpiredEntries(announcedAircraftIds, nowMs, AERIAL_COOLDOWN_MS * 2L)
+        val last = announcedAircraftIds[key]
+        if (last != null && (nowMs - last) < AERIAL_COOLDOWN_MS) return
+
+        RadarAppState.recordAlertRecapEvent(
+            AlertRecapEvent(
+                id = "aerial_$key",
+                kind = AlertRecapKind.AERIAL_PATROL,
+                roadName = RadarAppState.currentRoadName.value?.trim().orEmpty(),
+                timestampMs = nowMs
+            )
+        )
+
         val settings = RadarAppState.settings.value
         val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
             currentSpeedMph = RadarAppState.currentSpeedMph.value,
@@ -866,11 +894,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             RadarAppState.isInstantMuteActive(nowMs) ||
             isStandaloneLockoutZoneMuted()
         ) return
-        val key = target.icao24.trim().ifBlank { target.callsign.trim() }.ifBlank { "le_aircraft" }
-        pruneExpiredEntries(announcedAircraftIds, nowMs, AERIAL_COOLDOWN_MS * 2L)
-        val last = announcedAircraftIds[key]
-        if (last != null && (nowMs - last) < AERIAL_COOLDOWN_MS) return
         announcedAircraftIds[key] = nowMs
+        preemptActiveRecapAtZeroMs("AERIAL_PATROL")
 
         val channel19Active = isChannel19VoiceActive()
         val spoken = formatAerialPatrolSpeech(
@@ -1262,6 +1287,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     private fun onAudioFocusWatchdogTimeout() {
         if (!hasAudioFocus.get()) return
         Log.w(TAG, "Audio focus watchdog triggered after ${AUDIO_FOCUS_WATCHDOG_TIMEOUT_MS}ms; forcing focus release")
+        activePreemptibleRecapSession = false
+        activeRecapSessionId = 0L
         cancelAllCueLeases()
         activeUtteranceIds.clear()
         val pendingCallbacks = utteranceCallbacks.values.toList()
@@ -1290,18 +1317,99 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
      * Immediately stops active TTS playback and drains queued speech (used by 30s Instant Mute).
      */
     fun silenceRadarSpeech() {
-        synchronized(pendingQueue) {
-            pendingQueue.forEach { it.onComplete?.invoke() }
+        activePreemptibleRecapSession = false
+        activeRecapSessionId = 0L
+        val droppedPending = synchronized(pendingQueue) {
+            val copy = pendingQueue.toList()
             pendingQueue.clear()
+            copy
         }
+        droppedPending.forEach { runCatching { it.onCancel?.invoke() } }
         cancelAllCueLeases()
         AlertToneSynthesizer.stopActiveTone()
         activeUtteranceIds.clear()
         val callbacks = utteranceCallbacks.values.toList()
         utteranceCallbacks.clear()
-        callbacks.forEach { runCatching { it.onCancel() } }
         runCatching { tts?.stop() }
+        callbacks.forEach { runCatching { it.onCancel() } }
         abandonFocus()
+    }
+
+    /**
+     * Speaks a hands-free 5-minute alert recap or voice-help prompt in a dedicated preemptible
+     * session (`queueFlush = true`, `exemptFromStandaloneCue = true`) so any incoming live
+     * radar, camera, Waze, or aerial alert cuts off TTS immediately at 0 ms via
+     * [preemptActiveRecapAtZeroMs] before playing its alert tone.
+     */
+    fun speakPreemptibleRecap(
+        message: String,
+        onComplete: (() -> Unit)? = null,
+        onCancel: (() -> Unit)? = null
+    ) {
+        if (activePreemptibleRecapSession) {
+            preemptActiveRecapAtZeroMs("SUPERSEDED_RECAP")
+        }
+        val clean = message.trim()
+        if (clean.isEmpty()) {
+            onComplete?.invoke()
+            maybeAbandonFocusIfIdle()
+            return
+        }
+        val sessionId = recapSessionSeq.incrementAndGet()
+        activeRecapSessionId = sessionId
+        activePreemptibleRecapSession = true
+        val terminated = AtomicBoolean(false)
+        val clearSessionIfCurrent = {
+            if (activeRecapSessionId == sessionId) {
+                activePreemptibleRecapSession = false
+                activeRecapSessionId = 0L
+            }
+        }
+        speak(
+            message = clean,
+            queueFlush = true,
+            isAlertSpeech = false,
+            bypassMute = true,
+            allowDucking = false,
+            isChannel19Prompt = false,
+            exemptFromStandaloneCue = true,
+            onComplete = {
+                if (terminated.compareAndSet(false, true)) {
+                    clearSessionIfCurrent()
+                    onComplete?.invoke()
+                }
+            },
+            onCancel = {
+                if (terminated.compareAndSet(false, true)) {
+                    clearSessionIfCurrent()
+                    onCancel?.invoke()
+                }
+            }
+        )
+    }
+
+    /**
+     * Cuts off active TTS immediately (`0 ms` preemption) STRICTLY when a preemptible recap/help
+     * session ([activePreemptibleRecapSession]) is active, invoking `onCancel` without ever
+     * truncating active live radar/Laser/camera/Waze speech on secondary alerts.
+     */
+    internal fun preemptActiveRecapAtZeroMs(reason: String = "LIVE_ALERT"): Boolean {
+        if (!activePreemptibleRecapSession) return false
+        activePreemptibleRecapSession = false
+        activeRecapSessionId = 0L
+        val droppedPending = synchronized(pendingQueue) {
+            val copy = pendingQueue.toList()
+            pendingQueue.clear()
+            copy
+        }
+        activeUtteranceIds.clear()
+        val callbacks = utteranceCallbacks.values.toList()
+        utteranceCallbacks.clear()
+        runCatching { tts?.stop() }
+        droppedPending.forEach { runCatching { it.onCancel?.invoke() } }
+        callbacks.forEach { runCatching { it.onCancel() } }
+        maybeAbandonFocusIfIdle()
+        return true
     }
 
     /**
@@ -1374,6 +1482,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         ) {
             return false
         }
+        preemptActiveRecapAtZeroMs("TRAFFIC_CAMERA")
         val spoken = formatCameraSpeech(
             label = camera.type.label,
             isRedLightCamera = camera.type == TrafficCameraType.RED_LIGHT_CAMERA,
@@ -1388,7 +1497,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         queueFlush: Boolean = false,
         isThreatAlert: Boolean = false,
         onComplete: (() -> Unit)? = null,
-        exemptFromStandaloneCue: Boolean = false
+        exemptFromStandaloneCue: Boolean = false,
+        onCancel: (() -> Unit)? = null
     ) {
         speak(
             message = message,
@@ -1398,7 +1508,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             allowDucking = isThreatAlert,
             isChannel19Prompt = isThreatAlert && isChannel19VoiceActive(),
             exemptFromStandaloneCue = exemptFromStandaloneCue,
-            onComplete = onComplete
+            onComplete = onComplete,
+            onCancel = onCancel
         )
     }
 
@@ -1411,7 +1522,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         isChannel19Prompt: Boolean = isAlertSpeech && isChannel19VoiceActive(),
         radarBand: RadarBand? = null,
         exemptFromStandaloneCue: Boolean = false,
-        onComplete: (() -> Unit)? = null
+        onComplete: (() -> Unit)? = null,
+        onCancel: (() -> Unit)? = null
     ) {
         val clean = message.trim()
         if (clean.isEmpty()) {
@@ -1461,7 +1573,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 signalBars = 5
             ) {
                 if (lease.cancelled.get()) {
-                    onComplete?.invoke()
+                    onCancel?.invoke()
                     releaseCueLease(lease)
                     return@playPatternAsync
                 }
@@ -1484,7 +1596,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                         allowDucking = allowDucking,
                         radarBand = radarBand,
                         exemptFromStandaloneCue = effectiveExemptFromStandaloneCue,
-                        onComplete = onComplete
+                        onComplete = onComplete,
+                        onCancel = onCancel
                     )
                 }
                 releaseCueLease(lease)
@@ -1561,7 +1674,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                         if (!preLease.cancelled.get()) {
                             postCueCompletion?.invoke()
                         } else {
-                            onComplete?.invoke()
+                            onCancel?.invoke()
                         }
                         releaseCueLease(preLease)
                     }
@@ -1584,7 +1697,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                     audioAttributes = navAudioAttributes
                 ) {
                     if (preLease.cancelled.get()) {
-                        onComplete?.invoke()
+                        onCancel?.invoke()
                         releaseCueLease(preLease)
                         return@playThemeCueAsync
                     }
@@ -1606,7 +1719,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                             radarBand = radarBand,
                             exemptFromStandaloneCue = effectiveExemptFromStandaloneCue,
                             onComplete = postCueCompletion,
-                            onCancel = onComplete
+                            onCancel = onCancel
                         )
                     }
                     releaseCueLease(preLease)
@@ -1623,7 +1736,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 radarBand = radarBand,
                 exemptFromStandaloneCue = effectiveExemptFromStandaloneCue,
                 onComplete = postCueCompletion,
-                onCancel = onComplete
+                onCancel = onCancel
             )
             return
         }
@@ -1636,7 +1749,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             allowDucking = allowDucking,
             radarBand = radarBand,
             exemptFromStandaloneCue = effectiveExemptFromStandaloneCue,
-            onComplete = onComplete
+            onComplete = onComplete,
+            onCancel = onCancel
         )
     }
 
@@ -1649,7 +1763,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         radarBand: RadarBand? = null,
         exemptFromStandaloneCue: Boolean = false,
         onComplete: (() -> Unit)?,
-        onCancel: (() -> Unit)? = onComplete
+        onCancel: (() -> Unit)? = null
     ) {
         val settings = RadarAppState.settings.value
         if (!ttsReady) {
@@ -1723,7 +1837,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         queueFlush: Boolean,
         duckAudio: Boolean,
         onComplete: (() -> Unit)? = null,
-        onCancel: (() -> Unit)? = onComplete
+        onCancel: (() -> Unit)? = null
     ) {
         val chunks = buildSpeechChunksForKaPronunciation(message)
         if (chunks.isEmpty()) {
@@ -1816,6 +1930,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun shutdown() {
+        activePreemptibleRecapSession = false
+        activeRecapSessionId = 0L
         synchronized(pendingQueue) {
             pendingQueue.forEach { it.onCancel?.invoke() }
             pendingQueue.clear()

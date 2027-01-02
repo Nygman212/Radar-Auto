@@ -14,6 +14,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.example.auto.QuickRerouteDeltaBadge
+import com.example.auto.QuickRerouteDeltaFormatter
 import com.example.sabre.AheadFilter
 import com.example.state.ActiveNavigationState
 import com.example.state.FasterRouteOffer
@@ -196,6 +198,9 @@ object NavigatorHolder {
     private const val HEADING_VARIANCE_MAX_SAMPLES = 6
     private const val DEAD_RECKONING_ORIGIN_MAX_AGE_MS = 15_000L
     internal const val STATIONARY_REROUTE_MIN_SPEED_MPH = 3.0
+    internal const val POCKET_WALK_REROUTE_FREEZE_MAX_SPEED_MPH: Double = 3.5
+    internal const val POST_DISCONNECT_AUTO_END_TIMEOUT_MS: Long = 180_000L
+    internal const val POST_DISCONNECT_CAMPUS_RADIUS_METERS: Double = 1_609.34
     private const val OFF_ROUTE_LIVE_MAX_ACCURACY_METERS = 100.0f
     internal const val MULTIPATH_JUMP_METERS = 25.0
     internal const val MULTIPATH_JUMP_COOLDOWN_MS = 5_000L
@@ -348,6 +353,16 @@ object NavigatorHolder {
 
     @Volatile
     private var rerouteInFlight: Boolean = false
+
+    @Volatile
+    private var isPostVehicleDisconnectPocketWalk: Boolean = false
+
+    @Volatile
+    private var lastLoggedClearedFinalStepKey: String? = null
+
+    internal fun updatePostVehicleDisconnectState(disconnected: Boolean) {
+        isPostVehicleDisconnectPocketWalk = disconnected
+    }
 
     @Volatile
     private var lastTrafficReevalAtMs: Long = 0L
@@ -1287,7 +1302,7 @@ object NavigatorHolder {
         }
     }
 
-    private fun recordRejectedCorridor(
+    internal fun recordRejectedCorridor(
         plan: OpenRoutePlan?,
         origin: LatLngPoint,
         nowMs: Long = System.currentTimeMillis()
@@ -1301,9 +1316,12 @@ object NavigatorHolder {
                 originCoord = origin
             )
         }
+        if (RadarAppState.routeAlternatives.value.size > 1) {
+            RadarAppState.refreshQuickRerouteCandidateDeltaFromCurrentState()
+        }
     }
 
-    private fun isCorridorFingerprintRejected(
+    internal fun isCorridorFingerprintRejected(
         fingerprint: String,
         nowMs: Long = System.currentTimeMillis(),
         currentOrigin: LatLngPoint? = null
@@ -1315,9 +1333,63 @@ object NavigatorHolder {
     }
 
     internal fun clearRejectedCorridors() {
-        synchronized(rejectedCorridorFingerprints) {
+        val hadEntries = synchronized(rejectedCorridorFingerprints) {
+            val nonEmpty = rejectedCorridorFingerprints.isNotEmpty()
             rejectedCorridorFingerprints.clear()
+            nonEmpty
         }
+        if (hadEntries && RadarAppState.routeAlternatives.value.size > 1) {
+            RadarAppState.refreshQuickRerouteCandidateDeltaFromCurrentState()
+        }
+    }
+
+    private fun resolveOriginForRejectedCorridorPruning(nowMs: Long): LatLngPoint? {
+        return resolveStrictLiveOrigin(nowMs = nowMs)
+            ?: RadarAppState.currentLocation.value
+                ?.takeIf { isValidCoordinate(it.latitude, it.longitude) }
+                ?.let { LatLngPoint(it.latitude, it.longitude) }
+    }
+
+    internal fun resolveNextAlternativeRouteIndex(
+        alternatives: List<OpenRoutePlan> = alternativePlans,
+        activeIndex: Int = activeAlternativeIndex,
+        nowMs: Long = System.currentTimeMillis(),
+        currentOrigin: LatLngPoint? = resolveOriginForRejectedCorridorPruning(nowMs)
+    ): Int? {
+        return QuickRerouteDeltaFormatter.resolveNextCandidateIndex(
+            alternatives = alternatives,
+            activeIndex = activeIndex,
+            isCandidateEligible = { _, candidate ->
+                !isCorridorFingerprintRejected(
+                    fingerprint = computeRouteCorridorFingerprint(candidate),
+                    nowMs = nowMs,
+                    currentOrigin = currentOrigin
+                )
+            }
+        )
+    }
+
+    internal fun evaluateCandidateDeltaForAlternatives(
+        alternatives: List<OpenRoutePlan> = alternativePlans,
+        activeIndex: Int = activeAlternativeIndex,
+        fallbackBaselineSeconds: Int = 0,
+        deadbandMinutes: Int = RadarAppState.settings.value.clampedThinNavEtaDeadbandMinutes,
+        nowMs: Long = System.currentTimeMillis(),
+        currentOrigin: LatLngPoint? = resolveOriginForRejectedCorridorPruning(nowMs)
+    ): QuickRerouteDeltaBadge? {
+        return QuickRerouteDeltaFormatter.evaluateNextCandidateDelta(
+            alternatives = alternatives,
+            activeIndex = activeIndex,
+            fallbackBaselineSeconds = fallbackBaselineSeconds,
+            deadbandMinutes = deadbandMinutes,
+            isCandidateEligible = { _, candidate ->
+                !isCorridorFingerprintRejected(
+                    fingerprint = computeRouteCorridorFingerprint(candidate),
+                    nowMs = nowMs,
+                    currentOrigin = currentOrigin
+                )
+            }
+        )
     }
 
     private fun resetAlternativeCycleTracking(
@@ -1406,14 +1478,22 @@ object NavigatorHolder {
     internal fun formatQuickCycleStatusMessage(
         plan: OpenRoutePlan,
         index: Int,
-        alternatives: List<OpenRoutePlan>
+        alternatives: List<OpenRoutePlan>,
+        cycleDelta: QuickRerouteDeltaBadge? = null
     ): String {
         val total = alternatives.size.coerceAtLeast(1)
         val clampedIdx = index.coerceIn(0, total - 1)
-        val fastestSec = alternatives.minOfOrNull { it.totalDurationSeconds } ?: plan.totalDurationSeconds
-        val deltaMin = ((plan.totalDurationSeconds - fastestSec + 30) / 60).coerceAtLeast(0)
         val corridor = extractCleanCorridorLabel(plan)
         val routePrefix = "Route ${clampedIdx + 1}/$total"
+        if (cycleDelta != null) {
+            return if (corridor.isNotBlank()) {
+                "$routePrefix • via $corridor (${cycleDelta.label})"
+            } else {
+                "$routePrefix • ${cycleDelta.label}"
+            }
+        }
+        val fastestSec = alternatives.minOfOrNull { it.totalDurationSeconds } ?: plan.totalDurationSeconds
+        val deltaMin = ((plan.totalDurationSeconds - fastestSec + 30) / 60).coerceAtLeast(0)
         return when {
             deltaMin == 0 && (clampedIdx == 0 || corridor.isBlank()) -> "$routePrefix • Fastest"
             deltaMin == 0 -> "$routePrefix • via $corridor (Fastest)"
@@ -1422,14 +1502,21 @@ object NavigatorHolder {
         }
     }
 
-    private fun publishTransientQuickCycleNotice(message: String) {
+    private fun publishTransientQuickCycleNotice(
+        message: String,
+        cycleDelta: QuickRerouteDeltaBadge? = null
+    ) {
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, message)
         RadarAppState.updateTrafficSavingsNotice(message)
+        RadarAppState.updateQuickRerouteCycleDeltaNotice(cycleDelta)
         quickCycleNoticeDismissJob?.cancel()
         quickCycleNoticeDismissJob = scope.launch {
             delay(QUICK_CYCLE_NOTICE_DURATION_MS)
             if (RadarAppState.trafficSavingsNotice.value == message) {
                 RadarAppState.updateTrafficSavingsNotice(null)
+            }
+            if (cycleDelta != null && RadarAppState.quickRerouteCycleDeltaNotice.value == cycleDelta) {
+                RadarAppState.updateQuickRerouteCycleDeltaNotice(null)
             }
         }
     }
@@ -2655,6 +2742,7 @@ object NavigatorHolder {
             originCoord = origin,
             selectedIndex = activeAlternativeIndex
         )
+        RadarAppState.markSilentAtomicMultiRouteSwap()
         RadarAppState.updatePassedPolylineIndex(passedPolylineIndex)
         RadarAppState.updateRouteAlternatives(resolution.alternativePlans, activeAlternativeIndex)
 
@@ -3523,6 +3611,8 @@ object NavigatorHolder {
         clearCachedOfflineRouteState()
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
+        RadarAppState.clearQuickRerouteCandidateDelta()
+        RadarAppState.clearQuickRerouteCycleDeltaNotice()
         RadarAppState.updateFasterRouteOffer(null)
         RadarAppState.clearRoutingFallbackNotice()
 
@@ -4163,10 +4253,26 @@ object NavigatorHolder {
                     }
                 }
                 if (nextIndex != null) {
+                    val previousIdx = activeAlternativeIndex
+                    val prevBaselineSec = RadarAppState.navStepPreview.value?.remainingSeconds?.takeIf { it > 0 }
+                        ?: activePlan?.totalDurationSeconds
+                        ?: 0
+                    val cycleDelta = QuickRerouteDeltaFormatter.evaluateCycleDelta(
+                        alternatives = cached,
+                        previousActiveIndex = previousIdx,
+                        selectedIndex = nextIndex,
+                        fallbackBaselineSeconds = prevBaselineSec,
+                        deadbandMinutes = RadarAppState.settings.value.clampedThinNavEtaDeadbandMinutes
+                    )
                     val selectedPlan = cached[nextIndex]
                     selectRouteAlternative(index = nextIndex, preserveCycleState = true, publishCycleNotice = false)
-                    val msg = formatQuickCycleStatusMessage(selectedPlan, nextIndex, cached)
-                    publishTransientQuickCycleNotice(msg)
+                    val msg = formatQuickCycleStatusMessage(
+                        plan = selectedPlan,
+                        index = nextIndex,
+                        alternatives = cached,
+                        cycleDelta = cycleDelta
+                    )
+                    publishTransientQuickCycleNotice(message = msg, cycleDelta = cycleDelta)
                     RadarAppState.appendLog(logTag, "Fast 1-tap cycle -> $msg")
                     return
                 }
@@ -4385,13 +4491,34 @@ object NavigatorHolder {
                         selectedIndex = 0
                     )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
+                    val cycleDelta = if (baselineRemainingSec > 0) {
+                        QuickRerouteDeltaFormatter.evaluateCycleDelta(
+                            alternatives = orderedAlternatives,
+                            previousActiveIndex = -1,
+                            selectedIndex = 0,
+                            fallbackBaselineSeconds = baselineRemainingSec,
+                            deadbandMinutes = settingsSnapshot.clampedThinNavEtaDeadbandMinutes
+                        )
+                    } else {
+                        null
+                    }
                     val msg = if (usedStraightAheadContinuation) {
                         val corridor = extractCleanCorridorLabel(finalChosen)
-                        if (corridor.isNotBlank()) "Straight ahead • via $corridor" else "Straight ahead route"
+                        val deltaSuffix = cycleDelta?.let { " (${it.label})" }.orEmpty()
+                        if (corridor.isNotBlank()) {
+                            "Straight ahead • via $corridor$deltaSuffix"
+                        } else {
+                            "Straight ahead route$deltaSuffix"
+                        }
                     } else {
-                        formatQuickCycleStatusMessage(finalChosen, 0, orderedAlternatives)
+                        formatQuickCycleStatusMessage(
+                            plan = finalChosen,
+                            index = 0,
+                            alternatives = orderedAlternatives,
+                            cycleDelta = cycleDelta
+                        )
                     }
-                    publishTransientQuickCycleNotice(msg)
+                    publishTransientQuickCycleNotice(message = msg, cycleDelta = cycleDelta)
                     RadarAppState.appendLog(logTag, msg)
                 } else {
                     pendingTimeoutRetryReroute = true
@@ -4428,6 +4555,27 @@ object NavigatorHolder {
     fun requestDetourRoute() = reroute(bypassDetour = true)
 
     /**
+     * Pure-local 1-tap cycle across cached [alternativePlans] without network I/O.
+     * Skips corridors present in active (`60 s / 300 m`) [rejectedCorridorFingerprints] when
+     * picking the next eligible alternative, falling back to
+     * `(activeAlternativeIndex + 1) % alternativePlans.size`.
+     */
+    fun cycleAlternativeRoute(): Boolean {
+        if (isSimulationActive()) return false
+        val currentAlternatives = alternativePlans
+        if (currentAlternatives.size <= 1) return false
+        val nextIndex = resolveNextAlternativeRouteIndex(
+            alternatives = currentAlternatives,
+            activeIndex = activeAlternativeIndex
+        ) ?: return false
+        return selectRouteAlternative(
+            index = nextIndex,
+            preserveCycleState = true,
+            publishCycleNotice = true
+        )
+    }
+
+    /**
      * Immediately promotes the alternative route at [index] to the active primary route,
      * refreshing shared route geometry and turn-by-turn state (automatically synced to Android Auto).
      */
@@ -4443,11 +4591,26 @@ object NavigatorHolder {
         cancelOutdoorMultiRouteUpgrade(clearPending = true)
         val currentAlternatives = alternativePlans
         val selectedPlan = currentAlternatives.getOrNull(index) ?: return false
-        if (index == activeAlternativeIndex &&
+        val previousActiveIndex = activeAlternativeIndex
+        if (index == previousActiveIndex &&
             activePlan != null &&
             (activePlan === selectedPlan || isSameCorridorAsActive(activePlan!!, selectedPlan))
         ) {
             return true
+        }
+        val previousRemainingSeconds = RadarAppState.navStepPreview.value?.remainingSeconds?.takeIf { it > 0 }
+            ?: activePlan?.totalDurationSeconds
+            ?: 0
+        val cycleDelta = if (publishCycleNotice) {
+            QuickRerouteDeltaFormatter.evaluateCycleDelta(
+                alternatives = currentAlternatives,
+                previousActiveIndex = previousActiveIndex,
+                selectedIndex = index,
+                fallbackBaselineSeconds = previousRemainingSeconds,
+                deadbandMinutes = RadarAppState.settings.value.clampedThinNavEtaDeadbandMinutes
+            )
+        } else {
+            null
         }
         // AUD-06/AUD-13: Fence against stale in-flight reroutes, traffic re-evals, and cached upgrades.
         routeCalculationJob?.cancel()
@@ -4470,14 +4633,18 @@ object NavigatorHolder {
             fallbackReason = activeRouteFallbackReason,
             emitNewFallbackEventId = false,
             preserveCycleState = preserveCycleState,
+            preserveRejectedCorridors = true,
             previousOriginOverride = resolveStrictLiveOrigin()
         )
         lastTrafficReevalAtMs = System.currentTimeMillis()
         if (publishCycleNotice) {
-            val viaText = selectedPlan.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
-            val totalMin = ((selectedPlan.totalDurationSeconds + 30) / 60).coerceAtLeast(1)
-            val msg = "Route switched$viaText ($totalMin min)"
-            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
+            val msg = formatQuickCycleStatusMessage(
+                plan = selectedPlan,
+                index = index,
+                alternatives = currentAlternatives,
+                cycleDelta = cycleDelta
+            )
+            publishTransientQuickCycleNotice(message = msg, cycleDelta = cycleDelta)
             RadarAppState.appendLog("NAV", msg)
         }
         return true
@@ -4637,8 +4804,10 @@ object NavigatorHolder {
             lastNavCommittedHeadingDeg = null
         }
         lastMonotonicRemainingMeters = null
+        lastLoggedClearedFinalStepKey = null
         stepWatchdog.resetStepProgress(initialIdx)
         etaStabilizer.reset()
+        RadarAppState.recordGenuineCorridorPlanCommit()
         RadarAppState.updatePassedPolylineIndex(0)
         RadarAppState.updateRoutePoints(cleanedPlan.points)
         RadarAppState.updateRouteTunnelPointRanges(cleanedPlan.tunnelPointRanges)
@@ -4748,6 +4917,7 @@ object NavigatorHolder {
             )
         )
         RadarAppState.updateNavStepPreview(initialPreview)
+        RadarAppState.refreshQuickRerouteCandidateDeltaFromCurrentState()
         if (updateFallbackNotice) {
             publishRoutingFallbackNoticeForPlan(
                 plan = cleanedPlan,
@@ -5361,6 +5531,33 @@ object NavigatorHolder {
             ARRIVAL_RADIUS_METERS
         }
         return alongRouteRemainingMeters.coerceAtLeast(0.0) <= safeRadius
+    }
+
+    /**
+     * Pure-JVM auto-reroute minimum speed threshold resolver:
+     * Freezes automatic off-route TomTom recalculations below [POCKET_WALK_REROUTE_FREEZE_MAX_SPEED_MPH]
+     * (`3.5 mph`) during a post-vehicle-disconnect pocket walk while preserving
+     * [STATIONARY_REROUTE_MIN_SPEED_MPH] (`3.0 mph`) during connected or standalone drives.
+     */
+    internal fun resolveEffectiveAutoRerouteMinSpeedMph(
+        isDisconnectedAfterVehicleSession: Boolean
+    ): Double = if (isDisconnectedAfterVehicleSession) {
+        POCKET_WALK_REROUTE_FREEZE_MAX_SPEED_MPH
+    } else {
+        STATIONARY_REROUTE_MIN_SPEED_MPH
+    }
+
+    /**
+     * Pure-JVM deduplication gate for `[TBT-WATCHDOG] Cleared passed final step` diagnostic log
+     * emissions per `(destinationPlaceId, stepIndex)` pair.
+     */
+    internal fun shouldEmitClearedFinalStepWatchdogLog(
+        destinationPlaceId: String,
+        stepIndex: Int,
+        lastLoggedKey: String?
+    ): Pair<Boolean, String> {
+        val key = "$destinationPlaceId:$stepIndex"
+        return (key != lastLoggedKey) to key
     }
 
     /**
@@ -6117,9 +6314,13 @@ object NavigatorHolder {
             RadarAppState.updatePassedPolylineIndex(carPointIdx)
         }
 
-        // Stationary reroute lockout (< 3 mph): never fire automatic off-route recalculations
-        // while stopped or crawling at a red light (prevents GPS bearing jitter route flips).
-        val isMovingForAutoReroute = speedMph.isFinite() && speedMph >= STATIONARY_REROUTE_MIN_SPEED_MPH
+        // Stationary / post-disconnect pocket-walk reroute lockout (< 3.0 mph connected/standalone;
+        // < 3.5 mph after AA + trusted vehicle Bluetooth disconnect): never fire automatic off-route
+        // recalculations while stopped at a red light or walking on foot after leaving the vehicle.
+        val effectiveAutoRerouteMinSpeedMph = resolveEffectiveAutoRerouteMinSpeedMph(
+            isDisconnectedAfterVehicleSession = isPostVehicleDisconnectPocketWalk
+        )
+        val isMovingForAutoReroute = speedMph.isFinite() && speedMph >= effectiveAutoRerouteMinSpeedMph
 
         // Destination-Entrance Guard: suppress automatic off-route triggers within 60m (~200 ft)
         // of the destination on final approach unless the vehicle leaves > 120m away for > 15s.
@@ -6419,7 +6620,15 @@ object NavigatorHolder {
                         )
                     ) {
                         clearedPassedFinalStep = true
-                        RadarAppState.appendLog("TBT-WATCHDOG", "Cleared passed final step #${idx + 1}: ${action.reason}")
+                        val (shouldEmitLog, loggedKey) = shouldEmitClearedFinalStepWatchdogLog(
+                            destinationPlaceId = plan.destination.placeId,
+                            stepIndex = idx,
+                            lastLoggedKey = lastLoggedClearedFinalStepKey
+                        )
+                        if (shouldEmitLog) {
+                            lastLoggedClearedFinalStepKey = loggedKey
+                            RadarAppState.appendLog("TBT-WATCHDOG", "Cleared passed final step #${idx + 1}: ${action.reason}")
+                        }
                     }
                 }
                 is TbtWatchdogAction.TriggerRouteResnap -> {
@@ -6901,6 +7110,8 @@ object NavigatorHolder {
         lastValidForwardHeadingDeg = null
         lastValidForwardHeadingAtMs = 0L
         rerouteInFlight = false
+        isPostVehicleDisconnectPocketWalk = false
+        lastLoggedClearedFinalStepKey = null
         offRouteStrikeCount = 0
         fastOffCourseConsecutiveTicks = 0
         previousAutoRerouteCrossTrackMeters = null
@@ -6922,6 +7133,8 @@ object NavigatorHolder {
         lastMultipathJumpAtMs = 0L
         clearHeadingSamples()
         shutdownOfflineReturnRoutePrefetch()
+        RadarAppState.clearQuickRerouteCandidateDelta()
+        RadarAppState.clearQuickRerouteCycleDeltaNotice()
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateActiveRouteStepState(null, 0)
         RadarAppState.clearActiveNavigationState()
@@ -6959,6 +7172,8 @@ object NavigatorHolder {
         clearHeadingSamples()
         etaStabilizer.reset()
         stepWatchdog.reset()
+        isPostVehicleDisconnectPocketWalk = false
+        lastLoggedClearedFinalStepKey = null
         offRouteStrikeCount = 0
         fastOffCourseConsecutiveTicks = 0
         previousAutoRerouteCrossTrackMeters = null
@@ -6983,6 +7198,8 @@ object NavigatorHolder {
         RadarAppState.clearActiveNavigationState()
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
+        RadarAppState.clearQuickRerouteCandidateDelta()
+        RadarAppState.clearQuickRerouteCycleDeltaNotice()
         RadarAppState.updateFasterRouteOffer(null)
         RadarAppState.clearRoutingFallbackNotice()
     }

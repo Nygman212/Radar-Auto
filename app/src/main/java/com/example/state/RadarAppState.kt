@@ -6,6 +6,8 @@ import android.location.Location
 import android.os.Looper
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
+import com.example.auto.QuickRerouteDeltaBadge
+import com.example.auto.QuickRerouteDeltaFormatter
 import com.example.heatmap.AutoMuteSuggestion
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.RadarForegroundService
@@ -185,6 +187,33 @@ data class CarVerticalAnchorPreviewState(
 }
 
 /**
+ * Enforcement alert classifications retained in [RadarAppState]'s 24-entry / 5-minute recap ring.
+ */
+enum class AlertRecapKind {
+    RADAR_BOGEY,
+    MRCD_CORROBORATED_RLC,
+    TRAFFIC_CAMERA,
+    WAZE_POLICE,
+    AERIAL_PATROL
+}
+
+/**
+ * Immutable 5-minute recap descriptor for recent radar, corroborated red-light camera,
+ * static traffic camera, Waze police, and aerial patrol alerts.
+ */
+data class AlertRecapEvent(
+    val id: String,
+    val kind: AlertRecapKind,
+    val band: RadarBand? = null,
+    val frequencyMhz: Int? = null,
+    val cameraType: TrafficCameraType? = null,
+    val roadName: String = "",
+    val directionLabel: String = "",
+    val timestampMs: Long,
+    val isCorroboratedRlc: Boolean = false
+)
+
+/**
  * Shared singleton repository bridging the ForegroundService, Uniden BLE client,
  * SABRE ingestion/AheadFilter, Android Auto CarAppService screens, and Phone Compose UI.
  */
@@ -192,6 +221,9 @@ object RadarAppState {
 
     const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
     const val DIAGNOSTIC_ACTIVITY_RING_MAX_ENTRIES: Int = 1500
+    const val ALERT_RECAP_RING_MAX_ENTRIES: Int = 24
+    const val ALERT_RECAP_RETENTION_MS: Long = 300_000L
+    private const val SYNTHETIC_CORROBORATED_RLC_ID: String = "mrcd_corroborated_rlc"
 
     @Volatile
     private var appContext: Context? = null
@@ -459,6 +491,27 @@ object RadarAppState {
 
     private val _selectedRouteIndex = MutableStateFlow(0)
     val selectedRouteIndex: StateFlow<Int> = _selectedRouteIndex.asStateFlow()
+
+    private val corridorSwapFenceLock = Any()
+    private val _corridorSwapGeneration = MutableStateFlow(0L)
+    val corridorSwapGeneration: StateFlow<Long> = _corridorSwapGeneration.asStateFlow()
+
+    private val _lastRouteUpdateWasSilentAtomicSwap = MutableStateFlow(false)
+    val lastRouteUpdateWasSilentAtomicSwap: StateFlow<Boolean> =
+        _lastRouteUpdateWasSilentAtomicSwap.asStateFlow()
+
+    private val _quickRerouteCandidateDelta = MutableStateFlow<QuickRerouteDeltaBadge?>(null)
+    val quickRerouteCandidateDelta: StateFlow<QuickRerouteDeltaBadge?> =
+        _quickRerouteCandidateDelta.asStateFlow()
+
+    private val _quickRerouteCycleDeltaNotice = MutableStateFlow<QuickRerouteDeltaBadge?>(null)
+    val quickRerouteCycleDeltaNotice: StateFlow<QuickRerouteDeltaBadge?> =
+        _quickRerouteCycleDeltaNotice.asStateFlow()
+
+    private val alertRecapRingLock = Any()
+    private val alertRecapRing = ArrayList<AlertRecapEvent>(ALERT_RECAP_RING_MAX_ENTRIES)
+    private val _alertRecapEvents = MutableStateFlow<List<AlertRecapEvent>>(emptyList())
+    val alertRecapEvents: StateFlow<List<AlertRecapEvent>> = _alertRecapEvents.asStateFlow()
 
     private val _activeRoutePlan = MutableStateFlow<OpenRoutePlan?>(null)
     val activeRoutePlan: StateFlow<OpenRoutePlan?> = _activeRoutePlan.asStateFlow()
@@ -1346,6 +1399,21 @@ object RadarAppState {
 
     private val _selectedRouteIndexLiveData = MutableLiveData(0)
     val selectedRouteIndexLiveData: LiveData<Int> = _selectedRouteIndexLiveData
+
+    private val _corridorSwapGenerationLiveData = MutableLiveData(0L)
+    val corridorSwapGenerationLiveData: LiveData<Long> = _corridorSwapGenerationLiveData
+
+    private val _lastRouteUpdateWasSilentAtomicSwapLiveData = MutableLiveData(false)
+    val lastRouteUpdateWasSilentAtomicSwapLiveData: LiveData<Boolean> =
+        _lastRouteUpdateWasSilentAtomicSwapLiveData
+
+    private val _quickRerouteCandidateDeltaLiveData = MutableLiveData<QuickRerouteDeltaBadge?>(null)
+    val quickRerouteCandidateDeltaLiveData: LiveData<QuickRerouteDeltaBadge?> =
+        _quickRerouteCandidateDeltaLiveData
+
+    private val _quickRerouteCycleDeltaNoticeLiveData = MutableLiveData<QuickRerouteDeltaBadge?>(null)
+    val quickRerouteCycleDeltaNoticeLiveData: LiveData<QuickRerouteDeltaBadge?> =
+        _quickRerouteCycleDeltaNoticeLiveData
 
     private val _filterModeLiveData = MutableLiveData(FilterMode.NO_FIX)
     val filterModeLiveData: LiveData<FilterMode> = _filterModeLiveData
@@ -4482,6 +4550,87 @@ object RadarAppState {
         _selectedRouteIndex.value = clamped
         _routeAlternativesLiveData.setOrPost(alternatives)
         _selectedRouteIndexLiveData.setOrPost(clamped)
+        refreshQuickRerouteCandidateDeltaFromCurrentState()
+    }
+
+    /**
+     * Increments [corridorSwapGeneration] and clears [lastRouteUpdateWasSilentAtomicSwap] to `false`
+     * when a genuine primary corridor plan commit occurs (never on 1 Hz ticks or silent preserved
+     * primary outdoor multi-route upgrades).
+     */
+    fun recordGenuineCorridorPlanCommit(): Long {
+        val nextGeneration = synchronized(corridorSwapFenceLock) {
+            if (_lastRouteUpdateWasSilentAtomicSwap.value) {
+                _lastRouteUpdateWasSilentAtomicSwap.value = false
+            }
+            val next = _corridorSwapGeneration.value + 1L
+            _corridorSwapGeneration.value = next
+            next
+        }
+        _lastRouteUpdateWasSilentAtomicSwapLiveData.setOrPost(false)
+        _corridorSwapGenerationLiveData.setOrPost(nextGeneration)
+        return nextGeneration
+    }
+
+    /**
+     * Marks a Build 108 preserved-primary outdoor multi-route upgrade (`shouldSwapPrimary == false`)
+     * without incrementing [corridorSwapGeneration].
+     */
+    fun markSilentAtomicMultiRouteSwap() {
+        synchronized(corridorSwapFenceLock) {
+            _lastRouteUpdateWasSilentAtomicSwap.value = true
+        }
+        _lastRouteUpdateWasSilentAtomicSwapLiveData.setOrPost(true)
+    }
+
+    private fun resetCorridorSwapFence() {
+        synchronized(corridorSwapFenceLock) {
+            _lastRouteUpdateWasSilentAtomicSwap.value = false
+            _corridorSwapGeneration.value = 0L
+        }
+        _lastRouteUpdateWasSilentAtomicSwapLiveData.setOrPost(false)
+        _corridorSwapGenerationLiveData.setOrPost(0L)
+    }
+
+    fun updateQuickRerouteCandidateDelta(delta: QuickRerouteDeltaBadge?) {
+        if (_quickRerouteCandidateDelta.value == delta) return
+        _quickRerouteCandidateDelta.value = delta
+        _quickRerouteCandidateDeltaLiveData.setOrPost(delta)
+    }
+
+    fun clearQuickRerouteCandidateDelta() {
+        updateQuickRerouteCandidateDelta(null)
+    }
+
+    fun updateQuickRerouteCycleDeltaNotice(notice: QuickRerouteDeltaBadge?) {
+        if (_quickRerouteCycleDeltaNotice.value == notice) return
+        _quickRerouteCycleDeltaNotice.value = notice
+        _quickRerouteCycleDeltaNoticeLiveData.setOrPost(notice)
+    }
+
+    fun clearQuickRerouteCycleDeltaNotice() {
+        updateQuickRerouteCycleDeltaNotice(null)
+    }
+
+    internal fun refreshQuickRerouteCandidateDeltaFromCurrentState(
+        deadbandMinutes: Int = _settings.value.clampedThinNavEtaDeadbandMinutes
+    ) {
+        val alternatives = _routeAlternatives.value
+        if (alternatives.size <= 1) {
+            clearQuickRerouteCandidateDelta()
+            return
+        }
+        val activeIdx = _selectedRouteIndex.value.coerceIn(0, alternatives.lastIndex)
+        val fallbackBaselineSec = _navStepPreview.value?.remainingSeconds?.takeIf { it > 0 }
+            ?: _activeRoutePlan.value?.totalDurationSeconds?.takeIf { it > 0 }
+            ?: 0
+        val badge = com.example.service.NavigatorHolder.evaluateCandidateDeltaForAlternatives(
+            alternatives = alternatives,
+            activeIndex = activeIdx,
+            fallbackBaselineSeconds = fallbackBaselineSec,
+            deadbandMinutes = deadbandMinutes
+        )
+        updateQuickRerouteCandidateDelta(badge)
     }
 
     fun updateActiveNavigationState(state: ActiveNavigationState) {
@@ -4518,6 +4667,11 @@ object RadarAppState {
     }
 
     fun clearActiveNavigationState() {
+        resetCorridorSwapFence()
+        clearQuickRerouteCycleDeltaNotice()
+        if (_routeAlternatives.value.size <= 1) {
+            clearQuickRerouteCandidateDelta()
+        }
         val prev = _activeNavigationState.value
         if (prev != ActiveNavigationState.INACTIVE) {
             _activeNavigationState.value = ActiveNavigationState.INACTIVE
@@ -4635,10 +4789,486 @@ object RadarAppState {
             return
         }
         _activeThreatEvent.setOrPost(banner)
+        autoRecordRecapFromThreatBanner(banner)
     }
 
     fun clearThreatBanner() {
         _activeThreatEvent.setOrPost(null)
+    }
+
+    private val recapOnRoadRegex = Regex("""\bon\s+([^•()]+)""", RegexOption.IGNORE_CASE)
+    private val recapFreqGhzRegex = Regex("""(\d{1,2}\.\d{1,3})\s*GHz""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Records or merges an [AlertRecapEvent] in the thread-safe 24-entry / 5-minute recap ring,
+     * deduplicating by [AlertRecapEvent.id] and preserving corroborated MRCD RLC upgrades.
+     */
+    fun recordAlertRecapEvent(event: AlertRecapEvent) {
+        recordAlertRecapEventInternal(
+            event = event,
+            preserveExistingTimestampOnDedupe = false
+        )
+    }
+
+    private fun recordAlertRecapEventInternal(
+        event: AlertRecapEvent,
+        preserveExistingTimestampOnDedupe: Boolean
+    ) {
+        val cleanId = event.id.trim()
+        if (cleanId.isEmpty()) return
+        var snapshotToPublish: List<AlertRecapEvent>? = null
+        synchronized(alertRecapRingLock) {
+            if ((event.kind == AlertRecapKind.MRCD_CORROBORATED_RLC || event.isCorroboratedRlc) &&
+                cleanId != SYNTHETIC_CORROBORATED_RLC_ID
+            ) {
+                alertRecapRing.removeAll { it.id == SYNTHETIC_CORROBORATED_RLC_ID }
+            }
+            val existingIdx = alertRecapRing.indexOfFirst { it.id == cleanId }
+            if (existingIdx >= 0) {
+                val existing = alertRecapRing[existingIdx]
+                val keepCorroborated = existing.isCorroboratedRlc ||
+                    existing.kind == AlertRecapKind.MRCD_CORROBORATED_RLC ||
+                    event.isCorroboratedRlc ||
+                    event.kind == AlertRecapKind.MRCD_CORROBORATED_RLC
+                val mergedKind = if (keepCorroborated &&
+                    (event.kind == AlertRecapKind.RADAR_BOGEY ||
+                        existing.kind == AlertRecapKind.MRCD_CORROBORATED_RLC ||
+                        event.kind == AlertRecapKind.MRCD_CORROBORATED_RLC)
+                ) {
+                    AlertRecapKind.MRCD_CORROBORATED_RLC
+                } else {
+                    event.kind
+                }
+                val mergedTimestamp = if (preserveExistingTimestampOnDedupe) {
+                    existing.timestampMs
+                } else {
+                    maxOf(existing.timestampMs, event.timestampMs)
+                }
+                val merged = AlertRecapEvent(
+                    id = cleanId,
+                    kind = mergedKind,
+                    band = event.band ?: existing.band,
+                    frequencyMhz = event.frequencyMhz ?: existing.frequencyMhz,
+                    cameraType = event.cameraType
+                        ?: existing.cameraType
+                        ?: if (mergedKind == AlertRecapKind.MRCD_CORROBORATED_RLC) {
+                            TrafficCameraType.RED_LIGHT_CAMERA
+                        } else {
+                            null
+                        },
+                    roadName = event.roadName.trim().ifBlank { existing.roadName },
+                    directionLabel = event.directionLabel.trim().ifBlank { existing.directionLabel },
+                    timestampMs = mergedTimestamp,
+                    isCorroboratedRlc = keepCorroborated
+                )
+                if (preserveExistingTimestampOnDedupe && merged == existing) {
+                    return@synchronized
+                }
+                alertRecapRing.removeAt(existingIdx)
+                if (preserveExistingTimestampOnDedupe) {
+                    alertRecapRing.add(existingIdx.coerceIn(0, alertRecapRing.size), merged)
+                } else {
+                    alertRecapRing.add(0, merged)
+                }
+            } else {
+                val corroborated = event.isCorroboratedRlc ||
+                    event.kind == AlertRecapKind.MRCD_CORROBORATED_RLC
+                val normalized = AlertRecapEvent(
+                    id = cleanId,
+                    kind = if (corroborated && event.kind == AlertRecapKind.RADAR_BOGEY) {
+                        AlertRecapKind.MRCD_CORROBORATED_RLC
+                    } else {
+                        event.kind
+                    },
+                    band = event.band,
+                    frequencyMhz = event.frequencyMhz,
+                    cameraType = event.cameraType
+                        ?: if (corroborated && event.kind == AlertRecapKind.MRCD_CORROBORATED_RLC) {
+                            TrafficCameraType.RED_LIGHT_CAMERA
+                        } else {
+                            null
+                        },
+                    roadName = event.roadName.trim(),
+                    directionLabel = event.directionLabel.trim(),
+                    timestampMs = event.timestampMs,
+                    isCorroboratedRlc = corroborated
+                )
+                alertRecapRing.add(0, normalized)
+            }
+
+            val referenceNowMs = alertRecapRing.maxOfOrNull { it.timestampMs } ?: event.timestampMs
+            alertRecapRing.removeAll { entry ->
+                referenceNowMs >= entry.timestampMs &&
+                    (referenceNowMs - entry.timestampMs) > ALERT_RECAP_RETENTION_MS
+            }
+            alertRecapRing.sortByDescending { it.timestampMs }
+            while (alertRecapRing.size > ALERT_RECAP_RING_MAX_ENTRIES) {
+                alertRecapRing.removeAt(alertRecapRing.lastIndex)
+            }
+            snapshotToPublish = alertRecapRing.toList()
+        }
+        snapshotToPublish?.let { _alertRecapEvents.value = it }
+    }
+
+    /**
+     * Returns an immutable newest-first (most recent timestamp first) snapshot of up to
+     * [ALERT_RECAP_RING_MAX_ENTRIES] (24) alert recap events within the trailing 5-minute
+     * ([ALERT_RECAP_RETENTION_MS]) window relative to [nowMs].
+     */
+    fun snapshotRecentAlertRecapEvents(
+        nowMs: Long = System.currentTimeMillis()
+    ): List<AlertRecapEvent> {
+        var prunedSnapshot: List<AlertRecapEvent>? = null
+        val result = synchronized(alertRecapRingLock) {
+            if (alertRecapRing.isEmpty()) return@synchronized emptyList()
+            val latestRecordedMs = alertRecapRing.maxOfOrNull { it.timestampMs } ?: nowMs
+            if (nowMs >= latestRecordedMs) {
+                val removed = alertRecapRing.removeAll { entry ->
+                    (nowMs - entry.timestampMs) > ALERT_RECAP_RETENTION_MS
+                }
+                if (removed) {
+                    prunedSnapshot = alertRecapRing.toList()
+                }
+            }
+            alertRecapRing.filter { entry ->
+                if (nowMs >= entry.timestampMs) {
+                    (nowMs - entry.timestampMs) <= ALERT_RECAP_RETENTION_MS
+                } else {
+                    true
+                }
+            }
+        }
+        prunedSnapshot?.let { _alertRecapEvents.value = it }
+        return result
+    }
+
+    fun clearAlertRecapEvents() {
+        synchronized(alertRecapRingLock) {
+            alertRecapRing.clear()
+        }
+        _alertRecapEvents.value = emptyList()
+    }
+
+    private fun extractRoadNameFromBanner(banner: ThreatBanner): String {
+        for (source in listOf(banner.subtitle, banner.title)) {
+            val match = recapOnRoadRegex.find(source) ?: continue
+            val candidate = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (candidate.isNotBlank()) return candidate
+        }
+        return ""
+    }
+
+    private fun extractDirectionLabelFromBanner(banner: ThreatBanner): String {
+        banner.radarDirection?.takeIf { it != RadarDirection.UNKNOWN }?.let { return it.displayName }
+        val combined = "${banner.title} • ${banner.subtitle}"
+        return when {
+            Regex("""\bFront\b""", RegexOption.IGNORE_CASE).containsMatchIn(combined) ->
+                RadarDirection.FRONT.displayName
+            Regex("""\bRear\b""", RegexOption.IGNORE_CASE).containsMatchIn(combined) ->
+                RadarDirection.REAR.displayName
+            Regex("""\bSide\b""", RegexOption.IGNORE_CASE).containsMatchIn(combined) ->
+                RadarDirection.SIDE.displayName
+            Regex("""\bAhead\b""", RegexOption.IGNORE_CASE).containsMatchIn(combined) -> "Ahead"
+            else -> ""
+        }
+    }
+
+    private fun inferRadarBandFromTitle(title: String): RadarBand? {
+        val norm = title.trim()
+        return when {
+            norm.startsWith("Ka", ignoreCase = true) ||
+                Regex("""\bKa\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm) -> RadarBand.KA
+            norm.startsWith("MRCD", ignoreCase = true) ||
+                Regex("""\bMRCD\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm) -> RadarBand.MRCD
+            norm.startsWith("Gatso", ignoreCase = true) ||
+                Regex("""\bGatso\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm) -> RadarBand.GATSO
+            norm.startsWith("Laser", ignoreCase = true) ||
+                Regex("""\bLaser\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm) -> RadarBand.LASER
+            norm.startsWith("POP", ignoreCase = true) ||
+                Regex("""\bPOP\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm) -> RadarBand.POP
+            norm.startsWith("K ", ignoreCase = true) ||
+                norm.startsWith("K•", ignoreCase = true) ||
+                Regex("""\bK-Band\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm) -> RadarBand.K
+            norm.startsWith("X ", ignoreCase = true) ||
+                norm.startsWith("X•", ignoreCase = true) ||
+                Regex("""\bX-Band\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm) -> RadarBand.X
+            else -> null
+        }
+    }
+
+    private fun parseFrequencyMhzFromTitle(title: String): Int? {
+        val ghz = recapFreqGhzRegex.find(title)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+        return Bogey.normalizeGhzToMhz(ghz)
+    }
+
+    private fun inferTrafficCameraType(title: String, subtitle: String): TrafficCameraType {
+        val combined = "$title $subtitle"
+        val hasSpeed = combined.contains("Speed", ignoreCase = true)
+        val hasRedLight = combined.contains("Red-Light", ignoreCase = true) ||
+            combined.contains("Red Light", ignoreCase = true) ||
+            Regex("""\bRLC\b""", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+        return when {
+            hasSpeed && hasRedLight -> TrafficCameraType.COMBINED
+            hasRedLight -> TrafficCameraType.RED_LIGHT_CAMERA
+            else -> TrafficCameraType.SPEED_CAMERA
+        }
+    }
+
+    private fun autoRecordRecapFromThreatBanner(banner: ThreatBanner) {
+        val cleanId = banner.id.trim()
+        if (cleanId.isEmpty()) return
+        val currentRoad = _currentRoadName.value?.trim().orEmpty()
+
+        if (banner.isRadar) {
+            val activeMatch = _activeRadarAlert.value?.takeIf { it.id == cleanId }
+            val resolvedBand = banner.radarBand
+                ?: activeMatch?.band
+                ?: inferRadarBandFromTitle(banner.title)
+                ?: RadarBand.UNKNOWN
+            val resolvedFreqMhz = Bogey.normalizeGhzToMhz(banner.radarFrequencyGhz)
+                ?: activeMatch?.frequencyMhz
+                ?: Bogey.normalizeGhzToMhz(activeMatch?.frequencyGhz)
+                ?: parseFrequencyMhzFromTitle(banner.title)
+            val isMrcdCorroborated = (resolvedBand == RadarBand.MRCD || resolvedBand == RadarBand.GATSO) &&
+                _corroboratedRlcPillActive.value
+            val activeCam = _activeCameraAlert.value?.camera
+            val road = if (isMrcdCorroborated) {
+                activeCam?.roadName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: currentRoad.ifBlank { extractRoadNameFromBanner(banner) }
+            } else {
+                currentRoad.ifBlank { extractRoadNameFromBanner(banner) }
+            }
+            val direction = banner.radarDirection
+                ?.takeIf { it != RadarDirection.UNKNOWN }
+                ?.displayName
+                ?: activeMatch?.direction?.takeIf { it != RadarDirection.UNKNOWN }?.displayName
+                ?: extractDirectionLabelFromBanner(banner)
+
+            recordAlertRecapEventInternal(
+                event = AlertRecapEvent(
+                    id = cleanId,
+                    kind = if (isMrcdCorroborated) {
+                        AlertRecapKind.MRCD_CORROBORATED_RLC
+                    } else {
+                        AlertRecapKind.RADAR_BOGEY
+                    },
+                    band = resolvedBand,
+                    frequencyMhz = resolvedFreqMhz,
+                    cameraType = if (isMrcdCorroborated) {
+                        activeCam?.type ?: TrafficCameraType.RED_LIGHT_CAMERA
+                    } else {
+                        null
+                    },
+                    roadName = road,
+                    directionLabel = direction,
+                    timestampMs = banner.createdAtMs,
+                    isCorroboratedRlc = isMrcdCorroborated
+                ),
+                preserveExistingTimestampOnDedupe = banner.isGhostTail
+            )
+            return
+        }
+
+        val matchedCamera = _activeCameraAlert.value?.camera?.takeIf { it.id == cleanId }
+            ?: _trafficCameras.value.firstOrNull { it.id == cleanId }
+        val matchedSabre = _filteredSabreAlerts.value.firstOrNull { it.id == cleanId }
+            ?: _rawSabreAlerts.value.firstOrNull { it.id == cleanId }
+
+        val isCameraBanner = matchedCamera != null ||
+            banner.sabreAlertType == SabreAlertType.CAMERA ||
+            banner.title.contains("Speed Camera", ignoreCase = true) ||
+            banner.title.contains("Red-Light Camera", ignoreCase = true) ||
+            banner.title.contains("Red Light Camera", ignoreCase = true) ||
+            banner.title.contains("Traffic Camera", ignoreCase = true) ||
+            (banner.title.contains("Camera", ignoreCase = true) &&
+                banner.subtitle.contains("Database", ignoreCase = true))
+
+        if (isCameraBanner) {
+            val camType = matchedCamera?.type ?: inferTrafficCameraType(banner.title, banner.subtitle)
+            val road = matchedCamera?.roadName?.trim()?.takeIf { it.isNotBlank() }
+                ?: matchedSabre?.roadName?.trim()?.takeIf { it.isNotBlank() }
+                ?: extractRoadNameFromBanner(banner).ifBlank { currentRoad }
+            recordAlertRecapEvent(
+                AlertRecapEvent(
+                    id = cleanId,
+                    kind = AlertRecapKind.TRAFFIC_CAMERA,
+                    cameraType = camType,
+                    roadName = road,
+                    directionLabel = extractDirectionLabelFromBanner(banner),
+                    timestampMs = banner.createdAtMs,
+                    isCorroboratedRlc = false
+                )
+            )
+            return
+        }
+
+        val isAerialBanner = cleanId.startsWith("aerial", ignoreCase = true) ||
+            cleanId.startsWith("adsb", ignoreCase = true) ||
+            cleanId.startsWith("aircraft", ignoreCase = true) ||
+            banner.title.contains("Aerial Patrol", ignoreCase = true) ||
+            banner.title.contains("LE Aircraft", ignoreCase = true) ||
+            banner.title.contains("Patrol Aircraft", ignoreCase = true) ||
+            banner.title.contains("Police Aircraft", ignoreCase = true) ||
+            banner.title.contains("Police Helicopter", ignoreCase = true) ||
+            banner.title.contains("Patrol Orbit", ignoreCase = true)
+
+        if (isAerialBanner) {
+            val road = extractRoadNameFromBanner(banner).ifBlank { currentRoad }
+            recordAlertRecapEvent(
+                AlertRecapEvent(
+                    id = cleanId,
+                    kind = AlertRecapKind.AERIAL_PATROL,
+                    roadName = road,
+                    directionLabel = extractDirectionLabelFromBanner(banner),
+                    timestampMs = banner.createdAtMs
+                )
+            )
+            return
+        }
+
+        val isWazePoliceBanner = banner.sabreAlertType == SabreAlertType.POLICE ||
+            banner.sabreAlertType == SabreAlertType.SPEED_TRAP ||
+            ((!banner.isSabreAlert || banner.sabreAlertType == null) &&
+                (banner.title.contains("Police", ignoreCase = true) ||
+                    banner.title.contains("Speed Trap", ignoreCase = true) ||
+                    banner.title.contains("State Trooper", ignoreCase = true) ||
+                    banner.title.contains("Highway Patrol", ignoreCase = true)))
+
+        if (isWazePoliceBanner) {
+            val road = matchedSabre?.roadName?.trim()?.takeIf { it.isNotBlank() }
+                ?: extractRoadNameFromBanner(banner).ifBlank { currentRoad }
+            recordAlertRecapEvent(
+                AlertRecapEvent(
+                    id = cleanId,
+                    kind = AlertRecapKind.WAZE_POLICE,
+                    roadName = road,
+                    directionLabel = extractDirectionLabelFromBanner(banner),
+                    timestampMs = banner.createdAtMs
+                )
+            )
+        }
+    }
+
+    private fun upgradeActiveMrcdRecapEventToCorroboratedRlc(
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val activeRadar = _activeRadarAlert.value?.takeIf {
+            it.band == RadarBand.MRCD || it.band == RadarBand.GATSO
+        }
+        val activeCamAlert = _activeCameraAlert.value
+        val activeCam = activeCamAlert?.camera
+        val currentRoad = _currentRoadName.value?.trim().orEmpty()
+
+        var snapshotToPublish: List<AlertRecapEvent>? = null
+        synchronized(alertRecapRingLock) {
+            val targetIdx = when {
+                activeRadar != null -> alertRecapRing.indexOfFirst { it.id == activeRadar.id }
+                    .takeIf { it >= 0 }
+                    ?: alertRecapRing.indexOfFirst {
+                        it.band == RadarBand.MRCD ||
+                            it.band == RadarBand.GATSO ||
+                            it.kind == AlertRecapKind.MRCD_CORROBORATED_RLC
+                    }.takeIf { it >= 0 }
+                else -> alertRecapRing.indexOfFirst {
+                    it.band == RadarBand.MRCD ||
+                        it.band == RadarBand.GATSO ||
+                        it.kind == AlertRecapKind.MRCD_CORROBORATED_RLC
+                }.takeIf { it >= 0 }
+            }
+
+            val duplicateCamEntry = activeCam?.let { cam ->
+                alertRecapRing.firstOrNull {
+                    it.id == cam.id && it.kind == AlertRecapKind.TRAFFIC_CAMERA
+                }
+            }
+
+            if (targetIdx != null) {
+                val existing = alertRecapRing[targetIdx]
+                val resolvedId = if (existing.id == SYNTHETIC_CORROBORATED_RLC_ID && activeRadar != null) {
+                    activeRadar.id
+                } else {
+                    existing.id
+                }
+                val upgraded = existing.copy(
+                    id = resolvedId,
+                    kind = AlertRecapKind.MRCD_CORROBORATED_RLC,
+                    band = existing.band ?: activeRadar?.band ?: RadarBand.MRCD,
+                    frequencyMhz = existing.frequencyMhz
+                        ?: activeRadar?.frequencyMhz
+                        ?: Bogey.normalizeGhzToMhz(activeRadar?.frequencyGhz),
+                    cameraType = existing.cameraType
+                        ?: duplicateCamEntry?.cameraType
+                        ?: activeCam?.type
+                        ?: TrafficCameraType.RED_LIGHT_CAMERA,
+                    roadName = existing.roadName.ifBlank {
+                        duplicateCamEntry?.roadName?.takeIf { it.isNotBlank() }
+                            ?: activeCam?.roadName?.trim()?.takeIf { it.isNotBlank() }
+                            ?: currentRoad
+                    },
+                    directionLabel = existing.directionLabel.ifBlank {
+                        activeRadar?.direction
+                            ?.takeIf { it != RadarDirection.UNKNOWN }
+                            ?.displayName
+                            .orEmpty()
+                    },
+                    isCorroboratedRlc = true
+                )
+                val hadDuplicateCam = duplicateCamEntry != null && duplicateCamEntry.id != resolvedId
+                if (upgraded == existing && !hadDuplicateCam) {
+                    return@synchronized
+                }
+                alertRecapRing[targetIdx] = upgraded
+                if (hadDuplicateCam) {
+                    alertRecapRing.removeAll {
+                        it.id == duplicateCamEntry!!.id && it.kind == AlertRecapKind.TRAFFIC_CAMERA
+                    }
+                }
+            } else {
+                val targetId = activeRadar?.id
+                    ?: activeCam?.id
+                    ?: SYNTHETIC_CORROBORATED_RLC_ID
+                if (duplicateCamEntry != null) {
+                    alertRecapRing.removeAll {
+                        it.id == duplicateCamEntry.id && it.kind == AlertRecapKind.TRAFFIC_CAMERA
+                    }
+                }
+                val eventTimestamp = activeRadar?.timestampMs?.takeIf { it > 0L }
+                    ?: duplicateCamEntry?.timestampMs
+                    ?: activeCamAlert?.announcedAtMs?.takeIf { it > 0L }
+                    ?: nowMs
+                val created = AlertRecapEvent(
+                    id = targetId,
+                    kind = AlertRecapKind.MRCD_CORROBORATED_RLC,
+                    band = activeRadar?.band ?: RadarBand.MRCD,
+                    frequencyMhz = activeRadar?.frequencyMhz
+                        ?: Bogey.normalizeGhzToMhz(activeRadar?.frequencyGhz),
+                    cameraType = duplicateCamEntry?.cameraType
+                        ?: activeCam?.type
+                        ?: TrafficCameraType.RED_LIGHT_CAMERA,
+                    roadName = duplicateCamEntry?.roadName?.takeIf { it.isNotBlank() }
+                        ?: activeCam?.roadName?.trim()?.takeIf { it.isNotBlank() }
+                        ?: currentRoad,
+                    directionLabel = activeRadar?.direction
+                        ?.takeIf { it != RadarDirection.UNKNOWN }
+                        ?.displayName
+                        .orEmpty(),
+                    timestampMs = eventTimestamp,
+                    isCorroboratedRlc = true
+                )
+                alertRecapRing.add(0, created)
+                val referenceNowMs = alertRecapRing.maxOfOrNull { it.timestampMs } ?: eventTimestamp
+                alertRecapRing.removeAll { entry ->
+                    referenceNowMs >= entry.timestampMs &&
+                        (referenceNowMs - entry.timestampMs) > ALERT_RECAP_RETENTION_MS
+                }
+                alertRecapRing.sortByDescending { it.timestampMs }
+                while (alertRecapRing.size > ALERT_RECAP_RING_MAX_ENTRIES) {
+                    alertRecapRing.removeAt(alertRecapRing.lastIndex)
+                }
+            }
+            snapshotToPublish = alertRecapRing.toList()
+        }
+        snapshotToPublish?.let { _alertRecapEvents.value = it }
     }
 
     internal fun currentSettingsVersion(): Long = settingsMutationVersion.get()
@@ -4731,6 +5361,9 @@ object RadarAppState {
         val prevDark = resolveCurrentMapThemeDark(previous, _carDarkMode.value)
         val nextDark = resolveCurrentMapThemeDark(applied, _carDarkMode.value)
         refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
+        if (previous.clampedThinNavEtaDeadbandMinutes != applied.clampedThinNavEtaDeadbandMinutes) {
+            refreshQuickRerouteCandidateDeltaFromCurrentState(applied.clampedThinNavEtaDeadbandMinutes)
+        }
         return applied
     }
 
@@ -4813,6 +5446,9 @@ object RadarAppState {
         val prevDark = resolveCurrentMapThemeDark(previous, _carDarkMode.value)
         val nextDark = resolveCurrentMapThemeDark(applied, _carDarkMode.value)
         refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
+        if (previous.clampedThinNavEtaDeadbandMinutes != applied.clampedThinNavEtaDeadbandMinutes) {
+            refreshQuickRerouteCandidateDeltaFromCurrentState(applied.clampedThinNavEtaDeadbandMinutes)
+        }
         val curGauge = _telemetryGaugeState.value
         val syncedGauge = curGauge.copy(
             slotMode = applied.telemetrySlotMode,
@@ -4907,6 +5543,9 @@ object RadarAppState {
         }
         val nextDark = resolveCurrentMapThemeDark(normalized, _carDarkMode.value)
         refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
+        if (prev.clampedThinNavEtaDeadbandMinutes != normalized.clampedThinNavEtaDeadbandMinutes) {
+            refreshQuickRerouteCandidateDeltaFromCurrentState(normalized.clampedThinNavEtaDeadbandMinutes)
+        }
         val curGauge = _telemetryGaugeState.value
         val syncedGauge = curGauge.copy(
             slotMode = normalized.telemetrySlotMode,
@@ -6158,6 +6797,22 @@ object RadarAppState {
         dispatch(RadarCommand.SelectRouteAlternative(index))
     }
 
+    /**
+     * Dispatches a local alternative-route cycle via [RadarCommand.SelectRouteAlternative] when
+     * multiple [routeAlternatives] are available, honoring active rejected-corridor filtering.
+     */
+    fun cycleAlternativeRoute(): Boolean {
+        if (_isSimulationLoopActive.value) return false
+        val alternatives = _routeAlternatives.value
+        if (alternatives.size <= 1) return false
+        val nextIdx = com.example.service.NavigatorHolder.resolveNextAlternativeRouteIndex(
+            alternatives = alternatives,
+            activeIndex = _selectedRouteIndex.value
+        ) ?: return false
+        dispatch(RadarCommand.SelectRouteAlternative(nextIdx))
+        return true
+    }
+
     fun resetSessionLifecycleForTest() {
         hasExplicitActiveVehicleProfile = false
         _carSessionActive.value = false
@@ -6166,6 +6821,10 @@ object RadarAppState {
             _aaViewportDiagnostics.value = null
         }
         clearCarVerticalAnchorPreview()
+        resetCorridorSwapFence()
+        clearQuickRerouteCandidateDelta()
+        clearQuickRerouteCycleDeltaNotice()
+        clearAlertRecapEvents()
         appContext = null
         com.example.service.AppActivityLogger.unbindForTest()
         SettingsStore.resetLastSeenAaViewportPersisterForTest()
@@ -6610,9 +7269,14 @@ object RadarAppState {
     }
 
     fun updateCorroboratedRlcPillActive(active: Boolean) {
-        if (_corroboratedRlcPillActive.value == active) return
-        _corroboratedRlcPillActive.value = active
-        _corroboratedRlcPillActiveLiveData.setOrPost(active)
+        val changed = _corroboratedRlcPillActive.value != active
+        if (changed) {
+            _corroboratedRlcPillActive.value = active
+            _corroboratedRlcPillActiveLiveData.setOrPost(active)
+        }
+        if (active) {
+            upgradeActiveMrcdRecapEventToCorroboratedRlc()
+        }
     }
 
     fun upsertPendingMrcdCameraSuggestion(suggestion: AutoMuteSuggestion) {

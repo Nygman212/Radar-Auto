@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LocalCafe
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
@@ -420,6 +421,10 @@ fun AboutScreen(
                     initiallyExpanded = false
                 )
             }
+        }
+
+        item(key = "help_voice_commands", contentType = "help_topic") {
+            AboutVoiceCommandsCard()
         }
 
         item(key = "about_community_support_card", contentType = "community_support") {
@@ -868,6 +873,55 @@ internal fun HelpGuideTopicCard(
         modifier = modifier
     ) {
         topic.bullets.forEachIndexed { index, (heading, body) ->
+            if (index > 0) {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = colors.divider.copy(alpha = 0.6f),
+                    modifier = Modifier.padding(vertical = 2.dp)
+                )
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = heading,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+        }
+    }
+}
+
+internal val VOICE_COMMANDS_HELP_BULLETS: List<Pair<String, String>> = listOf(
+    "Push-to-Talk Navigation" to "Tap the Cockpit or Android Auto mic button (explicit push-to-talk, never always-on) and say \"Navigate to [address or place]\", \"Find nearest [gas station or charger]\", \"Stop navigation\", or \"Save trip\", or send a destination from Android Auto navigation intents.",
+    "Hands-Free Radar & Crowd Control" to "Say \"Mute\" or \"Mute radar\" for a 30-second quick mute, \"Unmute\", \"Lockout\" to silence active K, X, or MRCD false signals (Ka and Laser stay protected), \"User mark\" on supported detectors, or WzSabre crowd commands (\"Report police\", \"Still there\", \"Not there\").",
+    "5-Minute Alert Recap" to "Ask \"What did I miss?\" or \"Alert recap\" for a spoken 5-minute alert recap (< 8 s, summarizing up to the last 3 alerts) that is immediately preempted whenever a live radar or laser alert arrives.",
+    "Cockpit Themes & Voice Help" to "Spoken cues adapt to your active Garage theme—Default, Pit Wall in Enthusiast mode, or imported custom .zip themes—and you can say \"What can I say?\" anytime for a quick spoken command reminder."
+)
+
+@Composable
+internal fun AboutVoiceCommandsCard(
+    initiallyExpanded: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    CollapsibleSectionCard(
+        title = "Voice Commands Cheat Sheet",
+        subtitle = "Push-to-talk routing, radar control, 5-min recap & themes",
+        icon = Icons.Filled.Mic,
+        badgeText = "Voice",
+        initiallyExpanded = initiallyExpanded,
+        modifier = modifier.testTag("about_help_card_voice_commands")
+    ) {
+        VOICE_COMMANDS_HELP_BULLETS.forEachIndexed { index, (heading, body) ->
             if (index > 0) {
                 HorizontalDivider(
                     thickness = 0.5.dp,

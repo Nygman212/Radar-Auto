@@ -14,6 +14,9 @@ sealed interface VoiceIntent {
     data object AiDriveBrief : VoiceIntent
     data object SummarizeR8Threat : VoiceIntent
     data object SaveTrip : VoiceIntent
+    data object AlertRecap : VoiceIntent
+    data class SwitchCockpitTheme(val themeQuery: String) : VoiceIntent
+    data object VoiceCommandsHelp : VoiceIntent
     data class NavigateToDestination(val destination: String) : VoiceIntent
     data class FindNearest(val query: String) : VoiceIntent
     data class AskCopilot(val question: String) : VoiceIntent
@@ -63,6 +66,10 @@ object VoiceCommandParser {
             return VoiceIntent.NavigateToDestination(destination)
         }
 
+        extractCockpitThemeQuery(text)?.let { themeQuery ->
+            return VoiceIntent.SwitchCockpitTheme(themeQuery)
+        }
+
         return when {
             matchesAnyPhrase(lower, UNMUTE_PHRASES) -> VoiceIntent.UnmuteRadar
 
@@ -91,6 +98,10 @@ object VoiceCommandParser {
 
             lower.contains("save trip") || lower.contains("end trip") ||
                 lower.contains("finish trip") -> VoiceIntent.SaveTrip
+
+            matchesAnyPhrase(lower, ALERT_RECAP_PHRASES) -> VoiceIntent.AlertRecap
+
+            matchesAnyPhrase(lower, VOICE_COMMANDS_HELP_PHRASES) -> VoiceIntent.VoiceCommandsHelp
 
             else -> {
                 val destinationQuery = extractDestinationQuery(text)
@@ -145,8 +156,58 @@ object VoiceCommandParser {
         "lock out"
     ).map(::phraseRegex)
 
+    private val ALERT_RECAP_PHRASES = listOf(
+        "alert recap",
+        "recent alerts",
+        "recap alerts",
+        "what did i miss",
+        "missed alerts",
+        "last alerts",
+        "repeat alerts"
+    ).map(::phraseRegex)
+
+    private val VOICE_COMMANDS_HELP_PHRASES = listOf(
+        "what can i say",
+        "voice commands",
+        "voice help",
+        "list commands",
+        "command help"
+    ).map(::phraseRegex)
+
     internal fun normalizeTypographicApostrophes(raw: String): String =
         raw.replace('’', '\'').replace('‘', '\'')
+
+    fun extractCockpitThemeQuery(rawTranscript: String): String? {
+        val normalized = normalizeTypographicApostrophes(rawTranscript)
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trimEnd('!', '?', '.', ',', ';', ':')
+            .trim()
+        if (normalized.isEmpty()) return null
+
+        val rawCandidate = SWITCH_THEME_TO_PREFIX_REGEX.matchEntire(normalized)?.groupValues?.getOrNull(1)
+            ?: SWITCH_TO_NAMED_THEME_REGEX.matchEntire(normalized)?.groupValues?.getOrNull(1)
+            ?: return null
+
+        var cleaned = rawCandidate
+            .trim()
+            .trimStart(':', '-', ',', ';')
+            .trim()
+            .trimEnd('!', '?', '.', ',', ';', ':')
+            .trim()
+            .trim('"')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        while (TRAILING_THEME_WORD_REGEX.containsMatchIn(cleaned)) {
+            cleaned = cleaned.replace(TRAILING_THEME_WORD_REGEX, "")
+                .trimEnd('!', '?', '.', ',', ';', ':', '-')
+                .trim('"')
+                .trim()
+        }
+
+        return cleaned.takeIf { it.isNotBlank() }
+    }
 
     fun extractNavigationDestination(rawTranscript: String): String? {
         val normalized = normalizeTypographicApostrophes(rawTranscript)
@@ -202,6 +263,21 @@ object VoiceCommandParser {
             "find\\s+closest|find\\s+a|find|search\\s+for|drive\\s+to|" +
             "where\\s+is\\s+the\\s+nearest|nearest|closest)\\s+|" +
             "${DIRECT_NAV_PREFIX_PATTERN}${DIRECT_NAV_SEPARATOR_PATTERN}(?:the\\s+)?(?:nearest|closest)\\s+)(.+)$",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
+    private val SWITCH_THEME_TO_PREFIX_REGEX = Regex(
+        pattern = "^(?:please\\s+)?(?:switch|change|set)\\s+theme\\s+to${DIRECT_NAV_SEPARATOR_PATTERN}(.+)$",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
+    private val SWITCH_TO_NAMED_THEME_REGEX = Regex(
+        pattern = "^(?:please\\s+)?(?:use|activate|switch\\s+to)${DIRECT_NAV_SEPARATOR_PATTERN}(.+?)\\s+theme$",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
+    private val TRAILING_THEME_WORD_REGEX = Regex(
+        pattern = "(?:^|\\s+)theme$",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 }

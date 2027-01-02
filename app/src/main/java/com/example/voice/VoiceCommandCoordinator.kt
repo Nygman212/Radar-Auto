@@ -7,9 +7,14 @@ import com.example.audio.AlertAudioManager
 import com.example.service.DestinationSuggestion
 import com.example.service.PlacesAutocompleteRepository
 import com.example.service.UnidenThreatSummaryService
+import com.example.state.DriverMode
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RouteDestination
+import com.example.theme.CockpitThemeRepository
+import com.example.theme.CockpitThemeSpec
+import com.example.theme.CockpitThemeState
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
@@ -61,6 +66,66 @@ class VoiceCommandCoordinator(
         ): String {
             onStartNavigation(destination)
             return "Routing to ${destination.name}"
+        }
+
+        private val LEADING_THE_REGEX = Regex("^the\\s+", RegexOption.IGNORE_CASE)
+        private val TRAILING_THEME_TOKEN_REGEX = Regex("\\s+theme$", RegexOption.IGNORE_CASE)
+        private val NON_ALNUM_THEME_REGEX = Regex("[^a-z0-9]+")
+
+        private fun normalizeThemeKey(raw: String): String =
+            raw.lowercase(Locale.US).replace(NON_ALNUM_THEME_REGEX, " ").trim()
+
+        private fun collapseThemeKey(raw: String): String =
+            raw.lowercase(Locale.US).replace(NON_ALNUM_THEME_REGEX, "")
+
+        /**
+         * Pure-JVM catalog theme resolver matching [query] strictly against
+         * `themeState.catalogThemesFor(driverMode)` so Enthusiast-only themes stay gated
+         * to [DriverMode.ENTHUSIAST] and uncataloged names never resolve.
+         */
+        internal fun resolveSpoilerFreeCatalogTheme(
+            query: String,
+            driverMode: DriverMode,
+            themeState: CockpitThemeState
+        ): CockpitThemeSpec? {
+            var cleaned = VoiceCommandParser.normalizeTypographicApostrophes(query)
+                .trim()
+                .trim('"', '\'', '.', ',', '!', '?', ';', ':', '-')
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            cleaned = cleaned.replace(LEADING_THE_REGEX, "").trim()
+            while (TRAILING_THEME_TOKEN_REGEX.containsMatchIn(cleaned)) {
+                cleaned = cleaned.replace(TRAILING_THEME_TOKEN_REGEX, "")
+                    .trim('"', '\'', '.', ',', '!', '?', ';', ':', '-')
+                    .trim()
+            }
+            if (cleaned.isEmpty()) return null
+
+            val candidates = themeState.catalogThemesFor(driverMode)
+            if (candidates.isEmpty()) return null
+
+            candidates.firstOrNull { it.id.equals(cleaned, ignoreCase = true) }?.let { return it }
+
+            val normalizedQuery = normalizeThemeKey(cleaned)
+            if (normalizedQuery.isEmpty()) return null
+
+            candidates.firstOrNull { normalizeThemeKey(it.name) == normalizedQuery }?.let { return it }
+
+            candidates.firstOrNull { candidate ->
+                normalizeThemeKey(candidate.id) == normalizedQuery ||
+                    (candidate.id.contains('.') &&
+                        normalizeThemeKey(candidate.id.substringAfter('.')) == normalizedQuery)
+            }?.let { return it }
+
+            val collapsedQuery = collapseThemeKey(cleaned)
+            if (collapsedQuery.isEmpty()) return null
+
+            return candidates.firstOrNull { candidate ->
+                collapseThemeKey(candidate.name) == collapsedQuery ||
+                    collapseThemeKey(candidate.id) == collapsedQuery ||
+                    (candidate.id.contains('.') &&
+                        collapseThemeKey(candidate.id.substringAfter('.')) == collapsedQuery)
+            }
         }
     }
 
@@ -196,6 +261,56 @@ class VoiceCommandCoordinator(
                 val feedback = "Current driving trip saved to history"
                 voiceManager.reportFeedback(cleaned, feedback)
                 audioManager.speak(feedback, queueFlush = true)
+            }
+
+            VoiceIntent.AlertRecap -> {
+                val nowMs = System.currentTimeMillis()
+                val recap = AlertRecapFormatter.buildRecap(
+                    events = RadarAppState.snapshotRecentAlertRecapEvents(nowMs),
+                    nowMs = nowMs
+                )
+                voiceManager.reportFeedback(cleaned, recap)
+                audioManager.speakPreemptibleRecap(recap)
+            }
+
+            is VoiceIntent.SwitchCockpitTheme -> {
+                val driverMode = RadarAppState.driverMode.value
+                val themeState = RadarAppState.cockpitThemeState.value
+                val matched = resolveSpoilerFreeCatalogTheme(
+                    query = intent.themeQuery,
+                    driverMode = driverMode,
+                    themeState = themeState
+                )
+                if (matched != null) {
+                    RadarAppState.updateCockpitThemeState(
+                        themeState.copy(activeThemeId = matched.id)
+                    )
+                    val expectedVersion = RadarAppState.currentCockpitThemeMutationVersion()
+                    scope.launch {
+                        CockpitThemeRepository(appContext).selectTheme(
+                            matched.id,
+                            expectedMutationVersion = expectedVersion
+                        )
+                    }
+                    val feedback = "Switched theme to ${matched.name}."
+                    voiceManager.reportFeedback(cleaned, feedback)
+                    audioManager.speakVoiceCommandFeedback(feedback)
+                } else {
+                    val availableNames = themeState.catalogThemesFor(driverMode)
+                        .joinToString(", ") { it.name }
+                        .ifBlank { CockpitThemeSpec.DEFAULT.name }
+                    val feedback = "Theme ${intent.themeQuery} unavailable. Available themes: $availableNames."
+                    voiceManager.reportFeedback(cleaned, feedback)
+                    audioManager.speakVoiceCommandFeedback(feedback)
+                }
+            }
+
+            VoiceIntent.VoiceCommandsHelp -> {
+                val helpPrompt = AlertRecapFormatter.buildVoiceHelpPrompt(
+                    RadarAppState.driverMode.value
+                )
+                voiceManager.reportFeedback(cleaned, helpPrompt)
+                audioManager.speakPreemptibleRecap(helpPrompt)
             }
 
             VoiceIntent.AiDriveBrief -> {

@@ -685,6 +685,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal val arrowColumn: LinearLayout
     internal val laneGuidanceStripView: LaneGuidanceStripView
     internal val arrowView: ManeuverArrowView
+    internal val textColumn: LinearLayout
+    internal val topRow: LinearLayout
     internal val distanceView: TextView
     internal val exitBadgeView: TextView
     internal val actionView: TextView
@@ -693,6 +695,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal val etaView: TextView
     internal val etaRemainingDistanceView: TextView
     internal val etaEvEfficiencyView: TextView
+    internal val quickRerouteDeltaView: TextView
     internal val roadView: TextView
     internal val nowTravelingView: TextView
     internal val directionProgressBar: DirectionProgressBarView
@@ -757,9 +760,22 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal var lastFreeDriveEvBaseSp: Float = 12.5f
     internal var lastFreeDriveEffBaseSp: Float = 12f
     internal var lastArrivalEvBaseSp: Float = 11.5f
+    internal var lastQuickRerouteDeltaBaseSp: Float = 12.5f
     internal var lastRemainingBaseText: String = ""
     internal var lastInlineArrivalEvText: String = ""
     internal var lastArrivalEvColorArgb: Int = TurnSubPillBinder.EV_NORMAL_NIGHT_COLOR_ARGB
+    private var thinNavCollapsedPillMode: Boolean = false
+    private var wasThinNavLayoutCollapsed: Boolean = false
+    private var quickRerouteDeltaLabel: String? = null
+    @androidx.annotation.ColorInt
+    private var quickRerouteDeltaColorOverrideArgb: Int? = null
+    private var lastFullCardShowLanes: Boolean = false
+    private var lastFullCardLanes: List<LaneGuidanceOption> = emptyList()
+    private var lastFullCardShowExitBadge: Boolean = false
+    private var lastFullCardShowActionBadge: Boolean = true
+    private var lastFullCardHasEtaPrimary: Boolean = false
+    private var lastFullCardHasEtaEvEfficiency: Boolean = false
+    private var lastFullCardHasCurrentRoad: Boolean = false
     private var lastRenderedEtaPrimaryKey: String = ""
     private var lastRenderedEtaRemainingKey: String = ""
     private var lastAppliedEtaArrivalColor: Int = 0
@@ -778,6 +794,14 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     private var lastFreeDriveStreetPlainText: String = ""
 
     val isSatelliteHaloEnabled: Boolean get() = isSatelliteHalo
+    val isThinNavCollapsedPillMode: Boolean get() = thinNavCollapsedPillMode
+    val quickRerouteDeltaText: String get() = quickRerouteDeltaView.text.toString()
+    val isQuickRerouteDeltaVisible: Boolean
+        get() = !freeDriveModeActive &&
+            etaContainer.visibility == View.VISIBLE &&
+            quickRerouteDeltaView.visibility == View.VISIBLE &&
+            quickRerouteDeltaView.text.isNotEmpty()
+    val quickRerouteDeltaTextColorArgb: Int get() = quickRerouteDeltaView.currentTextColor
     val distanceText: String get() = distanceView.text.toString()
     val exitBadgeText: String get() = exitBadgeView.text.toString()
     val isExitBadgeVisible: Boolean get() = exitBadgeView.visibility == View.VISIBLE
@@ -905,12 +929,12 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         arrowColumn.addView(laneGuidanceStripView)
         arrowColumn.addView(arrowView)
 
-        val textColumn = LinearLayout(context).apply {
+        textColumn = LinearLayout(context).apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val topRow = LinearLayout(context).apply {
+        topRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(
@@ -1050,9 +1074,40 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        quickRerouteDeltaView = object : TextView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0 && text.isNotEmpty()) {
+                    fitSingleLineEvTextView(this, lastQuickRerouteDeltaBaseSp, availW)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            text = ""
+            textSize = 12.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = null
+            gravity = Gravity.END
+            includeFontPadding = false
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(1.5f)
+            }
+        }
+
         etaContainer = object : LinearLayout(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val hasDeltaText = quickRerouteDeltaView.visibility == View.VISIBLE &&
+                    quickRerouteDeltaView.text.isNotEmpty()
                 val hasCompactEtaStack = etaView.text.isNotEmpty() ||
+                    hasDeltaText ||
                     (etaRemainingDistanceView.visibility == View.VISIBLE &&
                         lastInlineArrivalEvText.isNotEmpty()) ||
                     (etaEvEfficiencyView.visibility == View.VISIBLE &&
@@ -1077,14 +1132,35 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                         MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(constrainedOuterPx, MeasureSpec.AT_MOST)
                         else -> MeasureSpec.makeMeasureSpec(constrainedOuterPx, MeasureSpec.AT_MOST)
                     }
-                    if (etaView.visibility == View.VISIBLE && etaView.text.isNotEmpty()) {
-                        fitSingleLineEvTextView(etaView, lastEtaPrimaryBaseSp, innerAvailW)
-                    }
-                    if (etaRemainingDistanceView.visibility == View.VISIBLE && etaRemainingDistanceView.text.isNotEmpty()) {
-                        fitSingleLineEvTextView(etaRemainingDistanceView, lastEtaRemainingBaseSp, innerAvailW)
-                    }
-                    if (etaEvEfficiencyView.visibility == View.VISIBLE && etaEvEfficiencyView.text.isNotEmpty()) {
-                        fitSingleLineEvTextView(etaEvEfficiencyView, lastArrivalEvBaseSp, innerAvailW)
+                    if (orientation == HORIZONTAL) {
+                        val hasEtaPrimary = etaView.visibility == View.VISIBLE && etaView.text.isNotEmpty()
+                        if (hasEtaPrimary && hasDeltaText) {
+                            val deltaMarginPx = (quickRerouteDeltaView.layoutParams as? MarginLayoutParams)?.marginStart ?: 0
+                            val deltaBudgetPx = ((innerAvailW - deltaMarginPx) * 0.42f).roundToInt().coerceAtLeast(1)
+                            fitSingleLineEvTextView(quickRerouteDeltaView, lastQuickRerouteDeltaBaseSp, deltaBudgetPx)
+                            val measuredDeltaPx = kotlin.math.ceil(
+                                measureSingleLineCharSequenceWidthPx(quickRerouteDeltaView.paint, quickRerouteDeltaView.text).toDouble()
+                            ).toInt().coerceAtMost(deltaBudgetPx)
+                            val etaBudgetPx = (innerAvailW - measuredDeltaPx - deltaMarginPx).coerceAtLeast(1)
+                            fitSingleLineEvTextView(etaView, lastEtaPrimaryBaseSp, etaBudgetPx)
+                        } else if (hasEtaPrimary) {
+                            fitSingleLineEvTextView(etaView, lastEtaPrimaryBaseSp, innerAvailW)
+                        } else if (hasDeltaText) {
+                            fitSingleLineEvTextView(quickRerouteDeltaView, lastQuickRerouteDeltaBaseSp, innerAvailW)
+                        }
+                    } else {
+                        if (etaView.visibility == View.VISIBLE && etaView.text.isNotEmpty()) {
+                            fitSingleLineEvTextView(etaView, lastEtaPrimaryBaseSp, innerAvailW)
+                        }
+                        if (etaRemainingDistanceView.visibility == View.VISIBLE && etaRemainingDistanceView.text.isNotEmpty()) {
+                            fitSingleLineEvTextView(etaRemainingDistanceView, lastEtaRemainingBaseSp, innerAvailW)
+                        }
+                        if (etaEvEfficiencyView.visibility == View.VISIBLE && etaEvEfficiencyView.text.isNotEmpty()) {
+                            fitSingleLineEvTextView(etaEvEfficiencyView, lastArrivalEvBaseSp, innerAvailW)
+                        }
+                        if (hasDeltaText) {
+                            fitSingleLineEvTextView(quickRerouteDeltaView, lastQuickRerouteDeltaBaseSp, innerAvailW)
+                        }
                     }
                     super.onMeasure(cappedSpec, heightMeasureSpec)
                 } else {
@@ -1104,6 +1180,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             addView(etaView)
             addView(etaRemainingDistanceView)
             addView(etaEvEfficiencyView)
+            addView(quickRerouteDeltaView)
         }
 
         roadView = TextView(context).apply {
@@ -1408,6 +1485,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         isCompactLowDpiMode = enabled
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         applyEvHudTypography()
+        syncActiveNavCollapsedAndDeltaPresentation()
         invalidateAndRebindRoadShields()
     }
 
@@ -1420,6 +1498,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         topHudFontScale = snapped
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         applyEvHudTypography()
+        syncActiveNavCollapsedAndDeltaPresentation()
         invalidateAndRebindRoadShields()
     }
 
@@ -1432,7 +1511,43 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         compactTopBarMode = compact
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         applyEvHudTypography()
+        syncActiveNavCollapsedAndDeltaPresentation()
         invalidateAndRebindRoadShields()
+    }
+
+    /**
+     * Toggles Compact Trip Pill (Thin Nav) 1-line collapsed pill presentation:
+     * - When [collapsed] is `true`, collapses active navigation into a compact 1-line pill showing
+     *   the maneuver arrow, countdown distance, target road/destination, and right-hand ETA/status
+     *   badge while hiding secondary lines, exit/action sub-badges, lane strip, progress bar, and
+     *   footer `END TRIP` row.
+     * - When [collapsed] is `false`, restores the full multi-line Primary Turn Card immediately.
+     */
+    fun setThinNavCollapsedPillMode(collapsed: Boolean) {
+        if (thinNavCollapsedPillMode == collapsed && wasThinNavLayoutCollapsed == collapsed) return
+        thinNavCollapsedPillMode = collapsed
+        syncActiveNavCollapsedAndDeltaPresentation()
+    }
+
+    /**
+     * Updates the Quick Reroute ETA delta readout inside [etaContainer]:
+     * - Shows [label] when non-blank and hides the delta readout when `null` or blank.
+     * - Applies [overrideTextColorArgb] when non-null, or preserves the existing default neutral
+     *   badge text color when [overrideTextColorArgb] is `null`.
+     */
+    fun setQuickRerouteDeltaDisplay(
+        label: String?,
+        @androidx.annotation.ColorInt overrideTextColorArgb: Int? = null
+    ) {
+        val normalizedLabel = label?.trim()?.takeIf { it.isNotEmpty() }
+        if (quickRerouteDeltaLabel == normalizedLabel &&
+            quickRerouteDeltaColorOverrideArgb == overrideTextColorArgb
+        ) {
+            return
+        }
+        quickRerouteDeltaLabel = normalizedLabel
+        quickRerouteDeltaColorOverrideArgb = overrideTextColorArgb
+        syncActiveNavCollapsedAndDeltaPresentation()
     }
 
     /**
@@ -1590,11 +1705,13 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         val freeDriveSp = if (compactTopBarMode) 11.5f else 12.5f
         val freeDriveEffSp = if (compactTopBarMode) 11f else 12f
         val arrivalSp = if (compactTopBarMode) 10.5f else 11.5f
+        val deltaSp = if (compactTopBarMode) 11f else 12.5f
         lastEtaPrimaryBaseSp = etaPrimarySp
         lastEtaRemainingBaseSp = etaRemainingSp
         lastFreeDriveEvBaseSp = freeDriveSp
         lastFreeDriveEffBaseSp = freeDriveEffSp
         lastArrivalEvBaseSp = arrivalSp
+        lastQuickRerouteDeltaBaseSp = deltaSp
         val etaHPadDp = when {
             compactTopBarMode && (isCompactLowDpiMode || isMultiLaneTightPaddingActive) -> 4f
             compactTopBarMode -> 5f
@@ -1624,6 +1741,13 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             topHudFontScale = topHudFontScale
         )
         etaEvEfficiencyView.ellipsize = null
+        AutoHudTextFit.applyScaledSingleLineText(
+            quickRerouteDeltaView,
+            deltaSp,
+            isCompactLowDpiMode,
+            topHudFontScale = topHudFontScale
+        )
+        quickRerouteDeltaView.ellipsize = null
     }
 
     private fun renderEtaRemainingSummary(isNight: Boolean) {
@@ -1704,7 +1828,15 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             etaEvEfficiencyView.setTextColor(neutralEfficiencyColor)
         }
         if (!freeDriveModeActive && etaContainer.visibility == View.VISIBLE) {
-            renderEtaRemainingSummary(isNight)
+            if (!thinNavCollapsedPillMode) {
+                renderEtaRemainingSummary(isNight)
+            } else {
+                lastArrivalEvColorArgb = TurnSubPillBinder.resolveEvTintColorArgb(
+                    tier = lastArrivalEvTier,
+                    isNight = isNight,
+                    isBandit = isBandit
+                )
+            }
         } else {
             lastArrivalEvColorArgb = TurnSubPillBinder.resolveEvTintColorArgb(
                 tier = lastArrivalEvTier,
@@ -1712,13 +1844,209 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 isBandit = isBandit
             )
         }
+        applyQuickRerouteDeltaTextColor(isNight)
+    }
+
+    @androidx.annotation.ColorInt
+    private fun resolveDefaultNeutralEtaBadgeTextColor(isNight: Boolean): Int {
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        return when {
+            isBandit -> Color.rgb(229, 216, 176)
+            isNight -> Color.rgb(203, 213, 225)
+            else -> Color.rgb(51, 65, 85)
+        }
+    }
+
+    private fun applyQuickRerouteDeltaTextColor(isNight: Boolean) {
+        val resolvedColor = quickRerouteDeltaColorOverrideArgb
+            ?: resolveDefaultNeutralEtaBadgeTextColor(isNight)
+        if (quickRerouteDeltaView.currentTextColor != resolvedColor) {
+            quickRerouteDeltaView.setTextColor(resolvedColor)
+        }
+    }
+
+    private fun syncActiveNavCollapsedAndDeltaPresentation() {
+        val effectiveNight = lastIsNight ?: true
+        val cleanDelta = quickRerouteDeltaLabel?.trim()?.takeIf { it.isNotEmpty() }
+        applyQuickRerouteDeltaTextColor(effectiveNight)
+        if (cleanDelta != null && !freeDriveModeActive) {
+            if (quickRerouteDeltaView.text.toString() != cleanDelta) {
+                quickRerouteDeltaView.text = cleanDelta
+            }
+            if (quickRerouteDeltaView.visibility != View.VISIBLE) {
+                quickRerouteDeltaView.visibility = View.VISIBLE
+            }
+        } else {
+            if (quickRerouteDeltaView.text.isNotEmpty()) {
+                quickRerouteDeltaView.text = ""
+            }
+            if (quickRerouteDeltaView.visibility != View.GONE) {
+                quickRerouteDeltaView.visibility = View.GONE
+            }
+        }
+
+        if (freeDriveModeActive) {
+            return
+        }
+
+        if (thinNavCollapsedPillMode) {
+            wasThinNavLayoutCollapsed = true
+            cardBackgroundDrawable.cornerRadius = dp(20f).toFloat()
+            val hPadDp = if (isCompactLowDpiMode) 6f else 8.5f
+            val vPadDp = if (isCompactLowDpiMode) 3.5f else 4.5f
+            setPadding(dp(hPadDp), dp(vPadDp), dp(hPadDp), dp(vPadDp))
+
+            if (laneGuidanceStripView.visibility != View.GONE) laneGuidanceStripView.visibility = View.GONE
+            if (exitBadgeView.visibility != View.GONE) exitBadgeView.visibility = View.GONE
+            if (actionView.visibility != View.GONE) actionView.visibility = View.GONE
+            if (etaRemainingDistanceView.visibility != View.GONE) etaRemainingDistanceView.visibility = View.GONE
+            if (etaEvEfficiencyView.visibility != View.GONE) etaEvEfficiencyView.visibility = View.GONE
+            if (nowTravelingView.visibility != View.GONE) nowTravelingView.visibility = View.GONE
+            if (currentRoadNameView.visibility != View.GONE) currentRoadNameView.visibility = View.GONE
+            if (endTripButtonView.visibility != View.GONE) endTripButtonView.visibility = View.GONE
+            if (footerRow.visibility != View.GONE) footerRow.visibility = View.GONE
+
+            val pillArrowDp = (if (isCompactLowDpiMode) 26f else 28f) * (1f + (topHudFontScale - 1f) * 0.2f)
+            (arrowColumn.layoutParams as? LayoutParams)?.marginEnd = dp(if (isCompactLowDpiMode) 4.5f else 6f)
+            (arrowView.layoutParams as? LayoutParams)?.apply {
+                width = dp(pillArrowDp)
+                height = dp(pillArrowDp)
+            }
+            if (arrowView.visibility != View.VISIBLE) arrowView.visibility = View.VISIBLE
+
+            if (textColumn.orientation != HORIZONTAL) textColumn.orientation = HORIZONTAL
+            textColumn.gravity = Gravity.CENTER_VERTICAL
+            (topRow.layoutParams as? LayoutParams)?.apply {
+                width = ViewGroup.LayoutParams.WRAP_CONTENT
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            (roadView.layoutParams as? LayoutParams)?.apply {
+                width = 0
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+                weight = 1f
+                topMargin = 0
+                marginStart = dp(if (isCompactLowDpiMode) 5f else 7f)
+            }
+            if (distanceView.visibility != View.VISIBLE) distanceView.visibility = View.VISIBLE
+            if (roadView.visibility != View.VISIBLE) roadView.visibility = View.VISIBLE
+
+            if (etaContainer.orientation != HORIZONTAL) etaContainer.orientation = HORIZONTAL
+            etaContainer.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            etaContainer.minimumWidth = dp(if (isCompactLowDpiMode) 68f else 78f)
+            etaContainer.minimumHeight = dp(24f)
+            (etaDividerView.layoutParams as? LayoutParams)?.height = dp(22f)
+            (quickRerouteDeltaView.layoutParams as? LayoutParams)?.apply {
+                topMargin = 0
+                marginStart = if (etaView.visibility == View.VISIBLE && etaView.text.isNotEmpty()) dp(5f) else 0
+            }
+            if (etaDividerView.visibility != View.VISIBLE) etaDividerView.visibility = View.VISIBLE
+            if (etaContainer.visibility != View.VISIBLE) etaContainer.visibility = View.VISIBLE
+            requestLayout()
+            invalidate()
+        } else {
+            cardBackgroundDrawable.cornerRadius = dp(16f).toFloat()
+            if (wasThinNavLayoutCollapsed) {
+                wasThinNavLayoutCollapsed = false
+                textColumn.orientation = VERTICAL
+                textColumn.gravity = Gravity.NO_GRAVITY
+                (topRow.layoutParams as? LayoutParams)?.apply {
+                    width = ViewGroup.LayoutParams.MATCH_PARENT
+                    height = ViewGroup.LayoutParams.WRAP_CONTENT
+                }
+                (roadView.layoutParams as? LayoutParams)?.apply {
+                    width = ViewGroup.LayoutParams.MATCH_PARENT
+                    height = ViewGroup.LayoutParams.WRAP_CONTENT
+                    weight = 0f
+                    topMargin = dp(2f)
+                    marginStart = 0
+                }
+                etaContainer.orientation = VERTICAL
+                etaContainer.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                etaContainer.minimumHeight = 0
+
+                if (lastFullCardShowLanes) {
+                    laneGuidanceStripView.updateLanes(
+                        lanes = lastFullCardLanes,
+                        isNight = effectiveNight,
+                        imminent = lastIsImminent
+                    )
+                    if (laneGuidanceStripView.visibility != View.VISIBLE) {
+                        laneGuidanceStripView.visibility = View.VISIBLE
+                    }
+                } else if (laneGuidanceStripView.visibility != View.GONE) {
+                    laneGuidanceStripView.visibility = View.GONE
+                }
+                val exitVis = if (lastFullCardShowExitBadge && exitBadgeView.text.isNotEmpty()) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+                if (exitBadgeView.visibility != exitVis) exitBadgeView.visibility = exitVis
+
+                val actionVis = if (lastFullCardShowActionBadge && actionView.text.isNotEmpty()) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+                if (actionView.visibility != actionVis) actionView.visibility = actionVis
+
+                if (footerRow.visibility != View.VISIBLE) footerRow.visibility = View.VISIBLE
+                if (endTripButtonView.visibility != View.VISIBLE) endTripButtonView.visibility = View.VISIBLE
+
+                val roadBottomVis = if (lastFullCardHasCurrentRoad && lastCurrentRoadRawForShieldRebind.isNotEmpty()) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+                if (currentRoadNameView.visibility != roadBottomVis) {
+                    currentRoadNameView.visibility = roadBottomVis
+                }
+
+                if (lastFullCardHasEtaPrimary) {
+                    renderEtaRemainingSummary(effectiveNight)
+                    val evEffVis = if (lastFullCardHasEtaEvEfficiency && etaEvEfficiencyView.text.isNotEmpty()) {
+                        View.VISIBLE
+                    } else {
+                        View.GONE
+                    }
+                    if (etaEvEfficiencyView.visibility != evEffVis) {
+                        etaEvEfficiencyView.visibility = evEffVis
+                    }
+                } else {
+                    if (etaRemainingDistanceView.visibility != View.GONE) {
+                        etaRemainingDistanceView.visibility = View.GONE
+                    }
+                    if (etaEvEfficiencyView.visibility != View.GONE) {
+                        etaEvEfficiencyView.visibility = View.GONE
+                    }
+                }
+
+                TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
+                applyEvHudTypography()
+            }
+
+            val hasUpperEtaRows = etaView.text.isNotEmpty() ||
+                etaRemainingDistanceView.visibility == View.VISIBLE ||
+                etaEvEfficiencyView.visibility == View.VISIBLE
+            (quickRerouteDeltaView.layoutParams as? LayoutParams)?.apply {
+                topMargin = if (hasUpperEtaRows) dp(1.5f) else 0
+                marginStart = 0
+            }
+            val showEtaBox = lastFullCardHasEtaPrimary || etaView.text.isNotEmpty() || cleanDelta != null
+            val targetEtaVis = if (showEtaBox) View.VISIBLE else View.GONE
+            if (etaContainer.visibility != targetEtaVis) etaContainer.visibility = targetEtaVis
+            if (etaDividerView.visibility != targetEtaVis) etaDividerView.visibility = targetEtaVis
+            requestLayout()
+            invalidate()
+        }
     }
 
     private fun setFreeDriveLayoutVisible(freeDrive: Boolean) {
         freeDriveModeActive = freeDrive
-        val activeVis = if (freeDrive) View.GONE else View.VISIBLE
-        if (mainRow.visibility != activeVis) mainRow.visibility = activeVis
-        if (footerRow.visibility != activeVis) footerRow.visibility = activeVis
+        val activeMainVis = if (freeDrive) View.GONE else View.VISIBLE
+        val activeFooterVis = if (freeDrive || thinNavCollapsedPillMode) View.GONE else View.VISIBLE
+        if (mainRow.visibility != activeMainVis) mainRow.visibility = activeMainVis
+        if (footerRow.visibility != activeFooterVis) footerRow.visibility = activeFooterVis
         val freeDriveVis = if (freeDrive) View.VISIBLE else View.GONE
         if (freeDriveContainer.visibility != freeDriveVis) freeDriveContainer.visibility = freeDriveVis
     }
@@ -2010,6 +2338,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             highwayAdvanceMiles = highwayAdvanceMiles,
             surfaceAdvanceFeet = surfaceAdvanceFeet
         )
+        lastFullCardShowLanes = showLanes
+        lastFullCardLanes = if (showLanes) step.laneGuidance else emptyList()
         if (showLanes) {
             laneGuidanceStripView.updateLanes(
                 lanes = step.laneGuidance,
@@ -2044,6 +2374,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             density = density,
             topHudFontScale = topHudFontScale
         )
+        lastFullCardShowExitBadge = !step.isRecalculating && !displayExitNumber.isNullOrBlank()
 
         val nextDistance: String
         val nextAction: String
@@ -2102,6 +2433,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             lastRoadPlainText = nextRoad
         }
         val suppressSecondaryPill = shouldSuppressSecondaryPillsForArrival(step)
+        lastFullCardShowActionBadge = !suppressSecondaryPill
         if (distanceView.text != nextDistance) distanceView.text = nextDistance
         distanceView.ellipsize = null
         if (suppressSecondaryPill) {
@@ -2141,6 +2473,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         }
 
         if (nextArrivalClock.isNotBlank()) {
+            lastFullCardHasEtaPrimary = true
             etaView.ellipsize = null
             etaRemainingDistanceView.ellipsize = null
             val primaryRenderKey = "$use24HourTime:$nextArrivalClock"
@@ -2177,6 +2510,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             renderEtaRemainingSummary(isNight)
 
             if (efficiencyEvText.isNotEmpty()) {
+                lastFullCardHasEtaEvEfficiency = true
                 if (etaEvEfficiencyView.text != efficiencyEvText) {
                     etaEvEfficiencyView.text = efficiencyEvText
                 }
@@ -2184,12 +2518,15 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                     etaEvEfficiencyView.visibility = View.VISIBLE
                 }
             } else {
+                lastFullCardHasEtaEvEfficiency = false
                 if (etaEvEfficiencyView.text.isNotEmpty()) etaEvEfficiencyView.text = ""
                 if (etaEvEfficiencyView.visibility != View.GONE) {
                     etaEvEfficiencyView.visibility = View.GONE
                 }
             }
         } else {
+            lastFullCardHasEtaPrimary = false
+            lastFullCardHasEtaEvEfficiency = false
             lastArrivalEvTier = EvRangeAlertTier.NORMAL
             lastRemainingBaseText = ""
             lastInlineArrivalEvText = ""
@@ -2236,6 +2573,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         }
 
         if (bottomCurrentRoadRawToShow != null) {
+            lastFullCardHasCurrentRoad = true
             lastCurrentRoadRawForShieldRebind = bottomCurrentRoadRawToShow
             lastCurrentRoadPreserveHouse = preserveCurrentRoadHouseNumber
             val (formattedCurrent, currentKey) = bindShieldedRoadTextView(
@@ -2250,6 +2588,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 currentRoadNameView.visibility = View.VISIBLE
             }
         } else {
+            lastFullCardHasCurrentRoad = false
             lastCurrentRoadRawForShieldRebind = ""
             lastCurrentRoadShieldRenderKey = ""
             lastCurrentRoadPlainText = ""
@@ -2274,6 +2613,32 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         )
 
         applyStyling(isNight = isNight, imminent = imminent, recalculating = step.isRecalculating)
+        syncActiveNavCollapsedAndDeltaPresentation()
+    }
+
+    /**
+     * Screen-space touch hit test for the right-hand ETA / Thin Nav status badge ([etaContainer]),
+     * strictly excluding [endTripButtonView] so taps on or near `END TRIP` never toggle Thin Nav.
+     */
+    fun hitTestThinNavStatusBadge(screenX: Float, screenY: Float): Boolean {
+        if (visibility != View.VISIBLE || freeDriveModeActive) return false
+        if (!screenX.isFinite() || !screenY.isFinite()) return false
+        if (hitTestEndTripButton(screenX, screenY)) return false
+        if (mainRow.visibility != View.VISIBLE || etaContainer.visibility != View.VISIBLE) return false
+        if (etaContainer.width <= 0 || etaContainer.height <= 0) return false
+        var absLeft = etaContainer.left
+        var absTop = etaContainer.top
+        var p = etaContainer.parent
+        while (p is View) {
+            if (p.visibility != View.VISIBLE) return false
+            absLeft += p.left - p.scrollX
+            absTop += p.top - p.scrollY
+            p = p.parent
+        }
+        val leftPad = 4f * density
+        val outerPad = 8f * density
+        return screenX in (absLeft - leftPad)..(absLeft + etaContainer.width + outerPad) &&
+            screenY in (absTop - outerPad)..(absTop + etaContainer.height + outerPad)
     }
 
     /**

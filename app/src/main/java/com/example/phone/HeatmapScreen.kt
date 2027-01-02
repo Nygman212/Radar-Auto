@@ -110,10 +110,38 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private enum class HeatmapSourceFilter(val label: String) {
+internal enum class HeatmapSourceFilter(val label: String) {
     ALL("All Alerts"),
-    RADAR("Radar (R8)"),
+    RADAR("Radar"),
     SABRE("SABRE")
+}
+
+/**
+ * Pure-JVM resolver for which source-filter chips are visible on the Heatmap filter card.
+ * Returns an empty list when Waze/SABRE heatmap overlay is disabled so no standalone Radar chip
+ * renders while all radar encounters remain visible.
+ */
+internal fun resolveVisibleHeatmapSourceFilters(showWazeHeatmap: Boolean): List<HeatmapSourceFilter> {
+    return if (!showWazeHeatmap) {
+        emptyList()
+    } else {
+        listOf(HeatmapSourceFilter.ALL, HeatmapSourceFilter.SABRE)
+    }
+}
+
+/**
+ * Pure-JVM resolver mapping the user's selected [HeatmapSourceFilter] and [showWazeHeatmap]
+ * toggle to the effective layer filter applied on the Heatmap screen.
+ */
+internal fun resolveEffectiveHeatmapSourceFilter(
+    showWazeHeatmap: Boolean,
+    selectedFilter: HeatmapSourceFilter
+): HeatmapSourceFilter {
+    return when {
+        !showWazeHeatmap -> HeatmapSourceFilter.RADAR
+        selectedFilter == HeatmapSourceFilter.RADAR -> HeatmapSourceFilter.ALL
+        else -> selectedFilter
+    }
 }
 
 /**
@@ -201,8 +229,8 @@ fun HeatmapScreen(
     }
 
     val showWazeHeatmap = settings.showWazeHeatmapEnabled
-    var sourceFilter by rememberSaveable { mutableStateOf(HeatmapSourceFilter.RADAR) }
-    val effectiveSourceFilter = if (showWazeHeatmap) sourceFilter else HeatmapSourceFilter.RADAR
+    var sourceFilter by rememberSaveable { mutableStateOf(HeatmapSourceFilter.ALL) }
+    val effectiveSourceFilter = resolveEffectiveHeatmapSourceFilter(showWazeHeatmap, sourceFilter)
     var selectedSpatialClusterId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedSabreGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedRoadControlId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -845,11 +873,7 @@ fun HeatmapScreen(
                     }
 
                     // Row 3: Time Window (7d, 30d, 90d, All) + Source Filter (Waze/SABRE gated by Settings)
-                    val visibleSourceFilters = if (showWazeHeatmap) {
-                        HeatmapSourceFilter.entries
-                    } else {
-                        listOf(HeatmapSourceFilter.RADAR)
-                    }
+                    val visibleSourceFilters = resolveVisibleHeatmapSourceFilters(showWazeHeatmap)
                     FlowWrapRow(horizontalSpacing = 8.dp, verticalSpacing = 6.dp) {
                         HeatmapTimeWindow.entries.forEach { window ->
                             FilterChip(
@@ -873,26 +897,28 @@ fun HeatmapScreen(
                                     .testTag("time_window_${window.shortLabel.lowercase(Locale.US)}")
                             )
                         }
-                        visibleSourceFilters.forEach { filter ->
-                            FilterChip(
-                                selected = effectiveSourceFilter == filter,
-                                onClick = { sourceFilter = filter },
-                                label = {
-                                    Text(
-                                        text = filter.label,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = colors.cardElevated,
-                                    selectedLabelColor = colors.accent
-                                ),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("heatmap_source_${filter.name.lowercase(Locale.US)}")
-                            )
+                        if (visibleSourceFilters.isNotEmpty()) {
+                            visibleSourceFilters.forEach { filter ->
+                                FilterChip(
+                                    selected = effectiveSourceFilter == filter,
+                                    onClick = { sourceFilter = filter },
+                                    label = {
+                                        Text(
+                                            text = filter.label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = colors.cardElevated,
+                                        selectedLabelColor = colors.accent
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("heatmap_source_${filter.name.lowercase(Locale.US)}")
+                                )
+                            }
                         }
                     }
 

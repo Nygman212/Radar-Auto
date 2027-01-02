@@ -701,6 +701,50 @@ internal class RadarNavSurfaceController(
             !serviceRunning
 
         /**
+         * Pure-JVM predicate confirming that taps hitting `topLeftTurnStackView`, `turnManeuverView`
+         * (including `END TRIP` and the Thin Nav status badge in both collapsed pill and expanded
+         * card modes), cascading sub-pills/hazard cards, or `trafficStatusBoxView` are never
+         * classified as empty map taps.
+         */
+        internal fun shouldBlockEmptyMapTapForTopLeftOrTraffic(
+            playCompliant: Boolean,
+            isTopLeftStackVisible: Boolean,
+            isTurnManeuverVisible: Boolean,
+            hitEndTripButton: Boolean = false,
+            hitThinNavStatusBadge: Boolean = false,
+            hitStartupChips: Boolean = false,
+            hitTurnManeuverBounds: Boolean = false,
+            hitSecondaryPreviewBounds: Boolean = false,
+            hitThenPreviewBounds: Boolean = false,
+            hitTopLeftHazardBounds: Boolean = false,
+            hitTopLeftStackBounds: Boolean = false,
+            isTrafficStatusBoxVisible: Boolean = false,
+            hitTrafficStatusBoxBounds: Boolean = false
+        ): Boolean {
+            if (!playCompliant) {
+                if (isTurnManeuverVisible &&
+                    (hitEndTripButton || hitThinNavStatusBadge || hitTurnManeuverBounds)
+                ) {
+                    return true
+                }
+                if (isTopLeftStackVisible && (
+                        hitStartupChips ||
+                            hitSecondaryPreviewBounds ||
+                            hitThenPreviewBounds ||
+                            hitTopLeftHazardBounds ||
+                            hitTopLeftStackBounds
+                        )
+                ) {
+                    return true
+                }
+            }
+            if (isTrafficStatusBoxVisible && hitTrafficStatusBoxBounds) {
+                return true
+            }
+            return false
+        }
+
+        /**
          * Issue #8: Emits `[MAP THEME]` diagnostic transitions only when the resolved auto map theme
          * summary actually changes so already-Dark indoor garage polls never re-log every 60 seconds.
          */
@@ -2616,18 +2660,38 @@ internal class RadarNavSurfaceController(
             return true
         }
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
-        if (!playCompliant && screen.topLeftTurnStackView?.visibility == View.VISIBLE) {
-            if (screen.turnManeuverView?.visibility == View.VISIBLE &&
-                screen.turnManeuverView?.hitTestEndTripButton(x, y) == true
-            ) return false
-            if (screen.startupDestinationChipsView?.visibility == View.VISIBLE &&
-                (screen.startupDestinationChipsView?.hitTest(x, y) != null ||
-                    screen.startupDestinationChipsView?.hitTestBarBounds(x, y) == true)
-            ) return false
-            if (screen.hudBinder.hitTestViewBounds(screen.turnManeuverView, x, y, padDp = 0f)) return false
-            if (screen.hudBinder.hitTestViewBounds(screen.secondaryTurnPreviewView, x, y, padDp = 0f)) return false
-            if (screen.hudBinder.hitTestViewBounds(screen.thenTurnPreviewView, x, y, padDp = 0f)) return false
-            if (screen.hudBinder.hitTestViewBounds(screen.topLeftWazeHazardView, x, y, padDp = 0f)) return false
+        val isTopLeftStackVisible = screen.topLeftTurnStackView?.visibility == View.VISIBLE
+        val isTurnManeuverVisible = screen.turnManeuverView?.visibility == View.VISIBLE &&
+            (screen.topLeftTurnStackView == null || isTopLeftStackVisible)
+        val isTrafficBoxVisible = screen.trafficStatusBoxView?.visibility == View.VISIBLE
+        if (shouldBlockEmptyMapTapForTopLeftOrTraffic(
+                playCompliant = playCompliant,
+                isTopLeftStackVisible = isTopLeftStackVisible,
+                isTurnManeuverVisible = isTurnManeuverVisible,
+                hitEndTripButton = isTurnManeuverVisible &&
+                    screen.turnManeuverView?.hitTestEndTripButton(x, y) == true,
+                hitThinNavStatusBadge = isTurnManeuverVisible &&
+                    screen.turnManeuverView?.hitTestThinNavStatusBadge(x, y) == true,
+                hitStartupChips = isTopLeftStackVisible &&
+                    screen.startupDestinationChipsView?.visibility == View.VISIBLE &&
+                    (screen.startupDestinationChipsView?.hitTest(x, y) != null ||
+                        screen.startupDestinationChipsView?.hitTestBarBounds(x, y) == true),
+                hitTurnManeuverBounds = isTurnManeuverVisible &&
+                    screen.hudBinder.hitTestViewBounds(screen.turnManeuverView, x, y, padDp = 0f),
+                hitSecondaryPreviewBounds = isTopLeftStackVisible &&
+                    screen.hudBinder.hitTestViewBounds(screen.secondaryTurnPreviewView, x, y, padDp = 0f),
+                hitThenPreviewBounds = isTopLeftStackVisible &&
+                    screen.hudBinder.hitTestViewBounds(screen.thenTurnPreviewView, x, y, padDp = 0f),
+                hitTopLeftHazardBounds = isTopLeftStackVisible &&
+                    screen.hudBinder.hitTestViewBounds(screen.topLeftWazeHazardView, x, y, padDp = 0f),
+                hitTopLeftStackBounds = isTopLeftStackVisible &&
+                    screen.hudBinder.hitTestViewBounds(screen.topLeftTurnStackView, x, y, padDp = 0f),
+                isTrafficStatusBoxVisible = isTrafficBoxVisible,
+                hitTrafficStatusBoxBounds = isTrafficBoxVisible &&
+                    screen.hudBinder.hitTestViewBounds(screen.trafficStatusBoxView, x, y, padDp = 4f)
+            )
+        ) {
+            return false
         }
         if (screen.fasterRoutePromptView?.visibility == View.VISIBLE &&
             (screen.fasterRoutePromptView?.hitTest(x, y) == true ||
@@ -2651,9 +2715,6 @@ internal class RadarNavSurfaceController(
         if (screen.riskCircleBadgeView?.visibility == View.VISIBLE &&
             (screen.riskCircleBadgeView?.hitTest(x, y) == true ||
                 screen.hudBinder.hitTestViewBounds(screen.riskCircleBadgeView, x, y, padDp = 4f))
-        ) return false
-        if (screen.trafficStatusBoxView?.visibility == View.VISIBLE &&
-            screen.hudBinder.hitTestViewBounds(screen.trafficStatusBoxView, x, y, padDp = 0f)
         ) return false
         if (screen.compactBottomTickerText?.visibility == View.VISIBLE &&
             screen.hudBinder.hitTestViewBounds(screen.compactBottomTickerText, x, y, padDp = 0f)

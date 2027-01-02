@@ -235,6 +235,8 @@ class SettingsStore(private val context: Context) {
         val TWISTY_HILLINESS = stringPreferencesKey("twisty_hilliness")
         val TWISTY_MAX_DETOUR_CAP = stringPreferencesKey("twisty_max_detour_cap")
         val MAP_TILE_CACHE_MAX_MB = intPreferencesKey("map_tile_cache_max_mb")
+        val THIN_NAV_ENABLED = booleanPreferencesKey("thin_nav_enabled")
+        val THIN_NAV_ETA_DEADBAND_MINUTES = intPreferencesKey("thin_nav_eta_deadband_minutes")
         val LAST_SEEN_AA_VIEWPORT_JSON = stringPreferencesKey(LAST_SEEN_AA_VIEWPORT_JSON_KEY_NAME)
         val UNIFIED_SETTINGS_MIGRATED_V105 =
             booleanPreferencesKey(UNIFIED_SETTINGS_MIGRATED_V105_KEY_NAME)
@@ -560,6 +562,11 @@ class SettingsStore(private val context: Context) {
             twistyMaxDetourCap = TwistyDetourCap.fromStorageName(prefs[Keys.TWISTY_MAX_DETOUR_CAP]),
             mapTileCacheMaxMb = sanitizeMapTileCacheMaxMb(
                 prefs[Keys.MAP_TILE_CACHE_MAX_MB] ?: DEFAULT_MAP_TILE_CACHE_MAX_MB
+            ),
+            thinNavEnabled = prefs[Keys.THIN_NAV_ENABLED] ?: false,
+            thinNavEtaDeadbandMinutes = RadarHudSettings.sanitizeThinNavEtaDeadbandMinutes(
+                prefs[Keys.THIN_NAV_ETA_DEADBAND_MINUTES]
+                    ?: RadarHudSettings.DEFAULT_THIN_NAV_ETA_DEADBAND_MINUTES
             )
         ).also { parsed ->
             val explicitSnoopChoice = if (prefs[Keys.CAR_HARDWARE_SNOOP_EXPLICIT_SET] == true) {
@@ -1248,6 +1255,61 @@ class SettingsStore(private val context: Context) {
         return sanitized
     }
 
+    suspend fun setThinNavEnabled(enabled: Boolean): Boolean {
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
+            prefs[Keys.THIN_NAV_ENABLED] = enabled
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val unified = currentModeState.unifiedSettings.copy(thinNavEnabled = enabled)
+            if (!wasMigrated) {
+                writeSettingsToPreferences(prefs, unified)
+                writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            }
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            updatedSettings = unified
+            updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { itUnified ->
+            RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(itUnified))
+        }
+        return enabled
+    }
+
+    suspend fun setThinNavEtaDeadbandMinutes(minutes: Int): Int {
+        val sanitized = RadarHudSettings.sanitizeThinNavEtaDeadbandMinutes(minutes)
+        var updatedSettings: RadarHudSettings? = null
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            val wasMigrated = prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] == true
+            prefs[Keys.THIN_NAV_ETA_DEADBAND_MINUTES] = sanitized
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val unified = currentModeState.unifiedSettings.copy(thinNavEtaDeadbandMinutes = sanitized)
+            if (!wasMigrated) {
+                writeSettingsToPreferences(prefs, unified)
+                writeEnthusiastTurnTolerancesToPreferences(prefs, unified)
+                val encoded = DriverModeSilo.encodeProfileSnapshot(unified)
+                prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] = encoded
+                prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] = encoded
+            }
+            prefs[Keys.UNIFIED_SETTINGS_MIGRATED_V105] = true
+            updatedSettings = unified
+            updatedModeState = currentModeState.copy(enthusiastProfile = unified, standardProfile = unified)
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
+        updatedSettings?.let { itUnified ->
+            RadarAppState.updateSettings(projectSettingsForInMemoryUpdate(itUnified))
+        }
+        return sanitized
+    }
+
     val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data
         .onStart {
             runCatching { ensureHighwayZoomDefaultTightMigratedOnce() }
@@ -1551,6 +1613,8 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.TWISTY_HILLINESS] = settings.twistyHilliness.name
         prefs[Keys.TWISTY_MAX_DETOUR_CAP] = settings.twistyMaxDetourCap.name
         prefs[Keys.MAP_TILE_CACHE_MAX_MB] = settings.clampedMapTileCacheMaxMb
+        prefs[Keys.THIN_NAV_ENABLED] = settings.thinNavEnabled
+        prefs[Keys.THIN_NAV_ETA_DEADBAND_MINUTES] = settings.clampedThinNavEtaDeadbandMinutes
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -1583,7 +1647,9 @@ class SettingsStore(private val context: Context) {
             defaultLockoutRadiusMeters = settings.defaultLockoutRadiusMeters.coerceIn(100, 300),
             defaultLockoutHeadingConeDeg = settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60),
             ioKaGhostTailDurationSec = settings.ioKaGhostTailDurationSec.coerceIn(0, 10),
-            mapTileCacheMaxMb = settings.clampedMapTileCacheMaxMb
+            mapTileCacheMaxMb = settings.clampedMapTileCacheMaxMb,
+            thinNavEnabled = settings.thinNavEnabled,
+            thinNavEtaDeadbandMinutes = settings.clampedThinNavEtaDeadbandMinutes
         )
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
@@ -1642,7 +1708,9 @@ class SettingsStore(private val context: Context) {
                 garageMuteAllowLaser = activeUnified.garageMuteAllowLaser,
                 garageMuteAllowPop = activeUnified.garageMuteAllowPop,
                 garagePriorityExemptZoneIds = activeUnified.garagePriorityExemptZoneIds,
-                mapTileCacheMaxMb = targetSettings.clampedMapTileCacheMaxMb
+                mapTileCacheMaxMb = targetSettings.clampedMapTileCacheMaxMb,
+                thinNavEnabled = targetSettings.thinNavEnabled,
+                thinNavEtaDeadbandMinutes = targetSettings.clampedThinNavEtaDeadbandMinutes
             )
             writeSettingsToPreferences(prefs, normalizedTarget)
             writeEnthusiastTurnTolerancesToPreferences(prefs, normalizedTarget)

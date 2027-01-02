@@ -611,7 +611,9 @@ object DriverModeSilo {
             twistyWindingness = currentGlobal.twistyWindingness,
             twistyHilliness = currentGlobal.twistyHilliness,
             twistyMaxDetourCap = currentGlobal.twistyMaxDetourCap,
-            mapTileCacheMaxMb = currentGlobal.clampedMapTileCacheMaxMb
+            mapTileCacheMaxMb = currentGlobal.clampedMapTileCacheMaxMb,
+            thinNavEnabled = currentGlobal.thinNavEnabled,
+            thinNavEtaDeadbandMinutes = currentGlobal.clampedThinNavEtaDeadbandMinutes
         )
     }
 
@@ -721,7 +723,8 @@ object DriverModeSilo {
     ): RadarHudSettings {
         val defaults = RadarHudSettings()
         val sanitizedLive = liveSettings.copy(
-            mapTileCacheMaxMb = liveSettings.clampedMapTileCacheMaxMb
+            mapTileCacheMaxMb = liveSettings.clampedMapTileCacheMaxMb,
+            thinNavEtaDeadbandMinutes = liveSettings.clampedThinNavEtaDeadbandMinutes
         )
         if (activeMode == DriverMode.ENTHUSIAST || enthusiastProfile == null) {
             return sanitizedLive
@@ -954,6 +957,18 @@ object DriverModeSilo {
                     enth.clampedMapTileCacheMaxMb,
                     defaults.clampedMapTileCacheMaxMb
                 )
+            ),
+            thinNavEnabled = preserveEnthusiastIfLiveAtDefault(
+                sanitizedLive.thinNavEnabled,
+                enth.thinNavEnabled,
+                defaults.thinNavEnabled
+            ),
+            thinNavEtaDeadbandMinutes = RadarHudSettings.sanitizeThinNavEtaDeadbandMinutes(
+                preserveEnthusiastIfLiveAtDefault(
+                    sanitizedLive.clampedThinNavEtaDeadbandMinutes,
+                    enth.clampedThinNavEtaDeadbandMinutes,
+                    defaults.clampedThinNavEtaDeadbandMinutes
+                )
             )
         )
     }
@@ -972,7 +987,8 @@ object DriverModeSilo {
         targetMode: DriverMode
     ): Pair<DriverModeProfilesState, RadarHudSettings> {
         val unified = currentLiveSettings.copy(
-            mapTileCacheMaxMb = currentLiveSettings.clampedMapTileCacheMaxMb
+            mapTileCacheMaxMb = currentLiveSettings.clampedMapTileCacheMaxMb,
+            thinNavEtaDeadbandMinutes = currentLiveSettings.clampedThinNavEtaDeadbandMinutes
         )
         val updatedState = currentState.copy(
             activeMode = targetMode,
@@ -991,7 +1007,8 @@ object DriverModeSilo {
         updatedSettings: RadarHudSettings
     ): DriverModeProfilesState {
         val unified = updatedSettings.copy(
-            mapTileCacheMaxMb = updatedSettings.clampedMapTileCacheMaxMb
+            mapTileCacheMaxMb = updatedSettings.clampedMapTileCacheMaxMb,
+            thinNavEtaDeadbandMinutes = updatedSettings.clampedThinNavEtaDeadbandMinutes
         )
         return currentState.copy(
             enthusiastProfile = unified,
@@ -1112,6 +1129,8 @@ object DriverModeSilo {
         json.put("twistyHilliness", settings.twistyHilliness.name)
         json.put("twistyMaxDetourCap", settings.twistyMaxDetourCap.name)
         json.put("mapTileCacheMaxMb", settings.clampedMapTileCacheMaxMb)
+        json.put("thinNavEnabled", settings.thinNavEnabled)
+        json.put("thinNavEtaDeadbandMinutes", settings.clampedThinNavEtaDeadbandMinutes)
         return json.toString()
     }
 
@@ -1398,6 +1417,10 @@ object DriverModeSilo {
                 },
                 mapTileCacheMaxMb = sanitizeMapTileCacheMaxMb(
                     json.optInt("mapTileCacheMaxMb", fallback.clampedMapTileCacheMaxMb)
+                ),
+                thinNavEnabled = json.optBoolean("thinNavEnabled", fallback.thinNavEnabled),
+                thinNavEtaDeadbandMinutes = RadarHudSettings.sanitizeThinNavEtaDeadbandMinutes(
+                    json.optInt("thinNavEtaDeadbandMinutes", fallback.clampedThinNavEtaDeadbandMinutes)
                 )
             )
         } catch (_: Exception) {

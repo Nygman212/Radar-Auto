@@ -67,6 +67,7 @@ import com.example.state.RecentDestinationsStore
 import com.example.state.RoadAlert
 import com.example.state.RoadControlCacheSyncState
 import com.example.state.RoadControlType
+import com.example.state.RouteDestination
 import com.example.state.SabreStatus
 import com.example.state.SettingsStore
 import com.example.state.TelemetryGaugeBucket
@@ -79,6 +80,7 @@ import com.example.state.UpcomingRoadControl
 import com.example.state.buildRoadControlSyncStateFromResult
 import com.example.state.shouldRunWeeklyRoadControlRefresh
 import com.example.state.UnidenConnectionState
+import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.trip.AverageSpeedZoneTracker
 import com.example.trip.TripSessionTracker
@@ -2044,6 +2046,42 @@ class RadarForegroundService : Service() {
             connectedIdentity: com.example.state.VehicleIdentity?
         ): Boolean = !connectedIdentity?.bluetoothAddress.isNullOrBlank()
 
+        /**
+         * Pure-JVM check returning `true` ONLY when the active route previously had an Android Auto
+         * session or a whitelisted trusted vehicle Bluetooth link ([hadVehicleTransportInRoute]) AND
+         * BOTH Android Auto ([carSessionActive]) and trusted vehicle Bluetooth ([connectedIdentity])
+         * are currently disconnected. Guarantees standalone phone routes and BT-only phone-HUD
+         * drives are never treated as disconnected.
+         */
+        internal fun isPostVehicleSessionDisconnected(
+            hadVehicleTransportInRoute: Boolean,
+            carSessionActive: Boolean,
+            connectedIdentity: VehicleIdentity?
+        ): Boolean = hadVehicleTransportInRoute &&
+            !carSessionActive &&
+            !hasActiveTrustedVehicleBluetoothLink(connectedIdentity)
+
+        /**
+         * Pure-JVM gate returning `true` iff live navigation (not simulation) has remained in a
+         * post-vehicle-disconnect state for at least [NavigatorHolder.POST_DISCONNECT_AUTO_END_TIMEOUT_MS]
+         * (`180,000 ms` / 3 minutes) within [NavigatorHolder.POST_DISCONNECT_CAMPUS_RADIUS_METERS]
+         * (`1,609.34 m` / 1 mile) of the active destination.
+         */
+        internal fun shouldAutoEndDisconnectedCampusGuidance(
+            isDisconnectedAfterVehicleSession: Boolean,
+            disconnectedSinceMs: Long?,
+            nowMs: Long,
+            distanceToDestinationMeters: Double?,
+            isSimulationActive: Boolean = false
+        ): Boolean = !isSimulationActive &&
+            isDisconnectedAfterVehicleSession &&
+            disconnectedSinceMs != null &&
+            nowMs >= disconnectedSinceMs &&
+            (nowMs - disconnectedSinceMs) >= NavigatorHolder.POST_DISCONNECT_AUTO_END_TIMEOUT_MS &&
+            distanceToDestinationMeters != null &&
+            distanceToDestinationMeters.isFinite() &&
+            distanceToDestinationMeters <= NavigatorHolder.POST_DISCONNECT_CAMPUS_RADIUS_METERS
+
         data class ActiveNavRoadUnstickResolution(
             val shouldUnstick: Boolean,
             val stepTransitioned: Boolean,
@@ -3550,6 +3588,12 @@ class RadarForegroundService : Service() {
     @Volatile private var sessionHadSolidGpsLock: Boolean = false
     @Volatile private var lastSavedPinVehicleId: String? = null
     @Volatile private var lastSavedPinAtMs: Long = 0L
+    private val postVehicleDisconnectLock = Any()
+    @Volatile private var trackedPostDisconnectRoutePlaceId: String? = null
+    @Volatile private var hadVehicleTransportForActiveRoute: Boolean = false
+    @Volatile private var postVehicleDisconnectSinceMs: Long? = null
+    @Volatile private var hasAutoEndedCurrentPostDisconnectWindow: Boolean = false
+    private var postVehicleDisconnectAutoEndJob: Job? = null
 
     private var commandCollectorJob: Job? = null
     private var aiTaggingJob: Job? = null
@@ -4098,6 +4142,7 @@ class RadarForegroundService : Service() {
                 if (dest != null && dest.lat.isFinite() && dest.lng.isFinite()) {
                     lastActiveOrArrivedDestinationPoint = LatLngPoint(dest.lat, dest.lng)
                 }
+                syncPostVehicleDisconnectNavigationState()
             }
         }
         serviceScope.launch(Dispatchers.IO) {
@@ -4502,6 +4547,7 @@ class RadarForegroundService : Service() {
                 onActiveVehicleSessionStarted(source = "ANDROID_AUTO_INITIAL")
                 applyCarHardwareSpeedSample(RadarAppState.carHardwareSpeedSample.value)
             }
+            syncPostVehicleDisconnectNavigationState()
             RadarAppState.carSessionActive.collect { active ->
                 if (active && !previouslyActive) {
                     onActiveVehicleSessionStarted(source = "ANDROID_AUTO")
@@ -4530,6 +4576,7 @@ class RadarForegroundService : Service() {
                     vehicleProfileMonitor.refreshNow()
                 }
                 previouslyActive = active
+                syncPostVehicleDisconnectNavigationState()
                 evaluateTelemetrySensorLifecycle()
             }
         }
@@ -4538,6 +4585,7 @@ class RadarForegroundService : Service() {
             if (prevIdentity != null) {
                 onActiveVehicleSessionStarted(source = "TRUSTED_VEHICLE_BT_INITIAL")
             }
+            syncPostVehicleDisconnectNavigationState()
             RadarAppState.connectedVehicleIdentity.collect { identity ->
                 if (identity != null && prevIdentity == null) {
                     onActiveVehicleSessionStarted(source = "TRUSTED_VEHICLE_BT")
@@ -4548,6 +4596,7 @@ class RadarForegroundService : Service() {
                     )
                 }
                 prevIdentity = identity
+                syncPostVehicleDisconnectNavigationState()
                 evaluateTelemetrySensorLifecycle()
             }
         }
@@ -4791,6 +4840,194 @@ class RadarForegroundService : Service() {
                 RadarAppState.updateDeadReckoningState(deadReckoningEngine.currentStateSnapshot(nowMs))
             }
         }
+    }
+
+    private fun isValidPostDisconnectReferenceLocation(location: Location?): Boolean =
+        location != null &&
+            location.latitude.isFinite() &&
+            location.longitude.isFinite() &&
+            !(location.latitude == 0.0 && location.longitude == 0.0)
+
+    private fun resolvePostDisconnectDistanceToDestinationMeters(
+        destination: RouteDestination,
+        locationOverride: Location? = null
+    ): Double? {
+        val refLocation = RadarAppState.currentLocation.value
+            ?.takeIf { isValidPostDisconnectReferenceLocation(it) }
+            ?: lastSolidGpsLocation?.takeIf { isValidPostDisconnectReferenceLocation(it) }
+            ?: locationOverride?.takeIf { isValidPostDisconnectReferenceLocation(it) }
+        if (refLocation != null &&
+            destination.lat.isFinite() &&
+            destination.lng.isFinite() &&
+            !(destination.lat == 0.0 && destination.lng == 0.0)
+        ) {
+            val directMeters = AheadFilter.haversineMeters(
+                LatLngPoint(refLocation.latitude, refLocation.longitude),
+                LatLngPoint(destination.lat, destination.lng)
+            )
+            if (directMeters.isFinite() && directMeters >= 0.0) {
+                return directMeters
+            }
+        }
+        val activeNav = RadarAppState.activeNavigationState.value
+        if (activeNav.isActive &&
+            (activeNav.destination == null || activeNav.destination.placeId == destination.placeId) &&
+            (activeNav.hasSteps || activeNav.activeStepPreview != null || activeNav.destinationRemainingMeters > 0) &&
+            activeNav.destinationRemainingMeters >= 0
+        ) {
+            return activeNav.destinationRemainingMeters.toDouble()
+        }
+        return RadarAppState.navStepPreview.value
+            ?.remainingMeters
+            ?.takeIf { it >= 0 }
+            ?.toDouble()
+    }
+
+    private fun syncPostVehicleDisconnectNavigationState(
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        var nextDisconnectedState = false
+        var scheduleTimerForDisconnectMs: Long? = null
+        var scheduleTimerForPlaceId: String? = null
+
+        synchronized(postVehicleDisconnectLock) {
+            val dest = RadarAppState.activeDestination.value
+            if (dest == null || isShuttingDown) {
+                trackedPostDisconnectRoutePlaceId = null
+                hadVehicleTransportForActiveRoute = false
+                postVehicleDisconnectSinceMs = null
+                hasAutoEndedCurrentPostDisconnectWindow = false
+                postVehicleDisconnectAutoEndJob?.cancel()
+                postVehicleDisconnectAutoEndJob = null
+                nextDisconnectedState = false
+            } else {
+                if (trackedPostDisconnectRoutePlaceId != dest.placeId) {
+                    trackedPostDisconnectRoutePlaceId = dest.placeId
+                    hadVehicleTransportForActiveRoute = false
+                    postVehicleDisconnectSinceMs = null
+                    hasAutoEndedCurrentPostDisconnectWindow = false
+                    postVehicleDisconnectAutoEndJob?.cancel()
+                    postVehicleDisconnectAutoEndJob = null
+                }
+                val carActive = RadarAppState.carSessionActive.value
+                val connectedIdentity = RadarAppState.connectedVehicleIdentity.value
+                if (carActive || hasActiveTrustedVehicleBluetoothLink(connectedIdentity)) {
+                    hadVehicleTransportForActiveRoute = true
+                }
+                val disconnectedNow = isPostVehicleSessionDisconnected(
+                    hadVehicleTransportInRoute = hadVehicleTransportForActiveRoute,
+                    carSessionActive = carActive,
+                    connectedIdentity = connectedIdentity
+                )
+                nextDisconnectedState = disconnectedNow
+                if (disconnectedNow) {
+                    if (postVehicleDisconnectSinceMs == null) {
+                        postVehicleDisconnectSinceMs = nowMs
+                        hasAutoEndedCurrentPostDisconnectWindow = false
+                        postVehicleDisconnectAutoEndJob?.cancel()
+                        postVehicleDisconnectAutoEndJob = null
+                        scheduleTimerForDisconnectMs = nowMs
+                        scheduleTimerForPlaceId = dest.placeId
+                    }
+                } else {
+                    postVehicleDisconnectSinceMs = null
+                    hasAutoEndedCurrentPostDisconnectWindow = false
+                    postVehicleDisconnectAutoEndJob?.cancel()
+                    postVehicleDisconnectAutoEndJob = null
+                }
+            }
+        }
+
+        NavigatorHolder.updatePostVehicleDisconnectState(nextDisconnectedState)
+
+        val timerDisconnectMs = scheduleTimerForDisconnectMs
+        val timerPlaceId = scheduleTimerForPlaceId
+        if (timerDisconnectMs != null && timerPlaceId != null && !isShuttingDown) {
+            val launchedJob = serviceScope.launch {
+                delay(NavigatorHolder.POST_DISCONNECT_AUTO_END_TIMEOUT_MS)
+                val wakeNowMs = maxOf(
+                    System.currentTimeMillis(),
+                    timerDisconnectMs + NavigatorHolder.POST_DISCONNECT_AUTO_END_TIMEOUT_MS
+                )
+                evaluatePostVehicleDisconnectCampusAutoEnd(
+                    nowMs = wakeNowMs,
+                    expectedDisconnectSinceMs = timerDisconnectMs,
+                    expectedPlaceId = timerPlaceId
+                )
+            }
+            synchronized(postVehicleDisconnectLock) {
+                if (!isShuttingDown &&
+                    trackedPostDisconnectRoutePlaceId == timerPlaceId &&
+                    postVehicleDisconnectSinceMs == timerDisconnectMs &&
+                    !hasAutoEndedCurrentPostDisconnectWindow
+                ) {
+                    postVehicleDisconnectAutoEndJob?.cancel()
+                    postVehicleDisconnectAutoEndJob = launchedJob
+                } else {
+                    launchedJob.cancel()
+                }
+            }
+        }
+    }
+
+    private fun evaluatePostVehicleDisconnectCampusAutoEnd(
+        nowMs: Long = System.currentTimeMillis(),
+        locationOverride: Location? = null,
+        fromSimulation: Boolean = false,
+        expectedDisconnectSinceMs: Long? = null,
+        expectedPlaceId: String? = null
+    ): Boolean {
+        val simulationActive = fromSimulation || isSimulationIsolationActive()
+        val dest = RadarAppState.activeDestination.value
+        if (dest == null) {
+            syncPostVehicleDisconnectNavigationState(nowMs)
+            return false
+        }
+        syncPostVehicleDisconnectNavigationState(nowMs)
+        val distanceMeters = resolvePostDisconnectDistanceToDestinationMeters(
+            destination = dest,
+            locationOverride = locationOverride
+        )
+        val destToAutoEnd: RouteDestination? = synchronized(postVehicleDisconnectLock) {
+            val currentDest = RadarAppState.activeDestination.value ?: return@synchronized null
+            if (expectedPlaceId != null && currentDest.placeId != expectedPlaceId) {
+                return@synchronized null
+            }
+            val disconnectSince = postVehicleDisconnectSinceMs
+            if (expectedDisconnectSinceMs != null && disconnectSince != expectedDisconnectSinceMs) {
+                return@synchronized null
+            }
+            val disconnectedNow = isPostVehicleSessionDisconnected(
+                hadVehicleTransportInRoute = hadVehicleTransportForActiveRoute,
+                carSessionActive = RadarAppState.carSessionActive.value,
+                connectedIdentity = RadarAppState.connectedVehicleIdentity.value
+            )
+            if (hasAutoEndedCurrentPostDisconnectWindow) {
+                return@synchronized null
+            }
+            if (!shouldAutoEndDisconnectedCampusGuidance(
+                    isDisconnectedAfterVehicleSession = disconnectedNow,
+                    disconnectedSinceMs = disconnectSince,
+                    nowMs = nowMs,
+                    distanceToDestinationMeters = distanceMeters,
+                    isSimulationActive = simulationActive
+                )
+            ) {
+                return@synchronized null
+            }
+            hasAutoEndedCurrentPostDisconnectWindow = true
+            postVehicleDisconnectAutoEndJob?.cancel()
+            postVehicleDisconnectAutoEndJob = null
+            currentDest
+        }
+        if (destToAutoEnd == null) return false
+        RadarAppState.appendLog(
+            "NAV",
+            "Auto-ended guidance after 3m post-vehicle disconnect near ${destToAutoEnd.name}"
+        )
+        RadarAppState.stopNavigation(markTripEnded = true)
+        syncPostVehicleDisconnectNavigationState(nowMs)
+        return true
     }
 
     private fun enqueueFreeDriveReturnRoutePrefetchIfApplicable(
@@ -5265,6 +5502,7 @@ class RadarForegroundService : Service() {
                     tripTracker.updateDestination(dest.name)
                 }
                 RadarAppState.updateActiveTrip(tripTracker.snapshot())
+                syncPostVehicleDisconnectNavigationState()
                 NavigatorHolder.startRoute(dest)
             }
             is RadarCommand.SaveSelectedDestination -> {
@@ -5289,6 +5527,7 @@ class RadarForegroundService : Service() {
                 telemetryGaugeTracker.clearLiveMotionState()
                 com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
                 NavigatorHolder.stopGuidance()
+                syncPostVehicleDisconnectNavigationState()
                 lastObservedActiveNavStepIndex = null
                 lastObservedActiveNavPlanRef = null
                 lastDebouncedActiveStepIndex = null
@@ -6179,6 +6418,7 @@ class RadarForegroundService : Service() {
                 return
             }
             maybeReleaseGarageMuteForPerSourceSolidLock(nowMs)
+            syncPostVehicleDisconnectNavigationState(nowMs)
         }
         var passedColdStartSolidLock = false
         if (!fromSimulation && deadReckoningEngine.isColdStartParkedPinActive()) {
@@ -6464,6 +6704,11 @@ class RadarForegroundService : Service() {
             if (isAccurateEnoughForBreadcrumbRecording(enrichedLocation)) {
                 recordBreadcrumbIfMoved(enrichedLocation, arbitratedNow.speedMph, nowMs)
             }
+            evaluatePostVehicleDisconnectCampusAutoEnd(
+                nowMs = nowMs,
+                locationOverride = enrichedLocation,
+                fromSimulation = fromSimulation
+            )
             return
         }
         val currentPt = LatLngPoint(enrichedLocation.latitude, enrichedLocation.longitude)
@@ -6490,6 +6735,11 @@ class RadarForegroundService : Service() {
                 maybePersistValidGpsFix(enrichedLocation)
             }
         }
+        evaluatePostVehicleDisconnectCampusAutoEnd(
+            nowMs = nowMs,
+            locationOverride = enrichedLocation,
+            fromSimulation = fromSimulation
+        )
         reconcileActiveNavStepTransitionIfNeeded(
             location = enrichedLocation,
             speedMph = RadarAppState.currentSpeedMph.value,
@@ -12612,6 +12862,15 @@ class RadarForegroundService : Service() {
         com.example.uniden.BlePacketLogger.flushToDiskNow()
         audioManager.shutdown()
         lastHealthyCarHardwareLocAtMs = 0L
+        synchronized(postVehicleDisconnectLock) {
+            postVehicleDisconnectAutoEndJob?.cancel()
+            postVehicleDisconnectAutoEndJob = null
+            trackedPostDisconnectRoutePlaceId = null
+            hadVehicleTransportForActiveRoute = false
+            postVehicleDisconnectSinceMs = null
+            hasAutoEndedCurrentPostDisconnectWindow = false
+        }
+        NavigatorHolder.updatePostVehicleDisconnectState(false)
         NavigatorHolder.shutdownOfflineReturnRoutePrefetch()
         NavigatorHolder.cleanup()
         serviceScope.cancel()

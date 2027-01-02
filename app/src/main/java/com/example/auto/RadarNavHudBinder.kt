@@ -24,9 +24,11 @@ import com.example.audio.AlertAudioManager
 import com.example.phone.RouteOverviewGeometry
 import com.example.sabre.AheadFilter
 import com.example.service.AddressDisplayFormatter
+import com.example.service.GpsSignalLossMonitor
 import com.example.service.RadarForegroundService
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.TrafficCameraAlertEngine
+import com.example.service.TunnelDeadReckoningEngine
 import com.example.service.WzSabreBannerManager
 import com.example.state.AaDisplayShapeClass
 import com.example.state.AaDisplayShapeOverride
@@ -38,6 +40,7 @@ import com.example.state.ActiveTelemetryGauge
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatItem
 import com.example.state.ActiveThreatSource
+import com.example.state.ActiveThreatUiState
 import com.example.state.AverageSpeedZoneState
 import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
@@ -57,6 +60,7 @@ import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarHudSettings
+import com.example.state.RadarMuteReason
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.SabreHeatZone
@@ -69,6 +73,8 @@ import com.example.state.TimeDisplayFormatter
 import com.example.state.TrackedBogey
 import com.example.state.TrafficCameraType
 import com.example.state.TrafficIncident
+import com.example.state.TrafficIncidentCategory
+import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.state.UpcomingHotspotAlert
 import com.example.state.ViewportBoundsPx
@@ -1437,6 +1443,309 @@ internal class RadarNavHudBinder(
                 curTopMargin != desiredTopMargin ||
                 curRightMargin != desiredRightMargin ||
                 curBottomMargin != desiredBottomMargin
+
+        internal val THIN_NAV_HIGH_PRIORITY_RF_BANDS: Set<RadarBand> = setOf(
+            RadarBand.KA,
+            RadarBand.LASER,
+            RadarBand.POP,
+            RadarBand.MRCD,
+            RadarBand.GATSO
+        )
+
+        /**
+         * Pure-JVM highway wake lookahead resolver for [ThinNavStateMachine.evaluate], mapping
+         * [RadarHudSettings.TURN_PREVIEW_ALWAYS] (`<= -0.5f`) to `1.5f` miles and preserving
+         * [RadarHudSettings.clampedHighwayPreGateLookaheadMiles] otherwise.
+         */
+        internal fun resolveThinNavConfiguredHighwayWakeMiles(
+            settings: RadarHudSettings
+        ): Float {
+            val clamped = settings.clampedHighwayPreGateLookaheadMiles
+            return if (RadarHudSettings.isTurnPreviewAlways(clamped)) 1.5f else clamped
+        }
+
+        /**
+         * Pure-JVM remaining delay calculator for `ThinNavHudState.NEW_LEG_HOLD_5S` expiry on
+         * `mainHandler`, returning `(newLegHoldUntilElapsedMs - nowElapsedMs).coerceAtLeast(16L)`
+         * while the 5-second hold is active or `null` when no expiry callback should be scheduled.
+         */
+        internal fun computeThinNavHoldExpiryDelayMs(
+            state: ThinNavHudState,
+            newLegHoldUntilElapsedMs: Long,
+            nowElapsedMs: Long
+        ): Long? = if (state == ThinNavHudState.NEW_LEG_HOLD_5S) {
+            (newLegHoldUntilElapsedMs - nowElapsedMs).coerceAtLeast(16L)
+        } else {
+            null
+        }
+
+        /**
+         * Pure-JVM Quick Reroute `+/-` ETA delta badge resolver: prefers [cycleDeltaNotice] while
+         * a transient cycle notice is active, falling back to [candidateDelta] when
+         * [routeAlternativesCount] > 1 during active navigation.
+         */
+        internal fun resolveActiveQuickRerouteDeltaBadge(
+            isNavigationActive: Boolean = true,
+            routeAlternativesCount: Int,
+            candidateDelta: QuickRerouteDeltaBadge?,
+            cycleDeltaNotice: QuickRerouteDeltaBadge?
+        ): QuickRerouteDeltaBadge? {
+            if (!isNavigationActive) return null
+            if (cycleDeltaNotice != null) return cycleDeltaNotice
+            return if (routeAlternativesCount > 1) candidateDelta else null
+        }
+
+        /**
+         * `AUD-10`: Pure-JVM right-margin resolver for `topCenterTransientStack`
+         * (`AutoFasterRoutePromptView`) delegating to [AutoViewportMetrics.computeRightAlertRightMarginPx]
+         * so the prompt never encroaches on `rightActionRailView` or `DrivingSessionPanelView` at
+         * `1.15x–1.30x` font scales.
+         */
+        internal fun resolveTopCenterTransientRightMarginPx(
+            metrics: AutoViewportMetrics,
+            actionRailLeftPx: Int = 0,
+            actionRailWidthPx: Int = 0,
+            isRailVisible: Boolean = actionRailLeftPx > 0 || actionRailWidthPx > 0,
+            viewDensity: Float = metrics.surfaceDensity,
+            containerWidthPx: Int = metrics.surfaceWidthPx
+        ): Int = metrics.computeRightAlertRightMarginPx(
+            actionRailLeftPx = actionRailLeftPx,
+            actionRailWidthPx = actionRailWidthPx,
+            isRailVisible = isRailVisible,
+            viewDensity = viewDensity,
+            containerWidthPx = containerWidthPx
+        )
+
+        private fun isLockoutExemptThreatBand(band: RadarBand): Boolean =
+            band == RadarBand.KA || band == RadarBand.LASER || band == RadarBand.POP
+
+        /**
+         * Pure-JVM Option 1A RF predicate for [ThinNavStateMachine.evaluate]: returns `true` when
+         * any live, non-junked, unmuted threat-band bogey (`KA`, `LASER`, `POP`, `MRCD`, `GATSO`)
+         * or Instant-On ghost tail is active.
+         */
+        internal fun hasActiveThinNavHighPriorityRfAlert(
+            isDetectorConnected: Boolean = true,
+            trackedBogeys: List<TrackedBogey> = emptyList(),
+            activeRadar: UnidenAlert? = null,
+            activeThreatUiState: ActiveThreatUiState = ActiveThreatUiState(),
+            gpsLossMuteState: GpsLossMuteState = GpsLossMuteState(),
+            settings: RadarHudSettings = RadarHudSettings(),
+            isDetectorHardwareMuted: Boolean = false,
+            isManualOrInstantMuteActive: Boolean = false,
+            isAlertIdMuted: (String) -> Boolean = { false }
+        ): Boolean {
+            if (!isDetectorConnected) return false
+            if (isDetectorHardwareMuted || isManualOrInstantMuteActive) return false
+
+            val threatCandidates = if (
+                activeThreatUiState.primaryThreat != null &&
+                activeThreatUiState.rankedThreats.none { it.id == activeThreatUiState.primaryThreat.id }
+            ) {
+                listOf(activeThreatUiState.primaryThreat) + activeThreatUiState.rankedThreats
+            } else {
+                activeThreatUiState.rankedThreats
+            }
+
+            fun isRadarMutedInThreatUi(alertId: String, band: RadarBand): Boolean {
+                if (alertId.isBlank()) return false
+                val matched = threatCandidates.firstOrNull { it.isRadar && it.id == alertId }
+                    ?: return false
+                val lockoutExempt = isLockoutExemptThreatBand(band)
+                if (lockoutExempt && matched.muteReason == RadarMuteReason.LOCKOUT) {
+                    return false
+                }
+                return matched.isMuted || matched.muteReason != null
+            }
+
+            val cleanActiveRadar = activeRadar?.takeUnless { it.isJunked }
+            if (cleanActiveRadar != null) {
+                val rFreqMhz = cleanActiveRadar.frequencyMhz
+                    ?: Bogey.normalizeGhzToMhz(cleanActiveRadar.frequencyGhz)
+                val rBand = resolveBandForFrequencyMhz(cleanActiveRadar.band, rFreqMhz)
+                val isThreatOrGhost = rBand in THIN_NAV_HIGH_PRIORITY_RF_BANDS || cleanActiveRadar.isGhostTail
+                if (isThreatOrGhost) {
+                    val lockoutExempt = isLockoutExemptThreatBand(rBand)
+                    val hwReasonMuted = cleanActiveRadar.hardwareMuteReason != null &&
+                        !(lockoutExempt && cleanActiveRadar.hardwareMuteReason == RadarMuteReason.LOCKOUT)
+                    val isMuted = cleanActiveRadar.isMuted ||
+                        hwReasonMuted ||
+                        (cleanActiveRadar.id.isNotBlank() && isAlertIdMuted(cleanActiveRadar.id)) ||
+                        GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(gpsLossMuteState, rBand, settings) ||
+                        isRadarMutedInThreatUi(cleanActiveRadar.id, rBand)
+                    if (!isMuted) {
+                        return true
+                    }
+                }
+            }
+
+            for (bogey in trackedBogeys) {
+                if (bogey.isJunked) continue
+                val bBand = resolveBandForFrequencyMhz(
+                    bogey.band,
+                    Bogey.normalizeGhzToMhz(bogey.frequencyGhz)
+                )
+                if (bBand !in THIN_NAV_HIGH_PRIORITY_RF_BANDS) continue
+                val lockoutExempt = isLockoutExemptThreatBand(bBand)
+                if (!lockoutExempt && bogey.status == BogeyTelemetryStatus.LOCKED_OUT) continue
+                if (!lockoutExempt &&
+                    bogey.detailLabel?.let { TopRightAlertHudView.hasExplicitMuteReasonKeyword(it) } == true
+                ) {
+                    continue
+                }
+                if (bogey.alertId.isNotBlank() && isAlertIdMuted(bogey.alertId)) continue
+                if (GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(gpsLossMuteState, bBand, settings)) {
+                    continue
+                }
+                if (cleanActiveRadar != null &&
+                    (bogey.alertId == cleanActiveRadar.id || bogey.key == cleanActiveRadar.id) &&
+                    cleanActiveRadar.isMuted
+                ) {
+                    continue
+                }
+                if (bogey.alertId.isNotBlank() && isRadarMutedInThreatUi(bogey.alertId, bBand)) {
+                    continue
+                }
+                return true
+            }
+
+            for (item in threatCandidates) {
+                if (!item.isRadar && !item.isGhostTail) continue
+                val itemBand = item.radarBand ?: RadarBand.UNKNOWN
+                val isThreatOrGhost = item.isGhostTail || itemBand in THIN_NAV_HIGH_PRIORITY_RF_BANDS
+                if (!isThreatOrGhost) continue
+                val lockoutExempt = isLockoutExemptThreatBand(itemBand)
+                val itemMuted = (item.isMuted && !(lockoutExempt && item.muteReason == RadarMuteReason.LOCKOUT)) ||
+                    (item.muteReason != null && !(lockoutExempt && item.muteReason == RadarMuteReason.LOCKOUT)) ||
+                    (!lockoutExempt && !item.muteReasonLabel.isNullOrBlank()) ||
+                    (item.id.isNotBlank() && isAlertIdMuted(item.id)) ||
+                    (itemBand != RadarBand.UNKNOWN &&
+                        GpsSignalLossMonitor.shouldApplyGpsLossMuteForBand(gpsLossMuteState, itemBand, settings))
+                if (!itemMuted) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        private fun hasRoadClosedToken(raw: String?): Boolean {
+            val norm = raw?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return false
+            return norm.contains("ROAD_CLOSED") ||
+                norm.contains("ROAD CLOSED") ||
+                norm.contains("ROAD CLOSURE")
+        }
+
+        /**
+         * Pure-JVM Option 1A crowd-hazard classifier returning `true` only for high-priority
+         * Waze/SABRE and corridor closure alerts (`POLICE`, `SPEED_TRAP`, `ACCIDENT`, `ROAD_CLOSED`).
+         */
+        internal fun isThinNavHighPriorityCrowdThreat(
+            sabreAlertType: SabreAlertType?,
+            matchedRoadAlert: RoadAlert? = null,
+            matchedIncident: TrafficIncident? = null,
+            labelOrTitle: String? = null,
+            subtitle: String? = null
+        ): Boolean {
+            val resolvedType = sabreAlertType ?: matchedRoadAlert?.type
+            if (resolvedType == SabreAlertType.POLICE ||
+                resolvedType == SabreAlertType.SPEED_TRAP ||
+                resolvedType == SabreAlertType.ACCIDENT
+            ) {
+                return true
+            }
+            if (matchedIncident != null &&
+                (matchedIncident.category == TrafficIncidentCategory.ACCIDENT ||
+                    matchedIncident.category == TrafficIncidentCategory.ROAD_CLOSED)
+            ) {
+                return true
+            }
+            if (matchedRoadAlert != null && (
+                    matchedRoadAlert.type == SabreAlertType.POLICE ||
+                        matchedRoadAlert.type == SabreAlertType.SPEED_TRAP ||
+                        matchedRoadAlert.type == SabreAlertType.ACCIDENT ||
+                        hasRoadClosedToken(matchedRoadAlert.rawSubtype) ||
+                        hasRoadClosedToken(matchedRoadAlert.label) ||
+                        hasRoadClosedToken(matchedRoadAlert.description)
+                    )
+            ) {
+                return true
+            }
+            if (hasRoadClosedToken(labelOrTitle) ||
+                hasRoadClosedToken(subtitle) ||
+                labelOrTitle?.trim()?.equals(TrafficIncidentCategory.ROAD_CLOSED.label, ignoreCase = true) == true
+            ) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * Pure-JVM Option 1A crowd predicate for [ThinNavStateMachine.evaluate] aligned with
+         * Build 113's deduplicated stream: returns `true` when any active, non-dismissed,
+         * non-MRCD-deduplicated high-priority Waze/SABRE or corridor alert (`POLICE`, `SPEED_TRAP`,
+         * `ACCIDENT`, `ROAD_CLOSED`) is active.
+         */
+        internal fun hasActiveThinNavHighPriorityCrowdAlert(
+            rankedThreats: List<ActiveThreatItem>,
+            fallbackBanner: ThreatBanner? = null,
+            activeCameraAlert: ActiveCameraAlert? = null,
+            roadAlertLookup: (String) -> RoadAlert? = { null },
+            incidentLookup: (String) -> TrafficIncident? = { null },
+            isRoadAlertDismissed: (RoadAlert) -> Boolean = { false },
+            isAlertIdDismissed: (id: String, type: SabreAlertType?) -> Boolean = { _, _ -> false }
+        ): Boolean {
+            for (threat in rankedThreats) {
+                if (threat.isRadar || threat.isHotspot || threat.category == ActiveThreatCategory.HOTSPOT) {
+                    continue
+                }
+                val matchedRoad = roadAlertLookup(threat.id)
+                if (isThreatSuppressedByLiveMrcdCameraDedup(threat, matchedRoad, activeCameraAlert)) {
+                    continue
+                }
+                val dismissed = if (matchedRoad != null) {
+                    isRoadAlertDismissed(matchedRoad)
+                } else {
+                    isAlertIdDismissed(threat.id, threat.sabreAlertType)
+                }
+                if (dismissed) continue
+                val matchedIncident = incidentLookup(threat.id)
+                if (isThinNavHighPriorityCrowdThreat(
+                        sabreAlertType = threat.sabreAlertType,
+                        matchedRoadAlert = matchedRoad,
+                        matchedIncident = matchedIncident,
+                        labelOrTitle = threat.shortLabel.ifBlank { threat.primaryHeader },
+                        subtitle = threat.contextSubtitle
+                    )
+                ) {
+                    return true
+                }
+            }
+
+            if (fallbackBanner != null && !fallbackBanner.isRadar && fallbackBanner.isSabreAlert) {
+                val matchedRoad = roadAlertLookup(fallbackBanner.id)
+                if (!isBannerSuppressedByLiveMrcdCameraDedup(fallbackBanner, matchedRoad, activeCameraAlert)) {
+                    val dismissed = if (matchedRoad != null) {
+                        isRoadAlertDismissed(matchedRoad)
+                    } else {
+                        isAlertIdDismissed(fallbackBanner.id, fallbackBanner.sabreAlertType)
+                    }
+                    if (!dismissed &&
+                        isThinNavHighPriorityCrowdThreat(
+                            sabreAlertType = fallbackBanner.sabreAlertType,
+                            matchedRoadAlert = matchedRoad,
+                            matchedIncident = incidentLookup(fallbackBanner.id),
+                            labelOrTitle = fallbackBanner.title,
+                            subtitle = fallbackBanner.subtitle
+                        )
+                    ) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
     }
 
     internal val arrivalSummaryLayoutListener =
@@ -1488,6 +1797,9 @@ internal class RadarNavHudBinder(
     private var rlcCameraAlertStateObserverJob: Job? = null
     private var evTelemetryStateObserverJob: Job? = null
     private var aaDisplayConfigObserverJob: Job? = null
+    private var quickRerouteDeltaObserverJob: Job? = null
+    private var thinNavMemory = ThinNavMemory()
+    private var pendingManualQuickRerouteCycleTick: Boolean = false
     private var activeShapeLatch: AaShapeLatch? = null
     private var lastLatchedStableRect: Rect? = null
     private var lastLatchHadVisibleArea: Boolean = false
@@ -1503,6 +1815,7 @@ internal class RadarNavHudBinder(
         SettingsStore(screen.carContext.applicationContext)
     }
     private val telemetryGaugePersistMutex = Mutex()
+    private val thinNavPersistMutex = Mutex()
     /**
      * Pure-JVM state controller for Android Auto HUD voice status text presentation and
      * single-timer 4000ms auto-dismissal (`removeCallbacks(Runnable)` before `postDelayed(Runnable, 4000)`).
@@ -1729,6 +2042,65 @@ internal class RadarNavHudBinder(
         view.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
         view.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
     }
+
+    private fun attachTopClearanceLayoutListener(view: View) {
+        view.removeOnLayoutChangeListener(topClearanceLayoutListener)
+        view.addOnLayoutChangeListener(topClearanceLayoutListener)
+    }
+
+    private var isSyncingTopClearanceFromLayout: Boolean = false
+    private var isPostLayoutTopClearanceReconcilePending: Boolean = false
+
+    private val postLayoutTopClearanceReconcileRunnable = Runnable {
+        isPostLayoutTopClearanceReconcilePending = false
+        if (screen.topRightContainer == null || isSyncingTopClearanceFromLayout) return@Runnable
+        if (isHudHierarchyInLayout()) {
+            schedulePostLayoutTopClearanceReconcile()
+            return@Runnable
+        }
+        syncDynamicTopClearance()
+    }
+
+    private fun schedulePostLayoutTopClearanceReconcile() {
+        if (isPostLayoutTopClearanceReconcilePending) return
+        isPostLayoutTopClearanceReconcilePending = true
+        mainHandler.post(postLayoutTopClearanceReconcileRunnable)
+    }
+
+    private val thinNavHoldExpiryRunnable = Runnable {
+        if (screen.turnManeuverView != null) {
+            updateTurnManeuverOverlay()
+        }
+    }
+
+    private fun cancelThinNavHoldExpiry() {
+        mainHandler.removeCallbacks(thinNavHoldExpiryRunnable)
+    }
+
+    /**
+     * `AUD-10`: Same-frame layout listener attached to `screen.topRightContainer` and
+     * `screen.topLeftTurnStackView` so `AutoFasterRoutePromptView` (`topCenterTransientStack`)
+     * and `rightActionRailView` track Thin Nav expand/collapse immediately without 1-frame overlap.
+     */
+    internal val topClearanceLayoutListener =
+        View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (isSyncingTopClearanceFromLayout) return@OnLayoutChangeListener
+            val sizeOrVerticalSpanChanged =
+                (bottom - top) != (oldBottom - oldTop) ||
+                    top != oldTop ||
+                    bottom != oldBottom ||
+                    (right - left) != (oldRight - oldLeft)
+            if (!sizeOrVerticalSpanChanged) return@OnLayoutChangeListener
+            isSyncingTopClearanceFromLayout = true
+            try {
+                syncDynamicTopClearance()
+                if (isHudHierarchyInLayout()) {
+                    schedulePostLayoutTopClearanceReconcile()
+                }
+            } finally {
+                isSyncingTopClearanceFromLayout = false
+            }
+        }
 
     internal val hudSafeZoneLayoutListener =
         View.OnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
@@ -2008,6 +2380,33 @@ internal class RadarNavHudBinder(
                     scheduleDeferredHudSafeZoneSync()
                 }
         }
+        quickRerouteDeltaObserverJob?.cancel()
+        quickRerouteDeltaObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
+            launch {
+                RadarAppState.quickRerouteCandidateDelta.drop(1).collect {
+                    updateTurnManeuverOverlay()
+                }
+            }
+            launch {
+                RadarAppState.quickRerouteCycleDeltaNotice.drop(1).collect {
+                    updateTurnManeuverOverlay()
+                }
+            }
+            launch {
+                RadarAppState.corridorSwapGeneration.drop(1).collect {
+                    updateTurnManeuverOverlay()
+                }
+            }
+            launch {
+                RadarAppState.routeAlternatives
+                    .map { it.size > 1 }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect {
+                        updateTurnManeuverOverlay()
+                    }
+            }
+        }
         val playCompliantWazeCard = TopLeftWazeHazardHudView(carContext).apply {
             useRightSlotWidth = true
             onDismissWazeAlert = { handleWazeBannerTap() }
@@ -2258,6 +2657,9 @@ internal class RadarNavHudBinder(
         transientLayer.addView(reportOverlay, buildIncidentReportOverlayLayoutParams())
 
         applyCompactLowDpiToHudViews()
+
+        attachTopClearanceLayoutListener(topBarStack)
+        attachTopClearanceLayoutListener(turnStack)
 
         attachHudSafeZoneListener(mapView)
         attachHudSafeZoneListener(overlay)
@@ -2959,10 +3361,18 @@ internal class RadarNavHudBinder(
             isRailVisible = isRailVisible,
             containerWidthPx = containerWidthPx
         )
-        applyFrameLayoutParamsIfChanged(
+        val desiredRightAlertLp = buildRightAlertStackLayoutParams()
+        val rightAlertChanged = applyFrameLayoutParamsIfChanged(
             screen.rightAlertStackContainer,
-            buildRightAlertStackLayoutParams()
+            desiredRightAlertLp
         )
+        if (rightAlertChanged) {
+            screen.rightAlertStackContainer?.let { alertStack ->
+                if (alertStack.height > 0 && alertStack.top != desiredRightAlertLp.topMargin) {
+                    alertStack.offsetTopAndBottom(desiredRightAlertLp.topMargin - alertStack.top)
+                }
+            }
+        }
         screen.topMergedRowView?.let { row ->
             val lp = row.layoutParams as? LinearLayout.LayoutParams ?: return@let
             val desiredMarginEnd = metrics.computeSessionEndMarginFromRailPx(
@@ -2978,10 +3388,18 @@ internal class RadarNavHudBinder(
                 row.requestLayout()
             }
         }
-        applyFrameLayoutParamsIfChanged(
+        val desiredTransientLp = buildTopCenterTransientStackLayoutParams()
+        val transientChanged = applyFrameLayoutParamsIfChanged(
             screen.topCenterTransientStack,
-            buildTopCenterTransientStackLayoutParams()
+            desiredTransientLp
         )
+        if (transientChanged) {
+            screen.topCenterTransientStack?.let { transientStack ->
+                if (transientStack.height > 0 && transientStack.top != desiredTransientLp.topMargin) {
+                    transientStack.offsetTopAndBottom(desiredTransientLp.topMargin - transientStack.top)
+                }
+            }
+        }
     }
 
     internal fun syncCompactBottomTickerVisibility() {
@@ -3613,6 +4031,8 @@ internal class RadarNavHudBinder(
                     ).show()
                     return
                 }
+                cancelThinNavHoldExpiry()
+                pendingManualQuickRerouteCycleTick = false
                 screen.clusterNavController.endTrip()
                 RadarAppState.endActiveRouteEarly()
                 CarToast.makeText(
@@ -3625,6 +4045,34 @@ internal class RadarNavHudBinder(
                 updateFasterRoutePromptOverlay()
                 updateDrivingSessionOverlay()
                 screen.invalidateTemplateIfChanged()
+                return
+            }
+            if (screen.turnManeuverView?.visibility == View.VISIBLE &&
+                screen.turnManeuverView?.hitTestThinNavStatusBadge(x, y) == true
+            ) {
+                val currentSettings = RadarAppState.settings.value
+                val effectiveNavState = resolveEffectiveActiveNavigationState()
+                val liveSpeedMph = resolveLiveToggleSpeedMph()
+                val target = ThinNavStateMachine.resolveStatusBadgeToggleTarget(
+                    currentThinNavEnabled = currentSettings.thinNavEnabled,
+                    navActive = effectiveNavState.isActive,
+                    tripCompleted = screen.completedTripSummary != null || RadarAppState.tripCompleted.value,
+                    liveSpeedMph = liveSpeedMph
+                )
+                if (target != null) {
+                    RadarAppState.updateSettings(currentSettings.copy(thinNavEnabled = target))
+                    val appContext = screen.carContext.applicationContext
+                    screen.screenScope.launch(Dispatchers.IO) {
+                        thinNavPersistMutex.withLock {
+                            val latestTarget = RadarAppState.settings.value.thinNavEnabled
+                            runCatching {
+                                SettingsStore(appContext).setThinNavEnabled(latestTarget)
+                            }
+                        }
+                    }
+                    updateTurnManeuverOverlay()
+                    syncDynamicTopClearance()
+                }
                 return
             }
         }
@@ -3661,6 +4109,20 @@ internal class RadarNavHudBinder(
             updateHudOverlay()
             CarToast.makeText(screen.carContext, fb.message, CarToast.LENGTH_SHORT).show()
             screen.invalidateTemplateIfChanged()
+            return
+        }
+        if (screen.trafficStatusBoxView?.visibility == View.VISIBLE &&
+            hitTestViewBounds(screen.trafficStatusBoxView, x, y, padDp = 4f)
+        ) {
+            if (RadarAppState.isSimulationLoopActive.value) return
+            val cycled = RadarAppState.cycleAlternativeRoute()
+            if (cycled) {
+                if (RadarAppState.settings.value.thinNavEnabled) {
+                    pendingManualQuickRerouteCycleTick = true
+                }
+                updateTurnManeuverOverlay()
+                syncDynamicTopClearance()
+            }
             return
         }
         if (screen.quickReportButton?.visibility == View.VISIBLE &&
@@ -4273,10 +4735,35 @@ internal class RadarNavHudBinder(
     internal fun buildTopCenterTransientStackLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val railView = screen.rightActionRailView
+        val isRailVisible = !playCompliant && railView?.visibility == View.VISIBLE
+        val activeRailLeft = if (isRailVisible) {
+            railView?.left?.takeIf { it > 0 } ?: 0
+        } else {
+            0
+        }
+        val activeRailWidth = if (isRailVisible) {
+            railView?.width?.takeIf { it > 0 }
+                ?: railView?.measuredWidth?.takeIf { it > 0 }
+                ?: 0
+        } else {
+            0
+        }
+        val containerWidthPx = resolveOverlayContainerWidthPx(metrics)
+        val containerHeightPx = resolveOverlayContainerHeightPx(metrics)
+        val viewDensity = screen.carContext.resources.displayMetrics.density
+        val baseRightMarginPx = resolveTopCenterTransientRightMarginPx(
+            metrics = metrics,
+            actionRailLeftPx = activeRailLeft,
+            actionRailWidthPx = activeRailWidth,
+            isRailVisible = isRailVisible,
+            viewDensity = viewDensity,
+            containerWidthPx = containerWidthPx
+        )
         val hasMeasuredPromptWidth = metrics.surfaceWidthPx > 0 && metrics.fasterRoutePromptWidthPx > 0
         val clamped = computeClampedTopCenterTransientMarginsPx(
-            containerWidthPx = resolveOverlayContainerWidthPx(metrics),
-            containerHeightPx = resolveOverlayContainerHeightPx(metrics),
+            containerWidthPx = containerWidthPx,
+            containerHeightPx = containerHeightPx,
             cardWidthPx = metrics.fasterRoutePromptWidthPx,
             baseLeftMarginPx = metrics.topContainerLeftMarginPx,
             baseTopMarginPx = computeDynamicTopClearancePx(
@@ -4284,7 +4771,7 @@ internal class RadarNavHudBinder(
                 baselineTopPx = metrics.transientBannerTopMarginPx,
                 forRightRailOnly = false
             ),
-            baseRightMarginPx = metrics.topCenterTransientRightMarginPx,
+            baseRightMarginPx = baseRightMarginPx,
             offsetXPx = metrics.dialogOffsetXPx,
             offsetYPx = metrics.dialogOffsetYPx,
             density = metrics.surfaceDensity,
@@ -4551,23 +5038,100 @@ internal class RadarNavHudBinder(
         return stateFromFlow
     }
 
+    private fun resolveLiveToggleSpeedMph(): Double {
+        val sample = RadarAppState.carHardwareSpeedSample.value
+        if (sample != null) {
+            val ageMs = (System.currentTimeMillis() - sample.updatedAtMs).coerceAtLeast(0L)
+            if (ageMs <= TunnelDeadReckoningEngine.CAR_SPEED_STALE_MS &&
+                sample.speedMph.isFinite() &&
+                sample.speedMph >= 0.0
+            ) {
+                return sample.speedMph
+            }
+        }
+        return screen.surfaceController.resolveLiveVehicleSpeedMph(
+            RadarAppState.currentLocation.value
+        )
+    }
+
+    private fun computeCurrentThinNavHighPriorityRfAlert(
+        settings: RadarHudSettings,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val conn = screen.unidenState
+        val isConnected = conn is UnidenConnectionState.Connected
+        val isHardwareMuted = RadarAppState.r8Muted.value ||
+            (conn is UnidenConnectionState.Connected && conn.isMuted)
+        val isManualOrInstantMuted = RadarAppState.isManualMuteActive(nowMs) ||
+            RadarAppState.isInstantMuteActive(nowMs)
+        return hasActiveThinNavHighPriorityRfAlert(
+            isDetectorConnected = isConnected,
+            trackedBogeys = screen.activeTrackedBogeys,
+            activeRadar = screen.activeRadar ?: RadarAppState.activeRadarAlert.value,
+            activeThreatUiState = screen.activeThreatUiState,
+            gpsLossMuteState = screen.gpsLossMuteState,
+            settings = settings,
+            isDetectorHardwareMuted = isHardwareMuted,
+            isManualOrInstantMuteActive = isManualOrInstantMuted,
+            isAlertIdMuted = { alertId -> RadarAppState.isAlertMuted(alertId, nowMs) }
+        )
+    }
+
+    private fun computeCurrentThinNavHighPriorityCrowdAlert(
+        activeCameraAlert: ActiveCameraAlert?
+    ): Boolean {
+        val fallbackBanner = screen.activeTopRightBanner?.takeIf { !it.isRadar && it.isSabreAlert }
+            ?: screen.activePersistentSabreBanner?.takeIf { !it.isRadar && it.isSabreAlert }
+        return hasActiveThinNavHighPriorityCrowdAlert(
+            rankedThreats = screen.activeThreatUiState.rankedThreats,
+            fallbackBanner = fallbackBanner,
+            activeCameraAlert = activeCameraAlert,
+            roadAlertLookup = ::resolveRoadAlertForId,
+            incidentLookup = { id -> screen.trafficIncidents.firstOrNull { it.id == id } },
+            isRoadAlertDismissed = { roadAlert -> RadarAppState.isSabreAlertDismissed(roadAlert) },
+            isAlertIdDismissed = { id, type -> RadarAppState.isSabreAlertDismissed(alertId = id, type = type) }
+        )
+    }
+
     internal fun updateTurnManeuverOverlay() {
         val stack = screen.topLeftTurnStackView
         val card = screen.turnManeuverView ?: return
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val currentSettings = RadarAppState.settings.value
         if (screen.completedTripSummary != null || screen.isRouteOverviewMode || playCompliant) {
+            cancelThinNavHoldExpiry()
+            pendingManualQuickRerouteCycleTick = false
+            val previousThinNavState = thinNavMemory.lastState
+            thinNavMemory = ThinNavMemory(
+                lastState = ThinNavHudState.OFF_FULL_CARD,
+                activeStepSemanticKey = null,
+                isApproachLatched = false,
+                newLegHoldUntilElapsedMs = 0L,
+                lastThinNavEnabled = currentSettings.thinNavEnabled,
+                lastCorridorSwapGeneration = RadarAppState.corridorSwapGeneration.value
+            )
             if (playCompliant) {
                 stopStartupChipsTimeoutLoop()
             }
             if (stack != null) {
+                stack.applyThinNavState(
+                    renderFullTurnCard = true,
+                    deltaLabel = null,
+                    deltaOverrideColorArgb = null
+                )
                 stack.hideAll(includeHazardAlert = playCompliant)
                 if (playCompliant) {
                     stack.visibility = View.GONE
                 }
             } else {
+                card.setThinNavCollapsedPillMode(false)
+                card.setQuickRerouteDeltaDisplay(label = null, overrideTextColorArgb = null)
                 card.visibility = View.GONE
                 screen.secondaryTurnPreviewView?.visibility = View.GONE
                 screen.thenTurnPreviewView?.visibility = View.GONE
+            }
+            if (previousThinNavState != ThinNavHudState.OFF_FULL_CARD) {
+                syncDynamicTopClearance()
             }
             scheduleDeferredHudSafeZoneSync()
             return
@@ -4576,7 +5140,6 @@ internal class RadarNavHudBinder(
             stack.visibility = View.VISIBLE
         }
 
-        val currentSettings = RadarAppState.settings.value
         val isNight = resolveOverlayIsNight()
         val isSatelliteHalo = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
         val loc = RadarAppState.currentLocation.value
@@ -4599,6 +5162,62 @@ internal class RadarNavHudBinder(
         } else {
             rawEffectiveNavState
         }
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val previousThinNavState = thinNavMemory.lastState
+        val activeCameraAlert = RadarAppState.activeCameraAlert.value
+        val staticCameraDismissed = activeCameraAlert != null &&
+            RadarAppState.isSabreAlertDismissed(
+                alertId = activeCameraAlert.camera.id,
+                type = SabreAlertType.CAMERA
+            )
+        val manualCycleTick = if (pendingManualQuickRerouteCycleTick) {
+            pendingManualQuickRerouteCycleTick = false
+            currentSettings.thinNavEnabled && effectiveNavState.isActive
+        } else {
+            false
+        }
+        val thinNavEval = ThinNavStateMachine.evaluate(
+            previous = thinNavMemory,
+            thinNavEnabled = currentSettings.thinNavEnabled,
+            etaDeadbandMinutes = currentSettings.clampedThinNavEtaDeadbandMinutes,
+            navState = effectiveNavState,
+            completedTripSummary = screen.completedTripSummary,
+            tripCompleted = RadarAppState.tripCompleted.value,
+            environmentMode = screen.drivingEnvironmentMode,
+            configuredHighwayWakeMiles = resolveThinNavConfiguredHighwayWakeMiles(currentSettings),
+            hasActiveHighPriorityRfAlert = computeCurrentThinNavHighPriorityRfAlert(currentSettings),
+            corroboratedRlcPillActive = RadarAppState.corroboratedRlcPillActive.value,
+            activeCameraAlert = activeCameraAlert,
+            trafficCamerasEnabled = currentSettings.speedCameraAlertsEnabled ||
+                currentSettings.redLightCameraAlertsEnabled,
+            staticCameraDismissed = staticCameraDismissed,
+            speedCameraAlertsEnabled = currentSettings.speedCameraAlertsEnabled,
+            redLightCameraAlertsEnabled = currentSettings.redLightCameraAlertsEnabled,
+            hasHighPriorityCrowdAlert = computeCurrentThinNavHighPriorityCrowdAlert(activeCameraAlert),
+            corridorSwapGeneration = RadarAppState.corridorSwapGeneration.value,
+            isAtomicMultiRouteSwapTick = RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value,
+            isManualQuickRerouteCycleTick = manualCycleTick,
+            nowElapsedMs = nowElapsedMs
+        )
+        thinNavMemory = thinNavEval.nextMemory
+        cancelThinNavHoldExpiry()
+        computeThinNavHoldExpiryDelayMs(
+            state = thinNavEval.state,
+            newLegHoldUntilElapsedMs = thinNavEval.nextMemory.newLegHoldUntilElapsedMs,
+            nowElapsedMs = nowElapsedMs
+        )?.let { holdDelayMs ->
+            mainHandler.postDelayed(thinNavHoldExpiryRunnable, holdDelayMs)
+        }
+        val routeAlternativesCount = RadarAppState.routeAlternatives.value.size
+            .takeIf { it > 0 }
+            ?: screen.routeAlternatives.size
+        val activeDeltaBadge = resolveActiveQuickRerouteDeltaBadge(
+            isNavigationActive = effectiveNavState.isActive,
+            routeAlternativesCount = routeAlternativesCount,
+            candidateDelta = RadarAppState.quickRerouteCandidateDelta.value,
+            cycleDeltaNotice = RadarAppState.quickRerouteCycleDeltaNotice.value
+        )
+
         val cityStateLabel = screen.freeDriveLocationInfo.formattedCityState()
         val rawAccuracy = loc?.takeIf { it.hasAccuracy() }?.accuracy
         val liveGaugeState = RadarAppState.telemetryGaugeState.value
@@ -4664,6 +5283,11 @@ internal class RadarNavHudBinder(
                 evTelemetry = evTelemetry,
                 isSatelliteHalo = isSatelliteHalo
             )
+            stack.applyThinNavState(
+                renderFullTurnCard = thinNavEval.renderFullTurnCard,
+                deltaLabel = activeDeltaBadge?.label,
+                deltaOverrideColorArgb = activeDeltaBadge?.overrideTextColorArgb
+            )
             updateStartupDestinationChipsInStack(
                 stack = stack,
                 isNight = isNight,
@@ -4693,11 +5317,22 @@ internal class RadarNavHudBinder(
                 use24HourTime = currentSettings.use24HourTime,
                 isSatelliteHalo = isSatelliteHalo
             )
+            card.setThinNavCollapsedPillMode(!thinNavEval.renderFullTurnCard)
+            card.setQuickRerouteDeltaDisplay(
+                label = activeDeltaBadge?.label,
+                overrideTextColorArgb = activeDeltaBadge?.overrideTextColorArgb
+            )
             card.visibility = View.VISIBLE
-            if (effectiveNavState.nextStep == null || screen.secondaryTurnPreviewView?.visibility != View.VISIBLE) {
+            if (!thinNavEval.renderFullTurnCard ||
+                effectiveNavState.nextStep == null ||
+                screen.secondaryTurnPreviewView?.visibility != View.VISIBLE
+            ) {
                 screen.secondaryTurnPreviewView?.visibility = View.GONE
                 screen.thenTurnPreviewView?.visibility = View.GONE
             }
+        }
+        if (thinNavEval.state != previousThinNavState) {
+            syncDynamicTopClearance()
         }
         scheduleDeferredHudSafeZoneSync()
     }
@@ -5579,6 +6214,27 @@ internal class RadarNavHudBinder(
             }
         }
 
+        if (!playCompliant &&
+            screen.completedTripSummary == null &&
+            !screen.isRouteOverviewMode &&
+            (settingsSnapshot.thinNavEnabled || thinNavMemory.lastState != ThinNavHudState.OFF_FULL_CARD)
+        ) {
+            val currentHighPriorityAlert = ThinNavStateMachine.isHighPriorityAlertActive(
+                hasActiveHighPriorityRfAlert = computeCurrentThinNavHighPriorityRfAlert(settingsSnapshot),
+                corroboratedRlcPillActive = isCorroboratedRlcPillActive,
+                activeCameraAlert = activeCameraAlert,
+                trafficCamerasEnabled = settingsSnapshot.speedCameraAlertsEnabled ||
+                    settingsSnapshot.redLightCameraAlertsEnabled,
+                staticCameraDismissed = staticCameraDismissed,
+                speedCameraAlertsEnabled = settingsSnapshot.speedCameraAlertsEnabled,
+                redLightCameraAlertsEnabled = settingsSnapshot.redLightCameraAlertsEnabled,
+                hasHighPriorityCrowdAlert = computeCurrentThinNavHighPriorityCrowdAlert(activeCameraAlert)
+            )
+            val wasPausedForAlert = thinNavMemory.lastState == ThinNavHudState.PAUSED_HIGH_PRIORITY_ALERT
+            if (currentHighPriorityAlert != wasPausedForAlert) {
+                updateTurnManeuverOverlay()
+            }
+        }
         syncDynamicTopClearance()
         scheduleDeferredHudSafeZoneSync()
         if (prevWazeKeys != screen.activeTopLeftWazeKeys) {
@@ -5954,6 +6610,8 @@ internal class RadarNavHudBinder(
     }
 
     internal fun handleDismissTripSummary() {
+        cancelThinNavHoldExpiry()
+        pendingManualQuickRerouteCycleTick = false
         screen.tripSummaryOverlay?.cancelAutoDismiss()
         screen.arrivalDebriefController.cancelCameraAnimation()
         screen.arrivalDebriefController.clearArrivalOverlays(screen.osmMapView)
@@ -6734,10 +7392,16 @@ internal class RadarNavHudBinder(
     }
 
     internal fun releaseHudViewReferences() {
+        cancelThinNavHoldExpiry()
+        mainHandler.removeCallbacks(postLayoutTopClearanceReconcileRunnable)
         mainHandler.removeCallbacks(postSurfaceReanchorRunnable)
         mainHandler.removeCallbacks(deferredHudSafeZoneSyncRunnable)
         mainHandler.removeCallbacks(deferredBottomHudLayoutSyncRunnable)
         voiceStatusHudController.onViewReleased()
+        thinNavMemory = ThinNavMemory()
+        pendingManualQuickRerouteCycleTick = false
+        isPostLayoutTopClearanceReconcilePending = false
+        isSyncingTopClearanceFromLayout = false
         isPostSurfaceReanchorPending = false
         hasExecutedPostSurfaceReanchor = false
         isHudSafeZoneSyncPending = false
@@ -6746,6 +7410,8 @@ internal class RadarNavHudBinder(
         isSyncingHudSafeZones = false
         isSyncingBottomHudLayout = false
         screen.topRightContainer?.animate()?.cancel()
+        screen.topRightContainer?.removeOnLayoutChangeListener(topClearanceLayoutListener)
+        screen.topLeftTurnStackView?.removeOnLayoutChangeListener(topClearanceLayoutListener)
         screen.hudContainer?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
         screen.rightActionRailView?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
         screen.bottomHudBarRow?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
@@ -6802,6 +7468,8 @@ internal class RadarNavHudBinder(
         evTelemetryStateObserverJob = null
         aaDisplayConfigObserverJob?.cancel()
         aaDisplayConfigObserverJob = null
+        quickRerouteDeltaObserverJob?.cancel()
+        quickRerouteDeltaObserverJob = null
         activeShapeLatch = null
         lastLatchedStableRect = null
         lastLatchHadVisibleArea = false

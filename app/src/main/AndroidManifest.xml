@@ -122,7 +122,13 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="androidx.car.app.CarAppService" />
+                <action android:name="androidx.car.app.action.NAVIGATE" />
                 <category android:name="androidx.car.app.category.NAVIGATION" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="androidx.car.app.action.NAVIGATE" />
+                <category android:name="androidx.car.app.category.NAVIGATION" />
+                <data android:scheme="geo" />
             </intent-filter>
         </service>
 

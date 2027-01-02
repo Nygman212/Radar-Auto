@@ -1973,6 +1973,12 @@ class TopLeftCascadingTurnStackView(
     private var isCompactLowDpiMode: Boolean = false
     private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     private var isSatelliteHalo: Boolean = false
+    var isRenderingFullTurnCard: Boolean = true
+        private set
+    val isThinNavCollapsed: Boolean
+        get() = !isRenderingFullTurnCard
+    private var lastComputedNextVisible: Boolean = false
+    private var lastComputedThenVisible: Boolean = false
     val currentTopHudFontScale: Float get() = topHudFontScale
     val isSatelliteHaloEnabled: Boolean get() = isSatelliteHalo
 
@@ -2317,14 +2323,19 @@ class TopLeftCascadingTurnStackView(
                     isNight = isNight,
                     isSatelliteHalo = isSatelliteHalo
                 )
-                if (nextPillView.visibility != View.VISIBLE) {
-                    nextPillView.visibility = View.VISIBLE
+                lastComputedNextVisible = true
+                val targetNextVis = if (isRenderingFullTurnCard) View.VISIBLE else View.GONE
+                if (nextPillView.visibility != targetNextVis) {
+                    nextPillView.visibility = targetNextVis
                 }
-            } else if (nextPillView.visibility != View.GONE) {
-                nextPillView.visibility = View.GONE
+            } else {
+                lastComputedNextVisible = false
+                if (nextPillView.visibility != View.GONE) {
+                    nextPillView.visibility = View.GONE
+                }
             }
 
-            // Hard visibility dependency: if nextStep == null or NEXT pill is not visible,
+            // Hard visibility dependency: if nextStep == null or NEXT pill is not eligible,
             // THEN pill MUST be View.GONE so THEN never renders orphaned directly beneath the primary card.
             val nextTargetText = nextState?.let {
                 UniversalRoadFormatter.formatRoad(
@@ -2337,7 +2348,7 @@ class TopLeftCascadingTurnStackView(
                 ).plainText
             }.orEmpty()
             val nextRoadKey = ActiveNavigationState.roadNameComparisonKey(nextTargetText)
-            val rawThenStep = if (resolvedNextStep != null && nextPillView.visibility == View.VISIBLE) {
+            val rawThenStep = if (resolvedNextStep != null && lastComputedNextVisible) {
                 val stateThen = navState.thenStep?.takeIf {
                     it != primaryStep &&
                         it != resolvedNextStep &&
@@ -2371,7 +2382,7 @@ class TopLeftCascadingTurnStackView(
                 !isCompactLowDpiMode &&
                 resolvedNextStep != null &&
                 nextState != null &&
-                nextPillView.visibility == View.VISIBLE
+                lastComputedNextVisible
             ) {
                 val thenLegOverride = if (rawThenStep == navState.thenStep) {
                     navState.thenStepLegDistanceMeters
@@ -2478,7 +2489,7 @@ class TopLeftCascadingTurnStackView(
             }
 
             val allowThenByTiming = thenState != null && CascadingTurnPreviewEvaluator.shouldShowThenTurnPreview(
-                isNextVisible = nextPillView.visibility == View.VISIBLE,
+                isNextVisible = lastComputedNextVisible,
                 isCompactViewport = isCompactLowDpiMode,
                 stepToStepGapMeters = thenState.distanceMeters,
                 isHighwayContext = isHighwayContext,
@@ -2486,17 +2497,26 @@ class TopLeftCascadingTurnStackView(
                 settings = settings
             )
 
-            if (thenState != null && allowThenByTiming && nextPillView.visibility == View.VISIBLE) {
+            if (thenState != null && allowThenByTiming && lastComputedNextVisible) {
                 thenPillView.updatePill(
                     state = thenState,
                     isNight = isNight,
                     isSatelliteHalo = isSatelliteHalo
                 )
-                if (thenPillView.visibility != View.VISIBLE) {
-                    thenPillView.visibility = View.VISIBLE
+                lastComputedThenVisible = true
+                val targetThenVis = if (isRenderingFullTurnCard && nextPillView.visibility == View.VISIBLE) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
                 }
-            } else if (thenPillView.visibility != View.GONE) {
-                thenPillView.visibility = View.GONE
+                if (thenPillView.visibility != targetThenVis) {
+                    thenPillView.visibility = targetThenVis
+                }
+            } else {
+                lastComputedThenVisible = false
+                if (thenPillView.visibility != View.GONE) {
+                    thenPillView.visibility = View.GONE
+                }
             }
 
             currentStage = if (nextPillView.visibility == View.VISIBLE) {
@@ -2505,6 +2525,8 @@ class TopLeftCascadingTurnStackView(
                 CascadingTurnHudStage.STAGE_2_PRIMARY_ONLY
             }
         } else {
+            lastComputedNextVisible = false
+            lastComputedThenVisible = false
             if (nextPillView.visibility != View.GONE) {
                 nextPillView.visibility = View.GONE
             }
@@ -2627,17 +2649,20 @@ class TopLeftCascadingTurnStackView(
                 isNight = isNight,
                 isSatelliteHalo = isSatelliteHalo
             )
-            if (nextPillView.visibility != View.VISIBLE) {
-                nextPillView.visibility = View.VISIBLE
+            lastComputedNextVisible = true
+            val targetNextVis = if (isRenderingFullTurnCard) View.VISIBLE else View.GONE
+            if (nextPillView.visibility != targetNextVis) {
+                nextPillView.visibility = targetNextVis
             }
         } else {
+            lastComputedNextVisible = false
             if (nextPillView.visibility != View.GONE) {
                 nextPillView.visibility = View.GONE
             }
         }
 
         // Hard visibility dependency: THEN pill can never be visible if NEXT pill is hidden/null
-        val rawSecondPill = if (!isCompactLowDpiMode && nextPillView.visibility == View.VISIBLE) {
+        val rawSecondPill = if (!isCompactLowDpiMode && lastComputedNextVisible) {
             decision.thenPill
         } else {
             null
@@ -2705,16 +2730,23 @@ class TopLeftCascadingTurnStackView(
             rawSecondPill
         }
 
-        if (secondPillState != null && nextPillView.visibility == View.VISIBLE) {
+        if (secondPillState != null && lastComputedNextVisible) {
             thenPillView.updatePill(
                 state = secondPillState,
                 isNight = isNight,
                 isSatelliteHalo = isSatelliteHalo
             )
-            if (thenPillView.visibility != View.VISIBLE) {
-                thenPillView.visibility = View.VISIBLE
+            lastComputedThenVisible = true
+            val targetThenVis = if (isRenderingFullTurnCard && nextPillView.visibility == View.VISIBLE) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            if (thenPillView.visibility != targetThenVis) {
+                thenPillView.visibility = targetThenVis
             }
         } else {
+            lastComputedThenVisible = false
             if (thenPillView.visibility != View.GONE) {
                 thenPillView.visibility = View.GONE
             }
@@ -2722,6 +2754,57 @@ class TopLeftCascadingTurnStackView(
 
         syncChildTopMargins()
         syncStackVisibility()
+    }
+
+    /**
+     * Applies Compact Trip Pill (Thin Nav) presentation and optional Quick Reroute ETA delta
+     * display across the top-left turn stack:
+     * - When [renderFullTurnCard] is `false`, collapses [primaryTurnView] into its 1-line pill
+     *   and hides [secondaryPillView] (`NEXT`) and [thenPillView] (`THEN`) while preserving
+     *   [applyViewportConstraints] width/height cascade guards and [hazardAlertView].
+     * - When [renderFullTurnCard] is `true`, restores [primaryTurnView] to full-card mode and
+     *   unhides eligible `NEXT` / `THEN` sub-pills (honoring [isCompactLowDpiMode]).
+     */
+    fun applyThinNavState(
+        renderFullTurnCard: Boolean,
+        deltaLabel: String? = null,
+        @androidx.annotation.ColorInt deltaOverrideColorArgb: Int? = null
+    ) {
+        isRenderingFullTurnCard = renderFullTurnCard
+        primaryTurnView.setThinNavCollapsedPillMode(!renderFullTurnCard)
+        primaryTurnView.setQuickRerouteDeltaDisplay(
+            label = deltaLabel,
+            overrideTextColorArgb = deltaOverrideColorArgb
+        )
+        if (!renderFullTurnCard) {
+            if (secondaryPillView.visibility != View.GONE) {
+                secondaryPillView.visibility = View.GONE
+            }
+            if (thenPillView.visibility != View.GONE) {
+                thenPillView.visibility = View.GONE
+            }
+            if (primaryTurnView.visibility == View.VISIBLE && !primaryTurnView.isFreeDriveMode) {
+                currentStage = CascadingTurnHudStage.STAGE_2_PRIMARY_ONLY
+            }
+        } else if (primaryTurnView.visibility == View.VISIBLE && !primaryTurnView.isFreeDriveMode) {
+            val targetNextVis = if (lastComputedNextVisible) View.VISIBLE else View.GONE
+            if (secondaryPillView.visibility != targetNextVis) {
+                secondaryPillView.visibility = targetNextVis
+            }
+            val restoreThen = !isCompactLowDpiMode && lastComputedNextVisible && lastComputedThenVisible
+            val targetThenVis = if (restoreThen) View.VISIBLE else View.GONE
+            if (thenPillView.visibility != targetThenVis) {
+                thenPillView.visibility = targetThenVis
+            }
+            currentStage = if (secondaryPillView.visibility == View.VISIBLE) {
+                CascadingTurnHudStage.STAGE_2_PRIMARY_WITH_THEN
+            } else {
+                CascadingTurnHudStage.STAGE_2_PRIMARY_ONLY
+            }
+        }
+        syncChildTopMargins()
+        syncStackVisibility()
+        requestLayout()
     }
 
     fun updateStartupDestinationChips(
@@ -2752,6 +2835,8 @@ class TopLeftCascadingTurnStackView(
      */
     fun hideAll(includeHazardAlert: Boolean = false) {
         currentStage = CascadingTurnHudStage.STAGE_0_HIDDEN
+        lastComputedNextVisible = false
+        lastComputedThenVisible = false
         if (primaryTurnView.visibility != View.GONE) {
             primaryTurnView.visibility = View.GONE
         }

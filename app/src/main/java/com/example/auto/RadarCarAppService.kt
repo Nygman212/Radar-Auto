@@ -132,7 +132,10 @@ class RadarCarAppService : CarAppService() {
                     RadarAppState.startNavigation(target.destination)
                 }
                 is ParsedGeoNavigationTarget.SearchQuery -> {
-                    RadarAppState.submitVoiceTranscript("Find nearest ${target.query}")
+                    val transcript = formatGeoSearchVoiceTranscript(target.query)
+                    if (transcript.isNotBlank()) {
+                        RadarAppState.submitVoiceTranscript(transcript)
+                    }
                 }
                 null -> Unit
             }
@@ -141,6 +144,49 @@ class RadarCarAppService : CarAppService() {
 
     companion object {
         private const val MAX_GEO_QUERY_LENGTH = 120
+
+        private val EMBEDDED_GEO_COORDS_REGEX =
+            Regex("^(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)(?:\\s*\\((.+)\\))?$")
+        private val GEO_NEAREST_WORD_REGEX =
+            Regex("\\b(?:nearest|closest)\\b", RegexOption.IGNORE_CASE)
+        private val GEO_FIND_PREFIX_REGEX =
+            Regex("^find\\s+.+$", RegexOption.IGNORE_CASE)
+        private val GEO_SEARCH_PREFIX_REGEX =
+            Regex("^(?:search\\s+for|where\\s+is)\\s+", RegexOption.IGNORE_CASE)
+        private val GEO_DIRECT_NAV_PREFIX_REGEX =
+            Regex(
+                "^(?:navigate\\s+to|go\\s+to|route\\s+to|directions\\s+to|take\\s+me\\s+to)\\s+",
+                RegexOption.IGNORE_CASE
+            )
+        private val GEO_LEADING_NEAREST_PREFIX_REGEX =
+            Regex("^(?:the\\s+)?(?:nearest|closest)\\s+", RegexOption.IGNORE_CASE)
+
+        internal fun formatGeoSearchVoiceTranscript(rawQuery: String): String {
+            val cleaned = rawQuery.trim().replace(Regex("\\s+"), " ")
+            if (cleaned.isBlank()) return ""
+
+            if (GEO_FIND_PREFIX_REGEX.matches(cleaned)) {
+                return "Find ${cleaned.substring(5).trim()}"
+            }
+
+            if (GEO_NEAREST_WORD_REGEX.containsMatchIn(cleaned) ||
+                GEO_SEARCH_PREFIX_REGEX.containsMatchIn(cleaned)
+            ) {
+                val withoutVerb = cleaned
+                    .replaceFirst(GEO_SEARCH_PREFIX_REGEX, "")
+                    .replaceFirst(GEO_DIRECT_NAV_PREFIX_REGEX, "")
+                    .replaceFirst(GEO_LEADING_NEAREST_PREFIX_REGEX, "")
+                    .trim()
+                val subject = withoutVerb.ifBlank { cleaned }
+                return "Find nearest $subject"
+            }
+
+            if (GEO_DIRECT_NAV_PREFIX_REGEX.containsMatchIn(cleaned)) {
+                return cleaned
+            }
+
+            return "Navigate to $cleaned"
+        }
 
         internal fun isValidGeoCoordinate(lat: Double?, lng: Double?): Boolean {
             if (lat == null || lng == null) return false
@@ -160,11 +206,12 @@ class RadarCarAppService : CarAppService() {
                 if (uri.isHierarchical) {
                     uri.getQueryParameter("q")
                 } else {
-                    val rawQuery = ssp.substringAfter("?", missingDelimiterValue = "")
+                    val encodedSsp = uri.encodedSchemeSpecificPart ?: ssp
+                    val rawQuery = encodedSsp.substringAfter("?", missingDelimiterValue = "")
                     rawQuery.split("&")
                         .firstOrNull { it.startsWith("q=") }
                         ?.substringAfter("q=")
-                        ?.let { Uri.decode(it) }
+                        ?.let { Uri.decode(it.replace('+', ' ')) }
                 }
             }.getOrNull()
                 ?.trim()
@@ -187,7 +234,31 @@ class RadarCarAppService : CarAppService() {
                 )
             }
 
-            if (query.isNotBlank() && (lat == null && lng == null || (lat == 0.0 && lng == 0.0))) {
+            if (query.isNotBlank() && ((lat == null && lng == null) || (lat == 0.0 && lng == 0.0))) {
+                val embeddedMatch = EMBEDDED_GEO_COORDS_REGEX.matchEntire(query)
+                if (embeddedMatch != null) {
+                    val qLat = embeddedMatch.groupValues.getOrNull(1)?.toDoubleOrNull()
+                    val qLng = embeddedMatch.groupValues.getOrNull(2)?.toDoubleOrNull()
+                    if (!isValidGeoCoordinate(qLat, qLng)) {
+                        return null
+                    }
+                    val safeLat = qLat!!
+                    val safeLng = qLng!!
+                    val label = embeddedMatch.groupValues
+                        .getOrNull(3)
+                        ?.trim()
+                        .orEmpty()
+                        .ifBlank { "Auto Destination" }
+                    return ParsedGeoNavigationTarget.Coordinates(
+                        RouteDestination(
+                            placeId = "custom_${safeLat}_${safeLng}",
+                            name = label,
+                            address = String.format(Locale.US, "%.4f, %.4f", safeLat, safeLng),
+                            lat = safeLat,
+                            lng = safeLng
+                        )
+                    )
+                }
                 return ParsedGeoNavigationTarget.SearchQuery(query)
             }
             return null

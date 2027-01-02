@@ -3904,6 +3904,39 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         saveSettings(settings.value.copy(showAltitudeInStatusPill = enabled))
     }
 
+    fun setThinNavEnabled(enabled: Boolean) {
+        val current = settings.value
+        if (current.thinNavEnabled != enabled) {
+            RadarAppState.updateSettings(current.copy(thinNavEnabled = enabled))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setThinNavEnabled(enabled)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference persistence failure; state remains consistent.
+            }
+        }
+    }
+
+    fun setThinNavEtaDeadbandMinutes(minutes: Int) {
+        val clamped = RadarHudSettings.sanitizeThinNavEtaDeadbandMinutes(minutes)
+        val current = settings.value
+        if (current.thinNavEtaDeadbandMinutes != clamped) {
+            RadarAppState.updateSettings(current.copy(thinNavEtaDeadbandMinutes = clamped))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                settingsStore.setThinNavEtaDeadbandMinutes(clamped)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal preference persistence failure; state remains consistent.
+            }
+        }
+    }
+
     fun setSpeedCameraAlertsEnabled(enabled: Boolean) {
         saveSettings(settings.value.copy(speedCameraAlertsEnabled = enabled))
     }

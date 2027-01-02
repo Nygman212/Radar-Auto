@@ -1062,10 +1062,15 @@ data class RadarHudSettings(
     val twistyWindingness: TwistyLevel = TwistyLevel.NORMAL,
     val twistyHilliness: TwistyLevel = TwistyLevel.NORMAL,
     val twistyMaxDetourCap: TwistyDetourCap = TwistyDetourCap.BALANCED,
-    val mapTileCacheMaxMb: Int = DEFAULT_MAP_TILE_CACHE_MAX_MB
+    val mapTileCacheMaxMb: Int = DEFAULT_MAP_TILE_CACHE_MAX_MB,
+    val thinNavEnabled: Boolean = false,
+    val thinNavEtaDeadbandMinutes: Int = DEFAULT_THIN_NAV_ETA_DEADBAND_MINUTES
 ) {
     val clampedMapTileCacheMaxMb: Int
         get() = sanitizeMapTileCacheMaxMb(mapTileCacheMaxMb)
+
+    val clampedThinNavEtaDeadbandMinutes: Int
+        get() = sanitizeThinNavEtaDeadbandMinutes(thinNavEtaDeadbandMinutes)
 
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)
@@ -1211,6 +1216,15 @@ data class RadarHudSettings(
                 radiusMi <= 19 -> 15
                 else -> 25
             }
+        }
+
+        const val DEFAULT_THIN_NAV_ETA_DEADBAND_MINUTES: Int = 3
+        val ALLOWED_THIN_NAV_ETA_DEADBAND_MINUTES: List<Int> = listOf(2, 3, 5)
+
+        fun sanitizeThinNavEtaDeadbandMinutes(minutes: Int): Int = when {
+            minutes <= 2 -> 2
+            minutes >= 5 -> 5
+            else -> 3
         }
 
         /** JSON-safe sentinel for Turn Preview Timing "Always" mode (never uses Float.POSITIVE_INFINITY). */

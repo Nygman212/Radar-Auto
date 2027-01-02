@@ -1191,6 +1191,81 @@ internal fun SettingsHudGaugesTimingContent(
             testTag = "settings_toggle_altitude_pill"
         )
 
+        // 3b. Compact Trip Pill (Thin Nav) & Quick Reroute / ETA Deadband (Both modes)
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.Navigation,
+            title = "Compact Trip Pill (Thin Nav)",
+            subtitle = "Collapse turn card to a 1-line pill in steady cruise; auto-wakes for turns and priority alerts",
+            checked = settings.thinNavEnabled,
+            onCheckedChange = { guardPassengerEdit { viewModel.setThinNavEnabled(it) } },
+            testTag = "settings_toggle_compact_trip_pill"
+        )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        val selectedEtaDeadbandMinutes = settings.clampedThinNavEtaDeadbandMinutes
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.testTag("settings_thin_nav_deadband_section")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Text(
+                        text = "Quick Reroute / ETA Deadband",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = "Suppress minor ETA jitter and nuisance reroutes within deadband",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+                SolidStatusBadge(
+                    text = "±${settings.clampedThinNavEtaDeadbandMinutes} min",
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("settings_thin_nav_deadband_badge")
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_thin_nav_deadband_row"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                RadarHudSettings.ALLOWED_THIN_NAV_ETA_DEADBAND_MINUTES.forEach { mins ->
+                    FilterChip(
+                        selected = selectedEtaDeadbandMinutes == mins,
+                        onClick = {
+                            guardPassengerEdit { viewModel.setThinNavEtaDeadbandMinutes(mins) }
+                        },
+                        label = {
+                            Text(
+                                text = "±$mins min",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = settingsThemeFilterChipColors(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_thin_nav_deadband_$mins")
+                    )
+                }
+            }
+        }
+
         // 4. Enthusiast-only Speedometer Telemetry & G-Force sub-accordion
         if (uiPolicy.showAdvancedTelemetryControls) {
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
