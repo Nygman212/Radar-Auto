@@ -1356,4 +1356,251 @@ class Step112112VerificationTest {
             }
         )
     }
+
+    // =========================================================================
+    // 11. State-Backed Stage 4B Silent Atomic Swap Generation & Next-Leg Unlatch
+    // =========================================================================
+
+    @Test
+    fun silentAtomicSwapGeneration_stateBackedFourPhaseLifecycle_preservesSilentUpgradeAndUnlatchesNextGenuineTurn() {
+        RadarAppState.resetSessionLifecycleForTest()
+        try {
+            assertEquals(0L, RadarAppState.corridorSwapGeneration.value)
+            assertEquals(0L, RadarAppState.silentAtomicSwapGeneration.value)
+            assertFalse(RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value)
+
+            fun evaluateFromAppState(
+                previous: ThinNavMemory,
+                navState: ActiveNavigationState,
+                nowElapsedMs: Long
+            ) = ThinNavStateMachine.evaluate(
+                previous = previous,
+                thinNavEnabled = true,
+                navState = navState,
+                environmentMode = DrivingEnvironmentMode.CITY,
+                corridorSwapGeneration = RadarAppState.corridorSwapGeneration.value,
+                silentAtomicSwapGeneration = RadarAppState.silentAtomicSwapGeneration.value,
+                nowElapsedMs = nowElapsedMs
+            )
+
+            // Prior collapsed cruise memory on coordinate-less step index 1 before new corridor plan commit
+            val preCommitLegNav = sampleActiveNav(
+                distanceMiles = 1.20,
+                stepIndex = 1,
+                roadName = "Hamilton Ave",
+                maneuverDirection = ManeuverDirection.LEFT,
+                maneuverLat = 0.0,
+                maneuverLng = 0.0
+            )
+            val initialMemory = ThinNavMemory(
+                lastState = ThinNavHudState.COLLAPSED_THIN_PILL,
+                activeStepSemanticKey = ThinNavStateMachine.resolveStepSemanticKey(preCommitLegNav),
+                isApproachLatched = false,
+                newLegHoldUntilElapsedMs = 0L,
+                lastThinNavEnabled = true,
+                lastCorridorSwapGeneration = RadarAppState.corridorSwapGeneration.value,
+                lastSilentAtomicSwapGeneration = RadarAppState.silentAtomicSwapGeneration.value
+            )
+
+            // Phase 1: Genuine corridor plan commit arms NEW_LEG_HOLD_5S, then collapses after 5,001 ms outside wake
+            val committedGen = RadarAppState.recordGenuineCorridorPlanCommit()
+            assertEquals(1L, committedGen)
+            assertEquals(1L, RadarAppState.corridorSwapGeneration.value)
+            assertEquals(0L, RadarAppState.silentAtomicSwapGeneration.value)
+            assertFalse(RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value)
+
+            val phase1Hold = evaluateFromAppState(
+                previous = initialMemory,
+                navState = preCommitLegNav,
+                nowElapsedMs = 10_000L
+            )
+            assertEquals(ThinNavHudState.NEW_LEG_HOLD_5S, phase1Hold.state)
+            assertTrue(phase1Hold.renderFullTurnCard)
+            assertEquals(15_000L, phase1Hold.nextMemory.newLegHoldUntilElapsedMs)
+            assertEquals(1L, phase1Hold.nextMemory.lastCorridorSwapGeneration)
+            assertEquals(0L, phase1Hold.nextMemory.lastSilentAtomicSwapGeneration)
+
+            val phase1Collapsed = evaluateFromAppState(
+                previous = phase1Hold.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 1.10,
+                    stepIndex = 1,
+                    roadName = "Hamilton Ave",
+                    maneuverDirection = ManeuverDirection.LEFT,
+                    maneuverLat = 0.0,
+                    maneuverLng = 0.0
+                ),
+                nowElapsedMs = 10_000L + 5_001L
+            )
+            assertEquals(ThinNavHudState.COLLAPSED_THIN_PILL, phase1Collapsed.state)
+            assertFalse(phase1Collapsed.renderFullTurnCard)
+            assertFalse(phase1Collapsed.nextMemory.isApproachLatched)
+            assertEquals(0L, phase1Collapsed.nextMemory.newLegHoldUntilElapsedMs)
+
+            // Phase 2: Build 108 silent upgrade marks silent atomic swap with re-indexed step key on same leg
+            val silentGen1 = RadarAppState.markSilentAtomicMultiRouteSwap()
+            assertEquals(1L, silentGen1)
+            assertEquals(1L, RadarAppState.silentAtomicSwapGeneration.value)
+            assertEquals(1L, RadarAppState.corridorSwapGeneration.value)
+            assertTrue(RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value)
+
+            val reindexedSameLegNav = sampleActiveNav(
+                distanceMiles = 1.05,
+                stepIndex = 0,
+                roadName = "Hamilton Ave",
+                maneuverDirection = ManeuverDirection.LEFT,
+                maneuverLat = 0.0,
+                maneuverLng = 0.0
+            )
+            assertFalse(
+                phase1Collapsed.nextMemory.activeStepSemanticKey ==
+                    ThinNavStateMachine.resolveStepSemanticKey(reindexedSameLegNav)
+            )
+
+            val phase2SilentSwap = evaluateFromAppState(
+                previous = phase1Collapsed.nextMemory,
+                navState = reindexedSameLegNav,
+                nowElapsedMs = 16_000L
+            )
+            assertEquals(ThinNavHudState.COLLAPSED_THIN_PILL, phase2SilentSwap.state)
+            assertFalse(phase2SilentSwap.renderFullTurnCard)
+            assertFalse(phase2SilentSwap.nextMemory.isApproachLatched)
+            assertEquals(0L, phase2SilentSwap.nextMemory.newLegHoldUntilElapsedMs)
+            assertEquals(1L, phase2SilentSwap.nextMemory.lastSilentAtomicSwapGeneration)
+
+            // Phase 3: Subsequent 1 Hz guidance tick clears boolean flag while keeping generation monotonic
+            RadarAppState.clearSilentAtomicMultiRouteSwap()
+            assertFalse(RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value)
+            assertEquals(1L, RadarAppState.silentAtomicSwapGeneration.value)
+            assertEquals(1L, RadarAppState.corridorSwapGeneration.value)
+
+            val phase3Tick = evaluateFromAppState(
+                previous = phase2SilentSwap.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 1.00,
+                    stepIndex = 0,
+                    roadName = "Hamilton Ave",
+                    maneuverDirection = ManeuverDirection.LEFT,
+                    maneuverLat = 0.0,
+                    maneuverLng = 0.0
+                ),
+                nowElapsedMs = 17_000L
+            )
+            assertEquals(ThinNavHudState.COLLAPSED_THIN_PILL, phase3Tick.state)
+            assertFalse(phase3Tick.renderFullTurnCard)
+            assertFalse(phase3Tick.nextMemory.isApproachLatched)
+            assertEquals(1L, phase3Tick.nextMemory.lastSilentAtomicSwapGeneration)
+
+            // Phase 4A: Next genuine turn / step advance outside wake distance arms NEW_LEG_HOLD_5S
+            val phase4FromCollapsed = evaluateFromAppState(
+                previous = phase3Tick.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 1.15,
+                    stepIndex = 1,
+                    roadName = "Bloomingdale Rd",
+                    maneuverDirection = ManeuverDirection.RIGHT,
+                    maneuverLat = 41.0360,
+                    maneuverLng = -73.7650
+                ),
+                nowElapsedMs = 18_000L
+            )
+            assertEquals(ThinNavHudState.NEW_LEG_HOLD_5S, phase4FromCollapsed.state)
+            assertTrue(phase4FromCollapsed.renderFullTurnCard)
+            assertFalse(phase4FromCollapsed.nextMemory.isApproachLatched)
+            assertEquals(23_000L, phase4FromCollapsed.nextMemory.newLegHoldUntilElapsedMs)
+
+            // Phase 4B: Prior leg latched inside (wakeThresholdMiles, sleepThresholdMiles] = (0.50, 0.65]
+            // preserves isApproachLatched across a silent swap + 1 Hz clear, then resets isApproachLatched = false
+            // and arms NEW_LEG_HOLD_5S when advancing to the next genuine leg at 0.58 mi (> 0.50 wake, <= 0.65 sleep)
+            val latchedAtWake = evaluateFromAppState(
+                previous = phase3Tick.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 0.45,
+                    stepIndex = 0,
+                    roadName = "Hamilton Ave",
+                    maneuverDirection = ManeuverDirection.LEFT,
+                    maneuverLat = 0.0,
+                    maneuverLng = 0.0
+                ),
+                nowElapsedMs = 24_000L
+            )
+            assertEquals(ThinNavHudState.APPROACH_AWAKE, latchedAtWake.state)
+            assertTrue(latchedAtWake.nextMemory.isApproachLatched)
+
+            val silentGen2 = RadarAppState.markSilentAtomicMultiRouteSwap()
+            assertEquals(2L, silentGen2)
+            assertTrue(RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value)
+
+            val latchedSilentSwapInHysteresis = evaluateFromAppState(
+                previous = latchedAtWake.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 0.58,
+                    stepIndex = 0,
+                    roadName = "Hamilton Ave",
+                    maneuverDirection = ManeuverDirection.LEFT,
+                    maneuverLat = 41.0310,
+                    maneuverLng = -73.7720
+                ),
+                nowElapsedMs = 25_000L
+            )
+            assertEquals(ThinNavHudState.APPROACH_AWAKE, latchedSilentSwapInHysteresis.state)
+            assertTrue(latchedSilentSwapInHysteresis.nextMemory.isApproachLatched)
+            assertEquals(0L, latchedSilentSwapInHysteresis.nextMemory.newLegHoldUntilElapsedMs)
+
+            RadarAppState.clearSilentAtomicMultiRouteSwap()
+            assertFalse(RadarAppState.lastRouteUpdateWasSilentAtomicSwap.value)
+            assertEquals(2L, RadarAppState.silentAtomicSwapGeneration.value)
+
+            val latched1HzInHysteresis = evaluateFromAppState(
+                previous = latchedSilentSwapInHysteresis.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 0.58,
+                    stepIndex = 0,
+                    roadName = "Hamilton Ave",
+                    maneuverDirection = ManeuverDirection.LEFT,
+                    maneuverLat = 41.0310,
+                    maneuverLng = -73.7720
+                ),
+                nowElapsedMs = 26_000L
+            )
+            assertEquals(ThinNavHudState.APPROACH_AWAKE, latched1HzInHysteresis.state)
+            assertTrue(latched1HzInHysteresis.nextMemory.isApproachLatched)
+
+            val phase4UnlatchedNewLeg = evaluateFromAppState(
+                previous = latched1HzInHysteresis.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 0.58,
+                    stepIndex = 1,
+                    roadName = "Mamaroneck Ave",
+                    maneuverDirection = ManeuverDirection.RIGHT,
+                    maneuverLat = 41.0290,
+                    maneuverLng = -73.7680
+                ),
+                nowElapsedMs = 27_000L
+            )
+            assertEquals(ThinNavHudState.NEW_LEG_HOLD_5S, phase4UnlatchedNewLeg.state)
+            assertTrue(phase4UnlatchedNewLeg.renderFullTurnCard)
+            assertFalse(phase4UnlatchedNewLeg.nextMemory.isApproachLatched)
+            assertEquals(32_000L, phase4UnlatchedNewLeg.nextMemory.newLegHoldUntilElapsedMs)
+            assertEquals(2L, phase4UnlatchedNewLeg.nextMemory.lastSilentAtomicSwapGeneration)
+
+            val phase4PostHoldCollapse = evaluateFromAppState(
+                previous = phase4UnlatchedNewLeg.nextMemory,
+                navState = sampleActiveNav(
+                    distanceMiles = 0.58,
+                    stepIndex = 1,
+                    roadName = "Mamaroneck Ave",
+                    maneuverDirection = ManeuverDirection.RIGHT,
+                    maneuverLat = 41.0290,
+                    maneuverLng = -73.7680
+                ),
+                nowElapsedMs = 27_000L + 5_001L
+            )
+            assertEquals(ThinNavHudState.COLLAPSED_THIN_PILL, phase4PostHoldCollapse.state)
+            assertFalse(phase4PostHoldCollapse.renderFullTurnCard)
+            assertFalse(phase4PostHoldCollapse.nextMemory.isApproachLatched)
+        } finally {
+            RadarAppState.resetSessionLifecycleForTest()
+        }
+    }
 }
